@@ -114,6 +114,15 @@ class MCPEventsStoreTests(unittest.TestCase):
             refreshed = self.subscribe(job_id="task-1")
         self.assertEqual(refreshed["id"], result["id"])
         self.assertEqual(self.store.health_snapshot()["callbacks"]["subscription_refreshes"], 1)
+        self.delivery = {
+            **self.delivery,
+            "secret": "whsec_" + base64.b64encode(b"r" * 32).decode(),
+        }
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            rotated = self.subscribe(job_id="task-1")
+        self.assertEqual(rotated["id"], result["id"])
+        self.assertEqual(len(self.callback.requests), 2)
+        self.assertEqual(self.store.health_snapshot()["callbacks"]["subscription_refreshes"], 2)
 
     def test_database_rejects_a_replacement_encryption_key(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
@@ -243,6 +252,39 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.store.health_snapshot()["callbacks"]["callback_verification_failures"],
             1,
         )
+
+    def test_schema_v2_verification_cache_migrates_without_disabling_subscriptions(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            subscription = self.subscribe()
+        self.assertEqual(len(self.callback.requests), 1)
+        with self.store._db() as db:
+            db.execute("UPDATE event_schema_metadata SET version=2 WHERE singleton=1")
+            db.execute("ALTER TABLE callback_verifications DROP COLUMN secret_fingerprint")
+
+        reopened = MCPEventsStore(
+            self.db,
+            post_json=self.callback.post,
+            encryption_key=b"k" * 32,
+        )
+        with reopened._db() as db:
+            active = db.execute(
+                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+            ).fetchone()["active"]
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")}
+            schema_version = db.execute(
+                "SELECT version FROM event_schema_metadata WHERE singleton=1"
+            ).fetchone()["version"]
+        self.assertEqual(active, 1)
+        self.assertIn("secret_fingerprint", columns)
+        self.assertEqual(schema_version, 3)
+
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            reopened.subscribe(self.auth, {
+                "name": "chatgpt.job.completed",
+                "arguments": {},
+                "delivery": self.delivery,
+            })
+        self.assertEqual(len(self.callback.requests), 2)
 
     def test_cleanup_expires_subscriptions_and_prunes_old_history(self):
         now = [1_800_000_000]

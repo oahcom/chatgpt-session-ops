@@ -38,7 +38,7 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 2
+EVENT_SCHEMA_VERSION = 3
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
@@ -169,6 +169,11 @@ class MCPEventsStore:
         if encryption_key is None or not isinstance(encryption_key, bytes) or len(encryption_key) != 32:
             raise ValueError("a 32-byte encryption_key is required for subscription secret storage")
         self._cipher = AESGCM(encryption_key)
+        self._verification_fingerprint_key = hmac.digest(
+            encryption_key,
+            b"session-ops-mcp-events-callback-verification-fingerprint-v1",
+            "sha256",
+        )
         self._key_check = hmac.digest(encryption_key, _KEY_CHECK_CONTEXT, "sha256")
         if database != ":memory:":
             path = Path(database)
@@ -211,6 +216,7 @@ class MCPEventsStore:
                     principal_id TEXT NOT NULL,
                     callback_url TEXT NOT NULL,
                     verified_until INTEGER NOT NULL,
+                    secret_fingerprint TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(tenant_id, principal_id, callback_url)
                 );
                 CREATE TABLE IF NOT EXISTS event_outbox (
@@ -278,7 +284,10 @@ class MCPEventsStore:
             schema_metadata = db.execute(
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()
-            if schema_metadata is None or int(schema_metadata["version"]) < EVENT_SCHEMA_VERSION:
+            current_schema_version = int(schema_metadata["version"]) if schema_metadata else 1
+            if current_schema_version > EVENT_SCHEMA_VERSION:
+                raise RuntimeError("MCP Events database schema is newer than this server")
+            if current_schema_version < 2:
                 # Version 2 removes the application-defined destination
                 # conversation_id filter. ChatGPT's callback URL is the
                 # destination bound to the subscribed Work chat. Old
@@ -296,13 +305,29 @@ class MCPEventsStore:
                         "UPDATE event_deliveries SET status='failed', last_status=410, next_attempt_at=0, lease_until=NULL, lease_token=NULL WHERE subscription_id=? AND status IN ('pending','sending')",
                         (legacy["id"],),
                     )
+            if current_schema_version < 3:
+                # Version 3 binds the 24-hour callback verification cache to
+                # the exact signing secret. Legacy cache rows have no such
+                # binding and therefore receive an empty fingerprint, which
+                # can never match a real secret fingerprint.
+                verification_columns = {
+                    row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+                }
+                if "secret_fingerprint" not in verification_columns:
+                    db.execute(
+                        "ALTER TABLE callback_verifications ADD COLUMN secret_fingerprint TEXT NOT NULL DEFAULT ''"
+                    )
                 db.execute(
                     "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
                     "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
                     (EVENT_SCHEMA_VERSION,),
                 )
-            elif int(schema_metadata["version"]) > EVENT_SCHEMA_VERSION:
-                raise RuntimeError("MCP Events database schema is newer than this server")
+            else:
+                verification_columns = {
+                    row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+                }
+                if "secret_fingerprint" not in verification_columns:
+                    raise RuntimeError("MCP Events callback verification schema is incomplete")
         if database != ":memory:":
             os.chmod(database, 0o600)
 
@@ -488,12 +513,22 @@ class MCPEventsStore:
 
     def _verify_callback(self, tenant_id: str, principal_id: str, callback_url: str, secret: str, subscription_id: str) -> None:
         now = int(self.clock())
+        secret_fingerprint = hmac.digest(
+            self._verification_fingerprint_key,
+            _secret_key(secret),
+            "sha256",
+        ).hex()
         with self._db() as db:
             row = db.execute(
-                "SELECT verified_until FROM callback_verifications WHERE tenant_id=? AND principal_id=? AND callback_url=?",
+                "SELECT verified_until, secret_fingerprint FROM callback_verifications WHERE tenant_id=? AND principal_id=? AND callback_url=?",
                 (tenant_id, principal_id, callback_url),
             ).fetchone()
-            if row and row["verified_until"] > now:
+            if (
+                row
+                and row["verified_until"] > now
+                and isinstance(row["secret_fingerprint"], str)
+                and hmac.compare_digest(row["secret_fingerprint"], secret_fingerprint)
+            ):
                 return
         challenge = secrets.token_urlsafe(32)
         body = _canonical_json({"type": "verification", "challenge": challenge}).encode("utf-8")
@@ -520,9 +555,12 @@ class MCPEventsStore:
             raise CallbackEndpointError("challenge_failed")
         with self._db() as db:
             db.execute(
-                "INSERT INTO callback_verifications VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(tenant_id, principal_id, callback_url) DO UPDATE SET verified_until=excluded.verified_until",
-                (tenant_id, principal_id, callback_url, now + 24 * 60 * 60),
+                "INSERT INTO callback_verifications "
+                "(tenant_id, principal_id, callback_url, verified_until, secret_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(tenant_id, principal_id, callback_url) DO UPDATE SET "
+                "verified_until=excluded.verified_until, secret_fingerprint=excluded.secret_fingerprint",
+                (tenant_id, principal_id, callback_url, now + 24 * 60 * 60, secret_fingerprint),
             )
 
     def subscribe(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
