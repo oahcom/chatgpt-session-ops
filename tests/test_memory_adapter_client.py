@@ -106,6 +106,16 @@ elif scenario == "retrieve_session_id_null":
         "created_at": "2026-11-21T10:00:00Z",
         "score": 0.9,
     }]}))
+elif scenario == "retrieve_session_id_malformed":
+    emit(ok({"entries": [{
+        "memory_id": "mem-malformed-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": 42,
+        "content": "malformed session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
 elif scenario == "retrieve_session_scope_violation":
     emit(ok({"entries": [{
         "memory_id": "mem-other-session",
@@ -446,7 +456,11 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
         )
         self.assertEqual(unscoped.entries[0].session_id, "session-elsewhere")
 
-        for scenario in ("retrieve_session_id_missing", "retrieve_session_id_null"):
+        for scenario in (
+            "retrieve_session_id_missing",
+            "retrieve_session_id_null",
+            "retrieve_session_id_malformed",
+        ):
             with self.subTest(scenario=scenario):
                 with self.assertRaises(MemoryAdapterError) as malformed_ctx:
                     self.client(scenario).retrieve(
