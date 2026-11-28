@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import sqlite3
 import tempfile
+import time
 import threading
 import unittest
 import urllib.error
@@ -33,6 +34,70 @@ def _deliver_in_separate_process(database, encryption_key, now, result_queue):
         result_queue.put(("ok", store.deliver_pending(limit=1)))
     except Exception as exc:  # pragma: no cover - child-process diagnostic
         result_queue.put(("error", repr(exc)))
+
+
+class TestCallbackEndToEndDeadline(unittest.TestCase):
+    def test_one_absolute_deadline_covers_dns_and_transport(self):
+        observed = {}
+        url = "https://callback.example.test/events"
+
+        def resolve(_url, _description, *, deadline):
+            observed["dns_deadline"] = deadline
+            time.sleep(0.02)
+            return "93.184.216.34"
+
+        class FakePinnedHandler:
+            def __init__(self, pinned_ip, *, deadline):
+                observed["pinned_ip"] = pinned_ip
+                observed["handler_deadline"] = deadline
+
+            def cancel_deadlines(self):
+                observed["cancelled"] = True
+
+        class FakeResponse:
+            status = 204
+
+            def geturl(self):
+                return url
+
+            def read(self, _limit):
+                return b""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+        class FakeOpener:
+            def open(self, _request, *, timeout):
+                observed["transport_timeout"] = timeout
+                return FakeResponse()
+
+        started = time.monotonic()
+        with (
+            patch(
+                "src.session_ops.mcp_events._resolve_validated_address",
+                side_effect=resolve,
+            ),
+            patch(
+                "src.session_ops.mcp_events._PinnedHTTPSHandler",
+                FakePinnedHandler,
+            ),
+            patch(
+                "src.session_ops.mcp_events.urllib.request.build_opener",
+                return_value=FakeOpener(),
+            ),
+        ):
+            status, body = _post_public_https(url, b"{}", {}, timeout=0.2)
+
+        self.assertEqual((status, body), (204, b""))
+        self.assertEqual(observed["dns_deadline"], observed["handler_deadline"])
+        self.assertEqual(observed["pinned_ip"], "93.184.216.34")
+        self.assertLess(observed["transport_timeout"], 0.2)
+        self.assertTrue(observed["cancelled"])
+        self.assertLessEqual(observed["dns_deadline"] - started, 0.22)
+        self.assertGreaterEqual(observed["dns_deadline"] - started, 0.19)
 
 
 class FakeCallback:

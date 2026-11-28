@@ -2,9 +2,11 @@
 
 Covers every ``raise`` in these functions of ``src/session_ops/mcp_auth.py``:
 
-    _resolve_validated_address       5  (no host / OSError / bad record /
-                                         empty answer / non-global answer)
-    _PinnedHTTPSConnection.connect   2  (proxy tunnel refused / wrap re-raised)
+    _resolve_validated_address       6  (no host / OSError / bad record /
+                                         empty answer / non-global answer /
+                                         request-wide DNS deadline)
+    _PinnedHTTPSConnection.connect   3  (proxy tunnel / wrap failure /
+                                         deadline interruption)
     _default_json_fetcher            5  (cross-origin redirect / auth re-raise /
                                          transport error x2 / oversize body)
     JWKSProvider.__init__            3  (path mismatch / timeout / cache) plus
@@ -17,8 +19,9 @@ Covers every ``raise`` in these functions of ``src/session_ops/mcp_auth.py``:
 ``JWTVerifier.__init__`` is a different class with the same method name and is
 owned by another worker; it is not touched here.
 
-No real network: DNS is replaced via ``patch(socket.getaddrinfo)`` and the
-socket/opener layer is faked. Every rejection asserts the FULL message with
+DNS and HTTP are patched for deterministic unit coverage. One Linux TCP
+regression uses a real kernel socket against TEST-NET-3 and skips only when the
+route rejects immediately instead of blackholing. Every rejection asserts the FULL message with
 ``assertEqual(str(exc), ...)`` or an anchored regex, never a substring, because
 this module has message pairs where one is a strict prefix of another and a
 loose match manufactures a false KILL.
@@ -249,8 +252,72 @@ class TestResolveValidatedAddress(unittest.TestCase):
         finally:
             release.set()
         self.assertTrue(finished.wait(1.0))
+        self.assertTrue(mcp_auth._DNS_RESOLVER_SLOTS.acquire(timeout=1.0))
+        mcp_auth._DNS_RESOLVER_SLOTS.release()
+
+    def test_callback_deadline_also_bounds_dns_resolution(self):
+        from src.session_ops import mcp_auth
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_resolver(*_args, **_kwargs):
+            started.set()
+            release.wait(1.0)
+            finished.set()
+            return public_record("93.184.216.34")
+
+        deadline = time.monotonic() + 0.05
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.getaddrinfo",
+                side_effect=slow_resolver,
+            ):
+                with self.assertRaisesRegex(
+                    TimeoutError, "request deadline expired during DNS resolution"
+                ):
+                    _resolve_validated_address(
+                        "https://callback.example.test/events",
+                        "MCP Events callback",
+                        deadline=deadline,
+                    )
+            self.assertTrue(started.is_set())
+            self.assertLess(time.monotonic(), deadline + 0.5)
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(1.0))
         self.assertTrue(mcp_auth._DNS_RESOLVER_SLOTS.acquire(timeout=0.1))
         mcp_auth._DNS_RESOLVER_SLOTS.release()
+
+    def test_expired_deadline_releases_resolver_slot_without_starting_worker(self):
+        from src.session_ops import mcp_auth
+
+        class SlowSlot:
+            def __init__(self):
+                self.released = 0
+
+            def acquire(self, timeout):
+                time.sleep(0.02)
+                return True
+
+            def release(self):
+                self.released += 1
+
+        slot = SlowSlot()
+        with (
+            patch("src.session_ops.mcp_auth._DNS_RESOLVER_SLOTS", slot),
+            patch(
+                "src.session_ops.mcp_auth.socket.getaddrinfo",
+                side_effect=AssertionError("expired request must not start DNS"),
+            ),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before DNS worker startup"):
+                mcp_auth._getaddrinfo_bounded(
+                    "callback.example.test",
+                    443,
+                    deadline=time.monotonic() + 0.005,
+                )
+        self.assertEqual(slot.released, 1)
 
     def test_unparseable_address_record_rejected(self):
         bad = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("999.1.1.1", 443))]
@@ -513,6 +580,80 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             if worker.is_alive():
                 pinned_socket.close()
                 worker.join(timeout=1)
+
+    def test_real_os_tcp_connect_is_interrupted_when_test_net_route_blackholes(self):
+        """Exercise watchdog shutdown against a real kernel TCP connect.
+
+        TEST-NET-3 is reserved for documentation. Some CI networks reject it
+        immediately; those environments skip rather than making this test flaky.
+        Where packets are blackholed, the watchdog must close the real socket.
+        """
+        real_socket = socket.socket
+        deadline_seconds = 0.2
+        started_at = time.monotonic()
+        deadline = started_at + deadline_seconds
+        connect_finished_at = []
+        outcome = []
+
+        class RealSocketWithoutInactivityTimeout:
+            def __init__(self, *args):
+                self.inner = real_socket(*args)
+
+            def settimeout(self, _timeout):
+                # Force the absolute watchdog, not the per-operation timeout,
+                # to interrupt the actual kernel connect syscall.
+                return None
+
+            def connect(self, address):
+                try:
+                    return self.inner.connect(address)
+                finally:
+                    connect_finished_at.append(time.monotonic())
+
+            def shutdown(self, how):
+                return self.inner.shutdown(how)
+
+            def close(self):
+                return self.inner.close()
+
+            def bind(self, address):
+                return self.inner.bind(address)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        connection = _PinnedHTTPSConnection(
+            "callback.example.test",
+            pinned_ip="203.0.113.1",
+            deadline=deadline,
+            port=443,
+        )
+
+        def connect():
+            try:
+                connection.connect()
+                outcome.append("connected")
+            except OSError as exc:
+                outcome.append(type(exc).__name__)
+
+        worker = threading.Thread(target=connect, daemon=True)
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                side_effect=RealSocketWithoutInactivityTimeout,
+            ):
+                worker.start()
+                worker.join(timeout=1.0)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+
+        self.assertFalse(worker.is_alive(), "watchdog did not interrupt the kernel connect")
+        if not connect_finished_at or connect_finished_at[0] < deadline - 0.03:
+            self.skipTest("TEST-NET route was rejected immediately instead of blackholed")
+        self.assertTrue(connection._deadline_expired)
+        self.assertIn(outcome[0], {"OSError", "ConnectionResetError", "TimeoutError"})
+        self.assertLess(connect_finished_at[0] - started_at, 1.0)
 
     def test_total_deadline_uses_ipv6_literal_and_source_address(self):
         pinned_socket = _RecordingConnectSocket()

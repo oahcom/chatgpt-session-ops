@@ -473,15 +473,29 @@ def _validate_https_url(value: Any, description: str) -> str:
     return value
 
 
-def _getaddrinfo_bounded(host: str, port: int) -> list[tuple[Any, ...]]:
-    """Run libc DNS resolution behind a deadline and a fixed thread bound.
+def _getaddrinfo_bounded(
+    host: str,
+    port: int,
+    *,
+    deadline: float | None = None,
+) -> list[tuple[Any, ...]]:
+    """Run libc DNS resolution within both a per-lookup cap and a request deadline.
 
     getaddrinfo has no portable timeout. A daemon resolver thread prevents a
     stuck system resolver from pinning the MCP dispatcher or process shutdown;
     the semaphore prevents repeated timeouts from creating unbounded threads.
     """
-    if not _DNS_RESOLVER_SLOTS.acquire(timeout=0.1):
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining <= 0:
+        raise TimeoutError("request deadline expired before DNS resolution")
+    acquire_timeout = 0.1 if remaining is None else min(0.1, remaining)
+    if not _DNS_RESOLVER_SLOTS.acquire(timeout=acquire_timeout):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("request deadline expired waiting for DNS capacity")
         raise AuthenticationError("DNS resolver capacity is temporarily exhausted")
+    if deadline is not None and time.monotonic() >= deadline:
+        _DNS_RESOLVER_SLOTS.release()
+        raise TimeoutError("request deadline expired before DNS worker startup")
     result: queue.Queue[tuple[bool, Any]] = queue.Queue(maxsize=1)
 
     def resolve() -> None:
@@ -498,16 +512,31 @@ def _getaddrinfo_bounded(host: str, port: int) -> list[tuple[Any, ...]]:
     except BaseException:
         _DNS_RESOLVER_SLOTS.release()
         raise
+    remaining = None if deadline is None else deadline - time.monotonic()
+    if remaining is not None and remaining <= 0:
+        raise TimeoutError("request deadline expired during DNS startup")
+    wait_timeout = DNS_RESOLUTION_TIMEOUT_SECONDS if remaining is None else min(
+        DNS_RESOLUTION_TIMEOUT_SECONDS, remaining
+    )
     try:
-        succeeded, value = result.get(timeout=DNS_RESOLUTION_TIMEOUT_SECONDS)
+        succeeded, value = result.get(timeout=wait_timeout)
     except queue.Empty as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("request deadline expired during DNS resolution") from exc
         raise AuthenticationError("DNS hostname resolution timed out") from exc
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("request deadline expired during DNS resolution")
     if not succeeded:
         raise value
     return value
 
 
-def _resolve_validated_address(value: Any, description: str) -> str:
+def _resolve_validated_address(
+    value: Any,
+    description: str,
+    *,
+    deadline: float | None = None,
+) -> str:
     """Validate an HTTPS URL and return the address the connection must use.
 
     The returned address is the first entry of the set that was fully checked.
@@ -519,6 +548,8 @@ def _resolve_validated_address(value: Any, description: str) -> str:
     private address is rejected, not silently filtered down to the public one,
     because a mixed answer is evidence of a hostile resolver, not of bad luck.
     """
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("request deadline expired before URL validation")
     value = _validate_https_url(value, description)
     parsed = urlparse(value)
     host = parsed.hostname
@@ -530,7 +561,9 @@ def _resolve_validated_address(value: Any, description: str) -> str:
         addresses = [literal]
     except ValueError:
         try:
-            records = _getaddrinfo_bounded(host, parsed.port or 443)
+            records = _getaddrinfo_bounded(host, parsed.port or 443, deadline=deadline)
+        except TimeoutError:
+            raise
         except OSError as exc:
             raise AuthenticationError(
                 "%s hostname could not be resolved" % description
@@ -544,6 +577,8 @@ def _resolve_validated_address(value: Any, description: str) -> str:
                     "%s hostname resolved to an invalid address" % description
                 ) from exc
 
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("request deadline expired after URL resolution")
     if not addresses:
         raise AuthenticationError("%s hostname has no addresses" % description)
 
@@ -655,12 +690,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         *,
         pinned_ip: str,
         total_timeout: float | None = None,
+        deadline: float | None = None,
         **kwargs: Any,
     ) -> None:
         super().__init__(host, **kwargs)
         self._pinned_ip = pinned_ip
         self._total_timeout = total_timeout
-        self._deadline = None
+        self._deadline = deadline
         self._deadline_timer = None
         self._deadline_lock = threading.Lock()
         self._deadline_expired = False
@@ -699,10 +735,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if self._tunnel_host:
             raise OSError("HTTPS proxy tunnels are not supported")
 
-        if self._total_timeout is not None:
+        if self._deadline is None and self._total_timeout is not None:
             self._deadline = time.monotonic() + self._total_timeout
+        if self._deadline is not None:
+            deadline_remaining = self._deadline - time.monotonic()
+            if deadline_remaining <= 0:
+                raise TimeoutError("HTTPS request exceeded its total deadline")
             self._deadline_timer = threading.Timer(
-                self._total_timeout, self._expire_deadline
+                deadline_remaining, self._expire_deadline
             )
             self._deadline_timer.daemon = True
             self._deadline_timer.start()
@@ -807,9 +847,16 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     """Build HTTPS connections that use one request's validated IP."""
 
-    def __init__(self, pinned_ip: str, *, total_timeout: float | None = None) -> None:
+    def __init__(
+        self,
+        pinned_ip: str,
+        *,
+        total_timeout: float | None = None,
+        deadline: float | None = None,
+    ) -> None:
         self._pinned_ip = pinned_ip
         self._total_timeout = total_timeout
+        self._deadline = deadline
         self._connections: list[_PinnedHTTPSConnection] = []
         super().__init__()
 
@@ -820,6 +867,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
     def https_open(self, request: Any) -> Any:
         pinned_ip = self._pinned_ip
         total_timeout = self._total_timeout
+        deadline = self._deadline
         owner = self
 
         class PinnedConnection(_PinnedHTTPSConnection):
@@ -828,6 +876,7 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                     host,
                     pinned_ip=pinned_ip,
                     total_timeout=total_timeout,
+                    deadline=deadline,
                     **kwargs,
                 )
                 owner._connections.append(self)

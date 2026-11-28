@@ -103,23 +103,34 @@ def _signed_headers(
     }
 
 
-def _post_public_https(url: str, body: bytes, headers: Mapping[str, str], timeout: float = 5.0) -> tuple[int, bytes]:
-    """POST to a pinned public HTTPS address; proxies and redirects are disabled."""
-    pinned_ip = _resolve_validated_address(url, "MCP Events callback")
+def _post_public_https(
+    url: str,
+    body: bytes,
+    headers: Mapping[str, str],
+    timeout: float = 5.0,
+) -> tuple[int, bytes]:
+    """POST to a pinned public HTTPS address within one end-to-end deadline."""
+    deadline = time.monotonic() + timeout
+    pinned_ip = _resolve_validated_address(
+        url, "MCP Events callback", deadline=deadline
+    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("callback request exceeded its total deadline")
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, response_headers, newurl):
             return None
 
-    pinned_handler = _PinnedHTTPSHandler(pinned_ip, total_timeout=timeout)
+    pinned_handler = _PinnedHTTPSHandler(pinned_ip, deadline=deadline)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirect(),
         pinned_handler,
     )
     try:
-        with opener.open(request, timeout=timeout) as response:
+        with opener.open(request, timeout=remaining) as response:
             if response.geturl() != url:
                 raise OSError("callback redirect is forbidden")
             return int(response.status), response.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
@@ -614,12 +625,8 @@ class MCPEventsStore:
         callback_url, secret = delivery.get("url"), delivery.get("secret")
         if not isinstance(callback_url, str):
             raise ValueError("delivery.url is required")
-        # Resolve and validate before any outbound request; _post_public_https pins again at connect time.
-        try:
-            _resolve_validated_address(callback_url, "MCP Events callback")
-        except Exception as exc:
-            self._increment_metric("callback_verification_failures")
-            raise CallbackEndpointError("unreachable") from exc
+        # _post_public_https resolves and validates under the callback's single
+        # absolute deadline, then pins that address through TCP/TLS/body I/O.
         _secret_key(secret)
         canonical_arguments = _canonical_json(arguments)
         identity = _canonical_json([tenant_id, principal_id, name, canonical_arguments, callback_url])
