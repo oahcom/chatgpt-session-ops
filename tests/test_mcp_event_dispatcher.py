@@ -1,5 +1,7 @@
 import threading
+import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
@@ -66,15 +68,20 @@ class MCPEventDispatcherTests(unittest.TestCase):
             delivery_batch_size=1,
             cleanup_interval_seconds=60,
         )
-        dispatcher.start()
-        try:
-            self.assertTrue(store.delivered.wait(1))
-            self.assertEqual(dispatcher._thread.name, "mcp-events")
-            self.assertFalse(dispatcher._thread.daemon)
-            self.assertEqual(store.cleanup_calls, 1)
-            self.assertEqual(store.delivery_calls[0], (1, authorize))
-        finally:
-            dispatcher.stop()
+        # Simulate a freshly booted host whose monotonic uptime is below the
+        # configured cleanup interval. The first cleanup must not depend on
+        # the host's uptime.
+        fake_time = SimpleNamespace(monotonic=lambda: 1.0, time=time.time)
+        with patch("src.session_ops.mcp_event_dispatcher.time", fake_time):
+            dispatcher.start()
+            try:
+                self.assertTrue(store.delivered.wait(1))
+                self.assertEqual(dispatcher._thread.name, "mcp-events")
+                self.assertFalse(dispatcher._thread.daemon)
+                self.assertEqual(store.cleanup_calls, 1)
+                self.assertEqual(store.delivery_calls[0], (1, authorize))
+            finally:
+                dispatcher.stop()
         self.assertIsNone(dispatcher._thread)
 
     def test_start_is_idempotent_and_stop_joins_the_only_thread(self):
