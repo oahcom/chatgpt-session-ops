@@ -834,6 +834,12 @@ class MCPContractTests(unittest.TestCase):
                 replay["data"]["work_item_id"], page[0].work_item_id
             )
 
+    def test_remote_session_idempotency_key_is_optional_for_legacy_compatibility(self):
+        for name in ("chatgpt.session.create", "chatgpt.session.send"):
+            with self.subTest(tool=name):
+                self.assertNotIn("idempotency_key", TOOL_SCHEMAS[name]["required"])
+                self.assertIn("idempotency_key", TOOL_SCHEMAS[name]["properties"])
+
     def test_legacy_chatgpt_key_is_stable_for_exact_session_request_replay(self):
         principal = Principal(TENANT, OWNER)
         create_key = _request_scoped_idempotency_key(

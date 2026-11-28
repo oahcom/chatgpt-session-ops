@@ -379,7 +379,6 @@ TOOL_SCHEMAS = {
     # MCP request id before this schema is validated.
     "chatgpt.session.create": _object_schema(
         {"account": _ACCOUNT, "idempotency_key": _IDEMPOTENCY_KEY},
-        ("idempotency_key",),
     ),
     "chatgpt.session.list": _object_schema({
         "page_size": _PAGE_SIZE,
@@ -392,7 +391,7 @@ TOOL_SCHEMAS = {
             "account": _ACCOUNT,
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
-        ("conversation_id", "prompt", "idempotency_key"),
+        ("conversation_id", "prompt"),
     ),
     "chatgpt.job.get": _object_schema(
         {"job_id": _JOB_ID},
