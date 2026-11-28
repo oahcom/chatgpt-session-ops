@@ -79,7 +79,13 @@ class MCPEventDispatcher:
                 except Exception as exc:
                     had_error = True
                     self._record_error(exc)
-                    logging.exception("MCP event retention cleanup failed")
+                    # Exception text can contain filesystem paths or other
+                    # operator-supplied values. Keep logs secret-free; the
+                    # bounded health snapshot retains the exception class.
+                    logging.error(
+                        "MCP event retention cleanup failed; exception_category=%s",
+                        type(exc).__name__,
+                    )
                     last_cleanup = now - self.cleanup_interval_seconds + min(60.0, self.cleanup_interval_seconds)
                 else:
                     last_cleanup = now
@@ -96,7 +102,12 @@ class MCPEventDispatcher:
             except Exception as exc:
                 had_error = True
                 self._record_error(exc)
-                logging.exception("MCP webhook delivery failed")
+                # urllib/network exception strings may include the callback
+                # URL (including an opaque path token). Never log them.
+                logging.error(
+                    "MCP webhook delivery failed; exception_category=%s",
+                    type(exc).__name__,
+                )
             self._record_loop(delivered, had_error)
             if not did_work:
                 stop_event.wait(self.poll_seconds)

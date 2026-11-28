@@ -1,5 +1,6 @@
 import threading
 import unittest
+from unittest.mock import patch
 
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
 
@@ -21,6 +22,40 @@ class Store:
 
 
 class MCPEventDispatcherTests(unittest.TestCase):
+    def test_dispatcher_logs_exception_categories_without_callback_urls(self):
+        sensitive_url = "https://events.example.test/callback/opaque-secret-token"
+
+        class FailingStore:
+            def cleanup_expired(self):
+                raise RuntimeError(sensitive_url)
+
+            def deliver_pending(self, *, limit, authorize=None):
+                raise OSError(sensitive_url)
+
+        class OneIterationStopEvent:
+            def __init__(self):
+                self.calls = 0
+
+            def is_set(self):
+                self.calls += 1
+                return self.calls > 4
+
+            def wait(self, _timeout):
+                return None
+
+        dispatcher = MCPEventDispatcher(FailingStore(), poll_seconds=0.05)
+        with patch("src.session_ops.mcp_event_dispatcher.logging.error") as log_error:
+            dispatcher._run(OneIterationStopEvent())
+
+        self.assertEqual(log_error.call_count, 2)
+        rendered = " ".join(str(call.args) for call in log_error.call_args_list)
+        self.assertIn("RuntimeError", rendered)
+        self.assertIn("OSError", rendered)
+        self.assertNotIn(sensitive_url, rendered)
+        snapshot = dispatcher.health_snapshot()
+        self.assertEqual(snapshot["last_exception_category"], "OSError")
+        self.assertEqual(snapshot["consecutive_errors"], 2)
+
     def test_single_dispatcher_delivers_local_events_without_collector(self):
         store = Store()
         authorize = lambda **_kwargs: True
