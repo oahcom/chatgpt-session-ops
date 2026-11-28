@@ -230,6 +230,7 @@ class FakeMemoryAdapterClient:
             entries=[
                 SimpleNamespace(
                     memory_id="memory-1",
+                    work_item_id=work_item_id,
                     session_id=session_id,
                     content="test memory",
                     provenance={"source": "test"},
@@ -463,6 +464,40 @@ class MCPContractTests(unittest.TestCase):
             "untrusted_historical_context",
         )
         self.assertEqual(len(FakeMemoryAdapterClient.instances), 1)
+
+    def test_session_context_rejects_adapter_entries_outside_session_scope(self):
+        adapter_module = importlib.import_module(
+            "src.session_ops.memory_adapter_client"
+        )
+
+        class WrongSessionMemoryAdapterClient(FakeMemoryAdapterClient):
+            def retrieve(self, *, work_item_id, session_id, query, limit):
+                return SimpleNamespace(entries=[SimpleNamespace(
+                    memory_id="memory-other-session",
+                    work_item_id=work_item_id,
+                    session_id="session-not-requested",
+                    content="must not be exposed",
+                    provenance={},
+                    created_at="2026-01-01T00:00:00Z",
+                    score=0.9,
+                )])
+
+        with patch.object(
+            adapter_module,
+            "MemoryAdapterClient",
+            WrongSessionMemoryAdapterClient,
+        ):
+            configured = MCPToolService(
+                self.store,
+                memory_adapter=["python", "-m", "memory_adapter"],
+            )
+            result = self.dispatch(
+                "session.context",
+                {"session_id": SESSION_ID, "query": "scope test", "limit": 1},
+                service=configured,
+            )
+
+        self.assert_error(result, "INTERNAL")
 
     def test_oversized_session_context_becomes_resource_exhausted(self):
         adapter_module = importlib.import_module(

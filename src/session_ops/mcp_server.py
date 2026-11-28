@@ -1634,6 +1634,7 @@ class MCPToolService:
 
         from src.session_ops.memory_adapter_client import (
             MemoryAdapterClient,
+            MemoryAdapterError,
         )
 
         client = MemoryAdapterClient(
@@ -1651,6 +1652,16 @@ class MCPToolService:
         entries = []
 
         for entry in retrieved.entries[:MAX_CONTEXT_ENTRIES]:
+            if (
+                entry.work_item_id != link.work_item_id
+                or entry.session_id != session_id
+            ):
+                raise MemoryAdapterError(
+                    "SCOPE_VIOLATION",
+                    None,
+                    "memory adapter returned an entry outside the authorized "
+                    "WorkItem/Session scope",
+                )
             content = entry.content
 
             if (

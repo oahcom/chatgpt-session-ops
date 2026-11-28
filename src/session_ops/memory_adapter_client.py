@@ -319,12 +319,30 @@ class MemoryAdapterClient:
                     "memory adapter returned an entry outside the requested "
                     "work item scope",
                 )
+            entry_session_id = raw.get("session_id")
+            if (
+                not isinstance(entry_session_id, str)
+                or not entry_session_id.strip()
+            ):
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "memory adapter returned an entry with a missing or invalid "
+                    "session_id",
+                )
+            if session_id is not None and entry_session_id != session_id:
+                raise MemoryAdapterError(
+                    "SCOPE_VIOLATION",
+                    request_id,
+                    "memory adapter returned an entry outside the requested "
+                    "session scope",
+                )
             try:
                 entries.append(
                     RetrievedMemory(
                         memory_id=str(raw["memory_id"]),
                         work_item_id=entry_work_item_id,
-                        session_id=str(raw["session_id"]),
+                        session_id=entry_session_id,
                         content=str(raw["content"]),
                         provenance=dict(raw.get("provenance") or {}),
                         created_at=str(raw["created_at"]),

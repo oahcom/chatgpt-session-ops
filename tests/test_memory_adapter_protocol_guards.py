@@ -49,6 +49,16 @@ elif scenario == "no_entries":
     response = dict(base, ok=True, result={})
 elif scenario == "non_object_entry":
     response = dict(base, ok=True, result={"entries": ["not-an-object"]})
+elif scenario == "session_scope_violation":
+    response = dict(base, ok=True, result={"entries": [{
+        "memory_id": "mem-1",
+        "work_item_id": requested_work_item_id,
+        "session_id": "session-outside-request",
+        "content": "out of scope",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.8,
+    }]})
 elif scenario == "scope_violation":
     response = dict(base, ok=True, result={"entries": [{
         "memory_id": "mem-1",
@@ -111,7 +121,11 @@ class ProtocolGuardTestCase(unittest.TestCase):
         )
 
     def retrieve(self, client: MemoryAdapterClient) -> None:
-        client.retrieve(work_item_id=self.work_item_id, query="migration")
+        client.retrieve(
+            work_item_id=self.work_item_id,
+            session_id="session-001",
+            query="migration",
+        )
 
     def test_oserror_on_spawn_maps_to_adapter_unavailable(self) -> None:
         # Guard: except OSError around subprocess.run
@@ -159,6 +173,11 @@ class ProtocolGuardTestCase(unittest.TestCase):
             self.retrieve(self.client("scope_violation"))
         self.assertEqual(caught.exception.code, "SCOPE_VIOLATION")
         self.assertIn("outside the requested", caught.exception.message)
+
+        with self.assertRaises(MemoryAdapterError) as session_caught:
+            self.retrieve(self.client("session_scope_violation"))
+        self.assertEqual(session_caught.exception.code, "SCOPE_VIOLATION")
+        self.assertIn("session scope", session_caught.exception.message)
 
     def test_retrieve_malformed_entry_is_rejected(self) -> None:
         # Guard: except (KeyError, TypeError, ValueError) around RetrievedMemory
