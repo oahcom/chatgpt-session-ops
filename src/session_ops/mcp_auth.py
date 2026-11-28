@@ -712,18 +712,42 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             if self._deadline is not None else self.timeout
         )
         try:
-            sock = socket.create_connection(
-                (self._pinned_ip, self.port),
-                remaining,
-                self.source_address,
-            )
-            with self._deadline_lock:
-                if self._deadline_expired:
-                    sock.close()
-                    raise TimeoutError("HTTPS request exceeded its total deadline")
-                self.sock = sock
-                if self._deadline is not None:
+            if self._deadline is not None:
+                # Register the raw socket before bind/connect. A timer that
+                # fires while connect() is blocked can then shutdown/close the
+                # exact socket instead of merely setting an expired flag.
+                address = ipaddress.ip_address(self._pinned_ip)
+                family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+                sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+                with self._deadline_lock:
+                    if self._deadline_expired:
+                        sock.close()
+                        raise TimeoutError("HTTPS request exceeded its total deadline")
+                    self.sock = sock
                     self._watchdog_sock = sock
+                sock.settimeout(remaining)
+                if self.source_address is not None:
+                    sock.bind(self.source_address)
+                target = (
+                    (str(address), self.port)
+                    if address.version == 4
+                    else (str(address), self.port, 0, 0)
+                )
+                remaining = self._deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("HTTPS request exceeded its total deadline")
+                sock.settimeout(remaining)
+                sock.connect(target)
+            else:
+                # Non-callback JWKS fetches retain the standard helper and
+                # its ordinary inactivity timeout; no watchdog is installed.
+                sock = socket.create_connection(
+                    (self._pinned_ip, self.port),
+                    remaining,
+                    self.source_address,
+                )
+                with self._deadline_lock:
+                    self.sock = sock
             if self._deadline is not None:
                 remaining = self._deadline - time.monotonic()
                 if remaining <= 0:
