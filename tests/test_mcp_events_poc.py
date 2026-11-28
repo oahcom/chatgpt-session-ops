@@ -307,7 +307,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertIn("verification_fingerprint", columns)
-        self.assertEqual(schema_version, 3)
+        self.assertEqual(schema_version, 4)
 
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             reopened.subscribe(self.auth, {
@@ -315,6 +315,58 @@ class MCPEventsStoreTests(unittest.TestCase):
                 "arguments": {},
                 "delivery": self.delivery,
             })
+        self.assertEqual(len(self.callback.requests), 2)
+
+    def test_schema_v3_secret_fingerprint_migrates_without_losing_subscriptions(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            subscription = self.subscribe()
+        self.assertEqual(len(self.callback.requests), 1)
+        with self.store._db() as db:
+            db.execute(
+                "ALTER TABLE callback_verifications "
+                "RENAME COLUMN verification_fingerprint TO secret_fingerprint"
+            )
+            db.execute("UPDATE event_schema_metadata SET version=3 WHERE singleton=1")
+            legacy_fingerprint = db.execute(
+                "SELECT secret_fingerprint FROM callback_verifications"
+            ).fetchone()["secret_fingerprint"]
+        self.assertTrue(legacy_fingerprint)
+
+        reopened = MCPEventsStore(
+            self.db,
+            post_json=self.callback.post,
+            encryption_key=b"k" * 32,
+        )
+        with reopened._db() as db:
+            active = db.execute(
+                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+            ).fetchone()["active"]
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+            }
+            row = db.execute(
+                "SELECT secret_fingerprint, verification_fingerprint "
+                "FROM callback_verifications"
+            ).fetchone()
+            schema_version = db.execute(
+                "SELECT version FROM event_schema_metadata WHERE singleton=1"
+            ).fetchone()["version"]
+        self.assertEqual(active, 1)
+        self.assertIn("secret_fingerprint", columns)
+        self.assertIn("verification_fingerprint", columns)
+        self.assertEqual(row["secret_fingerprint"], legacy_fingerprint)
+        self.assertEqual(row["verification_fingerprint"], "")
+        self.assertEqual(schema_version, 4)
+
+        # The legacy secret-only cache must not bypass the subscription-bound
+        # verification challenge after the schema upgrade.
+        reopened._verify_callback(
+            "tenant-a",
+            "issuer:user-a",
+            self.delivery["url"],
+            self.delivery["secret"],
+            subscription["id"],
+        )
         self.assertEqual(len(self.callback.requests), 2)
 
     def test_cleanup_expires_subscriptions_and_prunes_old_history(self):

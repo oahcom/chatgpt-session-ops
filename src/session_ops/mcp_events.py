@@ -38,7 +38,7 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 3
+EVENT_SCHEMA_VERSION = 4
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
@@ -305,11 +305,13 @@ class MCPEventsStore:
                         "UPDATE event_deliveries SET status='failed', last_status=410, next_attempt_at=0, lease_until=NULL, lease_token=NULL WHERE subscription_id=? AND status IN ('pending','sending')",
                         (legacy["id"],),
                     )
-            if current_schema_version < 3:
-                # Version 3 binds the 24-hour callback verification cache to
-                # the exact subscription ID and signing secret. Legacy cache
-                # rows have no such binding and therefore receive an empty
-                # fingerprint, which can never match a real verification key.
+            if current_schema_version < 4:
+                # Version 4 binds the 24-hour callback verification cache to
+                # the exact subscription ID and signing secret. Version 3
+                # stored only secret_fingerprint; add a new column rather
+                # than renaming/dropping it so existing v3 databases migrate
+                # without losing their historical cache evidence. The new
+                # column defaults empty, forcing one fresh challenge.
                 verification_columns = {
                     row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
                 }
