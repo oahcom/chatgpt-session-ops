@@ -118,6 +118,58 @@ class _BlockingHandshakeTLSContext(_FakeTLSContext):
         return _BlockingTLSWrappedSocket(sock)
 
 
+class _SocketPairAdapter:
+    """Give a socketpair endpoint the small client-socket interface we use."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.connected_to = None
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def bind(self, address):
+        self.sock.bind(address)
+
+    def connect(self, address):
+        self.connected_to = address
+
+    def makefile(self, *args, **kwargs):
+        return self.sock.makefile(*args, **kwargs)
+
+    def shutdown(self, how):
+        self.sock.shutdown(how)
+
+    def close(self):
+        self.sock.close()
+
+
+class _BlockingConnectSocket:
+    """A raw socket stand-in that only exits connect when watchdog closes it."""
+
+    def __init__(self):
+        self.connect_started = threading.Event()
+        self.closed = threading.Event()
+        self.timeout = None
+        self.connected_to = None
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def connect(self, address):
+        self.connected_to = address
+        self.connect_started.set()
+        if not self.closed.wait(timeout=1):
+            raise TimeoutError("watchdog did not interrupt TCP connect")
+        raise OSError("TCP socket closed by deadline watchdog")
+
+    def shutdown(self, _how):
+        self.closed.set()
+
+    def close(self):
+        self.closed.set()
+
+
 class TestResolveValidatedAddress(unittest.TestCase):
     """All five raises plus the two properties the return value encodes."""
 
@@ -299,6 +351,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
 
     def test_total_deadline_closes_socket_even_when_peer_keeps_sending(self):
         local, peer = socket.socketpair()
+        pinned_socket = _SocketPairAdapter(local)
         connection = _PinnedHTTPSConnection(
             "issuer.example.test",
             pinned_ip="93.184.216.34",
@@ -309,14 +362,14 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         )
         try:
             with patch(
-                "src.session_ops.mcp_auth.socket.create_connection",
-                return_value=local,
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
             ):
                 connection.connect()
             # http.client clears HTTPSConnection.sock after handing a
             # close-delimited body to HTTPResponse. Keep a body reader active
             # to prove the watchdog retains an independent socket reference.
-            body_reader = local.makefile("rb")
+            body_reader = pinned_socket.makefile("rb")
             connection.sock = None
             peer.settimeout(0.2)
             sent = []
@@ -367,6 +420,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
 
     def test_total_deadline_interrupts_tls_handshake(self):
         local, peer = socket.socketpair()
+        pinned_socket = _SocketPairAdapter(local)
         connection = _PinnedHTTPSConnection(
             "issuer.example.test",
             pinned_ip="93.184.216.34",
@@ -377,8 +431,8 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         )
         try:
             with patch(
-                "src.session_ops.mcp_auth.socket.create_connection",
-                return_value=local,
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
             ):
                 with self.assertRaises(TimeoutError):
                     connection.connect()
@@ -388,6 +442,48 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             connection.cancel_deadline()
             connection.close()
             peer.close()
+
+    def test_total_deadline_interrupts_tcp_connect(self):
+        pinned_socket = _BlockingConnectSocket()
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=1.0,
+            total_timeout=0.1,
+            context=_FakeTLSContext(),
+        )
+        errors = []
+
+        def connect():
+            try:
+                connection.connect()
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=connect)
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ):
+                worker.start()
+                self.assertTrue(pinned_socket.connect_started.wait(timeout=1))
+                worker.join(timeout=0.5)
+            self.assertFalse(worker.is_alive(), "TCP connect was not interrupted at deadline")
+            self.assertTrue(connection._deadline_expired)
+            self.assertTrue(pinned_socket.closed.is_set())
+            self.assertEqual(pinned_socket.connected_to, ("93.184.216.34", 443))
+            self.assertGreater(pinned_socket.timeout, 0)
+            self.assertLessEqual(pinned_socket.timeout, 0.1)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], OSError)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            if worker.is_alive():
+                pinned_socket.close()
+                worker.join(timeout=1)
 
     @staticmethod
     def _wait_for_deadline(connection, timeout):
