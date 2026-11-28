@@ -153,7 +153,7 @@ class _BlockingConnectSocket:
         self.timeout = None
         self.connected_to = None
         self.shutdown_called = False
-        self.close_called = False
+        self.close_called = threading.Event()
 
     def settimeout(self, timeout):
         self.timeout = timeout
@@ -170,7 +170,7 @@ class _BlockingConnectSocket:
         self.closed.set()
 
     def close(self):
-        self.close_called = True
+        self.close_called.set()
         self.closed.set()
 
 
@@ -501,7 +501,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             self.assertTrue(connection._deadline_expired)
             self.assertTrue(pinned_socket.closed.is_set())
             self.assertTrue(pinned_socket.shutdown_called)
-            self.assertTrue(pinned_socket.close_called)
+            self.assertTrue(pinned_socket.close_called.wait(timeout=0.5))
             self.assertEqual(pinned_socket.connected_to, ("93.184.216.34", 443))
             self.assertGreater(pinned_socket.timeout, 0)
             self.assertLessEqual(pinned_socket.timeout, 0.1)
