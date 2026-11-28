@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 import os
 import threading
 import time
@@ -193,6 +195,45 @@ def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
     assert lock_path.stat().st_mode & 0o777 == 0o600
     alias = tmp_path / "queue-alias.sqlite3"
     alias.symlink_to(tmp_path / "mcp.sqlite3")
+    child = """import sys
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+try:
+    client = ChatGPTDirectClient(
+        sys.argv[1],
+        repository_root=Path(sys.argv[2]),
+        accounts_dir=Path(sys.argv[3]),
+        runtime_dir=Path(sys.argv[4]),
+    )
+except Exception as exc:
+    code = getattr(exc, "code", None)
+    print(code or type(exc).__name__)
+    raise SystemExit(0 if code == "SERVICE_UNAVAILABLE" else 2)
+else:
+    client.stop()
+    print("UNEXPECTED_LOCK_ACQUIRED")
+    raise SystemExit(3)
+"""
+    repo_root = Path(__file__).resolve().parents[1]
+    for database_path in (tmp_path / "mcp.sqlite3", alias):
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                child,
+                str(database_path),
+                str(repo_root),
+                str(tmp_path / "accounts"),
+                str(tmp_path / "runtime"),
+            ],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr or result.stdout
+        assert result.stdout.strip() == "SERVICE_UNAVAILABLE"
     try:
         for database_path in (tmp_path / "mcp.sqlite3", alias):
             with pytest.raises(SessionOpsError) as exc:
