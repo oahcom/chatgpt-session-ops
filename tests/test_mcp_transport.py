@@ -189,7 +189,13 @@ class DiscoverySSRFRegressionTests(unittest.TestCase):
     def test_default_fetcher_does_not_follow_redirects(self):
         requested = []
         initial_url = "https://issuer.example.test/keys"
-        error_body = io.BytesIO(b"redirect body")
+
+        class CloseErrorBody(io.BytesIO):
+            def close(self):
+                super().close()
+                raise OSError("simulated HTTPError close failure")
+
+        error_body = CloseErrorBody(b"redirect body")
 
         class NoRedirectOpener:
             def open(self, request, timeout):
