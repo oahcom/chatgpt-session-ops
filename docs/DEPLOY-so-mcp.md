@@ -517,9 +517,12 @@ old encrypted subscriptions active.
 `/readyz` separately reports whether the in-process dispatcher thread is
 running and returns bounded aggregate data: pending/sending/delivered/failed
 counts, oldest pending age, retry exhaustion, attempt totals, active/expired
-subscriptions, last delivery status classes, callback latency/status counters
-for the current process, SQLite busy errors, secret-decryption failures, and
-database/WAL byte sizes. It never returns event IDs, WorkItem IDs, principal
+subscriptions, subscription refreshes, callback challenge-verification
+failures, last delivery status classes, callback latency/status counters for
+the current process, SQLite busy errors, secret-decryption failures, and
+database/WAL byte sizes. Dispatcher logs record exception categories only;
+they deliberately omit exception text because network errors can contain
+callback URLs. The endpoint never returns event IDs, WorkItem IDs, principal
 IDs, callback URLs, signing secrets, or payload contents. When Events are
 disabled, `/readyz` returns `events.enabled=false` and HTTP 200.
 

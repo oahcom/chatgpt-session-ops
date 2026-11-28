@@ -86,6 +86,10 @@ class MCPEventsStoreTests(unittest.TestCase):
         with self.store._db() as db:
             stored = db.execute("SELECT secret_enc FROM event_subscriptions").fetchone()[0]
         self.assertNotIn(self.delivery["secret"].encode(), bytes(stored))
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            refreshed = self.subscribe(job_id="task-1")
+        self.assertEqual(refreshed["id"], result["id"])
+        self.assertEqual(self.store.health_snapshot()["callbacks"]["subscription_refreshes"], 1)
 
     def test_database_rejects_a_replacement_encryption_key(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
@@ -211,6 +215,10 @@ class MCPEventsStoreTests(unittest.TestCase):
             with self.assertRaises(CallbackEndpointError) as caught:
                 self.subscribe()
         self.assertEqual(caught.exception.reason, "challenge_failed")
+        self.assertEqual(
+            self.store.health_snapshot()["callbacks"]["callback_verification_failures"],
+            1,
+        )
 
     def test_cleanup_expires_subscriptions_and_prunes_old_history(self):
         now = [1_800_000_000]

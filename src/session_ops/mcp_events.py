@@ -140,6 +140,8 @@ class MCPEventsStore:
             "callback_status_5xx": 0,
             "callback_status_410": 0,
             "callback_status_413": 0,
+            "callback_verification_failures": 0,
+            "subscription_refreshes": 0,
             "secret_decryption_failures": 0,
             "sqlite_busy_errors": 0,
         }
@@ -479,16 +481,21 @@ class MCPEventsStore:
         try:
             status, response_body = self._post_with_metrics(callback_url, body, headers)
         except (TimeoutError, OSError) as exc:
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("timeout" if isinstance(exc, TimeoutError) else "unreachable") from exc
         except Exception as exc:
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("unreachable") from exc
         if not 200 <= status < 300 or len(response_body) > MAX_CALLBACK_RESPONSE_BYTES:
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("challenge_failed")
         try:
             echoed = json.loads(response_body.decode("utf-8")).get("challenge")
         except (UnicodeError, ValueError, AttributeError) as exc:
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("challenge_failed") from exc
         if not isinstance(echoed, str) or not hmac.compare_digest(echoed, challenge):
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("challenge_failed")
         with self._db() as db:
             db.execute(
@@ -542,6 +549,7 @@ class MCPEventsStore:
         try:
             _resolve_validated_address(callback_url, "MCP Events callback")
         except Exception as exc:
+            self._increment_metric("callback_verification_failures")
             raise CallbackEndpointError("unreachable") from exc
         _secret_key(secret)
         canonical_arguments = _canonical_json(arguments)
@@ -562,12 +570,14 @@ class MCPEventsStore:
         previous_secret_enc = None
         previous_secret_until = None
         generation = 1
+        refreshed = False
         with self._db() as db:
             existing = db.execute(
                 "SELECT secret_enc, secret_prev_enc, secret_prev_until, active, generation FROM event_subscriptions WHERE id=?",
                 (subscription_id,),
             ).fetchone()
             if existing is not None:
+                refreshed = True
                 generation = int(existing["generation"])
                 if existing["active"] == 0:
                     # Unsubscribe already advanced the generation.
@@ -618,6 +628,8 @@ class MCPEventsStore:
                        VALUES (?, ?, 'pending', ?)""",
                     (event["event_id"], subscription_id, generation),
                 )
+        if refreshed:
+            self._increment_metric("subscription_refreshes")
         return {"id": subscription_id, "refreshBefore": (datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z") if expires_at is not None else None), "cursor": None, "truncated": False}
 
     def unsubscribe(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
