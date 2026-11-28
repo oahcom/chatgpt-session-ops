@@ -138,6 +138,23 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(self.callback.requests), 2)
 
+    def test_callback_verification_cache_expires_after_24_hours(self):
+        now = [1_700_000_000]
+        self.store.clock = lambda: now[0]
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            subscription = self.subscribe()
+        self.assertEqual(len(self.callback.requests), 1)
+
+        now[0] += 24 * 60 * 60 + 1
+        self.store._verify_callback(
+            "tenant-a",
+            "issuer:user-a",
+            self.delivery["url"],
+            self.delivery["secret"],
+            subscription["id"],
+        )
+        self.assertEqual(len(self.callback.requests), 2)
+
     def test_database_rejects_a_replacement_encryption_key(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             subscription = self.subscribe()
