@@ -81,6 +81,16 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertNotIn("required", definition["inputSchema"])
         self.assertIn("Work chat that created the subscription", definition["description"])
 
+    def test_store_instances_share_lifecycle_lock_for_realpath_aliases(self):
+        alias = self.db + ".alias"
+        os.symlink(self.db, alias)
+        second_store = MCPEventsStore(
+            alias,
+            post_json=lambda _url, _body, _headers: (204, b""),
+            encryption_key=b"k" * 32,
+        )
+        self.assertIs(second_store._delivery_lock, self.store._delivery_lock)
+
     def test_subscribe_rejects_caller_supplied_conversation_routing_filter(self):
         with self.assertRaisesRegex(ValueError, "only an optional job_id filter"):
             self.subscribe(conversation_id="12345678-1234-4234-8234-123456789abc")
