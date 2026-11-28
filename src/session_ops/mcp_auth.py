@@ -912,8 +912,9 @@ def _default_json_fetcher(url: str, timeout: float, max_bytes: int) -> Dict[str,
         # sockets/file descriptors.
         try:
             exc.close()
-        finally:
-            raise JWKSFetchError("identity endpoint request failed") from exc
+        except Exception:
+            pass
+        raise JWKSFetchError("identity endpoint request failed") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise JWKSFetchError("identity endpoint request failed") from exc
     except Exception as exc:

@@ -52,7 +52,12 @@ class FakeCallback:
 
 class MCPEventsCallbackTransportTests(unittest.TestCase):
     def test_http_error_response_body_is_closed_after_bounded_read(self):
-        response_body = io.BytesIO(b"callback unavailable")
+        class CloseErrorBody(io.BytesIO):
+            def close(self):
+                super().close()
+                raise OSError("simulated response close failure")
+
+        response_body = CloseErrorBody(b"callback unavailable")
 
         class HTTPErrorOpener:
             def open(self, request, timeout):

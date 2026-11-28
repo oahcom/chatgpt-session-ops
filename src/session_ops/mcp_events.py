@@ -128,7 +128,12 @@ def _post_public_https(url: str, body: bytes, headers: Mapping[str, str], timeou
         try:
             return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
         finally:
-            exc.close()
+            try:
+                exc.close()
+            except Exception:
+                # Preserve the HTTP status/body result if transport cleanup
+                # itself fails; the response has already been consumed.
+                pass
     finally:
         pinned_handler.cancel_deadlines()
 
