@@ -19,6 +19,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 from src.session_ops.authority import UnconfirmedSession, validate_conversation_id
@@ -41,7 +42,7 @@ EVENT_SCHEMA_VERSION = 2
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
-_DELIVERY_LOCKS: dict[str, Any] = {}
+_DELIVERY_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 
 
 def _delivery_lock_for_database(database: str) -> threading.RLock:
