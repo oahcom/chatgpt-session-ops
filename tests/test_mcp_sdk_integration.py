@@ -341,6 +341,7 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 messages = []
                 first = True
                 disconnected = asyncio.Event()
+                response_complete = asyncio.Event()
 
                 async def receive():
                     nonlocal first
@@ -352,6 +353,11 @@ class MCPSDKIntegrationTests(unittest.TestCase):
 
                 async def send(message):
                     messages.append(message)
+                    if (
+                        message["type"] == "http.response.body"
+                        and not message.get("more_body", False)
+                    ):
+                        response_complete.set()
 
                 scope = {
                     "type": "http",
@@ -369,7 +375,15 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 }
 
                 async def disconnect_later():
-                    await asyncio.sleep(0.05)
+                    # Keep the client connected until the complete JSON/SSE
+                    # response is sent. A fixed 50ms disconnect raced the
+                    # SDK's thread-pool callback verification on loaded CI
+                    # runners and converted a valid response into an empty
+                    # body/StopIteration. Retain a finite guard for hangs.
+                    try:
+                        await asyncio.wait_for(response_complete.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
                     disconnected.set()
 
                 stopper = asyncio.create_task(disconnect_later())
@@ -380,8 +394,17 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 response_body = b"".join(
                     item.get("body", b"") for item in messages if item["type"] == "http.response.body"
                 ).decode()
-                data_line = next(line[6:] for line in response_body.splitlines() if line.startswith("data: "))
-                return start["status"], response_headers, json.loads(data_line)
+                data_lines = [
+                    line[6:] for line in response_body.splitlines()
+                    if line.startswith("data: ")
+                ]
+                self.assertTrue(
+                    data_lines,
+                    "MCP response contained no SSE data line: "
+                    f"status={start['status']} headers={response_headers!r} "
+                    f"body={response_body!r} messages={messages!r}",
+                )
+                return start["status"], response_headers, json.loads(data_lines[0])
 
             inner = app.inner
             async with inner.router.lifespan_context(inner):
