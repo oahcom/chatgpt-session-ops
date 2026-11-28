@@ -124,6 +124,20 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(len(self.callback.requests), 2)
         self.assertEqual(self.store.health_snapshot()["callbacks"]["subscription_refreshes"], 2)
 
+    def test_callback_verification_cache_is_bound_to_subscription_id(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe(job_id="job-a")
+        self.assertEqual(len(self.callback.requests), 1)
+
+        self.store._verify_callback(
+            "tenant-a",
+            "issuer:user-a",
+            self.delivery["url"],
+            self.delivery["secret"],
+            "sub_different_filter_identity",
+        )
+        self.assertEqual(len(self.callback.requests), 2)
+
     def test_database_rejects_a_replacement_encryption_key(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             subscription = self.subscribe()
@@ -259,7 +273,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(len(self.callback.requests), 1)
         with self.store._db() as db:
             db.execute("UPDATE event_schema_metadata SET version=2 WHERE singleton=1")
-            db.execute("ALTER TABLE callback_verifications DROP COLUMN secret_fingerprint")
+            db.execute("ALTER TABLE callback_verifications DROP COLUMN verification_fingerprint")
 
         reopened = MCPEventsStore(
             self.db,
@@ -275,7 +289,7 @@ class MCPEventsStoreTests(unittest.TestCase):
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()["version"]
         self.assertEqual(active, 1)
-        self.assertIn("secret_fingerprint", columns)
+        self.assertIn("verification_fingerprint", columns)
         self.assertEqual(schema_version, 3)
 
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):

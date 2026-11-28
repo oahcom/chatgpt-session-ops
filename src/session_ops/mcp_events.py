@@ -216,7 +216,7 @@ class MCPEventsStore:
                     principal_id TEXT NOT NULL,
                     callback_url TEXT NOT NULL,
                     verified_until INTEGER NOT NULL,
-                    secret_fingerprint TEXT NOT NULL DEFAULT '',
+                    verification_fingerprint TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY(tenant_id, principal_id, callback_url)
                 );
                 CREATE TABLE IF NOT EXISTS event_outbox (
@@ -307,15 +307,15 @@ class MCPEventsStore:
                     )
             if current_schema_version < 3:
                 # Version 3 binds the 24-hour callback verification cache to
-                # the exact signing secret. Legacy cache rows have no such
-                # binding and therefore receive an empty fingerprint, which
-                # can never match a real secret fingerprint.
+                # the exact subscription ID and signing secret. Legacy cache
+                # rows have no such binding and therefore receive an empty
+                # fingerprint, which can never match a real verification key.
                 verification_columns = {
                     row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
                 }
-                if "secret_fingerprint" not in verification_columns:
+                if "verification_fingerprint" not in verification_columns:
                     db.execute(
-                        "ALTER TABLE callback_verifications ADD COLUMN secret_fingerprint TEXT NOT NULL DEFAULT ''"
+                        "ALTER TABLE callback_verifications ADD COLUMN verification_fingerprint TEXT NOT NULL DEFAULT ''"
                     )
                 db.execute(
                     "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
@@ -326,7 +326,7 @@ class MCPEventsStore:
                 verification_columns = {
                     row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
                 }
-                if "secret_fingerprint" not in verification_columns:
+                if "verification_fingerprint" not in verification_columns:
                     raise RuntimeError("MCP Events callback verification schema is incomplete")
         if database != ":memory:":
             os.chmod(database, 0o600)
@@ -513,21 +513,21 @@ class MCPEventsStore:
 
     def _verify_callback(self, tenant_id: str, principal_id: str, callback_url: str, secret: str, subscription_id: str) -> None:
         now = int(self.clock())
-        secret_fingerprint = hmac.digest(
+        verification_fingerprint = hmac.digest(
             self._verification_fingerprint_key,
-            _secret_key(secret),
+            subscription_id.encode("utf-8") + b"\0" + _secret_key(secret),
             "sha256",
         ).hex()
         with self._db() as db:
             row = db.execute(
-                "SELECT verified_until, secret_fingerprint FROM callback_verifications WHERE tenant_id=? AND principal_id=? AND callback_url=?",
+                "SELECT verified_until, verification_fingerprint FROM callback_verifications WHERE tenant_id=? AND principal_id=? AND callback_url=?",
                 (tenant_id, principal_id, callback_url),
             ).fetchone()
             if (
                 row
                 and row["verified_until"] > now
-                and isinstance(row["secret_fingerprint"], str)
-                and hmac.compare_digest(row["secret_fingerprint"], secret_fingerprint)
+                and isinstance(row["verification_fingerprint"], str)
+                and hmac.compare_digest(row["verification_fingerprint"], verification_fingerprint)
             ):
                 return
         challenge = secrets.token_urlsafe(32)
@@ -556,11 +556,11 @@ class MCPEventsStore:
         with self._db() as db:
             db.execute(
                 "INSERT INTO callback_verifications "
-                "(tenant_id, principal_id, callback_url, verified_until, secret_fingerprint) "
+                "(tenant_id, principal_id, callback_url, verified_until, verification_fingerprint) "
                 "VALUES (?, ?, ?, ?, ?) "
                 "ON CONFLICT(tenant_id, principal_id, callback_url) DO UPDATE SET "
-                "verified_until=excluded.verified_until, secret_fingerprint=excluded.secret_fingerprint",
-                (tenant_id, principal_id, callback_url, now + 24 * 60 * 60, secret_fingerprint),
+                "verified_until=excluded.verified_until, verification_fingerprint=excluded.verification_fingerprint",
+                (tenant_id, principal_id, callback_url, now + 24 * 60 * 60, verification_fingerprint),
             )
 
     def subscribe(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
