@@ -369,6 +369,43 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
         self.assertEqual(len(self.callback.requests), 2)
 
+    def test_schema_v3_verification_fingerprint_is_preserved(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            subscription = self.subscribe()
+        with self.store._db() as db:
+            original = db.execute(
+                "SELECT verification_fingerprint FROM callback_verifications"
+            ).fetchone()["verification_fingerprint"]
+            db.execute("UPDATE event_schema_metadata SET version=3 WHERE singleton=1")
+
+        reopened = MCPEventsStore(
+            self.db,
+            post_json=self.callback.post,
+            encryption_key=b"k" * 32,
+        )
+        with reopened._db() as db:
+            active = db.execute(
+                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+            ).fetchone()["active"]
+            migrated = db.execute(
+                "SELECT verification_fingerprint FROM callback_verifications"
+            ).fetchone()["verification_fingerprint"]
+            schema_version = db.execute(
+                "SELECT version FROM event_schema_metadata WHERE singleton=1"
+            ).fetchone()["version"]
+        self.assertEqual(active, 1)
+        self.assertEqual(migrated, original)
+        self.assertEqual(schema_version, 4)
+
+        reopened._verify_callback(
+            "tenant-a",
+            "issuer:user-a",
+            self.delivery["url"],
+            self.delivery["secret"],
+            subscription["id"],
+        )
+        self.assertEqual(len(self.callback.requests), 1)
+
     def test_cleanup_expires_subscriptions_and_prunes_old_history(self):
         now = [1_800_000_000]
         tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
