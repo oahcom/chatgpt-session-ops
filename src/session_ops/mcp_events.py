@@ -125,7 +125,10 @@ def _post_public_https(url: str, body: bytes, headers: Mapping[str, str], timeou
             return int(response.status), response.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         # HTTPError is the response object for 3xx/4xx/5xx; no redirect is followed.
-        return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
+        try:
+            return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
+        finally:
+            exc.close()
     finally:
         pinned_handler.cancel_deadlines()
 

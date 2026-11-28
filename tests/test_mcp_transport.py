@@ -6,6 +6,7 @@ deterministic fakes. Run with:
 """
 
 import asyncio
+import io
 import json
 import socket
 import ssl
@@ -188,6 +189,7 @@ class DiscoverySSRFRegressionTests(unittest.TestCase):
     def test_default_fetcher_does_not_follow_redirects(self):
         requested = []
         initial_url = "https://issuer.example.test/keys"
+        error_body = io.BytesIO(b"redirect body")
 
         class NoRedirectOpener:
             def open(self, request, timeout):
@@ -197,7 +199,7 @@ class DiscoverySSRFRegressionTests(unittest.TestCase):
                     302,
                     "Found",
                     {},
-                    None,
+                    error_body,
                 )
 
         # The legacy urlopen path is instrumented too. If the implementation
@@ -230,6 +232,7 @@ class DiscoverySSRFRegressionTests(unittest.TestCase):
 
         self.assertEqual(requested, [initial_url])
         old_urlopen.assert_not_called()
+        self.assertTrue(error_body.closed, "rejected HTTPError response bodies must be closed")
 
     def test_resolve_validated_address_returns_the_pinned_answer(self):
         """Validation must hand back the address it actually checked."""

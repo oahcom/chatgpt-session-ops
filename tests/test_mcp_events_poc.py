@@ -1,5 +1,6 @@
 """Protocol and storage tests for the isolated ChatGPT MCP Events PoC."""
 import base64
+import io
 import json
 import multiprocessing
 import os
@@ -7,12 +8,18 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+import urllib.error
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from src.session_ops.mcp_events import CallbackEndpointError, MCPEventsStore, _secret_key
+from src.session_ops.mcp_events import (
+    CallbackEndpointError,
+    MCPEventsStore,
+    _post_public_https,
+    _secret_key,
+)
 
 
 def _deliver_in_separate_process(database, encryption_key, now, result_queue):
@@ -41,6 +48,39 @@ class FakeCallback:
         if payload.get("type") == "verification":
             return 200, json.dumps({"challenge": payload["challenge"]}).encode()
         return 204, b""
+
+
+class MCPEventsCallbackTransportTests(unittest.TestCase):
+    def test_http_error_response_body_is_closed_after_bounded_read(self):
+        response_body = io.BytesIO(b"callback unavailable")
+
+        class HTTPErrorOpener:
+            def open(self, request, timeout):
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    503,
+                    "Service Unavailable",
+                    {},
+                    response_body,
+                )
+
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ), patch(
+            "src.session_ops.mcp_events.urllib.request.build_opener",
+            return_value=HTTPErrorOpener(),
+        ):
+            status, body = _post_public_https(
+                "https://callback.example.test/events",
+                b"{}",
+                {},
+                timeout=0.1,
+            )
+
+        self.assertEqual(status, 503)
+        self.assertEqual(body, b"callback unavailable")
+        self.assertTrue(response_body.closed)
 
 
 class MCPEventsStoreTests(unittest.TestCase):
