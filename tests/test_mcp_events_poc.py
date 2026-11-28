@@ -87,6 +87,47 @@ class MCPEventsCallbackTransportTests(unittest.TestCase):
         self.assertEqual(body, b"callback unavailable")
         self.assertTrue(response_body.closed)
 
+    def test_http_error_close_failure_does_not_mask_response_read_error(self):
+        class ReadAndCloseErrorBody:
+            def __init__(self):
+                self.close_called = False
+
+            def read(self, _limit=-1):
+                raise OSError("simulated response read failure")
+
+            def close(self):
+                self.close_called = True
+                raise OSError("simulated response close failure")
+
+        response_body = ReadAndCloseErrorBody()
+
+        class HTTPErrorOpener:
+            def open(self, request, timeout):
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    503,
+                    "Service Unavailable",
+                    {},
+                    response_body,
+                )
+
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ), patch(
+            "src.session_ops.mcp_events.urllib.request.build_opener",
+            return_value=HTTPErrorOpener(),
+        ):
+            with self.assertRaisesRegex(OSError, "simulated response read failure"):
+                _post_public_https(
+                    "https://callback.example.test/events",
+                    b"{}",
+                    {},
+                    timeout=0.1,
+                )
+
+        self.assertTrue(response_body.close_called)
+
 
 class MCPEventsStoreTests(unittest.TestCase):
     def setUp(self):
