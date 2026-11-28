@@ -183,19 +183,20 @@ def test_stop_cancels_waiting_futures_and_restart_recovers_durable_queue(tmp_pat
 
 def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
     client = make_client(tmp_path)
-    with client._connect() as conn:
-        conn.execute(
-            """INSERT INTO chatgpt_jobs(
-                   job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,started_at
-               ) VALUES(?,?,?,?,?,'running',?,?)""",
-            ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
-        )
-    lock_path = tmp_path / "mcp.sqlite3.lock"
-    assert lock_path.exists()
-    assert lock_path.stat().st_mode & 0o777 == 0o600
-    alias = tmp_path / "queue-alias.sqlite3"
-    alias.symlink_to(tmp_path / "mcp.sqlite3")
-    child = """import sys
+    try:
+        with client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,started_at
+                   ) VALUES(?,?,?,?,?,'running',?,?)""",
+                ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
+            )
+        lock_path = tmp_path / "mcp.sqlite3.lock"
+        assert lock_path.exists()
+        assert lock_path.stat().st_mode & 0o777 == 0o600
+        alias = tmp_path / "queue-alias.sqlite3"
+        alias.symlink_to(tmp_path / "mcp.sqlite3")
+        child = """import sys
 from pathlib import Path
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 try:
@@ -214,27 +215,27 @@ else:
     print("UNEXPECTED_LOCK_ACQUIRED")
     raise SystemExit(3)
 """
-    repo_root = Path(__file__).resolve().parents[1]
-    for database_path in (tmp_path / "mcp.sqlite3", alias):
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                child,
-                str(database_path),
-                str(repo_root),
-                str(tmp_path / "accounts"),
-                str(tmp_path / "runtime"),
-            ],
-            cwd=repo_root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        assert result.returncode == 0, result.stderr or result.stdout
-        assert result.stdout.strip() == "SERVICE_UNAVAILABLE"
-    try:
+        repo_root = Path(__file__).resolve().parents[1]
+        for database_path in (tmp_path / "mcp.sqlite3", alias):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child,
+                    str(database_path),
+                    str(repo_root),
+                    str(tmp_path / "accounts"),
+                    str(tmp_path / "runtime"),
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr or result.stdout
+            assert result.stdout.strip() == "SERVICE_UNAVAILABLE"
+
         for database_path in (tmp_path / "mcp.sqlite3", alias):
             with pytest.raises(SessionOpsError) as exc:
                 ChatGPTDirectClient(
