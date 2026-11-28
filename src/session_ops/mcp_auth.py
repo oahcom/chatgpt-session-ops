@@ -726,7 +726,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                     self.sock = sock
                     self._watchdog_sock = sock
                 sock.settimeout(remaining)
-                if self.source_address is not None:
+                if self.source_address:
                     sock.bind(self.source_address)
                 target = (
                     (str(address), self.port)

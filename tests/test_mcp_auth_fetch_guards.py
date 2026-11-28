@@ -152,6 +152,8 @@ class _BlockingConnectSocket:
         self.closed = threading.Event()
         self.timeout = None
         self.connected_to = None
+        self.shutdown_called = False
+        self.close_called = False
 
     def settimeout(self, timeout):
         self.timeout = timeout
@@ -164,10 +166,35 @@ class _BlockingConnectSocket:
         raise OSError("TCP socket closed by deadline watchdog")
 
     def shutdown(self, _how):
+        self.shutdown_called = True
         self.closed.set()
 
     def close(self):
+        self.close_called = True
         self.closed.set()
+
+
+class _RecordingConnectSocket:
+    def __init__(self):
+        self.timeout = None
+        self.bound_to = None
+        self.connected_to = None
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def bind(self, address):
+        self.bound_to = address
+
+    def connect(self, address):
+        self.connected_to = address
+
+    def shutdown(self, _how):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
 
 
 class TestResolveValidatedAddress(unittest.TestCase):
@@ -473,6 +500,8 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             self.assertFalse(worker.is_alive(), "TCP connect was not interrupted at deadline")
             self.assertTrue(connection._deadline_expired)
             self.assertTrue(pinned_socket.closed.is_set())
+            self.assertTrue(pinned_socket.shutdown_called)
+            self.assertTrue(pinned_socket.close_called)
             self.assertEqual(pinned_socket.connected_to, ("93.184.216.34", 443))
             self.assertGreater(pinned_socket.timeout, 0)
             self.assertLessEqual(pinned_socket.timeout, 0.1)
@@ -484,6 +513,39 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             if worker.is_alive():
                 pinned_socket.close()
                 worker.join(timeout=1)
+
+    def test_total_deadline_uses_ipv6_literal_and_source_address(self):
+        pinned_socket = _RecordingConnectSocket()
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="2606:4700:4700::1111",
+            port=443,
+            source_address=("2001:db8::10", 0, 0, 0),
+            timeout=1.0,
+            total_timeout=1.0,
+            context=_FakeTLSContext(),
+        )
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ) as socket_factory:
+                connection.connect()
+            self.assertEqual(
+                socket_factory.call_args.args,
+                (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP),
+            )
+            self.assertEqual(
+                pinned_socket.bound_to,
+                ("2001:db8::10", 0, 0, 0),
+            )
+            self.assertEqual(
+                pinned_socket.connected_to,
+                ("2606:4700:4700::1111", 443, 0, 0),
+            )
+        finally:
+            connection.cancel_deadline()
+            connection.close()
 
     @staticmethod
     def _wait_for_deadline(connection, timeout):
