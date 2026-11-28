@@ -6,12 +6,14 @@ queued jobs are executed by a bounded in-process executor.
 """
 from __future__ import annotations
 
-import importlib
+import fcntl
 import hashlib
+import importlib
 import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 import threading
 import uuid
@@ -70,11 +72,21 @@ class ChatGPTDirectClient:
         self._rotation_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._closed = False
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
-        self._prepare_runtime()
-        self._initialize_database(legacy_database_path)
-        self._cli = self._load_cli()
-        self._recover_queued_jobs()
+        self._process_lock_file = self._acquire_process_lock()
+        try:
+            self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
+            self._prepare_runtime()
+            self._initialize_database(legacy_database_path)
+            self._cli = self._load_cli()
+            self._recover_queued_jobs()
+        except BaseException:
+            try:
+                executor = getattr(self, "_executor", None)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                self._release_process_lock()
+            raise
 
     @classmethod
     def from_env(cls, database_path: str | Path):
@@ -104,7 +116,46 @@ class ChatGPTDirectClient:
         # Queued jobs remain status='queued' in SQLite and are recovered on
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
-        self._executor.shutdown(wait=True, cancel_futures=True)
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        finally:
+            self._release_process_lock()
+
+    def _acquire_process_lock(self) -> Any:
+        """Enforce one process per durable queue database."""
+        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(self.database_path.resolve(strict=False)) + ".lock")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(lock_path, flags, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "direct ChatGPT queue lock must be a regular file owned by the service user",
+                )
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SessionOpsError(
+                    "SERVICE_UNAVAILABLE",
+                    "another SO MCP process already owns this ChatGPT queue database",
+                ) from exc
+            return os.fdopen(fd, "a+")
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _release_process_lock(self) -> None:
+        lock_file = getattr(self, "_process_lock_file", None)
+        if lock_file is None:
+            return
+        self._process_lock_file = None
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
     def _connect(self):
         conn = sqlite3.connect(str(self.database_path), timeout=10)
@@ -417,22 +468,38 @@ class ChatGPTDirectClient:
             pass
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
-    def _execute_job(self, job_id):
+    def _claim_job(self, job_id):
+        """Atomically transition one durable job from queued to running."""
         with self._db_lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row["status"] != "queued":
-                return
-            conn.execute("UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?", (_now(), job_id))
+            conn.execute("BEGIN IMMEDIATE")
+            claimed = conn.execute(
+                "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=? AND status='queued'",
+                (_now(), job_id),
+            )
+            if claimed.rowcount != 1:
+                conn.execute("COMMIT")
+                return None
+            row = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='running'",
+                (job_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
+            return row
+
+    def _execute_job(self, job_id):
+        row = self._claim_job(job_id)
+        if row is None:
+            return
         try:
             result = self._run_operation(row)
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=?", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=?", (json.dumps({"code": exc.code, "retryable": False}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": False}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
         except Exception:
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=?", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
         finally:
             with self._connect() as conn:
                 row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()

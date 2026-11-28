@@ -660,6 +660,29 @@ whole value when writing it into the file by hand. Arguments whose flag names
 look secret (`--token`, `--password`, `--api-key`, …) are redacted in the
 startup log; they are not redacted in the file.
 
+## 2d. Direct ChatGPT queue process ownership
+
+The durable direct-send queue is a **single-process resource**. Run one
+`so-mcp.service` process for each `work-items.sqlite3` database; do not start a
+second MCP process, replica, or ad-hoc worker against the same database.
+
+`ChatGPTDirectClient` holds an advisory POSIX lock on
+`/var/lib/so-mcp/work-items.sqlite3.lock` for its lifetime. The lock file is
+created mode `0600` inside the service's writable `/var/lib/so-mcp` directory.
+A second process fails startup before database recovery can mark a live
+`running` job as `OUTCOME_UNKNOWN`. The lock is released only after the active
+send has drained during shutdown; the systemd stop timeout must therefore remain
+longer than the maximum supported send duration.
+
+Each job is also claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
+conditional `queued` to `running` update. This is a second line of defence, not
+permission to run multiple service processes. The one consumer and the bounded
+capacity of one active plus eight waiting jobs remain the production contract.
+
+The `.lock` file contains no application data and is not a backup artifact.
+Do not delete it while the service is running; `flock` state is held by the
+process file descriptor, not by the lock file's contents.
+
 ## 3. Database backup and migration accounting
 
 The production authority data is in:

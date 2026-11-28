@@ -179,6 +179,93 @@ def test_stop_cancels_waiting_futures_and_restart_recovers_durable_queue(tmp_pat
             restarted.stop()
 
 
+def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
+    client = make_client(tmp_path)
+    with client._connect() as conn:
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(
+                   job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,started_at
+               ) VALUES(?,?,?,?,?,'running',?,?)""",
+            ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
+        )
+    lock_path = tmp_path / "mcp.sqlite3.lock"
+    assert lock_path.exists()
+    assert lock_path.stat().st_mode & 0o777 == 0o600
+    alias = tmp_path / "queue-alias.sqlite3"
+    alias.symlink_to(tmp_path / "mcp.sqlite3")
+    try:
+        for database_path in (tmp_path / "mcp.sqlite3", alias):
+            with pytest.raises(SessionOpsError) as exc:
+                ChatGPTDirectClient(
+                    database_path,
+                    repository_root=Path(__file__).resolve().parents[1],
+                    accounts_dir=tmp_path / "accounts",
+                    runtime_dir=tmp_path / "runtime",
+                )
+            assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with client._connect() as conn:
+            row = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id='cgj_live-lock'").fetchone()
+        assert row["status"] == "running"
+        assert row["outcome_unknown"] == 0
+    finally:
+        client.stop()
+
+    replacement = ChatGPTDirectClient(
+        tmp_path / "mcp.sqlite3",
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    try:
+        with replacement._connect() as conn:
+            row = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id='cgj_live-lock'").fetchone()
+        assert row["status"] == "failed"
+        assert row["outcome_unknown"] == 1
+    finally:
+        replacement.stop()
+
+
+def test_sqlite_job_claim_is_atomic_across_client_instances(tmp_path):
+    client = make_client(tmp_path)
+    job_id = "cgj_atomic-claim"
+    with client._connect() as conn:
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(
+                   job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,payload_hash
+               ) VALUES(?,?,?,?,?,'queued',?,?)""",
+            (job_id, "t1", "p1", "session.create", "claim-key", "2026-11-29T00:00:00Z", "hash"),
+        )
+    competitor = object.__new__(ChatGPTDirectClient)
+    competitor.database_path = client.database_path
+    competitor._db_lock = threading.RLock()
+    barrier = threading.Barrier(2)
+    results = []
+    result_lock = threading.Lock()
+
+    def claim(adapter):
+        barrier.wait(timeout=2)
+        result = adapter._claim_job(job_id)
+        with result_lock:
+            results.append(result)
+
+    first = threading.Thread(target=claim, args=(client,))
+    second = threading.Thread(target=claim, args=(competitor,))
+    try:
+        first.start()
+        second.start()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert sum(result is not None for result in results) == 1
+        assert sum(result is None for result in results) == 1
+        with client._connect() as conn:
+            row = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+        assert row["status"] == "running"
+    finally:
+        client.stop()
+
+
 def test_default_send_queue_is_one_active_plus_eight_waiting(tmp_path):
     client = make_client(tmp_path)
     assert client.max_workers == 1
