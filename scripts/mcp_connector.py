@@ -90,19 +90,29 @@ def _embedded_ipv4(ip):
 
 
 def _is_public_destination(ip) -> bool:
-    """True only for a globally routable address, embedded IPv4 included.
+    """True only when a transition address carries public IPv4 endpoints.
 
-    CPython 3.11 lists 2002::/16 as private and 3.12 does not, so the envelope
-    alone is not a stable answer for 6to4; decoding the carried address is.
+    Check transition forms before the outer IPv6 classification: CPython 3.11
+    marks 2002::/16 and 2001:0::/32 private while 3.12 does not. The embedded
+    IPv4 endpoints, not that version-dependent envelope flag, decide safety.
+    Teredo carries both a server and client IPv4 address; both must be public.
     """
-    if (ip in CGNAT_NETWORK or not ip.is_global or ip.is_private
-            or ip.is_loopback or ip.is_link_local
-            or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-        return False
-    embedded = _embedded_ipv4(ip)
-    # One level only: an embedded address is IPv4, so the recursion ends there.
-    # ponytail: NAT64 64:ff9b::/96 is not unwrapped; add it when one shows up.
-    return embedded is None or _is_public_destination(embedded)
+    if ip.version == 6:
+        teredo = ip.teredo
+        if teredo is not None:
+            server, client = teredo
+            return _is_public_destination(server) and _is_public_destination(client)
+        embedded = _embedded_ipv4(ip)
+        if embedded is not None:
+            # One level only: an embedded address is IPv4, so recursion ends.
+            return _is_public_destination(embedded)
+
+    # ponytail: NAT64 64:ff9b::/96 is not unwrapped; adding it changes policy.
+    return not (
+        ip in CGNAT_NETWORK or not ip.is_global or ip.is_private
+        or ip.is_loopback or ip.is_link_local
+        or ip.is_reserved or ip.is_multicast or ip.is_unspecified
+    )
 
 
 def assert_safe_url(url: str) -> None:

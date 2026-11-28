@@ -281,7 +281,6 @@ class TestTransitionFormRejections(GuardTestCase):
                     self.assert_allowed(url)
 
     def test_public_embedded_ipv4_is_not_itself_unsafe(self):
-        # What a 6to4 envelope carries is judged on its own merits.
         self.assertTrue(
             mcp_connector._is_public_destination(ipaddress.ip_address("8.8.8.8"))
         )
@@ -290,6 +289,30 @@ class TestTransitionFormRejections(GuardTestCase):
                 ipaddress.ip_address("2002:808:808::1"))),
             "8.8.8.8",
         )
+
+    def test_public_transition_forms_are_allowed_on_all_supported_runtimes(self):
+        # Python 3.11 labels 2002::/16 and 2001:0::/32 private at the envelope
+        # level; the embedded public endpoints must still decide the result.
+        for ip in (
+            "2002:808:808::1",  # 6to4 -> 8.8.8.8
+            "2001:0:4136:e378:8000:63bf:f7f7:f7f7",  # public Teredo server + client
+            "::ffff:8.8.8.8",  # IPv4-mapped -> 8.8.8.8
+        ):
+            with self.subTest(ip=ip):
+                with mock.patch.object(socket, "getaddrinfo", _resolver({ip: (ip,)})):
+                    self.assert_allowed(f"https://[{ip}]/mcp")
+
+    def test_teredo_rejects_private_server_even_with_public_client(self):
+        # Server=10.0.0.1, client=8.8.8.8. Both endpoints are security-relevant.
+        ip = "2001:0:a00:1:8000:63bf:f7f7:f7f7"
+        address = ipaddress.ip_address(ip)
+        self.assertEqual(tuple(map(str, address.teredo)), ("10.0.0.1", "8.8.8.8"))
+        with mock.patch.object(socket, "getaddrinfo", _resolver({ip: (ip,)})):
+            self.assert_rejected(
+                f"https://[{ip}]/mcp",
+                "UNSAFE_ENDPOINT",
+                f"{ip} resolves to {ip}",
+            )
 
 
 if __name__ == "__main__":
