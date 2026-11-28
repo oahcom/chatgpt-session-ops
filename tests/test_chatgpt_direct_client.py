@@ -242,6 +242,70 @@ def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
     assert retry["job_id"] == first["job_id"]
     assert retry["status"] == "succeeded"
 
+    # Simulate the MCP process exiting after enqueue success but before the
+    # caller can rely on the response. A restarted client must replay the
+    # durable create receipt rather than create another remote session.
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    restarted._run_operation = fake_run
+    try:
+        replay_after_restart = restarted.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto"}, idempotency_key="key-1",
+        )
+        assert replay_after_restart["job_id"] == first["job_id"]
+        assert replay_after_restart["status"] == "succeeded"
+        try:
+            restarted.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.create",
+                arguments={"account": "acct1"}, idempotency_key="key-1",
+            )
+        except SessionOpsError as exc:
+            assert exc.code == "CONFLICT"
+        else:
+            raise AssertionError("create retry with changed payload was accepted")
+
+        # Repeat the same lost-response/restart scenario for send.
+        restarted._store_owner("c1", "t1", "p1", "acct1")
+        send_first = restarted.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.send",
+            arguments={"conversation_id": "c1", "prompt": "probe", "account": "auto"},
+            idempotency_key="send-key-1",
+        )
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            send_job = restarted.get_job(
+                principal_id="p1", tenant_id="t1", job_id=send_first["job_id"]
+            )
+            if send_job["status"] == "succeeded":
+                break
+            time.sleep(0.01)
+        assert send_job["status"] == "succeeded"
+    finally:
+        restarted.stop()
+
+    restarted_again = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        send_retry_after_restart = restarted_again.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.send",
+            arguments={"conversation_id": "c1", "prompt": "probe", "account": "auto"},
+            idempotency_key="send-key-1",
+        )
+        assert send_retry_after_restart["job_id"] == send_first["job_id"]
+        assert send_retry_after_restart["status"] == "succeeded"
+    finally:
+        restarted_again.stop()
+
 
 def test_idempotency_key_rejects_different_payload_or_operation(tmp_path):
     client = make_client(tmp_path)

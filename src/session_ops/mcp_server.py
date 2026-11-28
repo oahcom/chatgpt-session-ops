@@ -427,14 +427,14 @@ TOOL_DESCRIPTIONS = {
     "session.list": "List sessions linked to a visible WorkItem.",
     "session.context": "Retrieve memory only through the authorized active session link.",
     "chatgpt.session.create": (
-        "Queue creation of a remote ChatGPT session. idempotency_key is required; reuse the same UUIDv4 for retries. Legacy connectors that omit it are normalized from the MCP session and JSON-RPC request id before validation."
+        "Queue creation of a remote ChatGPT session. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second operation."
     ),
     "chatgpt.session.list": (
         "List remote ChatGPT sessions owned by the authenticated principal."
     ),
     "chatgpt.session.send": (
         "Queue a prompt for a remote ChatGPT session and return a job id. "
-        "Success means the job was persisted, not that the remote answered. idempotency_key is required; reuse the same UUIDv4 for retries. Legacy connectors that omit it are normalized from the MCP session and JSON-RPC request id before validation."
+        "Success means the job was persisted, not that the remote answered. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second send."
     ),
     "chatgpt.job.get": "Get the status and result summary of a queued ChatGPT job.",
     "chatgpt.session.read": (

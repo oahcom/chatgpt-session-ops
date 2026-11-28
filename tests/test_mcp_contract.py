@@ -37,6 +37,7 @@ from src.session_ops.mcp_server import (
     MCPToolService,
     _error,
     _exception_code,
+    _request_scoped_idempotency_key,
     _validate_arguments,
     TOOL_SCHEMAS,
 )
@@ -797,6 +798,28 @@ class MCPContractTests(unittest.TestCase):
             self.assertEqual(
                 replay["data"]["work_item_id"], page[0].work_item_id
             )
+
+    def test_legacy_chatgpt_key_is_stable_for_exact_session_request_replay(self):
+        principal = Principal(TENANT, OWNER)
+        create_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        replay_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        reconnect_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-b"
+        )
+        next_request_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-8", "mcp-session-a"
+        )
+        send_key = _request_scoped_idempotency_key(
+            "chatgpt.session.send", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        self.assertEqual(create_key, replay_key)
+        self.assertNotEqual(create_key, reconnect_key)
+        self.assertNotEqual(create_key, next_request_key)
+        self.assertNotEqual(create_key, send_key)
 
     def test_db_mutation_rejects_missing_caller_idempotency_key(self):
         with tempfile.TemporaryDirectory() as directory:
