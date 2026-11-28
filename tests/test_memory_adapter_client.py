@@ -116,6 +116,16 @@ elif scenario == "retrieve_session_id_malformed":
         "created_at": "2026-11-21T10:00:00Z",
         "score": 0.9,
     }]}))
+elif scenario == "retrieve_session_id_whitespace":
+    emit(ok({"entries": [{
+        "memory_id": "mem-whitespace-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": " session-001 ",
+        "content": "whitespace-padded session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
 elif scenario == "retrieve_session_scope_violation":
     emit(ok({"entries": [{
         "memory_id": "mem-other-session",
@@ -460,6 +470,7 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
             "retrieve_session_id_missing",
             "retrieve_session_id_null",
             "retrieve_session_id_malformed",
+            "retrieve_session_id_whitespace",
         ):
             with self.subTest(scenario=scenario):
                 with self.assertRaises(MemoryAdapterError) as malformed_ctx:
@@ -469,6 +480,13 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
                         query="migration",
                     )
                 self.assertEqual(malformed_ctx.exception.code, "SERIALIZATION_ERROR")
+
+        with self.assertRaises(MemoryAdapterError) as unfiltered_malformed:
+            self.client("retrieve_session_id_whitespace").retrieve(
+                work_item_id=self.work_item_id,
+                query="migration",
+            )
+        self.assertEqual(unfiltered_malformed.exception.code, "SERIALIZATION_ERROR")
 
     def test_zero_match_retrieval_is_successful_empty_result(self) -> None:
         # Assertion 24

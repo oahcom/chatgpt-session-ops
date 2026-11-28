@@ -323,6 +323,7 @@ class MemoryAdapterClient:
             if (
                 not isinstance(entry_session_id, str)
                 or not entry_session_id.strip()
+                or entry_session_id.strip() != entry_session_id
             ):
                 raise MemoryAdapterError(
                     "SERIALIZATION_ERROR",
