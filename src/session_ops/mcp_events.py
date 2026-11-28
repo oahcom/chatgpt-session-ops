@@ -40,6 +40,19 @@ MAX_DELIVERY_ATTEMPTS = 5
 EVENT_SCHEMA_VERSION = 2
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
+_DELIVERY_LOCKS_GUARD = threading.Lock()
+_DELIVERY_LOCKS: dict[str, Any] = {}
+
+
+def _delivery_lock_for_database(database: str) -> threading.RLock:
+    """Return one lifecycle lock shared by all store instances for this DB."""
+    key = os.path.realpath(os.path.abspath(database))
+    with _DELIVERY_LOCKS_GUARD:
+        lock = _DELIVERY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DELIVERY_LOCKS[key] = lock
+        return lock
 
 
 class CallbackEndpointError(Exception):
@@ -98,10 +111,11 @@ def _post_public_https(url: str, body: bytes, headers: Mapping[str, str], timeou
         def redirect_request(self, req, fp, code, msg, response_headers, newurl):
             return None
 
+    pinned_handler = _PinnedHTTPSHandler(pinned_ip, total_timeout=timeout)
     opener = urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         NoRedirect(),
-        _PinnedHTTPSHandler(pinned_ip),
+        pinned_handler,
     )
     try:
         with opener.open(request, timeout=timeout) as response:
@@ -111,6 +125,8 @@ def _post_public_https(url: str, body: bytes, headers: Mapping[str, str], timeou
     except urllib.error.HTTPError as exc:
         # HTTPError is the response object for 3xx/4xx/5xx; no redirect is followed.
         return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
+    finally:
+        pinned_handler.cancel_deadlines()
 
 
 class MCPEventsStore:
@@ -127,6 +143,10 @@ class MCPEventsStore:
         if database == ":memory:":
             raise ValueError("MCP Events requires a file-backed SQLite database")
         self.database = database
+        # All store instances using this DB share the unsubscribe/delivery
+        # barrier. This guarantee is process-local; multi-process MCP is not
+        # supported until a cross-process barrier exists.
+        self._delivery_lock = _delivery_lock_for_database(database)
         self.post_json = post_json or _post_public_https
         self.clock = clock
         self._metrics_lock = threading.Lock()
@@ -633,6 +653,10 @@ class MCPEventsStore:
         return {"id": subscription_id, "refreshBefore": (datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z") if expires_at is not None else None), "cursor": None, "truncated": False}
 
     def unsubscribe(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
+        with self._delivery_lock:
+            return self._unsubscribe_locked(auth, params)
+
+    def _unsubscribe_locked(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
         tenant_id, principal_id = self._identity(auth)
         delivery = params.get("delivery") or {}
         arguments = _canonical_json(params.get("arguments") or {})
@@ -842,6 +866,10 @@ class MCPEventsStore:
         }
 
     def deliver_pending(self, *, limit: int = 100, authorize: Any = None) -> int:
+        with self._delivery_lock:
+            return self._deliver_pending_locked(limit=limit, authorize=authorize)
+
+    def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")

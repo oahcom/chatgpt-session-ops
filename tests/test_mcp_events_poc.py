@@ -1,6 +1,7 @@
 """Protocol and storage tests for the isolated ChatGPT MCP Events PoC."""
 import base64
 import json
+import multiprocessing
 import os
 import sqlite3
 import tempfile
@@ -12,6 +13,19 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.session_ops.mcp_events import CallbackEndpointError, MCPEventsStore, _secret_key
+
+
+def _deliver_in_separate_process(database, encryption_key, now, result_queue):
+    store = MCPEventsStore(
+        database,
+        post_json=lambda _url, _body, _headers: (204, b""),
+        encryption_key=encryption_key,
+        clock=lambda: now,
+    )
+    try:
+        result_queue.put(("ok", store.deliver_pending(limit=1)))
+    except Exception as exc:  # pragma: no cover - child-process diagnostic
+        result_queue.put(("error", repr(exc)))
 
 
 class FakeCallback:
@@ -693,6 +707,52 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(old["generation"] + 1, new["generation"])
         self.assertEqual(new["generation"], sub["generation"])
 
+    def test_unsubscribe_waits_for_inflight_callback_across_store_instances(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        self.publish_job_completed("tenant-a", "issuer:user-a", "job-unsubscribe-race", "done")
+        entered = threading.Event()
+        release = threading.Event()
+        callback_calls = []
+
+        def blocked_callback(_url, body, _headers):
+            if b'"eventId"' in body:
+                callback_calls.append(json.loads(body)["eventId"])
+                entered.set()
+                release.wait(timeout=2)
+                return 204, b""
+            payload = json.loads(body)
+            return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+
+        self.store.post_json = blocked_callback
+        second_store = MCPEventsStore(
+            self.db,
+            post_json=lambda _url, _body, _headers: (204, b""),
+            encryption_key=b"k" * 32,
+        )
+        delivery_thread = threading.Thread(target=self.store.deliver_pending)
+        delivery_thread.start()
+        self.assertTrue(entered.wait(timeout=1))
+        unsubscribe_done = threading.Event()
+        unsubscribe_thread = threading.Thread(target=lambda: (
+            second_store.unsubscribe(self.auth, {
+                "name": "chatgpt.job.completed",
+                "arguments": {},
+                "delivery": {"url": self.delivery["url"]},
+            }),
+            unsubscribe_done.set(),
+        ))
+        unsubscribe_thread.start()
+        self.assertFalse(unsubscribe_done.wait(timeout=0.1))
+        release.set()
+        delivery_thread.join(timeout=2)
+        unsubscribe_thread.join(timeout=2)
+        self.assertFalse(delivery_thread.is_alive())
+        self.assertFalse(unsubscribe_thread.is_alive())
+        self.assertTrue(unsubscribe_done.is_set())
+        self.assertEqual(len(callback_calls), 1)
+        self.assertEqual(self.store.deliver_pending(limit=10), 0)
+
     def test_stale_410_response_cannot_cancel_other_deliveries(self):
         now = [1_800_000_000]
         self.store.clock = lambda: now[0]
@@ -719,7 +779,19 @@ class MCPEventsStoreTests(unittest.TestCase):
         worker.start()
         self.assertTrue(entered.wait(timeout=1))
         now[0] += 31
-        self.assertEqual(self.store.deliver_pending(limit=1), 1)
+        context = multiprocessing.get_context("spawn")
+        result_queue = context.Queue()
+        process = context.Process(
+            target=_deliver_in_separate_process,
+            args=(self.db, b"k" * 32, now[0], result_queue),
+        )
+        process.start()
+        process.join(timeout=3)
+        self.assertFalse(process.is_alive())
+        self.assertEqual(process.exitcode, 0)
+        result_kind, result_value = result_queue.get(timeout=1)
+        self.assertEqual(result_kind, "ok", result_value)
+        self.assertEqual(result_value, 1)
         release.set()
         worker.join(timeout=2)
         self.assertFalse(worker.is_alive())
