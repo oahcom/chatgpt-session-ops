@@ -14,9 +14,10 @@ import pytest
 from scripts import chatgpt_send as sender
 
 
-def _mapping(user_id, assistant_id, prompt, reply):
+def _mapping(user_id, assistant_id, prompt, reply, conversation_id):
     return json.dumps(
         {
+            "conversation_id": conversation_id,
             "mapping": {
                 "user-node": {
                     "parent": None,
@@ -64,7 +65,7 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
     )
     archive_path.chmod(0o600)
 
-    body = mapping_text or _mapping(user_id, assistant_id, prompt, reply)
+    body = mapping_text or _mapping(user_id, assistant_id, prompt, reply, conv_id)
     api = SimpleNamespace(
         is_anon=False,
         account="acct1",
@@ -202,9 +203,35 @@ def test_execute_work_item_submit_requires_assistant_to_follow_its_exact_user_me
         expected["assistant_message_id"],
         expected["prompt"],
         expected["reply"],
+        expected["conversation_id"],
     ))
     body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+@pytest.mark.parametrize("identity", [None, str(uuid.uuid4())])
+def test_execute_work_item_submit_rejects_missing_or_mismatched_mapping_conversation(
+    tmp_path, monkeypatch, identity
+):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    body = json.loads(_mapping(
+        expected["user_message_id"],
+        expected["assistant_message_id"],
+        expected["prompt"],
+        expected["reply"],
+        expected["conversation_id"],
+    ))
+    if identity is None:
+        body.pop("conversation_id")
+    else:
+        body["conversation_id"] = identity
+    args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
+
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(*args)
 
@@ -289,6 +316,7 @@ def test_execute_work_item_submit_rejects_non_child_assistant_message(tmp_path, 
             expected["assistant_message_id"],
             expected["prompt"],
             expected["reply"],
+            expected["conversation_id"],
         )
     )
     body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
@@ -334,7 +362,7 @@ def test_non_string_assistant_message_id_is_rejected(tmp_path, monkeypatch):
     args, _observed, expected = _runtime(tmp_path, monkeypatch)
     args[0].req = lambda *_args, **_kwargs: (
         200,
-        _mapping(expected["user_message_id"], 123, expected["prompt"], expected["reply"]),
+        _mapping(expected["user_message_id"], 123, expected["prompt"], expected["reply"], expected["conversation_id"]),
     )
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(*args)

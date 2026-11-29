@@ -1441,6 +1441,62 @@ def test_post_started_failure_is_persisted_as_unknown_without_requeue(tmp_path):
     client.stop()
 
 
+def test_ambiguous_cli_post_is_not_retried_after_restart(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = type("FakeAPI", (), {"session": FakeSession()})()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+
+    class AmbiguousPost(Exception):
+        code = "OUTCOME_UNKNOWN"
+
+    def fake_execute(*_args, before_post=None, **_kwargs):
+        calls.append("POST")
+        before_post()
+        raise AmbiguousPost("connection dropped after POST may have reached ChatGPT")
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_work_item_submit(row)
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+    client.stop()
+
+    restarted = ChatGPTDirectClient(
+        tmp_path / "work-items.sqlite3",
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    monkeypatch.setattr(
+        restarted._cli,
+        "execute_work_item_submit",
+        lambda *_args, **_kwargs: calls.append("POST_REPLAY"),
+    )
+    restarted._executor.shutdown(wait=True)
+    with db_connection(restarted._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert calls == ["POST"]
+    assert job["status"] == "failed" and job["outcome_unknown"] == 1
+    assert receipt["state"] == "OUTCOME_UNKNOWN"
+    restarted.stop()
+
+
 def test_failure_after_durable_evidence_becomes_finalize_only_pending(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result, _api, _evidence = prepare_durable_evidence(client, principal, work_item, conversation_id)
