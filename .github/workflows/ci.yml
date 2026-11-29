@@ -420,7 +420,8 @@ jobs:
             echo "::error::build finished but ${BIN} is missing or not executable"
             exit 1
           fi
-          echo "${BIN}" >> "${GITHUB_PATH}"
+          echo "$(dirname "${BIN}")" >> "${GITHUB_PATH}"
+          echo "Built memory-stdio: ${BIN}"
 
       - name: Run E2E gate
         shell: bash
