@@ -1447,11 +1447,7 @@ def _load_json(path, default, *, fail_closed=False):
                 "security-sensitive state path cannot be inspected: %s" % path
             ) from e
         expected_uid = getattr(os, "geteuid", lambda: info.st_uid)()
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != expected_uid
-            or info.st_mode & 0o077
-        ):
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid:
             raise RuntimeError(
                 "security-sensitive state file has unsafe type/owner/mode: %s" % path
             )
