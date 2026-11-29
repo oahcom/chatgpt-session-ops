@@ -1,8 +1,9 @@
 """In-process MCP adapter backed by a bounded, durable SQLite job queue.
 
 There is no HTTP sidecar, mTLS client, Gateway service, or external worker.
-The upstream CLI module remains the sole ChatGPT protocol implementation;
-queued jobs are executed by a bounded in-process executor.
+The upstream CLI module remains the sole ChatGPT protocol implementation.
+A dispatcher executor owns durable claims and hands remote work to a separate,
+bounded collector executor so SSE harvesting never occupies dispatcher threads.
 """
 from __future__ import annotations
 
@@ -110,8 +111,8 @@ class ChatGPTDirectClient:
         # Capacity includes active and queued jobs. The default retains the
         # original one-active-plus-eight-waiting admission bound.
         max_queue_size: int = 9,
-        # Remote I/O is separately bounded below the thread-pool size. The
-        # VM profile currently permits at most four simultaneous upstream SSEs.
+        # Remote I/O is separately bounded to at most four upstream SSEs,
+        # independently of the dispatcher thread-pool size.
         max_inflight: int | None = None,
     ):
         raw_database_path = os.fspath(database_path)
