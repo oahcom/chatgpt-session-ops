@@ -1149,6 +1149,24 @@ def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pa
             )
             assert replay["job_id"] == first["job_id"]
             assert replay["error"]["code"] == "RESOURCE_EXHAUSTED"
+
+            second_attempt = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-new-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                second_result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=second_attempt["job_id"],
+                )
+                if second_result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+            assert second_result["status"] == "failed"
+            assert second_result["outcome_unknown"] is False
+            assert second_result["error"]["code"] == "RESOURCE_EXHAUSTED"
             assert len(send_calls) == 1
     finally:
         client.stop()
