@@ -7378,7 +7378,13 @@ def _send_prompt_impl(
     st, resp = 0, ""
     for attempt in (1, 2):
         req_token, proof = api.requirements()
-        if not req_token:
+        # A requirements token alone is insufficient: the conversation endpoint
+        # requires a non-empty PoW proof as well. Fail closed before POST when
+        # solving did not converge (solve() deliberately returns an empty string).
+        if (
+            not isinstance(req_token, str) or not req_token.strip()
+            or not isinstance(proof, str) or not proof.strip()
+        ):
             if api.account == "nologin":
                 # 匿名态拿不到 requirements（服务端 401），不做 60s 重试，直接让轮转换身份。
                 # No conversation POST has been submitted at this point.
@@ -7395,7 +7401,10 @@ def _send_prompt_impl(
             else:
                 time.sleep(api._retry_after(60, getattr(api, "last_body", "")))
             req_token, proof = api.requirements()
-            if not req_token:
+            if (
+                not isinstance(req_token, str) or not req_token.strip()
+                or not isinstance(proof, str) or not proof.strip()
+            ):
                 api.last_send_certainty = "NOT_SUBMITTED"
                 print("FAIL: no requirements token", flush=True)
                 # requirements is a pre-POST gate. Preserve an authoritative
