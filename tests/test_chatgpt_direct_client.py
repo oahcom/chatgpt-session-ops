@@ -337,6 +337,7 @@ def test_create_rotation_ambiguous_exit_remains_outcome_unknown(tmp_path):
     row = {
         "tenant_id": "tenant-a",
         "principal_id": "principal-a",
+        "operation": "session.create",
         "requested_account": "auto",
         "prompt_path": "/tmp/prompt.txt",
     }
