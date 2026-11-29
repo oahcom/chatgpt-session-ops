@@ -25,6 +25,10 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse, urlunparse
 
 from src.session_ops.authority import InvalidPrincipal, Principal
+from src.session_ops.scopes import (
+    CHATGPT_SESSION_READ_SCOPE,
+    CHATGPT_SESSION_WRITE_SCOPE,
+)
 
 
 MAX_TOKEN_BYTES = 16384
@@ -104,7 +108,7 @@ TOOL_REQUIRED_SCOPES = {
     "work_item.create": ("session_ops.work_item.write",),
     "work_item.submit": (
         "session_ops.work_item.write",
-        "session_ops.session.write",
+        CHATGPT_SESSION_WRITE_SCOPE,
     ),
     "work_item.get": ("session_ops.work_item.read",),
     "work_item.list": ("session_ops.work_item.read",),
@@ -136,13 +140,14 @@ TOOL_REQUIRED_SCOPES = {
         "session_ops.work_item.read",
     ),
     "chatgpt.session.send": (
-        "session_ops.session.write",
-        "session_ops.work_item.write",
+        CHATGPT_SESSION_WRITE_SCOPE,
     ),
     "chatgpt.session.read": (
-        "session_ops.session.read",
-        "session_ops.work_item.read",
+        CHATGPT_SESSION_READ_SCOPE,
     ),
+    "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
+    "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
+    "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
 }
 
 
