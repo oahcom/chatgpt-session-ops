@@ -378,10 +378,23 @@ def test_from_env_configures_bounded_worker_pool(tmp_path):
     assert init.call_args.kwargs["max_inflight"] == 4
 
 
+def test_collector_capacity_is_independent_of_dispatcher_workers(tmp_path):
+    client = make_client(
+        tmp_path, max_workers=1, max_inflight=4, max_queue_size=8
+    )
+    try:
+        assert client.max_workers == 1
+        assert client.max_inflight == 4
+        assert client._executor._max_workers == 1
+        assert client._collector_executor._max_workers == 4
+    finally:
+        client.stop()
+
+
 def test_direct_send_queue_rejects_unsafe_inflight_limits(tmp_path):
     for kwargs in (
         {"max_workers": 30, "max_inflight": 5},
-        {"max_workers": 2, "max_inflight": 3},
+        {"max_workers": 1, "max_inflight": 5},
         {"max_workers": 4, "max_inflight": 0},
         {"max_workers": 4, "max_inflight": True},
         {"max_workers": 31},
