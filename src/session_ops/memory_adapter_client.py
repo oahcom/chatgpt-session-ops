@@ -59,7 +59,7 @@ PROVENANCE_SOURCE_TYPES = frozenset(
     {"conversation", "user_instruction", "execution_result", "external_reference"}
 )
 _RFC3339_UTC = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$"
 )
 
 
@@ -304,18 +304,46 @@ def _run_bounded_process_posix(
         nonlocal group_identity_held, io_error
         if not group_identity_held:
             return
-        try:
-            os.waitid(
-                os.P_PID, process.pid,
-                os.WEXITED | os.WNOHANG | os.WNOWAIT,
-            )
-        except (ChildProcessError, OSError):
-            # If the leader is no longer waitable, the numeric PGID may have
-            # been reused. Fail closed: never signal without fresh identity proof.
-            group_identity_held = False
-            process.returncode = -signal.SIGCHLD
-            io_error = True
-            return
+        while True:
+            try:
+                os.waitid(
+                    os.P_PID, process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                )
+                break
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                # If the leader is no longer waitable, the numeric PGID may have
+                # been reused. Fail closed: never signal without fresh identity proof.
+                group_identity_held = False
+                process.returncode = -signal.SIGCHLD
+                io_error = True
+                return
+            except OSError:
+                # The identity check failed for a reason other than ECHILD.
+                # Do not signal the group; kill and reap only the still-waitable
+                # direct child, then surface the transport failure.
+                group_identity_held = False
+                io_error = True
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=1.0)
+                except ChildProcessError:
+                    process.returncode = -signal.SIGCHLD
+                except subprocess.TimeoutExpired:
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    try:
+                        process.wait(timeout=1.0)
+                    except ChildProcessError:
+                        process.returncode = -signal.SIGCHLD
+                return
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -405,6 +433,8 @@ def _run_bounded_process_posix(
                         os.P_PID, process.pid,
                         os.WEXITED | os.WNOHANG | os.WNOWAIT,
                     )
+                except InterruptedError:
+                    continue
                 except ChildProcessError:
                     # Another reaper consumed the leader's wait status. Its
                     # numeric PID/PGID is no longer safe to signal.

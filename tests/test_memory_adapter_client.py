@@ -776,6 +776,7 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             "2026-11-21T10:00:00Z",
             "2026-11-21T10:00:00+00:00",
             "2026-11-21T10:00:00.123456Z",
+            "2026-11-21T10:00:00.123456789Z",
         )
         invalid = (
             "2026-11-21X10:00:00T+00:00",
@@ -783,6 +784,7 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             "2026-11-21T10:00:00,123Z",
             "2026-11-21T10:00:00+01:00",
             "2026-11-21T10:00:00-00:00",
+            "2026-11-21T10:00:00.1234567890Z",
         )
         for value in valid:
             self.assertTrue(memory_adapter_client_module._valid_utc_timestamp(value), value)
@@ -1088,6 +1090,31 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
                 self.client("store_ok")._invoke("store", {}, "request-external-reap")
         self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
         killpg.assert_not_called()
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX waitid semantics")
+    def test_waitid_oserror_kills_and_reaps_direct_child_without_group_signal(self) -> None:
+        real_popen = subprocess.Popen
+        child_pids: list[int] = []
+
+        def capture_child(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            child_pids.append(process.pid)
+            return process
+
+        with mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen",
+                        side_effect=capture_child), \
+                mock.patch("src.session_ops.memory_adapter_client.os.waitid",
+                           side_effect=OSError(22, "injected waitid failure")), \
+                mock.patch("src.session_ops.memory_adapter_client.os.killpg") as killpg:
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("no_stdin_read", timeout_seconds=0.2)._invoke(
+                    "store", {}, "request-waitid-oserror"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT")
+        killpg.assert_not_called()
+        self.assertEqual(len(child_pids), 1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pids[0], 0)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux F_SETPIPE_SZ")
     def test_deadline_includes_blocked_request_write(self) -> None:
