@@ -547,6 +547,119 @@ def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
     assert result["status"] == "succeeded"
 
 
+
+def test_process_lock_blocks_second_os_process_and_releases_on_stop(tmp_path):
+    client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = Path(__file__).resolve().parents[1]
+    child = r"""
+import sys
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+
+database_path, repository_root, accounts_dir, runtime_dir = map(Path, sys.argv[1:])
+try:
+    other = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+except SessionOpsError as exc:
+    if exc.code != "SERVICE_UNAVAILABLE":
+        raise
+    print("LOCKED")
+else:
+    other.stop()
+    raise SystemExit("second process unexpectedly acquired the queue lock")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repository_root), env.get("PYTHONPATH", "")) if part
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(database_path),
+            str(repository_root),
+            str(tmp_path / "accounts"),
+            str(tmp_path / "runtime"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "LOCKED"
+
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    restarted.stop()
+
+
+def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
+    client = make_client(tmp_path)
+
+    class RecordingExecutor:
+        def __init__(self):
+            self.submissions = []
+
+        def submit(self, function, *args):
+            self.submissions.append((function, args))
+
+        def shutdown(self, wait=True, cancel_futures=True):
+            return None
+
+    client._executor.shutdown(wait=True)
+    executor = RecordingExecutor()
+    client._executor = executor
+    both_passed_first_lookup = threading.Barrier(2)
+    client._validate_create_account = lambda _account: both_passed_first_lookup.wait(timeout=5)
+    results = []
+    errors = []
+
+    def enqueue_same_job():
+        try:
+            results.append(client.enqueue(
+                principal_id="p1",
+                tenant_id="t1",
+                operation="session.create",
+                arguments={"account": "auto"},
+                idempotency_key="concurrent-second-lookup",
+            ))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=enqueue_same_job) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    try:
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        assert len(results) == 2
+        job_ids = {result["job_id"] for result in results}
+        assert len(job_ids) == 1
+        job_id = next(iter(job_ids))
+        assert all(result["status"] == "queued" for result in results)
+        assert executor.submissions == [
+            (client._execute_job, (job_id,)),
+            (client._execute_job, (job_id,)),
+        ]
+    finally:
+        client.stop()
+
+
 def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
     client = make_client(tmp_path)
 
