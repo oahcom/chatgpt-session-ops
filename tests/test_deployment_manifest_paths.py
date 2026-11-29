@@ -24,6 +24,12 @@ class DeploymentManifestPathsTests(unittest.TestCase):
             "requirements-mcp.txt",
             "tools/verify_deploy.py",
         }
+        raw_paths = [
+            line.strip()
+            for line in (root / "deploy/paths.txt").read_text().splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(raw_paths), len(set(raw_paths)), "duplicate managed paths")
         self.assertTrue(required <= managed, sorted(required - managed))
         for relative in required:
             self.assertTrue((root / relative).is_file(), relative)
