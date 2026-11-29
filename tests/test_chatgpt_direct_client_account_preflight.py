@@ -60,6 +60,11 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
         self.client.repository_root = Path(__file__).resolve().parents[1]
         self.client.prompt_dir = self.prompts
         self.client._db_lock = threading.RLock()
+        self.client._dispatch_lock = threading.RLock()
+        self.client._scheduled_jobs = {}
+        self.client._deferred_claim_jobs = set()
+        self.client._closed = False
+        self.client.max_inflight = 1
         # __new__ bypasses the production constructor; mirror its in-memory
         # emergency quarantine state for account-preflight unit tests.
         self.client._emergency_unavailable_accounts = set()
@@ -160,6 +165,19 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
         self.assertEqual(states["running-1"], "failed")
         self.assertEqual(unknown, 1)
         client._executor = _Executor()
+        client._dispatch_lock = threading.RLock()
+        client._scheduled_jobs = {}
+        client._deferred_claim_jobs = set()
+        client._closed = False
+        client.max_inflight = 1
+        client._recover_queued_jobs()
+        # A recovered OUTCOME_UNKNOWN send without a provable account binding
+        # is a global safety barrier; do not start a queued create behind it.
+        self.assertEqual(client._executor.submitted, [])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',outcome_unknown=0 WHERE job_id='running-1'"
+            )
         client._recover_queued_jobs()
         self.assertEqual(client._executor.submitted, [(client._execute_job, ("queued-1",))])
 
