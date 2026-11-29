@@ -438,7 +438,13 @@ class ChatGPTDirectClient:
                     "DEPENDENCY_UNAVAILABLE",
                     "emergency account quarantine has a non-numeric deadline; refusing startup",
                 )
-            deadline = float(value)
+            try:
+                deadline = float(value)
+            except OverflowError as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an out-of-range deadline; refusing startup",
+                ) from exc
             if not math.isfinite(deadline) or deadline < 0 or deadline > max_deadline:
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
