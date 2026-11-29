@@ -1,0 +1,160 @@
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from pathlib import Path
+
+import pytest
+
+from src.session_ops.authority import Principal, SecureWorkItemStore
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+
+
+def make_runtime(tmp_path: Path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp_path, 0o700)
+    accounts = tmp_path / "accounts"
+    for account in ("acct1", "acct2"):
+        root = accounts / account
+        root.mkdir(parents=True)
+        (root / "cookies.json").write_text(json.dumps([{"name": "session", "value": "x", "domain": ".chatgpt.com"}]), encoding="utf-8")
+        (root / "access_token.txt").write_text("x", encoding="utf-8")
+    db_path = tmp_path / "work-items.sqlite3"
+    client = ChatGPTDirectClient(db_path, repository_root=Path(__file__).resolve().parents[1], accounts_dir=accounts, runtime_dir=tmp_path / "runtime")
+    authority = SecureWorkItemStore(db_path)
+    authority.initialize()
+    principal = Principal(tenant_id="tenant_test", principal_id="principal_test")
+    work_item = authority.create_work_item(principal)
+    conversation_id = str(uuid.uuid4())
+    client._store_owner(conversation_id, principal.tenant_id, principal.principal_id, "acct1")
+    return client, principal, work_item, conversation_id
+
+
+def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
+    return client.prepare_work_item_submit_intent(tenant_id=principal.tenant_id, principal_id=principal.principal_id, work_item_id=work_item.work_item_id, conversation_id=conversation_id, prompt=prompt, idempotency_key=key)
+
+
+def test_attempt_and_job_are_created_atomically_and_bound_to_owner(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    result = submit(client, principal, work_item, conversation_id, key)
+    assert result["attempt_id"].startswith("att_")
+    assert result["attempt_id"][4:] != key
+    assert result["job_id"].startswith("cgj_")
+    assert len(result["request_digest"]) == 64
+    context = client.work_item_attempt_context(result["job_id"])
+    assert context["attempt_id"] == result["attempt_id"]
+    assert context["work_item_id"] == work_item.work_item_id
+    assert context["work_item_created_at"] == work_item.created_at
+    assert context["idempotency_key"] == key
+    assert context["account"] == "acct1"
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
+        assert conn.execute("SELECT count(*) FROM chatgpt_work_item_attempts").fetchone()[0] == 1
+        assert conn.execute("SELECT requested_account FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)).fetchone()[0] == "acct1"
+    client.stop()
+
+
+def test_same_key_replays_same_attempt_and_job(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    first = submit(client, principal, work_item, conversation_id, key)
+    second = submit(client, principal, work_item, conversation_id, key)
+    assert (second["attempt_id"], second["job_id"]) == (first["attempt_id"], first["job_id"])
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
+    client.stop()
+
+
+def test_same_key_changed_payload_conflicts(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    submit(client, principal, work_item, conversation_id, key, "first")
+    with pytest.raises(SessionOpsError) as exc:
+        submit(client, principal, work_item, conversation_id, key, "changed")
+    assert exc.value.code == "CONFLICT"
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
+    client.stop()
+
+
+def test_non_owner_cannot_create_attempt(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    stranger = Principal(tenant_id=principal.tenant_id, principal_id="principal_stranger")
+    with pytest.raises(SessionOpsError) as exc:
+        submit(client, stranger, work_item, conversation_id, str(uuid.uuid4()))
+    assert exc.value.code == "NOT_FOUND"
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 0
+    client.stop()
+
+
+def test_worker_fails_closed_for_unfinished_work_item_submit(tmp_path):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_operation({"operation": "work_item.submit.v1"})
+    assert exc.value.code == "WORK_ITEM_SUBMIT_DISABLED"
+    client.stop()
+
+
+def test_attempt_insert_failure_rolls_back_job_and_prompt(tmp_path):
+    import sqlite3
+
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    with client._connect() as conn:
+        conn.execute("""
+            CREATE TRIGGER reject_attempt BEFORE INSERT ON chatgpt_work_item_attempts
+            BEGIN SELECT RAISE(ABORT, 'test rollback'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError):
+        submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM chatgpt_work_item_attempts").fetchone()[0] == 0
+    assert list(client.prompt_dir.iterdir()) == []
+    client.stop()
+
+
+def test_attempt_is_immutable_and_worker_fails_closed(tmp_path):
+    import sqlite3
+
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE chatgpt_work_item_attempts SET work_item_id='wi_bad' WHERE attempt_id=?",
+                (result["attempt_id"],),
+            )
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_operation({"operation": "work_item.submit.v1"})
+    assert exc.value.code == "WORK_ITEM_SUBMIT_DISABLED"
+    client.stop()
+
+
+def test_attempt_context_rejects_job_binding_drift(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET operation='session.send' WHERE job_id=?", (result["job_id"],))
+    with pytest.raises(SessionOpsError) as exc:
+        client.work_item_attempt_context(result["job_id"])
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+
+
+def test_idempotent_replay_survives_work_item_completion_and_account_disable(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    first = submit(client, principal, work_item, conversation_id, key)
+    with client._connect() as conn:
+        conn.execute("UPDATE work_items SET status='completed' WHERE work_item_id=?", (work_item.work_item_id,))
+        conn.execute(
+            "INSERT OR REPLACE INTO chatgpt_account_health(account,state,reason,updated_at) VALUES(?,?,?,?)",
+            ("acct1", "operator_disabled", "test replay", "2026-01-01T00:00:00Z"),
+        )
+    replay = submit(client, principal, work_item, conversation_id, key)
+    assert replay["attempt_id"] == first["attempt_id"]
+    assert replay["job_id"] == first["job_id"]
+    client.stop()

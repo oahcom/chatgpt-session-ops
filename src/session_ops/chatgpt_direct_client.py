@@ -173,6 +173,7 @@ class ChatGPTDirectClient:
         conn = sqlite3.connect(str(self.database_path), timeout=10)
         try:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=10000")
             secure_sqlite_artifacts(self.database_path)
             return conn
@@ -287,6 +288,28 @@ class ChatGPTDirectClient:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_owner
                     ON chatgpt_jobs(tenant_id, principal_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS chatgpt_work_item_attempts (
+                    attempt_id TEXT PRIMARY KEY NOT NULL
+                        CHECK(length(attempt_id)=40 AND substr(attempt_id,1,4)='att_'),
+                    job_id TEXT NOT NULL UNIQUE REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                    work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE RESTRICT,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    work_item_created_at TEXT NOT NULL,
+                    operation TEXT NOT NULL CHECK(operation = 'work_item.submit.v1'),
+                    request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+                    conversation_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL CHECK(length(idempotency_key)=36),
+                    created_at TEXT NOT NULL,
+                    UNIQUE(tenant_id, principal_id, operation, idempotency_key),
+                    FOREIGN KEY(work_item_id) REFERENCES work_item_owners(work_item_id) ON DELETE RESTRICT
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_attempt_immutable
+                BEFORE UPDATE ON chatgpt_work_item_attempts
+                BEGIN SELECT RAISE(ABORT, 'WorkItem Attempt intent is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_attempt_no_delete
+                BEFORE DELETE ON chatgpt_work_item_attempts
+                BEGIN SELECT RAISE(ABORT, 'WorkItem Attempt intent cannot be deleted'); END;
                 CREATE TABLE IF NOT EXISTS chatgpt_migrations (
                     name TEXT PRIMARY KEY,
                     source_path TEXT NOT NULL,
@@ -487,6 +510,202 @@ class ChatGPTDirectClient:
             pass
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
+    @staticmethod
+    def _canonical_uuid4(value: str, field: str) -> str:
+        try:
+            parsed = uuid.UUID(value)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", f"{field} must be a canonical UUIDv4") from exc
+        if parsed.version != 4 or str(parsed) != value:
+            raise SessionOpsError("INVALID_ARGUMENT", f"{field} must be a canonical lowercase UUIDv4")
+        return value
+
+    def prepare_work_item_submit_intent(
+        self, *, tenant_id, principal_id, work_item_id, conversation_id,
+        prompt, idempotency_key, account="auto",
+    ):
+        """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
+
+        This is deliberately not exposed as an MCP tool yet. The worker rejects
+        this operation until verified CLI evidence and atomic landing/link
+        finalization are implemented. The primitive exists to establish the
+        immutable admission contract without enabling unsafe remote sends.
+        """
+        if self._closed:
+            raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
+        self._canonical_uuid4(idempotency_key, "idempotency_key")
+        if (
+            not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 128
+            or not isinstance(principal_id, str) or not principal_id or len(principal_id) > 128
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "tenant_id and principal_id must be non-empty bounded strings")
+        if not isinstance(work_item_id, str) or not re.fullmatch(
+            r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            work_item_id,
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "work_item_id must be a canonical wi_ UUIDv4")
+        try:
+            parsed_conversation = uuid.UUID(conversation_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be a canonical UUID") from exc
+        if str(parsed_conversation) != conversation_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be canonical")
+        if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
+            raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
+        if not isinstance(account, str) or (account != "auto" and not re.fullmatch(r"acct[1-9][0-9]*", account)):
+            raise SessionOpsError("INVALID_ARGUMENT", "account must be auto or a canonical acctN")
+
+        conn = self._connect()
+        prompt_path = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
+                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            item = conn.execute(
+                "SELECT created_at, status FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if not item:
+                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            session_owner = conn.execute(
+                "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            if (
+                not session_owner or session_owner["tenant_id"] != tenant_id
+                or session_owner["principal_id"] != principal_id
+            ):
+                raise SessionOpsError("NOT_FOUND", "conversation not found")
+            resolved_account = session_owner["account"]
+            if account != "auto" and account != resolved_account:
+                raise SessionOpsError("CONFLICT", "account does not match the recorded conversation owner")
+            operation = "work_item.submit.v1"
+            canonical_request = {
+                "operation": operation,
+                "work_item_id": work_item_id,
+                "tenant_id": tenant_id,
+                "principal_id": principal_id,
+                "work_item_created_at": item["created_at"],
+                "conversation_id": conversation_id,
+                "prompt": prompt,
+                "account": resolved_account,
+            }
+            request_digest = hashlib.sha256(json.dumps(
+                canonical_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")).hexdigest()
+            existing = conn.execute(
+                "SELECT a.attempt_id, a.job_id, a.request_digest, j.status, j.created_at "
+                "FROM chatgpt_work_item_attempts a JOIN chatgpt_jobs j ON j.job_id=a.job_id "
+                "WHERE a.tenant_id=? AND a.principal_id=? AND a.operation=? AND a.idempotency_key=?",
+                (tenant_id, principal_id, operation, idempotency_key),
+            ).fetchone()
+            if existing:
+                if existing["request_digest"] != request_digest:
+                    raise SessionOpsError("CONFLICT", "idempotency key conflicts with a different WorkItem submit request")
+                conn.execute("COMMIT")
+                return {
+                    "attempt_id": existing["attempt_id"], "job_id": existing["job_id"],
+                    "operation": operation, "status": existing["status"],
+                    "created_at": existing["created_at"], "conversation_id": conversation_id,
+                    "request_digest": request_digest,
+                }
+
+            if item["status"] != "active":
+                raise SessionOpsError("CONFLICT", "WorkItem is not active")
+            health = conn.execute(
+                "SELECT state FROM chatgpt_account_health WHERE account=?",
+                (resolved_account,),
+            ).fetchone()
+            if health and health["state"] != "active":
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "conversation account is not eligible for a new send")
+
+            outstanding = conn.execute(
+                "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+            if outstanding >= self.max_queue_size:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT job queue is full")
+
+            now = _now()
+            job_id = "cgj_" + str(uuid.uuid4())
+            attempt_id = "att_" + str(uuid.uuid4())
+            prompt_path = self._write_prompt(prompt)
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash) "
+                "VALUES(?,?,?,?,?,'queued',?,?,?,?,?)",
+                (job_id, tenant_id, principal_id, operation, idempotency_key,
+                 conversation_id, resolved_account, prompt_path, now, request_digest),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_work_item_attempts(attempt_id,job_id,work_item_id,tenant_id,principal_id,work_item_created_at,operation,request_digest,conversation_id,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (attempt_id, job_id, work_item_id, tenant_id, principal_id,
+                 item["created_at"], operation, request_digest, conversation_id,
+                 idempotency_key, now),
+            )
+            conn.execute("COMMIT")
+            return {
+                "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
+                "status": "queued", "created_at": now,
+                "conversation_id": conversation_id, "request_digest": request_digest,
+            }
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if prompt_path:
+                Path(prompt_path).unlink(missing_ok=True)
+            raise
+        finally:
+            conn.close()
+
+    def work_item_attempt_context(self, job_id):
+        """Return immutable Attempt context only after cross-checking its job row."""
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT a.*, j.operation AS job_operation, j.tenant_id AS job_tenant_id, "
+                "j.principal_id AS job_principal_id, j.conversation_id AS job_conversation_id, "
+                "j.idempotency_key AS job_idempotency_key, j.payload_hash AS job_payload_hash, "
+                "w.created_at AS current_work_item_created_at, o.tenant_id AS current_tenant_id, "
+                "o.owner_principal_id AS current_owner_principal_id, j.requested_account AS job_account, "
+                "so.tenant_id AS current_conversation_tenant_id, so.principal_id AS current_conversation_principal_id, "
+                "so.account AS current_conversation_account "
+                "FROM chatgpt_work_item_attempts a JOIN chatgpt_jobs j ON j.job_id=a.job_id "
+                "JOIN work_items w ON w.work_item_id=a.work_item_id "
+                "JOIN work_item_owners o ON o.work_item_id=a.work_item_id "
+                "JOIN chatgpt_session_owners so ON so.conversation_id=a.conversation_id "
+                "WHERE a.job_id=?", (job_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise SessionOpsError("NOT_FOUND", "WorkItem Attempt not found")
+        if (
+            row["job_operation"] != row["operation"]
+            or row["job_tenant_id"] != row["tenant_id"]
+            or row["job_principal_id"] != row["principal_id"]
+            or row["job_conversation_id"] != row["conversation_id"]
+            or row["job_idempotency_key"] != row["idempotency_key"]
+            or row["job_payload_hash"] != row["request_digest"]
+            or row["current_work_item_created_at"] != row["work_item_created_at"]
+            or row["current_tenant_id"] != row["tenant_id"]
+            or row["current_owner_principal_id"] != row["principal_id"]
+            or row["current_conversation_tenant_id"] != row["tenant_id"]
+            or row["current_conversation_principal_id"] != row["principal_id"]
+            or row["current_conversation_account"] != row["job_account"]
+        ):
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt and job binding mismatch")
+        context = {key: row[key] for key in (
+            "attempt_id", "job_id", "work_item_id", "tenant_id", "principal_id",
+            "work_item_created_at", "operation", "request_digest", "conversation_id",
+            "idempotency_key", "created_at",
+        )}
+        context["account"] = row["job_account"]
+        return context
+
     def _claim_job(self, job_id):
         """Atomically transition one durable job from queued to running."""
         with self._db_lock, self._connect() as conn:
@@ -528,6 +747,11 @@ class ChatGPTDirectClient:
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
 
     def _run_operation(self, row):
+        if row["operation"] == "work_item.submit.v1":
+            raise SessionOpsError(
+                "WORK_ITEM_SUBMIT_DISABLED",
+                "WorkItem submit v1 is disabled until verified CLI evidence and atomic finalization are wired",
+            )
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
