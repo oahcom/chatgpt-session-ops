@@ -758,7 +758,11 @@ per conversation. Sends on different accounts may run concurrently. A
 rotation state; sends before it drain first, and later sends wait until it
 finishes. SQLite `BEGIN IMMEDIATE` claim checks enforce the same-account,
 same-conversation, and create-barrier ordering even if a caller bypasses the
-in-process scheduler. The process lock remains mandatory; these claim checks
+in-process scheduler. A failed Job with `outcome_unknown=1` remains a durable
+reservation blocker: sends on its known account/conversation wait for explicit
+reconciliation; an unknown create or unresolvable account blocks new sends and
+rotation. UNKNOWN is never treated as a free worker/account slot and is never
+automatically replayed. The process lock remains mandatory; these claim checks
 are not permission to run multiple service processes.
 
 Each job is claimed with a SQLite `BEGIN IMMEDIATE` transaction and a

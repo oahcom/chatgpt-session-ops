@@ -1121,21 +1121,22 @@ class ChatGPTDirectClient:
                     joins.append(
                         "LEFT JOIN chatgpt_work_item_attempts a ON a.job_id=j.job_id"
                     )
-                    account_columns.insert(0, "a.account")
+                    account_columns.append("a.account")
                 if "chatgpt_session_owners" in existing_tables:
                     joins.append(
                         "LEFT JOIN chatgpt_session_owners o ON o.conversation_id=j.conversation_id"
                     )
-                    account_columns.insert(-1, "o.account")
+                    account_columns.append("o.account")
                 account_expr = (
                     account_columns[0] if len(account_columns) == 1
                     else "COALESCE(" + ",".join(account_columns) + ")"
                 )
                 rows = conn.execute(
                     "SELECT j.job_id,j.operation,j.conversation_id,j.created_at,j.status,"
-                    + account_expr + " AS account FROM chatgpt_jobs j "
+                    "j.outcome_unknown," + account_expr + " AS account FROM chatgpt_jobs j "
                     + " ".join(joins)
                     + " WHERE j.status IN ('queued','running') "
+                    + "OR (j.status='failed' AND j.outcome_unknown=1) "
                     + "ORDER BY j.created_at,j.job_id"
                 ).fetchall()
 
@@ -1149,6 +1150,8 @@ class ChatGPTDirectClient:
                 if meta["conversation_id"]
             }
             create_active = any(meta["is_create"] for meta in self._scheduled_jobs.values())
+            unknown_send_active = False
+            unknown_account_barrier = False
             active_count = len(active_ids)
             for row in rows:
                 if row["status"] == "running":
@@ -1163,8 +1166,23 @@ class ChatGPTDirectClient:
                         active_accounts.add(meta["account"])
                     if meta["conversation_id"]:
                         active_conversations.add(meta["conversation_id"])
+                elif row["status"] == "failed" and row["outcome_unknown"]:
+                    # UNKNOWN is a durable reservation, not a completed slot.
+                    # Never schedule another operation against its account or
+                    # conversation until an explicit reconciliation resolves it.
+                    meta = self._dispatch_row_metadata(row)
+                    if meta["is_create"]:
+                        create_active = True
+                    else:
+                        unknown_send_active = True
+                        if meta["account"].startswith("unresolved:"):
+                            unknown_account_barrier = True
+                        else:
+                            active_accounts.add(meta["account"])
+                        if meta["conversation_id"]:
+                            active_conversations.add(meta["conversation_id"])
 
-            if active_count >= self.max_inflight or create_active:
+            if active_count >= self.max_inflight or create_active or unknown_account_barrier:
                 return ()
 
             for row in rows:
@@ -1182,8 +1200,8 @@ class ChatGPTDirectClient:
                     continue
                 if meta["is_create"]:
                     # Create/rotation is an exclusive barrier: do not overlap
-                    # it with any send, and do not let later sends pass it.
-                    if active_count:
+                    # it with any send or unresolved send, and do not let later sends pass it.
+                    if active_count or unknown_send_active:
                         break
                     self._scheduled_jobs[row["job_id"]] = meta
                     try:
@@ -2105,8 +2123,10 @@ class ChatGPTDirectClient:
                 predecessor = conn.execute(
                     "SELECT 1 FROM chatgpt_jobs p WHERE p.job_id<>? "
                     "AND p.operation IN ('session.create','session.send','work_item.submit.v1') "
-                    "AND p.status IN ('queued','running') "
-                    "AND (p.status='running' OR " + earlier + ") LIMIT 1",
+                    "AND (p.status IN ('queued','running') OR "
+                    "(p.status='failed' AND p.outcome_unknown=1)) "
+                    "AND (p.status='running' OR (p.status='failed' AND p.outcome_unknown=1) OR "
+                    + earlier + ") LIMIT 1",
                     (job_id, queued["created_at"], queued["created_at"], job_id),
                 ).fetchone()
                 if predecessor:
@@ -2123,11 +2143,24 @@ class ChatGPTDirectClient:
                         "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
                         (queued["conversation_id"],),
                     ).fetchone()
-                bound_account = account_row["account"] if account_row else None
+                bound_account = queued["resolved_account"] or (account_row["account"] if account_row else None)
+                unknown_account = conn.execute(
+                    "SELECT 1 FROM chatgpt_jobs p "
+                    "LEFT JOIN chatgpt_work_item_attempts pa ON pa.job_id=p.job_id "
+                    "LEFT JOIN chatgpt_session_owners po ON po.conversation_id=p.conversation_id "
+                    "WHERE p.status='failed' AND p.outcome_unknown=1 "
+                    "AND p.operation IN ('session.send','work_item.submit.v1') "
+                    "AND COALESCE(p.resolved_account,pa.account,po.account) IS NULL LIMIT 1"
+                ).fetchone()
+                if unknown_account:
+                    conn.execute("COMMIT")
+                    return None
                 create_predecessor = conn.execute(
                     "SELECT 1 FROM chatgpt_jobs p WHERE p.operation='session.create' "
-                    "AND p.status IN ('queued','running') AND p.job_id<>? "
-                    "AND (p.status='running' OR " + earlier + ") LIMIT 1",
+                    "AND (p.status IN ('queued','running') OR "
+                    "(p.status='failed' AND p.outcome_unknown=1)) AND p.job_id<>? "
+                    "AND (p.status='running' OR (p.status='failed' AND p.outcome_unknown=1) OR "
+                    + earlier + ") LIMIT 1",
                     (job_id, queued["created_at"], queued["created_at"], job_id),
                 ).fetchone()
                 if create_predecessor:
@@ -2138,9 +2171,10 @@ class ChatGPTDirectClient:
                     "LEFT JOIN chatgpt_work_item_attempts pa ON pa.job_id=p.job_id "
                     "LEFT JOIN chatgpt_session_owners po ON po.conversation_id=p.conversation_id "
                     "WHERE p.job_id<>? AND p.operation IN ('session.send','work_item.submit.v1') "
-                    "AND p.status IN ('queued','running') AND " + earlier + " "
+                    "AND ((p.status IN ('queued','running') AND " + earlier + ") "
+                    "OR (p.status='failed' AND p.outcome_unknown=1)) "
                     "AND (p.conversation_id=? OR (? IS NOT NULL AND "
-                    "COALESCE(pa.account,po.account,p.resolved_account)=?)) LIMIT 1",
+                    "COALESCE(p.resolved_account,pa.account,po.account)=?)) LIMIT 1",
                     (job_id, queued["created_at"], queued["created_at"], job_id,
                      queued["conversation_id"], bound_account, bound_account),
                 ).fetchone()
