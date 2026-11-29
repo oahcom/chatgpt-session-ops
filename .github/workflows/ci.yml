@@ -131,7 +131,7 @@ jobs:
           set -o pipefail
           python -m unittest discover -s tests -v 2>&1 | tee unit.log
 
-      - name: Run direct-client and WorkItem Attempt pytest contract tests
+      - name: Run direct-client, WorkItem Attempt, and CLI evidence pytest contract tests
         shell: bash
         run: |
           set -o pipefail
@@ -183,12 +183,12 @@ jobs:
           passed = int(passed_match.group(1)) if passed_match else 0
           if passed != expected:
               sys.exit(
-                  "direct-client/WorkItem Attempt pytest suite ran %d tests; pytest collected %d"
+                  "direct-client/WorkItem Attempt/CLI evidence pytest suite ran %d tests; pytest collected %d"
                   % (passed, expected)
               )
           if re.search(r"\b\d+ (?:failed|error|skipped|xfailed|xpassed)\b", summary):
-              sys.exit("direct-client/WorkItem Attempt pytest suite failed, skipped, or xfailed tests")
-          print("PASS: direct-client/WorkItem Attempt pytest ran all %d collected tests" % passed)
+              sys.exit("direct-client/WorkItem Attempt/CLI evidence pytest suite failed, skipped, or xfailed tests")
+          print("PASS: direct-client/WorkItem Attempt/CLI evidence pytest ran all %d collected tests" % passed)
           PY
 
       - name: Assert the unit run is real and did not lose tests
