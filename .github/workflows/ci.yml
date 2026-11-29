@@ -481,7 +481,7 @@ jobs:
             echo "::error::build finished but ${BIN} is missing or not executable"
             exit 1
           fi
-          echo "${BIN}" >> "${GITHUB_PATH}"
+          echo "$(dirname "${BIN}")" >> "${GITHUB_PATH}"
 
       - name: Run E2E gate
         shell: bash
@@ -507,4 +507,10 @@ jobs:
             echo "::error::e2e run executed ${RAN:-0} tests, expected at least 4"
             exit 1
           fi
-          echo "e2e ran ${RAN} tests against $(command -v memory-stdio)"
+          RESOLVED_BIN="$(command -v memory-stdio)"
+          EXPECTED_BIN="${GITHUB_WORKSPACE}/ma/target/release/memory-stdio"
+          if [ "${RESOLVED_BIN}" != "${EXPECTED_BIN}" ]; then
+            echo "::error::PATH resolved memory-stdio to ${RESOLVED_BIN:-<missing>}, expected ${EXPECTED_BIN}"
+            exit 1
+          fi
+          echo "e2e ran ${RAN} tests against ${RESOLVED_BIN}"
