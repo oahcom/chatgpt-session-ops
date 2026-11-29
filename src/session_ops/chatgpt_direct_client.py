@@ -989,6 +989,25 @@ class ChatGPTDirectClient:
                         work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
                         account=None if requested == "auto" else requested,
                     )
+                    if exit_code == 5:
+                        failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
+                        failed_account = failure.get("account")
+                        quarantine_targets = (
+                            (failed_account,) if failed_account in active else active
+                        )
+                        for target in quarantine_targets:
+                            self._quarantine_account(
+                                target,
+                                "requirements HTTP 429 cooldown persistence failed; "
+                                "conversation POST was not submitted",
+                            )
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED",
+                            "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                            "cooldown persistence failed, affected account quarantined, "
+                            "and this job will not retry automatically",
+                            retryable=False,
+                        )
                     state = self._cli.load_rotation()
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
