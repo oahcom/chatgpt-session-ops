@@ -230,7 +230,7 @@ def test_new_idempotency_key_cannot_bypass_unresolved_attempt(tmp_path, receipt_
         first = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
         row = client._claim_job(first["job_id"])
         assert row is not None
-        client.mark_work_item_submit_post_started(first["job_id"], first["attempt_id"])
+        client.mark_work_item_submit_post_started(first["job_id"], first["attempt_id"], str(uuid.uuid4()))
         if receipt_state == "EVIDENCE_DURABLE":
             api, evidence = make_durable_evidence(client, first, work_item, conversation_id)
             client.persist_work_item_submit_evidence(
@@ -444,7 +444,7 @@ def test_post_started_marker_is_single_use_even_if_session_binding_changes(tmp_p
     claimed = client._claim_job(result["job_id"])
     assert claimed is not None
     marker = client.mark_work_item_submit_post_started(
-        result["job_id"], result["attempt_id"]
+        result["job_id"], result["attempt_id"], str(uuid.uuid4())
     )
     assert marker["state"] == "POST_STARTED"
 
@@ -455,7 +455,7 @@ def test_post_started_marker_is_single_use_even_if_session_binding_changes(tmp_p
         )
 
     with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"])
+        client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"], str(uuid.uuid4()))
     assert exc.value.code == "OUTCOME_UNKNOWN"
     with db_connection(client._connect()) as conn:
         receipt = conn.execute(
@@ -1311,7 +1311,7 @@ def make_durable_evidence(client, result, work_item, conversation_id):
     prompt = "hello"
     with db_connection(client._connect()) as conn:
         session_link_id = conn.execute(
-            "SELECT session_link_id FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            "SELECT session_link_id,user_message_id FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
             (result["job_id"],),
         ).fetchone()["session_link_id"]
     return type("FakeAPI", (), {"base_dir": str(account_dir)})(), {
@@ -1326,7 +1326,12 @@ def make_durable_evidence(client, result, work_item, conversation_id):
         "account": "acct1",
         "http_status": 200,
         "send_certainty": "SUBMITTED",
-        "user_message_id": str(uuid.uuid4()),
+        "user_message_id": session_link_id and (
+            conn.execute(
+                "SELECT user_message_id FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (result["job_id"],),
+            ).fetchone()["user_message_id"] or str(uuid.uuid4())
+        ),
         "assistant_message_id": str(uuid.uuid4()),
         "reply_complete": True,
         "reply_state": "captured",
@@ -1344,7 +1349,7 @@ def make_durable_evidence(client, result, work_item, conversation_id):
 def prepare_post_started_evidence(client, principal, work_item, conversation_id):
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(result["job_id"]) is not None
-    client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"])
+    client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"], str(uuid.uuid4()))
     api, evidence = make_durable_evidence(client, result, work_item, conversation_id)
     return result, api, evidence
 
@@ -1725,13 +1730,15 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
     api.session = FakeSession()
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
 
-    def fake_execute(*args, before_post=None, **kwargs):
+    def fake_execute(*args, before_post=None, on_submitted=None, **kwargs):
         assert args[1] == intent["attempt_id"]
         assert args[2] == work_item.work_item_id
         assert args[3] == conversation_id
         assert args[4] == evidence["session_link_id"]
         assert args[6] == "hello"
-        before_post()
+        before_post(evidence["user_message_id"])
+        if on_submitted is not None:
+            on_submitted(evidence["user_message_id"], 200, {})
         checkpoints.append("cli-returned")
         return evidence
 
@@ -1772,7 +1779,7 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
 
     def fake_execute(*_args, before_post=None, **_kwargs):
         if crossed_post_checkpoint:
-            before_post()
+            before_post(str(uuid.uuid4()))
             code = "OUTCOME_UNKNOWN"
         else:
             code = "NOT_SUBMITTED"
