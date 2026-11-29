@@ -1291,10 +1291,10 @@ class ChatGPTDirectClient:
     ):
         """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
 
-        This is deliberately not exposed as an MCP tool yet. The worker rejects
-        this operation until verified CLI evidence and atomic landing/link
-        finalization are implemented. The primitive exists to establish the
-        immutable admission contract without enabling unsafe remote sends.
+        This private admission primitive is deliberately not exposed as an MCP
+        tool. It schedules the internal WorkItem worker, which still requires
+        durable CLI evidence and atomic landing/link finalization. Public submit
+        registration remains disabled pending ADR-001 authorization.
         """
         if self._closed:
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
@@ -1401,12 +1401,24 @@ class ChatGPTDirectClient:
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
+                if existing_job["status"] == "queued":
+                    try:
+                        self._executor.submit(self._execute_job, existing_job["job_id"])
+                    except RuntimeError:
+                        # Durable queue state is recovered on next service start.
+                        pass
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
                     "operation": operation, "status": existing_job["status"],
                     "created_at": existing_job["created_at"], "conversation_id": conversation_id,
                     "request_digest": request_digest,
                 }
+
+            if self._cli.is_unavailable(self._load_rotation_state(), resolved_account):
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "conversation account is cooling down and cannot accept a WorkItem Attempt",
+                )
 
             unresolved_attempt = conn.execute(
                 "SELECT 1 FROM chatgpt_work_item_attempts AS a "
@@ -1474,6 +1486,12 @@ class ChatGPTDirectClient:
                  resolved_account, conversation_id, session_link_id, now),
             )
             conn.execute("COMMIT")
+            try:
+                self._executor.submit(self._execute_job, job_id)
+            except RuntimeError:
+                # Shutdown raced admission after the durable insert. Leave the
+                # Job queued for restart recovery rather than dropping it.
+                pass
             return {
                 "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
                 "status": "queued", "created_at": now,
@@ -1993,7 +2011,12 @@ class ChatGPTDirectClient:
         if row is None:
             return
         try:
-            result = self._run_operation(row)
+            if row["operation"] == "work_item.submit.v1":
+                # The private WorkItem worker path is now connected. Public MCP
+                # registration remains disabled pending ADR-001 authorization.
+                result = self._run_work_item_submit(row)
+            else:
+                result = self._run_operation(row)
             if row["operation"] == "work_item.submit.v1":
                 # The WorkItem finalizer owns the only success commit. The
                 # generic worker must never publish a second, non-atomic one.
@@ -2085,10 +2108,10 @@ class ChatGPTDirectClient:
             conn.execute("COMMIT")
 
     def _run_work_item_submit(self, row):
-        """WorkItem-only CLI → durable receipt → finalize-only path.
+        """Private WorkItem CLI → durable receipt → finalize-only worker path.
 
-        This helper is deliberately not exposed through the generic worker or
-        MCP contract until the full crash-window acceptance suite is green.
+        The internal worker dispatch is connected for tests and private callers;
+        no public MCP registration is enabled without ADR-001 authorization.
         """
         context = row.get("_work_item_attempt") if isinstance(row, dict) else None
         if not isinstance(context, dict):

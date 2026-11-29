@@ -165,6 +165,16 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     assert evidence["archive_size"] == expected["archive_path"].stat().st_size
 
 
+def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.req = lambda *_args, **_kwargs: (429, "rate limited")
+    status, _response = api.send(
+        "conversation-id", "prompt", "parent-id", "requirements", "proof"
+    )
+    assert status == 429
+    assert api.last_send_certainty == "UNKNOWN"
+
+
 def test_execute_work_item_submit_preserves_definitive_429_status_before_post(
     tmp_path, monkeypatch
 ):
