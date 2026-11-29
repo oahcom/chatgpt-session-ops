@@ -426,6 +426,90 @@ def _insert_queued_create(client, job_id, created_at):
         )
 
 
+def test_dispatcher_worker_is_free_while_collector_holds_sse_operation(tmp_path):
+    client = make_client(tmp_path, max_workers=1, max_inflight=1)
+    _insert_queued_send(client, "collector-held", "collector-conv", "acct1", "2026-11-29T00:00:01Z")
+    collector_started = threading.Event()
+    release_collector = threading.Event()
+    worker_probe = threading.Event()
+
+    def slow_remote_operation(_row):
+        collector_started.set()
+        assert release_collector.wait(4)
+        return {"conversation_id": "collector-conv", "account": "acct1", "receipt_durable": True}
+
+    client._run_operation = slow_remote_operation
+    client._schedule_queued_jobs()
+    try:
+        assert collector_started.wait(2), "collector did not start the remote operation"
+        # The one dispatcher worker must have returned after handing off the
+        # claimed row, even though the collector remains blocked on the stream.
+        probe = client._executor.submit(worker_probe.set)
+        assert worker_probe.wait(1), "dispatcher worker remained blocked by upstream generation"
+        probe.result(timeout=1)
+        with client._connect() as conn:
+            status = conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id='collector-held'"
+            ).fetchone()["status"]
+        assert status == "running"
+    finally:
+        release_collector.set()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        result = client.get_job(principal_id="p1", tenant_id="t1", job_id="collector-held")
+        if result["status"] == "succeeded":
+            break
+        time.sleep(0.01)
+    assert result["status"] == "succeeded"
+
+def test_deferred_claim_job_remains_a_fifo_blocker_for_its_account(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "deferred-first", "deferred-conv-1", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "deferred-later", "deferred-conv-2", "acct1", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "deferred-other", "deferred-conv-3", "acct2", "2026-11-29T00:00:03Z")
+    client._deferred_claim_jobs.add("deferred-first")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["deferred-other"]
+        client._wake_queued_job("deferred-first")
+        assert submitted == ["deferred-other", "deferred-first"]
+        assert "deferred-later" not in submitted
+
+def test_deferred_create_remains_a_global_fifo_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_create(client, "deferred-create", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "deferred-send-after", "deferred-conv-after", "acct2", "2026-11-29T00:00:02Z")
+    client._deferred_claim_jobs.add("deferred-create")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == []
+        client._wake_queued_job("deferred-create")
+        assert submitted == ["deferred-create"]
+        assert "deferred-send-after" not in submitted
+
+def test_deferred_send_remains_a_predecessor_of_later_create_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "deferred-before-create", "deferred-before-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_create(client, "create-after-deferred", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "send-after-create", "send-after-conv", "acct2", "2026-11-29T00:00:03Z")
+    client._deferred_claim_jobs.add("deferred-before-create")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == []
+        # The SQLite claim guard must agree with the scheduler. The later
+        # create remains queued and cannot spin through repeated wake-ups.
+        assert client._claim_job("create-after-deferred") is None
+        client._schedule_queued_jobs()
+        assert submitted == []
+        client._wake_queued_job("deferred-before-create")
+        assert submitted == ["deferred-before-create"]
+        assert "create-after-deferred" not in submitted
+        assert "send-after-create" not in submitted
+
+
 def test_multiworker_scheduler_runs_distinct_accounts_and_serializes_each_account(tmp_path):
     client = make_client(
         tmp_path, max_workers=30, max_inflight=3, max_queue_size=32,
