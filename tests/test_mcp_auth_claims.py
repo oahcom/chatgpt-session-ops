@@ -76,7 +76,7 @@ class TestRequiredScopesForTool(unittest.TestCase):
     def test_chatgpt_tools_have_explicit_least_privilege_scopes(self):
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.create"),
-            ("session_ops.chatgpt.session.write",),
+            ("session_ops.session.write",),
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.send"),
@@ -84,7 +84,7 @@ class TestRequiredScopesForTool(unittest.TestCase):
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.list"),
-            ("session_ops.chatgpt.session.read",),
+            ("session_ops.session.read",),
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.read"),
