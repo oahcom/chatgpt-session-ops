@@ -1658,3 +1658,9 @@ observed values for that deployment.
 verifier that did not yet report the field. Do not back-fill a value that was
 never measured, and do not omit the line: a reader must be able to tell
 "not applicable" from "not recorded".
+
+## WorkItem Submit public-surface gate
+
+The `work_item.submit` schema and worker implementation may exist in source while remaining unavailable to MCP clients. The server-side flag `SO_MCP_WORK_ITEM_SUBMIT_ENABLED` defaults to `false`. With the flag unset or false, `tools/list` omits `work_item.submit` and direct dispatch returns `NOT_FOUND`; callers cannot bypass the list filter by guessing the tool name.
+
+Do not set this flag in production until the ADR #209 release gates have independently passed: real ChatGPT Work OAuth scope issuance, subscription/handshake, same-conversation idle-to-terminal-event processing and auto-resume, observability, release provenance, and rehearsed rollback. A successful CI run or local staging smoke test is not authorization to enable the public tool. Invalid flag values fail startup rather than implicitly enabling the feature.

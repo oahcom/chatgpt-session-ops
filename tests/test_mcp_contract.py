@@ -276,7 +276,7 @@ class MCPContractTests(unittest.TestCase):
 
     def setUp(self):
         self.store = FakeStore()
-        self.service = MCPToolService(self.store)
+        self.service = MCPToolService(self.store, work_item_submit_enabled=True)
         self.auth = make_auth()
 
     def dispatch(self, name, arguments=None, service=None):
@@ -310,9 +310,33 @@ class MCPContractTests(unittest.TestCase):
     # WorkItem, Session, and ChatGPT tools: one successful dispatch each
     # --------------------------------------------------------------
 
+    def test_work_item_submit_is_hidden_and_denied_by_default(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=False)
+        self.assertNotIn("work_item.submit", service.list_tool_names())
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="disabled-submit-request",
+        )
+        self.assert_error(result, "NOT_FOUND")
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_is_exposed_only_with_explicit_server_flag(self):
+        service = MCPToolService(
+            self.store, session_ops=FakeSessionOps(), work_item_submit_enabled=True
+        )
+        self.assertIn("work_item.submit", service.list_tool_names())
+
     def test_work_item_submit_dispatches_owner_context_to_private_worker(self):
         session_ops = FakeSessionOps()
-        service = MCPToolService(self.store, session_ops=session_ops)
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
         result = service.dispatch(
             "work_item.submit",
             {
@@ -345,7 +369,7 @@ class MCPContractTests(unittest.TestCase):
 
     def test_work_item_submit_requires_both_work_item_and_session_write_scopes(self):
         session_ops = FakeSessionOps()
-        service = MCPToolService(self.store, session_ops=session_ops)
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
         result = service.dispatch(
             "work_item.submit",
             {
@@ -366,7 +390,7 @@ class MCPContractTests(unittest.TestCase):
 
     def test_work_item_submit_does_not_accept_legacy_session_write_scope(self):
         session_ops = FakeSessionOps()
-        service = MCPToolService(self.store, session_ops=session_ops)
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
         result = service.dispatch(
             "work_item.submit",
             {
@@ -390,7 +414,7 @@ class MCPContractTests(unittest.TestCase):
 
     def test_work_item_submit_rejects_caller_supplied_identity_fields(self):
         session_ops = FakeSessionOps()
-        service = MCPToolService(self.store, session_ops=session_ops)
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
         result = service.dispatch(
             "work_item.submit",
             {
