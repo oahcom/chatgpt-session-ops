@@ -1156,25 +1156,24 @@ class ChatGPTDirectClient:
 
     def mark_work_item_submit_post_started(self, job_id, attempt_id):
         """Durably cross the no-automatic-resend boundary before the remote POST."""
-        # Revalidate the pinned account at the last possible point before the
-        # irreversible POST boundary. Admission-time health can become stale
-        # while a queued Job waits for a worker.
-        with self._connect() as account_conn:
-            account_row = account_conn.execute(
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            account_row = conn.execute(
                 "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=? AND attempt_id=?",
                 (job_id, attempt_id),
             ).fetchone()
-        if account_row is None:
-            raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
-        try:
-            self._validate_create_account(account_row["account"])
-        except SessionOpsError as exc:
-            raise SessionOpsError(
-                "NOT_SUBMITTED",
-                "pinned WorkItem submit account is no longer active: %s" % exc,
-            ) from exc
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if account_row is None:
+                raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
+            # Revalidate under the same IMMEDIATE transaction that consumes
+            # the POST_STARTED receipt. This serializes against account-health
+            # writers so admission-time state cannot become stale in the gap.
+            try:
+                self._validate_create_account(account_row["account"])
+            except SessionOpsError as exc:
+                raise SessionOpsError(
+                    "NOT_SUBMITTED",
+                    "pinned WorkItem submit account is no longer active: %s" % exc,
+                ) from exc
             receipt = conn.execute(
                 "SELECT r.state, r.attempt_id, r.job_id, j.status, j.operation "
                 "FROM chatgpt_work_item_submit_receipts r "
