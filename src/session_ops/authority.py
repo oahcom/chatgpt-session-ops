@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, Union
 
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.assignment_policy import assignment_policy
 from src.session_ops.work_items import (
     ALLOWED_TRANSITIONS,
     CONVERSATION_ID_RE,
@@ -2191,6 +2192,239 @@ class SecureWorkItemStore:
             }
             self._operation_complete(
                 conn, principal, "work_item.spec.update.v1", idempotency_key, result
+            )
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def reserve_work_item_assignment_v1(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        target_principal_id: str,
+        role: str,
+        spec_version: int,
+        idempotency_key: str,
+        base_sha: Optional[str] = None,
+        worker_assignment_id: Optional[str] = None,
+        target_head_sha: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Reserve an immutable Worker/Reviewer identity before any remote POST.
+
+        This operation preallocates Assignment, SessionLink, Attempt and Job IDs,
+        but intentionally does not enqueue a Job or create a ChatGPT session.
+        The private provisioner consumes this PREPARED reservation in a later step.
+        """
+        validate_work_item_id(work_item_id)
+        _validate_idempotency_uuid4(idempotency_key)
+        _validate_principal_id(target_principal_id, "target_principal_id")
+        if role not in ("worker", "reviewer"):
+            raise AuthorityError("role must be worker or reviewer")
+        if type(spec_version) is not int or spec_version < 1:
+            raise AuthorityError("spec_version must be a positive integer")
+        sha_re = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+        if role == "worker":
+            if not isinstance(base_sha, str) or not sha_re.fullmatch(base_sha):
+                raise AuthorityError("Worker reservation requires a canonical base_sha")
+            if worker_assignment_id is not None or target_head_sha is not None:
+                raise AuthorityError("Worker reservation cannot include Reviewer tuple fields")
+        else:
+            if base_sha is not None:
+                raise AuthorityError("Reviewer reservation cannot include base_sha")
+            if not isinstance(worker_assignment_id, str) or not re.fullmatch(
+                r"wa_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                worker_assignment_id,
+            ):
+                raise AuthorityError("Reviewer reservation requires a canonical worker_assignment_id")
+            if not isinstance(target_head_sha, str) or not sha_re.fullmatch(target_head_sha):
+                raise AuthorityError("Reviewer reservation requires a canonical target_head_sha")
+        policy = assignment_policy(role)
+        request = {
+            "work_item_id": work_item_id,
+            "target_principal_id": target_principal_id,
+            "role": role,
+            "spec_version": spec_version,
+            "base_sha": base_sha,
+            "worker_assignment_id": worker_assignment_id,
+            "target_head_sha": target_head_sha,
+            "prompt_template_version": policy["prompt_template_version"],
+            "prompt_policy_digest": policy["prompt_policy_digest"],
+            "context_policy_digest": policy["context_policy_digest"],
+            "capability_profile_digest": policy["capability_profile_digest"],
+        }
+        request_digest = hashlib.sha256(json.dumps(
+            request, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")).hexdigest()
+        reservation_id = "war_" + str(uuid.uuid4())
+        assignment_id = "wa_" + str(uuid.uuid4())
+        session_link_id = "sl_" + str(uuid.uuid4())
+        attempt_id = "att_" + str(uuid.uuid4())
+        job_id = "cgj_" + str(uuid.uuid4())
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            replay = self._operation_begin(
+                conn, principal, "work_item.assignment.reserve.v1", idempotency_key, request
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+            item = conn.execute(
+                "SELECT workflow_version,status,current_spec_version,revision "
+                "FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None or item["workflow_version"] != 1:
+                raise InvalidTransition("Assignment reservation requires a v1 WorkItem")
+            if item["status"] != "active":
+                raise InvalidTransition("only active WorkItems can receive Assignments")
+            if item["current_spec_version"] != spec_version:
+                raise InvalidTransition("Assignment reservation targets a stale WorkItemSpec version")
+
+            target = self._resolve_grant_target(principal, target_principal_id)
+            if target.principal_id == principal.principal_id:
+                raise AuthorityError("Owner cannot be assigned Worker or Reviewer role")
+            grant = conn.execute(
+                "SELECT grant_id FROM work_item_capability_grants "
+                "WHERE work_item_id=? AND principal_id=? AND capability=? AND revoked_at IS NULL",
+                (work_item_id, target.principal_id, role),
+            ).fetchone()
+            if grant is None:
+                raise NotAuthorized()
+
+            # Every hard dependency must have an Owner Acceptance for its current
+            # revision/Spec before a new Worker or Reviewer identity is reserved.
+            unresolved_dependencies = conn.execute(
+                "SELECT d.depends_on_work_item_id FROM work_item_dependencies d "
+                "JOIN work_items dep ON dep.work_item_id=d.depends_on_work_item_id "
+                "LEFT JOIN work_item_acceptances a ON a.work_item_id=dep.work_item_id "
+                "AND a.revision=dep.revision AND a.spec_version=dep.current_spec_version "
+                "WHERE d.work_item_id=? AND d.spec_version=? AND a.acceptance_id IS NULL LIMIT 1",
+                (work_item_id, spec_version),
+            ).fetchone()
+            if unresolved_dependencies:
+                raise InvalidTransition("all hard dependencies must be accepted before Assignment reservation")
+
+            if role == "worker":
+                active = conn.execute(
+                    "SELECT reservation_id,state FROM work_item_assignment_reservations "
+                    "WHERE work_item_id=? AND role='worker' "
+                    "AND state IN ('PREPARED','POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN','PROVISIONED') LIMIT 1",
+                    (work_item_id,),
+                ).fetchone()
+                active_assignment = conn.execute(
+                    "SELECT assignment_id FROM work_item_assignments "
+                    "WHERE work_item_id=? AND role='worker' AND status='active' LIMIT 1",
+                    (work_item_id,),
+                ).fetchone()
+                if active or active_assignment:
+                    raise InvalidTransition("WorkItem already has an active or unresolved Worker Assignment")
+            else:
+                worker = conn.execute(
+                    "SELECT a.assignment_id,a.principal_id,a.spec_version,a.status "
+                    "FROM work_item_assignments a "
+                    "JOIN work_item_assignment_reservations r ON r.reservation_id=a.reservation_id "
+                    "WHERE a.assignment_id=? AND a.work_item_id=? AND a.role='worker' "
+                    "AND a.status='active' AND r.state='PROVISIONED'",
+                    (worker_assignment_id, work_item_id),
+                ).fetchone()
+                if worker is None or worker["spec_version"] != spec_version:
+                    raise InvalidTransition("Reviewer reservation requires the active Worker Assignment for this Spec")
+                if worker["principal_id"] == target.principal_id:
+                    raise AuthorityError("Worker cannot review its own Assignment")
+                verified_head = conn.execute(
+                    "SELECT 1 FROM work_item_evidence WHERE assignment_id=? "
+                    "AND evidence_type='worker_head' AND head_sha=? "
+                    "AND verification_state='verified' LIMIT 1",
+                    (worker_assignment_id, target_head_sha),
+                ).fetchone()
+                if verified_head is None:
+                    raise InvalidTransition("Reviewer target_head_sha must match verified Worker head evidence")
+                prior_reviewer = conn.execute(
+                    "SELECT 1 FROM work_item_assignments WHERE work_item_id=? AND role='reviewer' "
+                    "AND worker_assignment_id=? AND target_head_sha=? LIMIT 1",
+                    (work_item_id, worker_assignment_id, target_head_sha),
+                ).fetchone()
+                pending_reviewer = conn.execute(
+                    "SELECT 1 FROM work_item_assignment_reservations WHERE work_item_id=? AND role='reviewer' "
+                    "AND worker_assignment_id=? AND target_head_sha=? "
+                    "AND state IN ('PREPARED','POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN','PROVISIONED') LIMIT 1",
+                    (work_item_id, worker_assignment_id, target_head_sha),
+                ).fetchone()
+                if prior_reviewer or pending_reviewer:
+                    raise InvalidTransition("this Worker Assignment head already has a Reviewer reservation or decision")
+
+            generation_row = conn.execute(
+                "SELECT COALESCE(MAX(generation),0)+1 AS next_generation "
+                "FROM work_item_assignment_reservations WHERE work_item_id=? AND role=?",
+                (work_item_id, role),
+            ).fetchone()
+            generation = generation_row["next_generation"]
+            conn.execute(
+                "INSERT INTO work_item_assignment_reservations("
+                "reservation_id,assignment_id,work_item_id,tenant_id,principal_id,role,generation,"
+                "spec_version,worker_assignment_id,base_sha,target_head_sha,session_link_id,attempt_id,"
+                "job_id,idempotency_key,request_digest,prompt_template_version,prompt_policy_digest,"
+                "context_policy_digest,capability_profile_digest,state,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?)",
+                (reservation_id, assignment_id, work_item_id, principal.tenant_id,
+                 target.principal_id, role, generation, spec_version, worker_assignment_id,
+                 base_sha, target_head_sha, session_link_id, attempt_id, job_id,
+                 idempotency_key, request_digest, policy["prompt_template_version"],
+                 policy["prompt_policy_digest"], policy["context_policy_digest"],
+                 policy["capability_profile_digest"], now, now),
+            )
+            conn.execute(
+                "INSERT INTO work_item_assignment_events("
+                "event_id,assignment_id,reservation_id,work_item_id,event_type,from_state,to_state,"
+                "actor_principal_id,reason,request_id,metadata_json,created_at) "
+                "VALUES (?,NULL,?,?, 'reservation_prepared',NULL,'PREPARED',?,?,?,?,?)",
+                ("waev_" + str(uuid.uuid4()), reservation_id, work_item_id,
+                 principal.principal_id, "Owner reserved %s Assignment" % role,
+                 request_id or idempotency_key,
+                 json.dumps({"request_digest": request_digest, "spec_version": spec_version,
+                             "target_principal_id": target.principal_id,
+                             "prompt_policy_digest": policy["prompt_policy_digest"],
+                             "context_policy_digest": policy["context_policy_digest"],
+                             "capability_profile_digest": policy["capability_profile_digest"]},
+                            sort_keys=True, separators=(",", ":")), now),
+            )
+            self._audit(
+                conn, principal, "work_item.assignment.reserve.v1",
+                work_item_id=work_item_id, target_principal_id=target.principal_id,
+                scope=role, request_id=request_id or idempotency_key,
+            )
+            result = {
+                "reservation_id": reservation_id,
+                "assignment_id": assignment_id,
+                "attempt_id": attempt_id,
+                "job_id": job_id,
+                "session_link_id": session_link_id,
+                "work_item_id": work_item_id,
+                "tenant_id": principal.tenant_id,
+                "principal_id": target.principal_id,
+                "role": role,
+                "generation": generation,
+                "spec_version": spec_version,
+                "state": "PREPARED",
+                "prompt_template_version": policy["prompt_template_version"],
+                "prompt_policy_digest": policy["prompt_policy_digest"],
+                "context_policy_digest": policy["context_policy_digest"],
+                "capability_profile_digest": policy["capability_profile_digest"],
+                "dispatch_ready": False,
+                "created_at": now,
+            }
+            self._operation_complete(
+                conn, principal, "work_item.assignment.reserve.v1", idempotency_key, result
             )
             conn.execute("COMMIT")
             return result

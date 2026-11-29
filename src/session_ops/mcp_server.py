@@ -351,6 +351,19 @@ TOOL_SCHEMAS = {
             "cursor": {"type": "string", "maxLength": 2048},
         },
     ),
+    "work_item.assignment.reserve.v1": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "target_principal_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "role": {"type": "string", "enum": ["worker", "reviewer"]},
+            "spec_version": {"type": "integer", "minimum": 1},
+            "base_sha": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+            "worker_assignment_id": {"type": "string", "pattern": "^wa_[0-9a-f-]{36}$"},
+            "target_head_sha": {"type": "string", "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$"},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "target_principal_id", "role", "spec_version", "idempotency_key"),
+    ),
     "work_item.capability.grant.v1": _object_schema(
         {
             "work_item_id": _WORK_ITEM_ID,
@@ -493,7 +506,7 @@ TOOL_SCHEMAS = {
 
 
 _DB_MUTATION_TOOLS = frozenset({
-    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.capability.grant.v1", "work_item.capability.revoke.v1", "work_item.update", "work_item.finish",
+    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.assignment.reserve.v1", "work_item.capability.grant.v1", "work_item.capability.revoke.v1", "work_item.update", "work_item.finish",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink", "work_item.submit",
 })
 
@@ -513,6 +526,7 @@ TOOL_DESCRIPTIONS = {
     "work_item.get.v1": "Read a versioned WorkItem and its current immutable Spec and dependencies.",
     "work_item.list.v1": "List v1 WorkItems owned by the authenticated principal; Worker/Reviewer reads use Assignment-scoped tools.",
     "work_item.spec.update.v1": "Append a new immutable WorkItemSpec version and atomically advance the current Spec pointer. Existing Spec and dependency versions remain historical.",
+    "work_item.assignment.reserve.v1": "Owner-only reservation of a Worker or Reviewer Assignment for the current immutable Spec. Preallocates Assignment, SessionLink, Attempt and Job IDs and freezes role policy digests; it does not create a ChatGPT session or issue a remote POST.",
     "work_item.capability.grant.v1": "Owner-only explicit delegation of a v1 WorkItem capability to another enabled principal in the same tenant.",
     "work_item.capability.revoke.v1": "Owner-only revocation of a v1 WorkItem capability; active Assignments are fenced and unlinked transactionally.",
     "work_item.submit": (
@@ -1523,6 +1537,23 @@ class MCPToolService:
                     "items": list(page),
                     "next_cursor": page.next_cursor,
                 }
+
+            elif name == "work_item.assignment.reserve.v1":
+                data = self._run_db(
+                    lambda: self.store.reserve_work_item_assignment_v1(
+                        principal,
+                        args["work_item_id"],
+                        target_principal_id=args["target_principal_id"],
+                        role=args["role"],
+                        spec_version=args["spec_version"],
+                        idempotency_key=args["idempotency_key"],
+                        base_sha=args.get("base_sha"),
+                        worker_assignment_id=args.get("worker_assignment_id"),
+                        target_head_sha=args.get("target_head_sha"),
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
 
             elif name == "work_item.capability.grant.v1":
                 data = self._run_db(

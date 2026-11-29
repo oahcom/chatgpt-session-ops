@@ -58,6 +58,7 @@ class WorkItemV2MCPTests(unittest.TestCase):
         self.assertIn("work_item.create.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.get.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.list.v1", TOOL_SCHEMAS)
+        self.assertIn("work_item.assignment.reserve.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.capability.grant.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.capability.revoke.v1", TOOL_SCHEMAS)
         _validate_arguments("work_item.create.v1", self.args())
@@ -72,6 +73,42 @@ class WorkItemV2MCPTests(unittest.TestCase):
         self.assertTrue(loaded["ok"], loaded)
         self.assertEqual(loaded["data"]["workflow_version"], 1)
         self.assertEqual(loaded["data"]["spec"]["objective"], "Add a v2 spec creation API")
+
+    def test_assignment_reservation_v1_is_exposed_and_owner_only(self):
+        created = self.service.dispatch("work_item.create.v1", self.args(), self.auth)
+        self.assertTrue(created["ok"], created)
+        work_item_id = created["data"]["work_item_id"]
+        grant = self.service.dispatch(
+            "work_item.capability.grant.v1",
+            {"work_item_id": work_item_id, "target_principal_id": "worker-a",
+             "capability": "worker", "reason": "reserve Worker",
+             "idempotency_key": str(uuid.uuid4())},
+            self.auth,
+        )
+        self.assertTrue(grant["ok"], grant)
+        reserved = self.service.dispatch(
+            "work_item.assignment.reserve.v1",
+            {"work_item_id": work_item_id, "target_principal_id": "worker-a",
+             "role": "worker", "spec_version": 1, "base_sha": "e" * 40,
+             "idempotency_key": str(uuid.uuid4())},
+            self.auth,
+        )
+        self.assertTrue(reserved["ok"], reserved)
+        self.assertEqual(reserved["data"]["state"], "PREPARED")
+        self.assertFalse(reserved["data"]["dispatch_ready"])
+        worker_auth = AuthContext(
+            principal=Principal("tenant-a", "worker-a"),
+            scopes=["session_ops.work_item.write"], issuer="https://issuer.example.test",
+            subject="worker-a", realm_namespace="test",
+        )
+        denied = self.service.dispatch(
+            "work_item.assignment.reserve.v1",
+            {"work_item_id": work_item_id, "target_principal_id": "worker-a",
+             "role": "worker", "spec_version": 1, "base_sha": "f" * 40,
+             "idempotency_key": str(uuid.uuid4())},
+            worker_auth,
+        )
+        self.assertFalse(denied["ok"])
 
     def test_spec_update_v1_is_exposed_and_appends_revision(self):
         created = self.service.dispatch("work_item.create.v1", self.args(), self.auth)

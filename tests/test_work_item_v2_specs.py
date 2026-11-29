@@ -154,6 +154,117 @@ class WorkItemV2SpecTests(unittest.TestCase):
             conn.close()
         self.assertEqual(versions, [(1, "Implement bounded feature"), (2, "Revised bounded objective")])
 
+    def test_worker_assignment_reservation_preallocates_immutable_ids_and_is_idempotent(self):
+        created = self.create()
+        self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "worker", "assign Worker",
+            str(uuid.uuid4()),
+        )
+        key = str(uuid.uuid4())
+        first = self.store.reserve_work_item_assignment_v1(
+            self.owner, created["work_item_id"], target_principal_id="other",
+            role="worker", spec_version=1, base_sha="e" * 40,
+            idempotency_key=key,
+        )
+        replay = self.store.reserve_work_item_assignment_v1(
+            self.owner, created["work_item_id"], target_principal_id="other",
+            role="worker", spec_version=1, base_sha="e" * 40,
+            idempotency_key=key,
+        )
+        self.assertEqual(replay, first)
+        self.assertEqual(first["state"], "PREPARED")
+        self.assertFalse(first["dispatch_ready"])
+        self.assertTrue(first["assignment_id"].startswith("wa_"))
+        self.assertTrue(first["reservation_id"].startswith("war_"))
+        self.assertTrue(first["attempt_id"].startswith("att_"))
+        self.assertTrue(first["job_id"].startswith("cgj_"))
+        self.assertEqual(len(first["prompt_policy_digest"]), 64)
+        self.assertEqual(len(first["context_policy_digest"]), 64)
+        self.assertEqual(len(first["capability_profile_digest"]), 64)
+        with self.store._connect() as conn:
+            self.assertEqual(
+                conn.execute("SELECT state FROM work_item_assignment_reservations WHERE reservation_id=?",
+                             (first["reservation_id"],)).fetchone()[0],
+                "PREPARED",
+            )
+            tables = {row[0] for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            # AuthorityStore owns the reservation only. The DirectClient Job
+            # row is created by the later provision step, not by reservation.
+            self.assertNotIn("chatgpt_jobs", tables)
+            self.assertIsNone(conn.execute(
+                "SELECT 1 FROM work_item_assignments WHERE assignment_id=?", (first["assignment_id"],)
+            ).fetchone())
+            self.assertEqual(conn.execute(
+                "SELECT count(*) FROM work_item_assignment_events WHERE reservation_id=?",
+                (first["reservation_id"],),
+            ).fetchone()[0], 1)
+        changed = dict(base_sha="f" * 40)
+        with self.assertRaises(AuthorityError):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, created["work_item_id"], target_principal_id="other",
+                role="worker", spec_version=1, idempotency_key=key, **changed,
+            )
+
+    def test_worker_reservation_requires_capability_and_only_one_unresolved_generation(self):
+        created = self.create()
+        with self.assertRaises(NotAuthorized):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, created["work_item_id"], target_principal_id="other",
+                role="worker", spec_version=1, base_sha="e" * 40,
+                idempotency_key=str(uuid.uuid4()),
+            )
+        self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "worker", "assign Worker",
+            str(uuid.uuid4()),
+        )
+        self.store.reserve_work_item_assignment_v1(
+            self.owner, created["work_item_id"], target_principal_id="other",
+            role="worker", spec_version=1, base_sha="e" * 40,
+            idempotency_key=str(uuid.uuid4()),
+        )
+        with self.assertRaises(InvalidTransition):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, created["work_item_id"], target_principal_id="other",
+                role="worker", spec_version=1, base_sha="f" * 40,
+                idempotency_key=str(uuid.uuid4()),
+            )
+
+    def test_assignment_reservation_requires_current_spec_and_accepted_dependencies(self):
+        dependency = self.create(primary_issue_number=184)
+        child = self.create(primary_issue_number=185, dependencies=[dependency["work_item_id"]])
+        self.store.grant_work_item_capability_v1(
+            self.owner, child["work_item_id"], "other", "worker", "assign Worker",
+            str(uuid.uuid4()),
+        )
+        with self.assertRaises(InvalidTransition):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, child["work_item_id"], target_principal_id="other",
+                role="worker", spec_version=1, base_sha="e" * 40,
+                idempotency_key=str(uuid.uuid4()),
+            )
+        with self.assertRaises(InvalidTransition):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, child["work_item_id"], target_principal_id="other",
+                role="worker", spec_version=2, base_sha="e" * 40,
+                idempotency_key=str(uuid.uuid4()),
+            )
+
+    def test_reviewer_reservation_requires_landed_worker_and_exact_verified_head(self):
+        created = self.create()
+        self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "reviewer", "assign Reviewer",
+            str(uuid.uuid4()),
+        )
+        with self.assertRaises(InvalidTransition):
+            self.store.reserve_work_item_assignment_v1(
+                self.owner, created["work_item_id"], target_principal_id="other",
+                role="reviewer", spec_version=1,
+                worker_assignment_id="wa_00000000-0000-4000-8000-000000000001",
+                target_head_sha="e" * 40, idempotency_key=str(uuid.uuid4()),
+            )
+
     def test_spec_update_rejects_dependency_cycle_transactionally(self):
         first = self.create()
         second = self.create(
