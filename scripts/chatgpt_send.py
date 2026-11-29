@@ -8152,6 +8152,24 @@ def reconcile_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "reconciliation requires a durable HTTP 200 acceptance checkpoint", True
         )
+    if not isinstance(attempt_id, str) or not re.fullmatch(
+        r"att_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        attempt_id,
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "durable Attempt id is invalid", True
+        )
+    if not isinstance(session_link_id, str) or not re.fullmatch(
+        r"sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        session_link_id,
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "durable SessionLink id is invalid", True
+        )
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "durable Attempt prompt is missing", True
+        )
     try:
         parsed_user_id = uuid.UUID(user_message_id)
     except (ValueError, TypeError, AttributeError) as exc:
