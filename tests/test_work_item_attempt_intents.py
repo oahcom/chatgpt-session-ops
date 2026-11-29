@@ -5,9 +5,11 @@ import hashlib
 from contextlib import contextmanager
 import os
 import sqlite3
+import stat
 import threading
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1239,14 +1241,35 @@ def test_submit_evidence_rejects_unsafe_archive_metadata_and_replacement(
     client.stop()
 
 
-def test_submit_evidence_rejects_archive_owned_by_another_user(tmp_path):
-    if not hasattr(os, "geteuid") or os.geteuid() != 0:
-        pytest.skip("changing archive ownership requires root")
+def test_submit_evidence_rejects_archive_owned_by_another_user(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result, api, evidence = prepare_post_started_evidence(
         client, principal, work_item, conversation_id
     )
-    os.chown(evidence["archive_path"], 65534, 65534)
+    archive_fd = None
+    real_open = os.open
+    real_fstat = os.fstat
+
+    def fake_open(path, flags, *args, **kwargs):
+        nonlocal archive_fd
+        fd = real_open(path, flags, *args, **kwargs)
+        if kwargs.get("dir_fd") is not None and path == Path(evidence["archive_path"]).name:
+            archive_fd = fd
+        return fd
+
+    def fake_fstat(fd):
+        result_stat = real_fstat(fd)
+        if fd == archive_fd:
+            return SimpleNamespace(
+                st_mode=result_stat.st_mode,
+                st_uid=result_stat.st_uid + 1,
+                st_nlink=result_stat.st_nlink,
+                st_size=result_stat.st_size,
+            )
+        return result_stat
+
+    monkeypatch.setattr(os, "open", fake_open)
+    monkeypatch.setattr(os, "fstat", fake_fstat)
     with pytest.raises(SessionOpsError, match="archive metadata is unsafe"):
         client.persist_work_item_submit_evidence(
             result["job_id"], result["attempt_id"], api, evidence
