@@ -184,8 +184,26 @@ class ChatGPTDirectClient:
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
-        self.prompt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if self.runtime_dir.is_symlink():
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime directory must not be a symlink")
+        self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
+        try:
+            prompt_stat = self.prompt_dir.lstat()
+        except OSError as exc:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory is unavailable") from exc
+        if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+        prompt_dir_fd = os.open(
+            self.prompt_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            if not stat.S_ISDIR(os.fstat(prompt_dir_fd).st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+            os.fchmod(prompt_dir_fd, 0o700)
+        finally:
+            os.close(prompt_dir_fd)
         (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
         self._sync_runtime_accounts()
 
@@ -438,27 +456,35 @@ class ChatGPTDirectClient:
     def _write_prompt(self, prompt: str):
         if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
             raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
-        path = self.prompt_dir / (uuid.uuid4().hex + ".txt")
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        fh = None
+        filename = uuid.uuid4().hex + ".txt"
+        path = self.prompt_dir / filename
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(self.prompt_dir, dir_flags)
+        fd = None
         try:
-            fh = os.fdopen(fd, "w", encoding="utf-8")
-            fd = None  # ownership transferred to the file object
-            with fh:
+            directory_stat = os.fstat(dir_fd)
+            if not stat.S_ISDIR(directory_stat.st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory is not a directory")
+            os.fchmod(dir_fd, 0o700)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = None
                 fh.write(prompt)
         except BaseException:
-            if fh is not None:
-                try:
-                    fh.close()
-                except OSError:
-                    pass
-            elif fd is not None:
+            if fd is not None:
                 try:
                     os.close(fd)
                 except OSError:
                     pass
-            path.unlink(missing_ok=True)
+            try:
+                os.unlink(filename, dir_fd=dir_fd)
+            except OSError:
+                pass
             raise
+        finally:
+            os.close(dir_fd)
         return str(path)
 
     def _recover_queued_jobs(self):

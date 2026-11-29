@@ -1198,7 +1198,7 @@ class SecureWorkItemStore:
                 raise AuthorityError("work item has changed; refresh and retry")
             current = row["status"]
             if current != status:
-                if self._has_in_flight_work_item_submit(conn, work_item_id):
+                if self._has_in_flight_work_item_submit(conn, work_item_id, principal.tenant_id, principal.principal_id):
                     raise InvalidTransition(
                         "WorkItem status cannot change while a submit Job is unresolved"
                     )
@@ -1245,11 +1245,18 @@ class SecureWorkItemStore:
             conn.close()
 
     @staticmethod
-    def _has_in_flight_work_item_submit(conn: sqlite3.Connection, work_item_id: str) -> bool:
-        """Fail closed on a partial queue schema; otherwise check durable submit Jobs.
+    def _has_in_flight_work_item_submit(
+        conn: sqlite3.Connection,
+        work_item_id: str,
+        tenant_id: str,
+        principal_id: str,
+    ) -> bool:
+        """Fail closed for bound and orphaned submit Jobs in this owner scope.
 
         Call only while holding the caller's BEGIN IMMEDIATE transaction so
-        status changes serialize with submit admission and Job claim.
+        status changes serialize with submit admission and Job claim. A submit
+        Job without its Attempt row is still ambiguous durable evidence and
+        must block owner status changes rather than disappear in an INNER JOIN.
         """
         schema_count = conn.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
@@ -1259,7 +1266,9 @@ class SecureWorkItemStore:
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
         if schema_count == 0:
             return False
-        required_job_columns = {"job_id", "operation", "status", "outcome_unknown"}
+        required_job_columns = {
+            "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown"
+        }
         required_attempt_columns = {"job_id", "work_item_id", "operation"}
         job_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
@@ -1273,12 +1282,15 @@ class SecureWorkItemStore:
         ):
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
         return conn.execute(
-            "SELECT 1 FROM chatgpt_work_item_attempts AS a "
-            "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "
-            "WHERE a.work_item_id = ? AND a.operation = 'work_item.submit.v1' "
+            "SELECT 1 FROM chatgpt_jobs AS j "
+            "LEFT JOIN chatgpt_work_item_attempts AS a ON a.job_id = j.job_id "
+            "WHERE j.tenant_id = ? AND j.principal_id = ? "
+            "AND j.operation = 'work_item.submit.v1' "
+            "AND (a.job_id IS NULL OR "
+            "(a.work_item_id = ? AND a.operation = 'work_item.submit.v1')) "
             "AND (j.status IN ('queued', 'running') "
             "OR (j.status = 'failed' AND j.outcome_unknown = 1)) LIMIT 1",
-            (work_item_id,),
+            (tenant_id, principal_id, work_item_id),
         ).fetchone() is not None
 
     def finish_work_item(

@@ -542,6 +542,68 @@ def test_submit_admission_and_finish_serialize_across_sqlite_connections(tmp_pat
     client.stop()
 
 
+
+@pytest.mark.parametrize("job_status,outcome_unknown", [("queued", 0), ("running", 0), ("failed", 1)])
+def test_orphan_work_item_submit_job_blocks_owner_status_change(
+    tmp_path, job_status, outcome_unknown
+):
+    client, principal, work_item, _conversation_id = make_runtime(tmp_path)
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    with client._connect() as conn:
+        conn.execute(
+            "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,outcome_unknown) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("cgj_" + str(uuid.uuid4()), principal.tenant_id, principal.principal_id,
+             "work_item.submit.v1", str(uuid.uuid4()), job_status,
+             "2026-11-29T00:00:00Z", outcome_unknown),
+        )
+
+    with pytest.raises(InvalidTransition, match="submit Job is unresolved"):
+        authority.set_status(principal, work_item.work_item_id, "paused")
+    client.stop()
+
+
+def test_orphan_work_item_submit_job_is_scoped_to_tenant_and_principal(tmp_path):
+    client, principal, work_item, _conversation_id = make_runtime(tmp_path)
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    with client._connect() as conn:
+        conn.execute(
+            "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,outcome_unknown) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            ("cgj_" + str(uuid.uuid4()), "other_tenant", "other_principal",
+             "work_item.submit.v1", str(uuid.uuid4()), "queued",
+             "2026-11-29T00:00:00Z", 0),
+        )
+    updated = authority.set_status(principal, work_item.work_item_id, "paused")
+    assert updated.status == "paused"
+    client.stop()
+
+
+def test_prompt_directory_symlink_is_rejected_before_runtime_use(tmp_path):
+    accounts = tmp_path / "accounts"
+    for account in ("acct1", "acct2"):
+        root = accounts / account
+        root.mkdir(parents=True)
+        (root / "cookies.json").write_text(json.dumps([{"name": "session", "value": "x", "domain": ".chatgpt.com"}]), encoding="utf-8")
+        (root / "access_token.txt").write_text("x", encoding="utf-8")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    outside = tmp_path / "outside-prompts"
+    outside.mkdir(mode=0o700)
+    (runtime / "prompts").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            tmp_path / "work-items.sqlite3",
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=accounts,
+            runtime_dir=runtime,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    assert list(outside.iterdir()) == []
+
 @pytest.mark.parametrize(
     "schema_kind", ["one_table", "missing_required_column", "missing_attempt_column"]
 )
