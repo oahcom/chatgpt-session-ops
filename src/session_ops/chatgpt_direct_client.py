@@ -428,8 +428,25 @@ class ChatGPTDirectClient:
             raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
         path = self.prompt_dir / (uuid.uuid4().hex + ".txt")
         fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
+        fh = None
+        try:
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+            fd = None  # ownership transferred to the file object
+            with fh:
+                fh.write(prompt)
+        except BaseException:
+            if fh is not None:
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+            elif fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            path.unlink(missing_ok=True)
+            raise
         return str(path)
 
     def _recover_queued_jobs(self):

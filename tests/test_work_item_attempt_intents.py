@@ -158,3 +158,33 @@ def test_idempotent_replay_survives_work_item_completion_and_account_disable(tmp
     assert replay["attempt_id"] == first["attempt_id"]
     assert replay["job_id"] == first["job_id"]
     client.stop()
+
+
+def test_partial_prompt_write_failure_removes_created_file(tmp_path, monkeypatch):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+
+    class FailingWriter:
+        def __init__(self, fd):
+            self.fd = fd
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+        def write(self, _prompt):
+            raise OSError("injected short write")
+
+        def close(self):
+            if not self.closed:
+                os.close(self.fd)
+                self.closed = True
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *_args, **_kwargs: FailingWriter(fd))
+    with pytest.raises(OSError, match="injected short write"):
+        client._write_prompt("sensitive partial prompt")
+
+    assert list(client.prompt_dir.iterdir()) == []
+    client.stop()
