@@ -758,14 +758,18 @@ def create_application(
         raise RuntimeError(EVENTS_DB_ENV + " requires " + EVENTS_KEY_FILE_ENV)
     if database_value == ":memory:" and events_key_file:
         raise RuntimeError("MCP Events requires a file-backed WorkItem database")
-    database_path = Path(database_value) if database_value == ":memory:" else Path(database_value).resolve()
+    database_path = (
+        Path(database_value)
+        if database_value == ":memory:"
+        else Path(os.path.abspath(os.path.expanduser(database_value)))
+    )
     if events_db_path and not Path(events_db_path).is_absolute():
         raise RuntimeError(EVENTS_DB_ENV + " must be an absolute path")
 
     events_store = None
     if events_key_file:
         encryption_key = _load_events_encryption_key(events_key_file)
-        if events_db_path and Path(events_db_path).resolve() != database_path:
+        if events_db_path and Path(os.path.abspath(os.path.expanduser(events_db_path))) != database_path:
             raise RuntimeError(EVENTS_DB_ENV + " must use the WorkItem database for atomic completion events")
         events_store = MCPEventsStore(str(database_path), encryption_key=encryption_key)
 

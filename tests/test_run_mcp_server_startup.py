@@ -884,6 +884,64 @@ class TestDeploymentASGIReadiness(unittest.TestCase):
 
 
 class TestMCPEventsRuntimeWiring(unittest.TestCase):
+    def _create_application_for_database(self, database_path):
+        config = {
+            "database_path": str(database_path),
+            "issuer": "https://issuer.example.test/realm",
+            "audience": "https://resource.example.test/mcp",
+            "realm_namespace": "realm",
+            "tenant_claim": "tenant_id",
+            "discovery_url": None,
+            "memory_adapter_command": None,
+        }
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("scripts.run_mcp_server.JWTVerifier"),
+            mock.patch("scripts.run_mcp_server.MCPToolService"),
+            mock.patch("scripts.run_mcp_server.build_mcp_server", return_value=object()),
+        ):
+            return create_application(config, session_ops=object())
+
+    def test_create_application_rejects_database_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            root.chmod(0o700)
+            target = root / "target.sqlite3"
+            target.write_bytes(b"")
+            alias = root / "alias.sqlite3"
+            try:
+                alias.symlink_to(target)
+            except (NotImplementedError, OSError) as exc:
+                self.skipTest("filesystem symlinks unavailable: %s" % exc)
+
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                self._create_application_for_database(alias)
+
+    def test_create_application_rejects_parent_directory_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_parent = root / "real"
+            real_parent.mkdir(mode=0o700)
+            alias_parent = root / "alias"
+            try:
+                alias_parent.symlink_to(real_parent, target_is_directory=True)
+            except (NotImplementedError, OSError) as exc:
+                self.skipTest("directory symlinks unavailable: %s" % exc)
+
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                self._create_application_for_database(alias_parent / "work-items.sqlite3")
+
+    def test_create_application_accepts_normal_private_database_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private_parent = Path(tmp) / "private"
+            private_parent.mkdir(mode=0o700)
+            private_parent.chmod(0o700)
+            app = self._create_application_for_database(
+                private_parent / "work-items.sqlite3"
+            )
+            self.assertIsInstance(app, DeploymentASGI)
+            self.assertTrue((private_parent / "work-items.sqlite3").is_file())
+
     def test_create_application_wires_local_event_store_and_dispatcher(self):
         config = {
             "database_path": "/tmp/session-ops-runtime-test.sqlite3",
