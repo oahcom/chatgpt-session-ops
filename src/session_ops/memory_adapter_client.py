@@ -59,7 +59,7 @@ PROVENANCE_SOURCE_TYPES = frozenset(
     {"conversation", "user_instruction", "execution_result", "external_reference"}
 )
 _RFC3339_UTC = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|\+00:00)$"
 )
 
 
@@ -338,8 +338,13 @@ def _run_bounded_process_posix(
             except InterruptedError:
                 interrupted += 1
                 if interrupted >= 16 or time.monotonic() >= identity_deadline:
-                    terminate_direct_child_after_identity_error()
-                    return
+                    # EINTR does not consume the child's wait status. Popen.wait
+                    # has not run, and exclusive wait ownership is a precondition,
+                    # so the unreaped leader still pins this private PGID. Kill the
+                    # group now, before reaping the leader, rather than leaking
+                    # descendants via a direct-child-only fallback.
+                    io_error = True
+                    break
                 continue
             except ChildProcessError:
                 # If the leader is no longer waitable, the numeric PGID may have

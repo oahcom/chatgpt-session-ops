@@ -17,8 +17,8 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Request ID | 128 UTF-8 bytes |
 | JSON nesting depth | 64 levels |
 
-Provenance timestamps use one strict UTC RFC3339 lexical form: uppercase T,
-uppercase Z or +00:00, and at most nine fractional-second digits.
+Provenance timestamps use one strict UTC RFC3339 lexical form: uppercase T, uppercase Z or +00:00, years 0001–9999, seconds 00–59, and at
+most nine fractional-second digits.
 
 The JSON depth convention counts the root object/array as level 1: depth 64 is
 accepted and depth 65 is rejected, consistently for requests and responses. The
@@ -39,7 +39,7 @@ reused process-group ID. The runner also requires the default SIGCHLD
 disposition and exclusive ownership of its child wait status. If an external
 reaper consumes that status first, the client fails closed without signaling
 the numeric process-group ID; applications must not run a competing
-`waitpid(-1)` reaper for adapter children. If the identity check fails for another OS error, the client kills/reaps only the direct child and reports a transport failure rather than signaling an unverified process group. Interrupted waitid calls are retried with a strict 16-attempt/50-ms ceiling before taking that direct-child fallback.
+`waitpid(-1)` reaper for adapter children. If the identity check fails for another OS error, the client kills/reaps only the direct child and reports a transport failure rather than signaling an unverified process group. Interrupted waitid calls are retried with a strict 16-attempt/50-ms ceiling; on exhaustion, the still-unreaped session leader keeps the private PGID pinned, so the runner kills the group before reaping it.
 
 On Windows, adapter subprocess execution currently fails closed with
 ADAPTER_UNAVAILABLE before process creation. Python's public subprocess.Popen

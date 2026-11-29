@@ -773,12 +773,15 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
 
     def test_provenance_timestamp_requires_utc_rfc3339(self) -> None:
         valid = (
+            "0001-01-01T00:00:00Z",
             "2026-11-21T10:00:00Z",
             "2026-11-21T10:00:00+00:00",
             "2026-11-21T10:00:00.123456Z",
             "2026-11-21T10:00:00.123456789Z",
         )
         invalid = (
+            "0000-01-01T00:00:00Z",
+            "2026-11-21T10:00:60Z",
             "2026-11-21 10:00:00Z",
             "2026-11-21t10:00:00Z",
             "2026-11-21T10:00:00z",
@@ -1121,34 +1124,34 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             os.kill(child_pids[0], 0)
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX waitid semantics")
-    def test_repeated_waitid_eintr_is_bounded_and_reaps_direct_child(self) -> None:
-        real_popen = subprocess.Popen
-        child_pids: list[int] = []
-
-        def capture_child(*args, **kwargs):
-            process = real_popen(*args, **kwargs)
-            child_pids.append(process.pid)
-            return process
-
+    def test_repeated_waitid_eintr_is_bounded_and_kills_descendant_group(self) -> None:
+        pid_file = Path(self.tmpdir) / "eintr-descendant.pid"
+        real_killpg = os.killpg
         started = time.monotonic()
-        with mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen",
-                        side_effect=capture_child), \
-                mock.patch("src.session_ops.memory_adapter_client.os.write",
-                           side_effect=BrokenPipeError("injected request pipe failure")), \
+        with mock.patch.dict(os.environ, {"FAKE_CHILD_PID_FILE": str(pid_file)}), \
                 mock.patch("src.session_ops.memory_adapter_client.os.waitid",
                            side_effect=InterruptedError), \
-                mock.patch("src.session_ops.memory_adapter_client.os.killpg") as killpg:
+                mock.patch("src.session_ops.memory_adapter_client.os.write",
+                           side_effect=BrokenPipeError("injected request pipe failure")), \
+                mock.patch("src.session_ops.memory_adapter_client.os.killpg",
+                           wraps=real_killpg) as killpg:
             with self.assertRaises(MemoryAdapterError) as caught:
-                self.client("no_stdin_read", timeout_seconds=3)._invoke(
+                self.client("child_holds_pipes_after_parent_exit", timeout_seconds=3)._invoke(
                     "store", {}, "request-waitid-eintr"
                 )
         elapsed = time.monotonic() - started
         self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
         self.assertLess(elapsed, 1.5, "EINTR retry must not make cleanup unbounded")
-        killpg.assert_not_called()
-        self.assertEqual(len(child_pids), 1)
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pids[0], 0)
+        killpg.assert_called()
+        descendant_pid = int(pid_file.read_text(encoding="ascii"))
+        state = None
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            state = _process_state(descendant_pid)
+            if state in (None, "Z", "X"):
+                break
+            time.sleep(0.01)
+        self.assertIn(state, (None, "Z", "X"), "descendant survived EINTR cleanup")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux F_SETPIPE_SZ")
     def test_deadline_includes_blocked_request_write(self) -> None:
