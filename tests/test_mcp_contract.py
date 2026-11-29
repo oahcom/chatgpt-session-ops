@@ -23,6 +23,7 @@ from src.session_ops.authority import (
 )
 from src.session_ops.mcp_auth import (
     AuthContext,
+    TOOL_REQUIRED_SCOPES,
     principal_from_claims,
 )
 from src.session_ops.mcp_server import (
@@ -33,6 +34,7 @@ from src.session_ops.mcp_server import (
     MAX_QUERY_CHARS,
     MAX_STRUCTURED_CONTENT_BYTES,
     MCPToolService,
+    TOOL_SCHEMAS,
     _error,
     _exception_code,
     _validate_arguments,
@@ -246,6 +248,9 @@ class MCPContractTests(unittest.TestCase):
         self.assertIn("retryable", result["error"])
         self.assertIn("details", result["error"])
 
+    def test_every_exposed_tool_has_an_explicit_required_scope_mapping(self):
+        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+
     # --------------------------------------------------------------
     # Ten tools: one successful dispatch each
     # --------------------------------------------------------------
@@ -395,6 +400,9 @@ class MCPContractTests(unittest.TestCase):
             }),
             ("chatgpt.session.list", {}),
             ("chatgpt.session.read", {"conversation_id": SESSION_ID}),
+            ("chatgpt.job.get", {
+                "job_id": "cgj_12345678-1234-4234-8234-123456789abc",
+            }),
         )
         for tool_name, arguments in cases:
             with self.subTest(tool=tool_name):

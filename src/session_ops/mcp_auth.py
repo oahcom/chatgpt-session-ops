@@ -131,6 +131,7 @@ TOOL_REQUIRED_SCOPES = {
     "chatgpt.session.send": ("session_ops.session.write",),
     "chatgpt.session.list": ("session_ops.session.read",),
     "chatgpt.session.read": ("session_ops.session.read",),
+    "chatgpt.job.get": ("session_ops.session.read",),
 }
 
 
