@@ -2128,7 +2128,20 @@ class ChatGPTDirectClient:
                         "WHERE job_id=? AND state=?",
                         (next_state, job_id, state),
                     )
-                    outcome_unknown = next_state == "OUTCOME_UNKNOWN"
+                    if next_state == "OUTCOME_UNKNOWN":
+                        final_code = "OUTCOME_UNKNOWN"
+                        outcome_unknown = True
+                    else:
+                        if final_code == "OUTCOME_UNKNOWN":
+                            final_code = "NOT_SUBMITTED"
+                        outcome_unknown = False
+                elif state == "OUTCOME_UNKNOWN":
+                    final_code = "OUTCOME_UNKNOWN"
+                    outcome_unknown = True
+                elif state == "NOT_SUBMITTED":
+                    if final_code == "OUTCOME_UNKNOWN":
+                        final_code = "NOT_SUBMITTED"
+                    outcome_unknown = False
                 elif state in ("FINALIZED", "REJECTED"):
                     conn.execute("COMMIT")
                     return

@@ -1828,8 +1828,30 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
                 (intent["job_id"],),
             ).fetchone()
         assert job["outcome_unknown"] == 1
-        assert json.loads(job["error_json"])["code"] == "RESOURCE_EXHAUSTED"
+        assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
         assert receipt["state"] == "OUTCOME_UNKNOWN"
+    finally:
+        client.stop()
+
+
+def test_prepared_receipt_overrides_caller_unknown_hint(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        assert client._claim_job(intent["job_id"]) is not None
+        client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["outcome_unknown"] == 0
+        assert json.loads(job["error_json"])["code"] == "NOT_SUBMITTED"
+        assert receipt["state"] == "NOT_SUBMITTED"
     finally:
         client.stop()
 
