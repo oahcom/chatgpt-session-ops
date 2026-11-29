@@ -1244,6 +1244,20 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
             assert result["status"] == "failed"
             assert result["outcome_unknown"] is False
             assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            try:
+                client.enqueue(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    operation="session.send",
+                    arguments={
+                        "conversation_id": "c429-persist-failure",
+                        "prompt": "must not send while quarantined",
+                        "account": "auto",
+                    },
+                    idempotency_key="known-429-after-persist-failure",
+                )
+                raise AssertionError("account should remain quarantined")
+            except SessionOpsError as exc:
+                assert exc.code == "RESOURCE_EXHAUSTED"
             assert len(send_calls) == 1
     finally:
         client.stop()
