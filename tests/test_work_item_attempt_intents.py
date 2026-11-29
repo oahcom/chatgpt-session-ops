@@ -105,7 +105,7 @@ def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_pa
     service = MCPToolService(authority, session_ops=client)
     auth = AuthContext(
         principal=principal,
-        scopes=("session_ops.work_item.write", "session_ops.session.write"),
+        scopes=("session_ops.work_item.write", "session_ops.chatgpt.session.write"),
         issuer="https://identity.example.test/realms/test",
         subject=principal.principal_id,
         realm_namespace="test",
