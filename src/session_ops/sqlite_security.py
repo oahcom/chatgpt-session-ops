@@ -23,17 +23,33 @@ def _service_uid() -> int:
     return getter() if getter is not None else os.getuid()
 
 
-def _secure_regular_file(path: Path) -> None:
+def _secure_regular_file(
+    path: Path, *, allow_missing: bool = True, allow_disappear: bool = False
+) -> None:
     try:
         metadata = path.lstat()
     except FileNotFoundError:
-        return
+        if allow_missing:
+            return
+        raise
     if not stat.S_ISREG(metadata.st_mode):
         raise PermissionError("SQLite artifact must be a regular non-symlink file: %s" % path)
     if metadata.st_uid != _service_uid():
         raise PermissionError("SQLite artifact must be owned by the service user: %s" % path)
-    os.chmod(path, _PRIVATE_FILE_MODE, follow_symlinks=False)
-    metadata = path.lstat()
+    try:
+        os.chmod(path, _PRIVATE_FILE_MODE, follow_symlinks=False)
+    except FileNotFoundError:
+        # SQLite may remove a transient WAL/SHM/journal file while another
+        # connection is closing. The private parent still protects the DB.
+        if allow_disappear:
+            return
+        raise
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        if allow_disappear:
+            return
+        raise
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != _service_uid():
         raise PermissionError("SQLite artifact changed while securing permissions: %s" % path)
     if stat.S_IMODE(metadata.st_mode) != _PRIVATE_FILE_MODE:
@@ -68,5 +84,8 @@ def secure_sqlite_artifacts(database: str | os.PathLike[str]) -> None:
     if os.fspath(database) == ":memory:":
         return
     path = Path(database).expanduser()
-    for suffix in _SQLITE_SUFFIXES:
-        _secure_regular_file(Path(str(path) + suffix))
+    _secure_regular_file(path, allow_missing=False)
+    for suffix in _SQLITE_SUFFIXES[1:]:
+        _secure_regular_file(
+            Path(str(path) + suffix), allow_missing=True, allow_disappear=True
+        )

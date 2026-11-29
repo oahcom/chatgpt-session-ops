@@ -5,6 +5,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from src.session_ops.sqlite_security import (
@@ -94,6 +95,27 @@ class PrivateSQLiteTests(unittest.TestCase):
             with self.assertRaisesRegex(PermissionError, "mode 0700"):
                 prepare_private_sqlite_path(root / "authority.sqlite3")
             self.assertFalse((root / "authority.sqlite3").exists())
+
+    def test_sidecar_removed_during_permission_tightening_is_tolerated(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            database = root / "authority.sqlite3"
+            sidecar = Path(str(database) + "-shm")
+            database.write_bytes(b"database")
+            sidecar.write_bytes(b"transient sidecar")
+            original_chmod = os.chmod
+
+            def chmod_then_remove(path, mode, *, follow_symlinks=True):
+                original_chmod(path, mode, follow_symlinks=follow_symlinks)
+                if Path(path) == sidecar:
+                    sidecar.unlink()
+
+            with mock.patch("src.session_ops.sqlite_security.os.chmod", side_effect=chmod_then_remove):
+                secure_sqlite_artifacts(database)
+
+            self.assertEqual(self._mode(database), 0o600)
+            self.assertFalse(sidecar.exists())
 
     def test_backup_artifact_is_tightened_without_reading_database_content(self):
         with tempfile.TemporaryDirectory() as directory:
