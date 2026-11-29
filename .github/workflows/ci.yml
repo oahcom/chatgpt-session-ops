@@ -232,6 +232,10 @@ jobs:
           if not ran or int(ran.group(1)) == 0:
               sys.exit("unit run executed no tests; see unit.log")
           ran = int(ran.group(1))
+          # Independent floor: a count derived from the same source tree cannot
+          # detect accidental deletion of tests from that tree.
+          if ran < 1493:
+              sys.exit("unit run executed %d tests; expected at least 1493" % ran)
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("unit run did not report OK; see unit.log")
@@ -344,6 +348,8 @@ jobs:
           ran = int(ran.group(1))
           if ran == 0:
               sys.exit("tools run executed no tests; see tools-tests.log")
+          if ran < 59:
+              sys.exit("tools run executed %d tests; expected at least 59" % ran)
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("tools run did not report OK; see tools-tests.log")
@@ -352,6 +358,8 @@ jobs:
           for path in sorted(glob.glob("tools/tests/test_*.py")):
               body = open(path, encoding="utf-8", errors="replace").read()
               expected += len(re.findall(r"^\s+def test_", body, re.M))
+          if expected < 59:
+              sys.exit("tools test inventory has %d tests; expected at least 59" % expected)
 
           print("ran=%d expected=%d" % (ran, expected))
           if ran != expected:
@@ -436,9 +444,9 @@ jobs:
               )
           if failed or errors:
               sys.exit("SDK integration tests failed; see sdk.log")
-          if passed < 4:
+          if passed < 6:
               sys.exit(
-                  "expected at least 4 SDK integration cases, %d ran" % passed
+                  "expected at least 6 SDK integration cases, %d ran" % passed
               )
           print("PASS: the pinned SDK was exercised, not skipped")
           PY
@@ -534,7 +542,7 @@ jobs:
           fi
           RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
           if [ -z "${RAN}" ] || [ "${RAN}" -lt 4 ]; then
-            echo "::error::e2e run executed ${RAN:-0} tests, expected at least 4"
+            echo "::error::e2e run executed ${RAN:-0} tests, expected at least 5"
             exit 1
           fi
           RESOLVED_BIN="$(command -v memory-stdio)"
