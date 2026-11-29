@@ -601,6 +601,25 @@ class MCPContractTests(unittest.TestCase):
         self.assert_success(result)
         self.assertEqual(len(result["data"]["items"]), 1)
 
+    def test_chatgpt_tools_pass_scope_lookup_before_dependency_check(self):
+        cases = (
+            ("chatgpt.session.create", {}),
+            ("chatgpt.session.send", {
+                "conversation_id": SESSION_ID,
+                "prompt": "scope regression probe",
+            }),
+            ("chatgpt.session.list", {}),
+            ("chatgpt.session.read", {"conversation_id": SESSION_ID}),
+        )
+        for tool_name, arguments in cases:
+            with self.subTest(tool=tool_name):
+                result = self.dispatch(tool_name, arguments)
+                # The test service deliberately has no DirectClient. Reaching
+                # this dependency error proves the provisioned scope lookup
+                # succeeded; a missing scope-map entry regresses to
+                # INVALID_ARGUMENT before this point.
+                self.assert_error(result, "DEPENDENCY_UNAVAILABLE")
+
     def test_session_context_with_injected_adapter(self):
         adapter_module = importlib.import_module(
             "src.session_ops.memory_adapter_client"
