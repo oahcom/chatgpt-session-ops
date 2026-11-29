@@ -466,7 +466,7 @@ def test_work_item_reply_archive_fails_closed_without_secure_dirfd_support(tmp_p
 
     with pytest.raises(OSError, match="requires dir_fd/O_NOFOLLOW"):
         api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
-    assert list((tmp_path / "replies").iterdir()) == []
+    assert not (tmp_path / "replies").exists()
 
 
 def test_execute_work_item_submit_does_not_post_without_secure_dirfd_support(
