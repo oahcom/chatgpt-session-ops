@@ -225,9 +225,22 @@ when all of the following hold:
   switch. Do not leave a venv at a different path merely because its directory
   was moved.
 
-If any condition is not established, rebuild the environment from the pinned
-dependency process. An unchanged requirements file alone is not proof that the
-existing environment is valid.
+If any condition is not established, rebuild the environment from the
+requirements file in the candidate tree. Use copied interpreters so the
+application tree contains no symlinks; Python creates a redundant `lib64 ->
+lib` symlink on some Linux builds, which can be removed after venv creation.
+
+```bash
+python3 -m venv --copies "$TMP/.venv"
+if [ -L "$TMP/.venv/lib64" ] && [ "$(readlink "$TMP/.venv/lib64")" = "lib" ]; then
+  rm "$TMP/.venv/lib64"
+fi
+"$TMP/.venv/bin/python" -m pip install -r "$TMP/requirements-mcp.txt"
+"$TMP/.venv/bin/python" -m pip check
+```
+
+An unchanged requirements file alone is not proof that an existing environment
+is valid.
 
 At minimum, check the environment before the switch:
 
@@ -261,7 +274,7 @@ the two `mv` operations in which the path is absent. Perform the swap
 during the deployment window and immediately request the restart.
 
 Keep only the current tree and the immediately previous complete tree
-under `/opt`. Remove older previous trees only after the new version
+under `/srv`. Remove older previous trees only after the new version
 has passed its observation period and rollback retention policy.
 
 ## 2a. Where the listener is allowed to be
