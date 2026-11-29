@@ -1681,6 +1681,22 @@ class ChatGPTDirectClient:
                     except (TypeError, ValueError):
                         prior_error = {}
                     if prior_error.get("retryable") is True:
+                        if item["status"] != "active":
+                            raise SessionOpsError(
+                                "CONFLICT", "WorkItem is no longer active for a retry"
+                            )
+                        retry_link = conn.execute(
+                            "SELECT link_id FROM session_links WHERE session_id=? AND work_item_id=? "
+                            "AND unlinked_at IS NULL",
+                            (conversation_id, work_item_id),
+                        ).fetchone()
+                        if (
+                            retry_link is None
+                            or retry_link["link_id"] != existing_receipt["session_link_id"]
+                        ):
+                            raise SessionOpsError(
+                                "CONFLICT", "retryable Attempt no longer owns the active SessionLink"
+                            )
                         # A NOT_SUBMITTED receipt proves the conversation POST
                         # was never crossed. Reuse the same immutable Attempt
                         # and idempotency key, but respect the pinned account's
