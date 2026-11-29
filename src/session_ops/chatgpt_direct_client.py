@@ -478,6 +478,12 @@ class ChatGPTDirectClient:
                 "UNAUTHENTICATED",
                 "ChatGPT authentication failed before conversation POST; request was not submitted",
             )
+        if status == 403:
+            return SessionOpsError(
+                "PERMISSION_DENIED",
+                "ChatGPT requirements endpoint denied permission before conversation POST; request was not submitted",
+                retryable=False,
+            )
         return SessionOpsError(
             "DEPENDENCY_UNAVAILABLE",
             "ChatGPT requirements token unavailable before conversation POST; request was not submitted",
