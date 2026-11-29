@@ -11,6 +11,14 @@ class SoMcpServiceUnitTests(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "deploy" / "so-mcp.service"
         ).read_text(encoding="utf-8")
 
+    def test_service_runs_from_repository_deployment_root(self):
+        self.assertIn("WorkingDirectory=/srv/chatgpt-session-ops", self.unit)
+        self.assertIn(
+            "ExecStart=/srv/chatgpt-session-ops/.venv/bin/python -m scripts.run_mcp_server",
+            self.unit,
+        )
+        self.assertNotIn("/opt/so-mcp", self.unit)
+
     def test_service_runs_with_account_vault_group(self):
         self.assertIn("User=ubuntu", self.unit)
         self.assertIn("Group=chatgpt-sender", self.unit)
