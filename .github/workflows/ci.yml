@@ -154,22 +154,45 @@ jobs:
                   sys.exit("pytest summary parser self-check failed: %r" % pattern)
           if not re.search(r"\d+ (?:failed|error|skipped|xfailed|xpassed)", "1 skipped"):
               sys.exit("pytest skip/failure parser self-check failed")
+          def final_summary_line(text):
+              return next(
+                  (line.strip() for line in reversed(text.splitlines()) if line.strip()),
+                  "",
+              )
+          if final_summary_line(
+              "captured 99 tests collected\n25 tests collected in 1.2s"
+          ) != "25 tests collected in 1.2s":
+              sys.exit("pytest collection summary-line self-check failed")
+          if final_summary_line(
+              "captured 99 skipped\n25 passed in 1.2s"
+          ) != "25 passed in 1.2s":
+              sys.exit("pytest execution summary-line self-check failed")
 
+          def final_summary_line(text):
+              return next(
+                  (line.strip() for line in reversed(text.splitlines()) if line.strip()),
+                  "",
+              )
+
+          # Parse only pytest's terminal summary. Searching the full output can
+          # mistake captured test text or diagnostic output for the run result.
           collected = Path("direct-client-collect.log").read_text()
-          collection = re.search(r"(\d+) tests? collected", collected)
+          collection_summary = final_summary_line(collected)
+          collection = re.search(r"^(\d+) tests? collected\b", collection_summary)
           if not collection:
-              sys.exit("pytest collection produced no test-count summary")
+              sys.exit("pytest collection produced no terminal test-count summary")
           expected = int(collection.group(1))
 
           output = Path("direct-client-pytest.log").read_text()
-          passed_match = re.search(r"(\d+) passed", output)
+          summary = final_summary_line(output)
+          passed_match = re.search(r"\b(\d+) passed\b", summary)
           passed = int(passed_match.group(1)) if passed_match else 0
           if passed != expected:
               sys.exit(
                   "direct client pytest suite ran %d tests; pytest collected %d"
                   % (passed, expected)
               )
-          if re.search(r"\d+ (?:failed|error|skipped|xfailed|xpassed)", output):
+          if re.search(r"\b\d+ (?:failed|error|skipped|xfailed|xpassed)\b", summary):
               sys.exit("direct client pytest suite failed, skipped, or xfailed tests")
           print("PASS: direct client pytest ran all %d collected tests" % passed)
           PY
