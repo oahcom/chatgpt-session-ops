@@ -447,8 +447,21 @@ class ChatGPTDirectClient:
                 if requested != "auto":
                     api = self._cli.ChatGPTAPI(account=requested)
                     status, path, conv = self._cli.send_prompt(api, None, prompt_path, new_chat=True)
+                    if status != 200:
+                        certainty = getattr(api, "last_send_certainty", None)
+                        if certainty == "NOT_SUBMITTED" or (
+                            certainty is None and status in (0, 401, 403, 429)
+                        ):
+                            raise SessionOpsError(
+                                "DEPENDENCY_UNAVAILABLE",
+                                "session create failed before remote submission",
+                            )
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "session create may have reached ChatGPT; do not retry",
+                        )
                     conversation_id = str(getattr(conv, "id", None) or conv or "")
-                    if status != 200 or not re.fullmatch(r"[0-9a-f-]{36}", conversation_id) or getattr(conv, "send_truncated", False):
+                    if not re.fullmatch(r"[0-9a-f-]{36}", conversation_id) or getattr(conv, "send_truncated", False):
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but was not fully verified; do not retry")
                     self._cli.record_conv(conversation_id, api.account, prompt_path)
                     account = api.account
@@ -486,7 +499,20 @@ class ChatGPTDirectClient:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
-        if status != 200 or getattr(conv, "send_truncated", False):
+        if status != 200:
+            certainty = getattr(api, "last_send_certainty", None)
+            if certainty == "NOT_SUBMITTED" or (
+                certainty is None and status in (0, 401, 403, 429)
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "send failed before remote submission",
+                )
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "send may have reached ChatGPT; do not retry automatically",
+            )
+        if getattr(conv, "send_truncated", False):
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)
         import hashlib
