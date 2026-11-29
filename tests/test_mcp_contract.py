@@ -177,8 +177,8 @@ class FakeStore:
         }
 
     def unlink_session(
-        self, principal, session_id,
-        expected_link_id=None, request_id=None, idempotency_key=None,
+        self, principal, session_id, expected_link_id,
+        request_id=None, idempotency_key=None,
     ):
         self.calls.append(("unlink", principal, session_id))
         return SimpleNamespace(
@@ -420,7 +420,10 @@ class MCPContractTests(unittest.TestCase):
 
     def test_session_unlink(self):
         result = self.dispatch(
-            "session.unlink", {"session_id": SESSION_ID}
+            "session.unlink", {
+                "session_id": SESSION_ID,
+                "expected_link_id": "sl_11111111-1111-4111-8111-111111111111",
+            }
         )
         self.assert_success(result)
         self.assertTrue(result["data"]["unlinked"])
@@ -771,6 +774,9 @@ class MCPContractTests(unittest.TestCase):
     def test_required_argument_missing_is_rejected(self):
         self.assert_argument_rejected(
             "work_item.get", {}, "required argument missing"
+        )
+        self.assert_argument_rejected(
+            "session.unlink", {"session_id": SESSION_ID}, "required argument missing"
         )
 
     def test_string_argument_required_is_rejected(self):

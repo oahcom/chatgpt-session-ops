@@ -95,7 +95,8 @@ class TerminalSessionLinkAuditTests(unittest.TestCase):
             self.principal, session_id, item.work_item_id, attempt_id
         )
         self.store.unlink_session(
-            self.principal, session_id, request_id="manual-unlink"
+            self.principal, session_id, expected_link_id=linked.link_id,
+            request_id="manual-unlink"
         )
         events = [
             event

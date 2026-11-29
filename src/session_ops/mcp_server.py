@@ -351,7 +351,7 @@ TOOL_SCHEMAS = {
             "expected_link_id": _LINK_ID,
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
-        ("session_id", "idempotency_key"),
+        ("session_id", "expected_link_id", "idempotency_key"),
     ),
     "session.list": _object_schema(
         {
@@ -428,7 +428,7 @@ TOOL_DESCRIPTIONS = {
     "work_item.grant": "Grant a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.revoke": "Revoke a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.link": "Link a confirmed session to a visible WorkItem using its verified attempt_id. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "session.unlink": "Unlink the active session link if it is visible. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "session.unlink": "Unlink only the exact active link returned by session.list. expected_link_id is mandatory to prevent a stale unlink from removing a newer link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.list": "List sessions linked to a visible WorkItem.",
     "session.context": "Retrieve memory only through the authorized active session link.",
     "chatgpt.session.create": (
@@ -1482,7 +1482,7 @@ class MCPToolService:
                     lambda: self.store.unlink_session(
                         principal,
                         args["session_id"],
-                        expected_link_id=args.get("expected_link_id"),
+                        expected_link_id=args["expected_link_id"],
                         request_id=request_id,
                         idempotency_key=args["idempotency_key"],
                     ),
