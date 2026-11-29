@@ -673,3 +673,14 @@ def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tm
         assert job["outcome_unknown"] is False, (operation, status, job)
         assert job["error"]["code"] == expected_code, (operation, status, job)
         assert job["error"]["retryable"] is (status == 429), (operation, status, job)
+
+
+def test_legacy_adapter_status_zero_is_not_known_not_submitted():
+    class LegacyApi:
+        pass
+
+    # A transport/status-zero failure from an adapter without certainty
+    # metadata may have happened after the POST was written. It must remain
+    # OUTCOME_UNKNOWN rather than being treated as safe to retry.
+    assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 0) is False
+    assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 413) is True
