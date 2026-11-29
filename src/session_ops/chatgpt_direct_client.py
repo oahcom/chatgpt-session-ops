@@ -785,7 +785,7 @@ class ChatGPTDirectClient:
             if (
                 not candidate.is_absolute()
                 or candidate.parent != self.prompt_dir
-                or not re.fullmatch(r"[0-9a-f]{32}\\.txt", candidate.name)
+                or not re.fullmatch(r"[0-9a-f]{32}\.txt", candidate.name)
             ):
                 raise ValueError("prompt path is outside the managed directory")
             directory_flags = (

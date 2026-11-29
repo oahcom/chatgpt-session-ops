@@ -186,7 +186,7 @@ def test_attempt_context_rejects_invalid_prompt_file(tmp_path, mutation):
         target.write_text("hello", encoding="utf-8")
         prompt_path.symlink_to(target)
     else:
-        prompt_path.write_bytes(b"\\xff\\xfe")
+        prompt_path.write_bytes(b"\xff\xfe")
     with pytest.raises(SessionOpsError) as exc:
         client.work_item_attempt_context(result["job_id"])
     assert exc.value.code == "CONFLICT"
@@ -351,7 +351,10 @@ def test_prompt_close_failure_removes_partial_file(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("job_status", ["queued", "running"])
-def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(tmp_path, job_status):
+@pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
+def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(
+    tmp_path, job_status, terminal_status
+):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     authority = SecureWorkItemStore(client.database_path)
@@ -360,7 +363,7 @@ def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(tmp_path,
         conn.execute("UPDATE chatgpt_jobs SET status=? WHERE job_id=?", (job_status, result["job_id"]))
 
     with pytest.raises(InvalidTransition, match="submit Job is queued or running"):
-        authority.finish_work_item(principal, work_item.work_item_id, "completed")
+        authority.finish_work_item(principal, work_item.work_item_id, terminal_status)
 
     with client._connect() as conn:
         assert conn.execute(
