@@ -108,7 +108,7 @@ TOOL_REQUIRED_SCOPES = {
     "work_item.create": ("session_ops.work_item.write",),
     "work_item.submit": (
         "session_ops.work_item.write",
-        "session_ops.session.write",
+        CHATGPT_SESSION_WRITE_SCOPE,
     ),
     "work_item.get": ("session_ops.work_item.read",),
     "work_item.list": ("session_ops.work_item.read",),
@@ -139,11 +139,15 @@ TOOL_REQUIRED_SCOPES = {
         "session_ops.session.read",
         "session_ops.work_item.read",
     ),
+    "chatgpt.session.send": (
+        CHATGPT_SESSION_WRITE_SCOPE,
+    ),
+    "chatgpt.session.read": (
+        CHATGPT_SESSION_READ_SCOPE,
+    ),
     "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
-    "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
-    "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
 }
 
 

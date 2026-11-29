@@ -637,7 +637,7 @@ The ChatGPT session tools use this dedicated scope pair: create/send require
 contract and do not introduce a separate OAuth scope: `events/list` requires
 the read scope, while `events/subscribe` and `events/unsubscribe` require the
 write scope. The private `work_item.submit` admission tool separately requires
-both `session_ops.work_item.write` and `session_ops.session.write`, and is
+both `session_ops.work_item.write` and `session_ops.chatgpt.session.write`, and is
 restricted to the authenticated WorkItem owner and an existing owner-bound
 SessionLink. `work_item.finish` requires `session_ops.work_item.write` and is
 additionally restricted to the immutable WorkItem owner. This is only the

@@ -3,8 +3,7 @@
 CHATGPT_SESSION_READ_SCOPE = "session_ops.chatgpt.session.read"
 CHATGPT_SESSION_WRITE_SCOPE = "session_ops.chatgpt.session.write"
 
-# Events reuse the same ChatGPT session authorization contract; they do not
-# introduce a separate OAuth scope family.
+# MCP Events use the same authenticated ChatGPT-session capability contract.
 EVENTS_READ_SCOPE = CHATGPT_SESSION_READ_SCOPE
 EVENTS_WRITE_SCOPE = CHATGPT_SESSION_WRITE_SCOPE
 

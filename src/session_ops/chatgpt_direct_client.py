@@ -21,7 +21,6 @@ import weakref
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -73,14 +72,19 @@ def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> 
             pass
 
 
-@contextmanager
-def _managed_sqlite_connection(conn):
-    """Commit/rollback like sqlite3's context manager, then always close."""
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    """Close SQLite handles after context-managed commit/rollback.
+
+    sqlite3.Connection.__exit__ commits or rolls back but does not close.
+    DirectClient uses with self._connect() in its long-lived worker path;
+    returning this subclass prevents one leaked file descriptor per operation.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
@@ -330,7 +334,9 @@ class ChatGPTDirectClient:
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(str(self.database_path), timeout=10)
+        conn = sqlite3.connect(
+            str(self.database_path), timeout=10, factory=_ClosingSQLiteConnection
+        )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
@@ -460,7 +466,7 @@ class ChatGPTDirectClient:
 
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             secure_sqlite_artifacts(self.database_path)
             conn.executescript("""
@@ -709,7 +715,7 @@ class ChatGPTDirectClient:
                 try:
                     src = sqlite3.connect(f"file:{legacy}?mode=ro", uri=True, timeout=3)
                     src.row_factory = sqlite3.Row
-                    with self._db_lock, _managed_sqlite_connection(self._connect()) as dst:
+                    with self._db_lock, self._connect() as dst:
                         marker = dst.execute(
                             "SELECT 1 FROM chatgpt_migrations WHERE name='legacy_sender_gateway_v1'"
                         ).fetchone()
@@ -892,7 +898,7 @@ class ChatGPTDirectClient:
                 os.close(directory_fd)
 
     def _account_health(self, account: str) -> tuple[str, str]:
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT state, reason FROM chatgpt_account_health WHERE account=?",
                 (account,),
@@ -912,7 +918,7 @@ class ChatGPTDirectClient:
             pass
         database_persisted = False
         try:
-            with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+            with self._db_lock, self._connect() as conn:
                 conn.execute(
                     """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
                        VALUES(?, 'cooldown_persistence_failed', ?, ?)
@@ -990,7 +996,7 @@ class ChatGPTDirectClient:
         accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
         rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
         if getattr(self, "_quarantine_storage_failed", False):
             raise SessionOpsError(
@@ -1073,7 +1079,7 @@ class ChatGPTDirectClient:
 
     def _recover_queued_jobs(self):
         """Resubmit durable jobs accepted before the previous process stopped."""
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 "SELECT job_id FROM chatgpt_jobs WHERE status='queued' ORDER BY created_at, job_id"
             ).fetchall()
@@ -1082,7 +1088,7 @@ class ChatGPTDirectClient:
 
     def _recover_finalization_jobs(self):
         """Replay only local finalization for already durable WorkItem evidence."""
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             rows = conn.execute(
                 "SELECT r.job_id FROM chatgpt_work_item_submit_receipts r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
@@ -1090,7 +1096,7 @@ class ChatGPTDirectClient:
                 "ORDER BY r.evidence_durable_at, r.job_id"
             ).fetchall()
         for row in rows:
-            with _managed_sqlite_connection(self._connect()) as conn:
+            with self._connect() as conn:
                 job = conn.execute(
                     "SELECT error_json FROM chatgpt_jobs WHERE job_id=?",
                     (row["job_id"],),
@@ -1103,7 +1109,7 @@ class ChatGPTDirectClient:
                 self._executor.submit(self._finalize_work_item_job, row["job_id"])
 
     def _verify_work_item_submit_receipt_archive(self, job_id):
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT archive_path,archive_sha256,archive_size,state,account "
                 "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
@@ -1176,7 +1182,7 @@ class ChatGPTDirectClient:
         """Finalize an already durable receipt without any remote request."""
         from src.session_ops.authority import Principal, SecureWorkItemStore
 
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute(
                 "SELECT a.attempt_id,a.tenant_id,a.principal_id,r.state AS receipt_state "
                 "FROM chatgpt_work_item_attempts a "
@@ -1199,7 +1205,7 @@ class ChatGPTDirectClient:
         except Exception as exc:
             if row["receipt_state"] != "EVIDENCE_DURABLE":
                 raise
-            with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+            with self._db_lock, self._connect() as conn:
                 conn.execute(
                     "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0,completed_at=? "
                     "WHERE job_id=? AND status IN ('running','failed') "
@@ -1228,7 +1234,7 @@ class ChatGPTDirectClient:
         # Idempotent retries return the original job even if account health has
         # changed since it was accepted. New creates are preflighted before a
         # prompt file or queued job is created.
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
             if existing:
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
@@ -1256,7 +1262,7 @@ class ChatGPTDirectClient:
         job_id = "cgj_" + str(uuid.uuid4())
         existing_payload = None
         existing_job_id = None
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             # Serialize capacity check + insert across concurrent MCP requests.
             conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
@@ -1358,7 +1364,7 @@ class ChatGPTDirectClient:
         MCP tool and persists the immutable Attempt/Job/receipt contract before
         scheduling the committed Job on the in-process executor. The MCP
         service requires session_ops.work_item.write and
-        session_ops.session.write and supplies tenant/principal from the
+        session_ops.chatgpt.session.write and supplies tenant/principal from the
         verified AuthContext. Never source those identities from tool arguments
         or treat this as a generic enqueue API.
         """
@@ -1695,7 +1701,7 @@ class ChatGPTDirectClient:
                 timeout=self._cli.LOCK_TIMEOUT_SEC,
                 strict=True,
             ):
-                with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+                with self._db_lock, self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
                     receipt = conn.execute(
                         "SELECT r.state, r.attempt_id, r.job_id, j.status, j.operation "
@@ -1756,7 +1762,7 @@ class ChatGPTDirectClient:
         """Persist verified CLI evidence before any local finalization attempt."""
         if not isinstance(evidence, dict):
             raise SessionOpsError("CONFLICT", "WorkItem evidence must be an object")
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             context = self._work_item_attempt_context(
                 conn, job_id, allow_post_started=True
@@ -1944,7 +1950,7 @@ class ChatGPTDirectClient:
     def _claim_job(self, job_id):
         """Claim a job; WorkItem authority validation shares the claim transaction."""
         prompt_to_cleanup = None
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             queued = conn.execute(
                 "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='queued'",
@@ -2016,7 +2022,7 @@ class ChatGPTDirectClient:
                 return row
         if prompt_to_cleanup:
             if self._cleanup_prompt_file(prompt_to_cleanup):
-                with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+                with self._db_lock, self._connect() as conn:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (job_id, prompt_to_cleanup),
@@ -2077,16 +2083,16 @@ class ChatGPTDirectClient:
             return
         try:
             if row["operation"] == "work_item.submit.v1":
-                # The authenticated private work_item.submit MCP admission
-                # tool routes here. Source registration is not production
-                # activation; deployment/live use remain separately gated.
+                # The authenticated private v1 work_item.submit MCP admission
+                # tool is registered in mcp_server and reaches this worker only
+                # after durable Attempt admission. Production activation remains gated.
                 result = self._run_work_item_submit(row)
             else:
                 result = self._run_operation(row)
             if row["operation"] == "work_item.submit.v1":
                 # The WorkItem finalizer owns the only success commit. The
                 # generic worker must never publish a second, non-atomic one.
-                with _managed_sqlite_connection(self._connect()) as conn:
+                with self._connect() as conn:
                     state = conn.execute(
                         "SELECT status FROM chatgpt_jobs WHERE job_id=?",
                         (job_id,),
@@ -2094,17 +2100,17 @@ class ChatGPTDirectClient:
                 if state is None or state["status"] not in ("succeeded", "failed"):
                     raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
             else:
-                with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+                with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
             self._record_job_failure(job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN"))
         except Exception:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
-            with _managed_sqlite_connection(self._connect()) as conn:
+            with self._connect() as conn:
                 row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row and row["prompt_path"] and self._cleanup_prompt_file(row["prompt_path"]):
-                with _managed_sqlite_connection(self._connect()) as conn:
+                with self._connect() as conn:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (job_id, row["prompt_path"]),
@@ -2112,7 +2118,7 @@ class ChatGPTDirectClient:
 
     def _record_job_failure(self, job_id, code, *, unknown):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
                 "SELECT operation,status FROM chatgpt_jobs WHERE job_id=?",
@@ -2173,9 +2179,8 @@ class ChatGPTDirectClient:
     def _run_work_item_submit(self, row):
         """Private Attempt-aware worker: CLI → durable receipt → atomic finalization.
 
-        It is reachable only after the authenticated work_item.submit MCP
-        admission path has validated the caller and owner-bound SessionLink.
-        Generic enqueue cannot dispatch this operation.
+        It is reachable only through internal WorkItem worker dispatch after
+        the public MCP tool has authenticated and persisted the Attempt/Job.
         """
         context = row.get("_work_item_attempt") if isinstance(row, dict) else None
         if not isinstance(context, dict):
@@ -2363,18 +2368,18 @@ class ChatGPTDirectClient:
         }
 
     def _store_owner(self, conversation_id, tenant_id, principal_id, account):
-        with self._db_lock, _managed_sqlite_connection(self._connect()) as conn:
+        with self._db_lock, self._connect() as conn:
             conn.execute("INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,?,?)", (conversation_id, tenant_id, principal_id, account, _now()))
 
     def _owner(self, conversation_id, tenant_id, principal_id):
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM chatgpt_session_owners WHERE conversation_id=?", (conversation_id,)).fetchone()
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "conversation not found")
         return dict(row)
 
     def get_job(self, *, principal_id, tenant_id, job_id):
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "job not found")
@@ -2396,7 +2401,7 @@ class ChatGPTDirectClient:
         offset = int(cursor or 0)
         if offset < 0 or offset > 1000000:
             raise SessionOpsError("INVALID_ARGUMENT", "invalid cursor")
-        with _managed_sqlite_connection(self._connect()) as conn:
+        with self._connect() as conn:
             rows = conn.execute("SELECT * FROM chatgpt_session_owners WHERE tenant_id=? AND principal_id=? ORDER BY created_at DESC,conversation_id LIMIT ? OFFSET ?", (tenant_id, principal_id, page_size + 1, offset)).fetchall()
         has_more = len(rows) > page_size
         rows = rows[:page_size]
