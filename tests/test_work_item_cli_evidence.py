@@ -507,5 +507,8 @@ def test_reply_archive_reopen_uses_nonblocking_and_rejects_fifo(tmp_path, monkey
 
     monkeypatch.setattr(sender, "_atomic_create_exclusive_at", replace_with_fifo)
     monkeypatch.setattr(sender.os, "open", assert_nonblocking_open)
+    monkeypatch.setattr(
+        sender.os, "supports_dir_fd", set(os.supports_dir_fd) | {assert_nonblocking_open}
+    )
     with pytest.raises(OSError, match="unexpected type"):
         api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
