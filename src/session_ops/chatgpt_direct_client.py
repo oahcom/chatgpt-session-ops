@@ -443,7 +443,7 @@ class ChatGPTDirectClient:
         if certainty == "NOT_SUBMITTED":
             return True
         # Compatibility with adapters predating certainty tracking.
-        return certainty is None and status in (0, 400, 401, 403, 404, 413, 422, 429)
+        return certainty is None and status in (400, 401, 403, 404, 413, 422, 429)
 
     @staticmethod
     def _known_send_failure(api, status):
