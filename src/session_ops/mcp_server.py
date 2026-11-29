@@ -288,6 +288,16 @@ _IDEMPOTENCY_KEY = {
 
 
 TOOL_SCHEMAS = {
+    "work_item.submit": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "session_id": _SESSION_ID,
+            "prompt": _PROMPT,
+            "account": _ACCOUNT,
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "session_id", "prompt", "idempotency_key"),
+    ),
     "work_item.create": _object_schema(
         {"idempotency_key": _IDEMPOTENCY_KEY},
         ("idempotency_key",),
@@ -400,7 +410,7 @@ TOOL_SCHEMAS = {
             "expected_link_id": _LINK_ID,
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
-        ("session_id", "idempotency_key"),
+        ("session_id", "expected_link_id", "idempotency_key"),
     ),
     "session.list": _object_schema(
         {
@@ -465,7 +475,7 @@ TOOL_SCHEMAS = {
 
 _DB_MUTATION_TOOLS = frozenset({
     "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.update", "work_item.finish",
-    "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
+    "work_item.grant", "work_item.revoke", "session.link", "session.unlink", "work_item.submit",
 })
 
 # Versioned Spec updates share the immutable create schema and add the target
@@ -484,6 +494,13 @@ TOOL_DESCRIPTIONS = {
     "work_item.get.v1": "Read a versioned WorkItem and its current immutable Spec and dependencies.",
     "work_item.list.v1": "List v1 WorkItems owned by the authenticated principal; Worker/Reviewer reads use Assignment-scoped tools.",
     "work_item.spec.update.v1": "Append a new immutable WorkItemSpec version and atomically advance the current Spec pointer. Existing Spec and dependency versions remain historical.",
+    "work_item.submit": (
+        "Submit a prompt to the existing owner-bound conversation for a visible WorkItem. "
+        "The authenticated principal and tenant are derived from the MCP token; "
+        "caller-supplied identity fields and unlinked conversations are rejected. "
+        "This creates a durable Attempt and asynchronous Job; poll chatgpt.job.get "
+        "with the returned job_id. Reuse the same UUIDv4 idempotency_key across retries."
+    ),
     "work_item.get": "Get a WorkItem visible to the authenticated principal.",
     "work_item.list": "List visible WorkItems using keyset pagination.",
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
@@ -491,7 +508,7 @@ TOOL_DESCRIPTIONS = {
     "work_item.grant": "Grant a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.revoke": "Revoke a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.link": "Link a confirmed session to a visible WorkItem using its verified attempt_id. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "session.unlink": "Unlink the active session link if it is visible. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "session.unlink": "Unlink only the exact active link returned by session.list. expected_link_id is mandatory to prevent a stale unlink from removing a newer link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.list": "List sessions linked to a visible WorkItem.",
     "session.context": "Retrieve memory only through the authorized active session link.",
     "chatgpt.session.create": (
@@ -1510,6 +1527,37 @@ class MCPToolService:
                     mutation=True,
                 )
 
+
+            elif name == "work_item.submit":
+                session_ops = self._session_ops()
+                submit_method = getattr(session_ops, "prepare_work_item_submit_intent", None)
+                if not callable(submit_method):
+                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "private WorkItem submit worker is not installed")
+                result = self._run_db(
+                    lambda: submit_method(
+                        tenant_id=principal.tenant_id,
+                        principal_id=principal.principal_id,
+                        work_item_id=args["work_item_id"],
+                        conversation_id=args["session_id"],
+                        prompt=args["prompt"],
+                        idempotency_key=args["idempotency_key"],
+                        account=args["account"],
+                    ),
+                    mutation=True,
+                )
+                scheduled = result.get("scheduled", False)
+                if not isinstance(scheduled, bool):
+                    raise _ProtocolError("WorkItem submit scheduling status is malformed")
+                data = {
+                    "attempt_id": _require_text(result, "attempt_id", max_chars=64),
+                    "job_id": _require_text(result, "job_id", max_chars=64),
+                    "operation": "work_item.submit.v1",
+                    "status": _job_status(result),
+                    "created_at": _require_text(result, "created_at", max_chars=64),
+                    "conversation_id": _require_text(result, "conversation_id", max_chars=64),
+                    "scheduled": scheduled,
+                }
+
             elif name == "work_item.create":
                 result = self._run_db(
                     lambda: self.store.create_work_item(
@@ -1613,7 +1661,7 @@ class MCPToolService:
                     lambda: self.store.unlink_session(
                         principal,
                         args["session_id"],
-                        expected_link_id=args.get("expected_link_id"),
+                        expected_link_id=args["expected_link_id"],
                         request_id=request_id,
                         idempotency_key=args["idempotency_key"],
                     ),

@@ -20,6 +20,8 @@ from src.session_ops.authority import (
     SecureWorkItemStore,
 )
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+from src.session_ops.mcp_auth import AuthContext
+from src.session_ops.mcp_server import MCPToolService
 
 
 @contextmanager
@@ -62,12 +64,74 @@ def make_runtime(tmp_path: Path):
     return client, principal, work_item, conversation_id
 
 
+def unlink_current_link(authority, principal, session_id):
+    link = authority.get_active_link(principal, session_id)
+    if link is not None:
+        authority.unlink_session(
+            principal, session_id, expected_link_id=link.link_id
+        )
+
+
 def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
     return client.prepare_work_item_submit_intent(
         tenant_id=principal.tenant_id, principal_id=principal.principal_id,
         work_item_id=work_item.work_item_id, conversation_id=conversation_id,
         prompt=prompt, idempotency_key=key, dispatch=False,
     )
+
+
+def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    scheduled = []
+
+    def capture_submit(fn, job_id):
+        assert fn == client._execute_job
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        assert job["status"] == "queued"
+        assert job["operation"] == "work_item.submit.v1"
+        assert receipt["state"] == "PREPARED"
+        scheduled.append(job_id)
+
+    monkeypatch.setattr(client._executor, "submit", capture_submit)
+    service = MCPToolService(authority, session_ops=client)
+    auth = AuthContext(
+        principal=principal,
+        scopes=("session_ops.work_item.write", "session_ops.session.write"),
+        issuer="https://identity.example.test/realms/test",
+        subject=principal.principal_id,
+        realm_namespace="test",
+    )
+    try:
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": work_item.work_item_id,
+                "session_id": conversation_id,
+                "prompt": "execute the assigned task",
+                "idempotency_key": str(uuid.uuid4()),
+            },
+            auth,
+            request_id="work-item-submit-integration",
+        )
+        assert result["ok"] is True
+        assert result["data"]["operation"] == "work_item.submit.v1"
+        assert result["data"]["status"] == "queued"
+        assert result["data"]["scheduled"] is True
+        assert result["data"]["conversation_id"] == conversation_id
+        assert result["data"]["job_id"] == scheduled[0]
+        assert result["data"]["attempt_id"].startswith("att_")
+        assert "prompt" not in result["data"]
+    finally:
+        client.stop()
 
 
 def test_new_work_item_intent_is_scheduled_only_after_durable_commit(tmp_path):
@@ -1222,7 +1286,7 @@ def test_work_item_submit_requires_an_active_session_link(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
-    authority.unlink_session(principal, conversation_id)
+    unlink_current_link(authority, principal, conversation_id)
 
     with pytest.raises(SessionOpsError) as exc:
         submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -1238,8 +1302,12 @@ def test_active_session_link_cannot_be_unlinked_while_submit_is_unresolved(tmp_p
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
 
+    link_before_unlink = authority.get_active_link(principal, conversation_id)
+    assert link_before_unlink is not None
     with pytest.raises(InvalidTransition, match="submit Job is unresolved"):
-        authority.unlink_session(principal, conversation_id)
+        authority.unlink_session(
+            principal, conversation_id, expected_link_id=link_before_unlink.link_id
+        )
 
     with db_connection(authority._connect()) as conn:
         link = conn.execute(
@@ -2108,7 +2176,7 @@ def _record_attempt_landing(authority, session_id, work_item_id, attempt_id):
 def test_duplicate_landing_ingestion_before_link_returns_one_receipt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
 
     first = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
@@ -2127,7 +2195,7 @@ def test_duplicate_landing_ingestion_before_link_returns_one_receipt(tmp_path):
 def test_duplicate_landing_after_link_replays_receipt_and_link_identity(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
 
     receipt_id = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
@@ -2148,7 +2216,7 @@ def test_duplicate_landing_after_link_replays_receipt_and_link_identity(tmp_path
 def test_retry_after_unlink_cannot_relink_same_attempt_but_new_attempt_can(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     old_attempt = "att_" + str(uuid.uuid4())
     _record_attempt_landing(authority, session_id, work_item.work_item_id, old_attempt)
     first_link = authority.link_session(principal, session_id, work_item.work_item_id, old_attempt)
@@ -2167,7 +2235,7 @@ def test_retry_after_unlink_cannot_relink_same_attempt_but_new_attempt_can(tmp_p
 def test_concurrent_duplicate_landing_ingestion_returns_same_receipt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
     barrier = threading.Barrier(2)
     results = []
@@ -2196,7 +2264,7 @@ def test_concurrent_duplicate_landing_ingestion_returns_same_receipt(tmp_path):
 def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
     _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
     barrier = threading.Barrier(2)
