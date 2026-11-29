@@ -233,6 +233,9 @@ def test_new_idempotency_key_cannot_bypass_unresolved_attempt(tmp_path, receipt_
         client.mark_work_item_submit_post_started(first["job_id"], first["attempt_id"], str(uuid.uuid4()))
         if receipt_state == "EVIDENCE_DURABLE":
             api, evidence = make_durable_evidence(client, first, work_item, conversation_id)
+            client.mark_work_item_submit_submitted(
+                first["job_id"], first["attempt_id"], evidence["user_message_id"], 200
+            )
             client.persist_work_item_submit_evidence(
                 first["job_id"], first["attempt_id"], api, evidence
             )
@@ -1348,6 +1351,9 @@ def prepare_post_started_evidence(client, principal, work_item, conversation_id)
     assert client._claim_job(result["job_id"]) is not None
     client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"], str(uuid.uuid4()))
     api, evidence = make_durable_evidence(client, result, work_item, conversation_id)
+    client.mark_work_item_submit_submitted(
+        result["job_id"], result["attempt_id"], evidence["user_message_id"], 200
+    )
     return result, api, evidence
 
 
@@ -1975,7 +1981,7 @@ def test_ambiguous_cli_post_is_not_retried_after_restart(tmp_path, monkeypatch):
 
     def fake_execute(*_args, before_post=None, **_kwargs):
         calls.append("POST")
-        before_post()
+        before_post(str(uuid.uuid4()))
         raise AmbiguousPost("connection dropped after POST may have reached ChatGPT")
 
     monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
