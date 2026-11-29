@@ -6,7 +6,19 @@
 - **Canonical decision record:** [SO #166](https://github.com/oahcom/chatgpt-session-ops/issues/166).
 - **Related contracts:** [SO #183](https://github.com/oahcom/chatgpt-session-ops/issues/183), [Brain #458](https://github.com/oahcom/AiMemoryBrainArchitecture/issues/458).
 
-This ADR consolidates the durable orchestration contract. It is a documentation-only decision record; it does not authorize source changes, schema migration, tool-surface changes, deployment, or production data mutation.
+This ADR consolidates the durable orchestration contract. It is a documentation-only decision record; it does not authorize production deployment, schema migration, tool-surface activation, or production data mutation.
+
+### Owner disposition (2026-11-29)
+
+The Owner disposition delegated in the working session selects the architecture already adopted by #183:
+
+- SO MCP is the only workflow/control plane.
+- ChatGPTDirectClient runs in-process with a bounded executor.
+- WorkItem authority, Job state, idempotency, and evidence/finalization receipts share one SO SQLite database.
+- No Sender Gateway, separate Sender JobStore, Sender worker, Collector, Redis, or second delivery service is introduced.
+- A result receipt is an SO-internal evidence/checkpoint record, not a separately authenticated Sender issuer. The same process signing and verifying its own receipt would not establish an independent trust boundary; the v1 contract therefore does not require Ed25519 Sender signatures.
+
+This resolves the ADR's former Sender topology / signed-receipt ambiguity. The normative contract remains ACCEPT_WITH_CHANGES until the remaining Assignment, provisioning, role/capability, cancellation, migration, and production-gate requirements below are independently reviewed.
 
 ## 1. Context and non-negotiable boundaries
 
@@ -57,85 +69,132 @@ The source-Issue digest covers the exact normalized fields used for derivation (
 
 Assignment is an immutable authorization identity with append-only transition history. It binds tenant/principal, WorkItem, Spec version, role, Session reference, prompt/template version, stable prompt/context policy and capability-profile digests, generation, base SHA (Worker) or exact target head SHA (Reviewer), and role-specific code provenance. It does not own per-submission rendered Prompt, transcript, or payload digests; those belong to each Attempt.
 
-Roles are `owner`, `coordinator`, `worker`, and `reviewer`. A role label is not an authorization grant.
+Roles are owner, coordinator, worker, reviewer, and observer. A role label is not an authorization grant.
 
 ### Role matrix and reuse
 
-- **Owner/Coordinator:** one stable Orchestrator Session may hold Owner and/or Coordinator assignments across many WorkItems. These assignments do not create SessionLinks. Authority comes from the authenticated SO principal and explicit WorkItem-scoped capabilities. Coordinator has no implicit Owner privilege.
-- **Worker:** a separate execution Session is bound to one WorkItem for its lifetime and is never rebound to another WorkItem. One Worker Assignment and its Worker Session remain active across ordinary Reviewer rejections and repair iterations. Each deliberate Worker prompt submission is a new Attempt under that same Assignment; each Attempt owns its own rendered Prompt, transcript/context snapshot, and payload digests. A new Worker Assignment generation is created only when the Worker Session itself is replaced, after old Attempts are terminal/reconciled and the old Assignment is superseded. Never create concurrent active Worker Assignments. Once accepted/cancelled and unlinked, the Session is retired from execution use.
-- **Reviewer:** a fresh Session is used for exactly one review decision tuple: `(WorkItem, Worker Assignment ID/generation, Spec version, head SHA)`. It is never reused for another WorkItem, head, or later review. Its only allowed pre-review transcript is the verified bootstrap exchange from its own provisioning Attempt; unrelated history disqualifies it.
+- **Owner:** the authenticated SO principal holding the current Owner capability. May create/re-specify WorkItems, reserve/revoke Assignments, authorize dispatch, inspect scoped evidence, accept, cancel, and manage grants. Owner authority is checked again immediately before each transaction commits.
+- **Coordinator:** may plan and prepare bounded WorkItems and coordinate task flow only through explicitly delegated, allowlisted capabilities. No implicit Owner privilege, no grant administration, no Acceptance/cancellation, and no Session context or ID enumeration unless the exact capability explicitly permits it. Delegation is not transitive unless the Owner grant explicitly says so.
+- **Worker:** a separate execution Session bound to one WorkItem for its lifetime and never rebound to another WorkItem. One Worker Assignment and Session remain active across ordinary Reviewer rejections and repair iterations. Each deliberate Worker prompt submission is a new Attempt under that same Assignment. Worker may read only its exact WorkItem Spec and own Session context, submit Attempts, and append implementation evidence; it cannot review, accept, cancel, or mutate Assignment authority.
+- **Reviewer:** a fresh Session is used for exactly one review decision tuple: (WorkItem, Worker Assignment ID/generation, Spec version, head SHA). It is never reused for another WorkItem, head, or later review. Its only allowed pre-review transcript is the verified bootstrap exchange from its own provisioning Attempt; unrelated history disqualifies it. Reviewer may read only the exact review packet and append review evidence; it cannot dispatch Worker work, push, merge, accept, cancel, or manage grants.
+- **Observer:** read-only, redacted WorkItem metadata and status only. No Session IDs, SessionLink IDs, prompt/transcript contents, account identifiers, private Evidence payloads, or mutation capabilities.
 
-No Session may hold Owner/Coordinator and Worker/Reviewer roles for the same WorkItem. Worker cannot review its own Assignment; Reviewer cannot accept; Owner cannot be the Worker or Reviewer for the same slice. Different ChatGPT accounts are not required; Session and prompt/context separation is required. Session separation establishes agent-context independence, not independent human assurance.
+| Capability | Owner | Coordinator | Worker | Reviewer | Observer |
+|---|---|---|---|---|---|
+| Read WorkItem metadata | scoped | delegated | assigned only | review tuple only | redacted |
+| Read Session ID/context | exact Owner scope | explicit capability only | own active Assignment only | own review Session only | never |
+| Create/revoke Assignment | yes | explicit delegation only | no | no | no |
+| Dispatch Attempt | yes | explicit delegation only | own Assignment only | no | no |
+| Append implementation/review Evidence | yes | coordination evidence only | own output | own decision | no |
+| Acceptance/cancellation | Owner only | no | no | no | no |
+| Manage grants | Owner only | no | no | no | no |
 
-A WorkItem has at most one current Worker Assignment generation and at most one active Reviewer Assignment for a given Worker Assignment/head. Worker base SHA and Reviewer target head SHA are immutable. A new Worker commit/head during ordinary repair does not create a new Worker Assignment; it creates a new Worker Attempt under the existing Worker Assignment. Every new exact head requires a fresh Reviewer Session/Assignment bound to `(Worker Assignment ID, Spec version, head SHA)`; the previous Reviewer Assignment is terminal and never reused. A new Worker Assignment generation is reserved for replacing the Worker Session, after prior Attempts are terminal/reconciled. New commits are appended as Evidence; they do not mutate an Assignment's base SHA. Evidence tied to a prior head remains historical and cannot satisfy review or Acceptance for the new head.
+Owner/Coordinator co-location is intentional: one stable Orchestrator Session may hold both roles across many WorkItems, but Coordinator actions still require an explicit capability. Owner/Coordinator assignments do not create SessionLinks. Worker and Reviewer remain separate execution contexts.
+
+- **Worker reuse:** ordinary repair retains the same Worker Assignment/Session. A new Worker Assignment generation is created only when the Worker Session itself is replaced, after old Attempts are terminal/reconciled and the old Assignment is superseded. Never create concurrent active Worker Assignments.
+- **Reviewer reuse:** every new exact head requires a fresh Reviewer Session/Assignment bound to (Worker Assignment ID, Spec version, head SHA). The previous Reviewer Assignment is terminal and never reused.
+- **No legacy adoption by implication:** existing v0.1 SessionLinks are migration-only unassigned_legacy records. They cannot be silently promoted into v2 Worker/Reviewer Assignments. A v2 Assignment requires a fresh, verified session.create provisioning Attempt and T4 Landing. Any future legacy adoption requires a separate Owner-authorized, audited protocol and ADR amendment.
+- No Session may hold Owner/Coordinator and Worker/Reviewer roles for the same WorkItem. Worker cannot review its own Assignment; Reviewer cannot accept; Owner cannot be Worker or Reviewer for the same slice. Different ChatGPT accounts are not required; Session and prompt/context separation is required. Session separation establishes agent-context independence, not independent human assurance.
+
+A WorkItem has at most one current Worker Assignment generation and at most one active Reviewer Assignment for a given Worker Assignment/head. Worker base SHA and Reviewer target head SHA are immutable. New commits are appended as Evidence; they do not mutate an Assignment's base SHA. Evidence tied to a prior head remains historical and cannot satisfy review or Acceptance for a new head.
 
 ### Authorization is separate from role
 
 The Orchestrator/Owner is the only v1 actor with write-capable SO control-plane access and privileged GitHub mutation capabilities. Worker and Reviewer Sessions receive task/context packets and return implementation/review evidence; they do not receive the Owner SO credential or unrestricted SO write access. If the host cannot enforce per-Session connector ACLs, privileged SO/GitHub operations are mediated by the Orchestrator using restricted credentials. Prompts and role labels are not security boundaries.
 
-An OwnerSessionRef is principal-bound, revocable, and generation-fenced. Revoking its grant/reference prevents future actions; historical Owner decisions remain immutable. The current SO MCP does not expose a verified caller ChatGPT conversation ID, so a caller-supplied SessionRef cannot itself authenticate the current conversation.
+An OwnerSessionRef is principal-bound, revocable, and generation-fenced. Revoking its grant/reference prevents future actions; historical Owner decisions remain immutable. The current SO MCP does not expose a verified caller ChatGPT conversation ID, so a caller-supplied SessionRef cannot itself authenticate the current conversation. Owner authority is therefore the authenticated SO principal plus a current explicit capability, not a caller-supplied conversation identifier.
 
-## 4. Attempt, dispatch outbox, and Sender Job
+## 4. Attempt, DirectClient Job, and durable evidence receipt
 
 An Attempt is immutable SO intent for one deliberate remote side-effecting operation. It is not a second mutable execution state machine.
 
-- SO creates the Attempt and dispatch-outbox intent in one SO DB transaction before enqueue.
-- Attempt ID uses the trusted `att_` UUIDv4 form and is unique tenant-wide on `(tenant_id, attempt_id)`. It records immutable WorkItem, Spec version, authenticated principal/tenant, operation, target role/Assignment ID and generation (preallocated as a reservation projection for provisioning), per-submission rendered Prompt/transcript/context/request digests, encrypted payload reference, creation time, and one stable UUIDv4 Sender idempotency key. `principal_id` is an immutable ownership attribute, not part of the uniqueness scope.
-- Sender Job is the authoritative execution lifecycle/transport receipt for that Attempt. There is exactly one Sender Job per Attempt. Sender Job carries the same immutable Attempt/WorkItem/Assignment/Spec correlation and exposes stage, side-effect certainty, failure stage, actual account, remote IDs, and output/evidence digests.
-- Enforce unique `(tenant_id, attempt_id)` in addition to Sender's idempotency key. Every Sender Job, receipt, reconciliation, Landing, SessionLink, and Evidence boundary must validate the same authenticated `(tenant_id, principal_id, attempt_id)` tuple. Principal is derived from SO authentication, never trusted from caller payload. Reuse of an Attempt ID by another principal in the same Tenant is a conflict and must not disclose or return the first principal's Job/result. Same Attempt with a different key is rejected. Same key + same payload returns the same Job; changed payload conflicts.
-- Sender's idempotency tombstone and minimal receipt outlive Job-result retention until SO acknowledges the exact result/evidence digest and dependent event authorization is terminal. A 14-day Job deletion must not erase the only uniqueness record.
-- The SO outbox is durable until Sender Job ID and receipt are reconciled. A lost enqueue response is recovered by replaying the same key and exact payload, never by minting a new key.
+- Attempt ID is unique tenant-wide on (tenant_id, attempt_id). principal_id is an immutable ownership attribute, not part of Attempt identity. This explicitly supersedes older principal-scoped Attempt-ID wording in #166/#208. A same-Tenant different-principal reuse is a conflict and must not disclose the original Job or result.
+- Idempotency key is a separate identity. V1 scope is (tenant_id, principal_id, idempotency_key), bound to a canonical request digest. Same key + same digest returns the same Job; changed digest conflicts. Same Attempt ID with a different key conflicts.
+- Attempt records immutable WorkItem, Spec version, authenticated principal/tenant, operation, target role/Assignment ID and generation (preallocated as a reservation projection for provisioning), per-submission rendered Prompt/transcript/context/request digests, encrypted payload reference, creation time, and one stable UUIDv4 idempotency key.
+- There is exactly one SO DirectClient Job per Attempt. Attempt, Job, idempotency record, and SO submit receipt live in the same SO SQLite database. No separate Sender database, Sender service, cross-database enqueue, or Sender outbox exists in this architecture.
+- Job is the sole execution lifecycle authority (queued/running/succeeded/failed plus side-effect certainty and failure-stage fields). Attempt is immutable identity. Receipt is the SO-side durable evidence/checkpoint/finalization projection; it does not duplicate Job execution status.
+- The bounded in-process DirectClient executor is the only v1 remote execution mechanism. The durable queued Job row is the dispatch queue. Executor submission is an in-memory wake-up only; if it is lost after the database commit, startup recovery reschedules the same queued Job.
+- Claim is cross-process atomic: BEGIN IMMEDIATE, validate Attempt/Job/WorkItem/owner/Assignment/session/account/prompt bindings, then conditional UPDATE queued→running. Exactly one changed row owns execution; losers do not POST.
+- All consequential HTTP requests occur outside SQLite transactions. The durable checkpoint is committed before the request is transmitted.
+
+### Receipt state and side-effect certainty
 
 Attempt certainty is independent of Job status:
 
-- `NOT_SUBMITTED`: evidence proves the consequential remote POST did not occur.
-- `SUBMITTED`: the remote side effect was accepted/observed, even if later parsing or harvesting failed.
-- `UNKNOWN`: the system cannot prove either outcome.
+- NOT_SUBMITTED: evidence proves the consequential remote POST did not occur.
+- SUBMITTED: the remote side effect was accepted/observed, even if later parsing or harvesting failed.
+- UNKNOWN: the system cannot prove either outcome.
 
-Retryability is derived from side-effect certainty plus failure stage, not from a generic error-code allowlist. Legacy v0.1 currently advertises `TIMEOUT` and `DEPENDENCY_UNAVAILABLE` as retryable, but v2 must not preserve that global rule for side-effecting operations: a timeout after CLI execution/request transmission may have started is `UNKNOWN` and non-retryable unless structured evidence positively proves the consequential POST did not occur. A dependency error is `NOT_SUBMITTED` only when its stage proves it occurred before transmission; otherwise it is `UNKNOWN`. Read-only GET/list operations may use a separate bounded retry policy because they do not create remote side effects.
+Receipt state is a local durable checkpoint/evidence projection:
 
-A proven `NOT_SUBMITTED` Attempt is terminal once its Sender Job has been created/executed. After the cause is corrected and the Assignment/account reservation is revalidated, a deliberate new execution uses a new Attempt ID, Sender Job, and idempotency key. The only same-Attempt/same-key replay is enqueue recovery when SO may have lost the enqueue response before recording the Job ID; Sender must return the original Job. V1 does not requeue terminal Sender Jobs in place. `SUBMITTED` and `UNKNOWN` are never resent or automatically retried. A known submission with incomplete reply is harvest-pending and may only be read/harvested. UNKNOWN holds its Assignment reservation and blocks new Attempts/reassignment until reconciled.
+| Receipt state | Meaning | Recovery rule |
+|---|---|---|
+| PREPARED | Attempt/Job are durable; no POST_STARTED checkpoint exists | Safe to claim/resume; the POST callback must atomically change state before transmission |
+| POST_STARTED | The remote POST may have begun | If no verified result evidence exists after crash, transition to UNKNOWN; never automatically POST again |
+| EVIDENCE_DURABLE | Complete result/archive evidence has been validated and persisted | Finalization-only recovery; never POST again |
+| FINALIZED | Atomic local landing/finalization completed | Return the original result on idempotent replay |
+| OUTCOME_UNKNOWN | Remote side effect cannot be safely classified | Quarantine and hold reservation; no resend |
+| REJECTED | Local validation rejected evidence after a known result | Preserve evidence and conflict details; no resend |
 
-### Current remote operation shapes
+A local failure after a CLI has returned verified SUBMITTED evidence must never downgrade POST_STARTED to NOT_SUBMITTED. Evidence persistence/finalization failures become UNKNOWN or FINALIZATION_PENDING according to whether verified evidence is already durable. EVIDENCE_DURABLE can only retry local finalization.
 
-- `session.create` is one consequential remote POST to `/backend-api/conversation` containing both conversation creation and the fixed bootstrap prompt (`ping`). SSE parsing, optional GET verification, harvest/archive, and SO landing follow that POST. One provisioning Attempt may cause at most one remote POST for its entire lifetime.
-- HTTP 200 without one unique verified conversation ID is `remote_accepted_id_unresolved`: Attempt side-effect certainty is `SUBMITTED` (the remote POST was accepted), while Session identity resolution remains `UNKNOWN`; it is never a safe retry or account-rotation signal. If account echo is missing/mismatched but a candidate ID exists, preserve the ID and quarantine the orphan.
-- `session.send` is one prompt submission against an existing confirmed Assignment Session. WorkItem v2 rejects a missing conversation ID. The legacy v0.1 compound create+bootstrap+task-send path is not a WorkItem Attempt.
-- `session.read` is read-only and does not create an Attempt. Its result is reconciliation evidence only when tied to a verifiable Sender receipt or authoritative upstream snapshot/high-water/digest; one page or absence from one page does not prove no side effect.
+Retryability is derived from side-effect certainty and failure stage, not from a generic error-code allowlist. A timeout after CLI execution/request transmission may have started is UNKNOWN and non-retryable unless structured evidence positively proves the consequential POST did not occur. A dependency error is NOT_SUBMITTED only when its stage proves it occurred before transmission. Read-only GET/list operations may use a separate bounded retry policy.
 
-Sender's AccountRouter reservation is authoritative. CLI must use strict account-only create and must not rotate inside an already reserved Job. If an account is unavailable before POST, return proven `NOT_SUBMITTED`; any deliberate new reservation is a separately authorized Attempt. Preserve HTTP status, submission stage, candidate IDs, account echo, response digest, and archive completeness independently of process exit code.
+A proven NOT_SUBMITTED Attempt is terminal once its remote execution has been attempted and classified. After the cause is corrected and the Assignment/account reservation is revalidated, deliberate new execution uses a new Attempt ID, Job, and idempotency key. The only same-Attempt/same-key replay is recovery of the already-created queued Job or a lost local response; it must return the original Job and must not create a second POST. SUBMITTED and UNKNOWN are never resent or automatically retried.
 
-### Durable account eligibility
+### Remote operation shapes and account fence
 
-Account eligibility is durable, explicit, and evaluated both when reserving a Job and immediately before the consequential remote POST. Minimum states are `enabled`, `cooldown`, `auth_unavailable`, `reauth_required`, and `operator_disabled`; transitions are audited with reason, source evidence, actor, timestamp, and optional expiry. `auto` routing considers only `enabled` accounts whose cooldown has expired. An explicitly requested ineligible account is rejected before enqueue where possible; if eligibility changes after enqueue but before POST, the Job is proven `NOT_SUBMITTED` and does not silently rotate. A 429 may enter `cooldown` with a bounded expiry; it must not overwrite a stronger auth/operator disposition. Authentication failures enter `auth_unavailable` or `reauth_required`, never generic retryable `INTERNAL`. `operator_disabled` is sticky until an explicit authorized operator transition. Current production disposition: acct4=`reauth_required`/`auth_unavailable` pending authorized reauthentication and successful read-only probe; acct5=`operator_disabled` and must not be used or reauthenticated. No credentials are embedded in this ADR.
+- session.create is one consequential remote POST to /backend-api/conversation containing both conversation creation and the fixed bootstrap prompt (ping). SSE parsing, optional GET verification, harvest/archive, and SO Landing follow that POST. One provisioning Attempt may cause at most one remote POST for its entire lifetime.
+- HTTP 200 without one unique verified conversation ID is SUBMITTED (the POST was accepted) while Session identity resolution remains UNKNOWN; it is never a safe retry or account-rotation signal. If account echo is missing/mismatched but a candidate ID exists, preserve the ID and quarantine the orphan.
+- session.send is one prompt submission against an existing confirmed v2 Assignment Session. It never creates or replaces a SessionLink.
+- session.read is read-only and does not create an Attempt. Its result is reconciliation evidence only when tied to a verifiable Job receipt or authoritative upstream snapshot/high-water/digest; one page or absence from one page does not prove no side effect.
+- Account eligibility is checked at admission, Job claim, and again in the durable POST_STARTED callback immediately before the consequential POST. If the pinned account is no longer eligible, return NOT_SUBMITTED without rotation. Cooldown cannot override auth_unavailable, reauth_required, or operator_disabled.
 
-Out-of-band direct CLI invocations (for example, an administrative RMC process launching the CLI without a Sender Job) are not a v1 Worker/Reviewer execution path: they bypass the Sender Job ledger, AccountRouter reservation, Attempt correlation and WorkItem evidence. Normal Worker/Reviewer work must go through SO → Sender. An emergency direct invocation requires an explicit account-scoped maintenance fence and audit record; it cannot create trusted Assignment/SessionLink or Acceptance evidence.
+### Receipt trust boundary
+
+The v1 receipt is an SO-internal trusted execution/evidence record, not a cryptographically authenticated external Sender receipt. It is created only by the trusted DirectClient/SO code path and is bound to the immutable Attempt, Job, tenant/principal, WorkItem/Spec, Assignment reservation, request digest, actual account, remote IDs, reply digest, archive reference/digest, and side-effect certainty.
+
+Its trust root is the SO process boundary, the protected SO SQLite file, OS filesystem permissions, immutable/append-only constraints, exact digest verification against archive bytes, and transactionally enforced state transitions. MCP callers, Workers, Reviewers, Memory, and Events cannot create or sign receipts. A process with authority to modify the SO database or execute arbitrary code inside the SO process is inside this trust boundary; this local receipt does not claim independent issuer authenticity.
+
+No Ed25519 Sender signature, Sender key registry, or Sender issuer is required in v1. A future out-of-process executor or independent receipt signer requires a separate ADR defining actual key isolation, issuer identity, pinning, rotation, revocation, and compromise recovery.
 
 ## 5. Assignment reservation and crash recovery
 
-Before a remote provisioning side effect, SO preallocates an Assignment ID and monotonic generation in a Reservation/Projection, and reserves the role slot using CAS in the same transaction as the Attempt/outbox. This reservation is not an Assignment row and is not an authorization/session binding. The immutable Assignment row does not exist until a trusted Landing transaction succeeds. One canonical assignment-head/reservation projection per `(WorkItem, role)` tracks generation, reserved Assignment ID, active Assignment ID (nullable until Landing), provisioning Attempt, active Attempt, and revision. The projection is rebuildable from immutable events.
+Before a remote provisioning side effect, SO preallocates an Assignment ID and monotonic generation in a Reservation projection, and reserves the role slot using compare-and-swap in the same SO SQLite transaction as the Attempt and Job. The reservation is not an Assignment row and is not an authorization/session binding. The immutable Assignment row does not exist until a trusted T4 Landing transaction succeeds.
 
-Enforce at most one active/provisioning Attempt per Assignment. UNKNOWN holds the reservation. Only positive NOT_SUBMITTED evidence releases it.
+The canonical reservation projection is unique on (tenant_id, work_item_id, role) and records: revision, generation, reserved Assignment ID, active Assignment ID (nullable until Landing), provisioning Attempt ID, active Attempt ID, and reservation state. It is rebuildable from immutable events and protected by unique constraints and CAS.
 
-On SO restart, reconcile the reservation projection against immutable Assignment/Attempt events and Sender idempotency/receipt records. Explicitly distinguish: reservation with no Job; Job committed but enqueue acknowledgement lost; queued/running; terminal receipt pending; NOT_SUBMITTED; SUBMITTED; UNKNOWN; landing committed. Same-key replay recovers the existing Job. Missing/expired evidence never implies NOT_SUBMITTED. Startup must not create a new Attempt/Job merely because a projection is stale.
+Enforce at most one active/provisioning Attempt per Assignment. UNKNOWN holds the reservation. Only positive NOT_SUBMITTED evidence may release it. A queued PREPARED Job may resume under the same Attempt; once POST_STARTED has been committed, a restart without verified evidence becomes UNKNOWN and blocks reassignment.
 
-Every receipt, callback, reconciliation, and landing event carries tenant/principal, WorkItem revision, Spec version, Assignment ID/generation, Attempt ID, reservation ID, Sender Job ID, and payload/evidence digest. A delayed result from a superseded generation may be retained as historical evidence but cannot mutate current state, release a newer reservation, or create a current SessionLink.
+On SO restart, reconcile the reservation projection against immutable Assignment/Attempt records, Job state, receipt state, and local evidence. Explicitly distinguish: reservation with no Job; queued Job; running Job with PREPARED receipt; POST_STARTED; EVIDENCE_DURABLE; FINALIZED; NOT_SUBMITTED; UNKNOWN; Landing committed. Startup must not create a new Attempt or Job merely because a projection is stale.
+
+Every Job, receipt, reconciliation, Landing, SessionLink, and Evidence boundary validates the same authenticated (tenant_id, principal_id, attempt_id) tuple and exact WorkItem/Spec/Assignment generation. A delayed result from a superseded generation may be retained as historical evidence but cannot mutate current state, release a newer reservation, or create a current SessionLink.
+
+A v2 Worker/Reviewer Session is provisioned only through session.create plus its one-POST ping bootstrap. Existing v0.1 links remain unassigned_legacy and are never silently adopted. After successful Landing, one immutable Assignment generation is materialized. Ordinary Worker repair reuses that Assignment/Session; each new head requires a fresh Reviewer Session/Assignment. Replacing the Worker Session requires all prior Attempts terminal/reconciled and the old Assignment superseded before reserving the next generation.
 
 ## 6. Trusted landing and SessionLink
 
 SessionLink is identity/lifecycle only; it is not Assignment, permission, or review evidence. Execution Sessions have at most one active WorkItem link. Owner/Coordinator assignments do not consume SessionLink cardinality.
 
-Only a `session.create` provisioning Attempt may create a SessionLink. `session.send` references the existing Assignment/SessionLink and never creates or replaces it.
+Only a session.create provisioning Attempt may create a SessionLink. session.send references the existing Assignment/SessionLink and never creates or replaces it. One immutable Attempt may create at most one SessionLink identity for its entire lifetime, even after unlink. Identical replay returns the original result; changed payload conflicts. A deliberate relink requires a new Attempt and Assignment generation or an explicit audited Owner recovery generation.
 
-After SO verifies the authenticated Sender result receipt, it atomically consumes the exact principal/tenant/WorkItem/Spec/Assignment-generation/Attempt/Job/reservation/Session/account/evidence-bound landing receipt, creates the Assignment, and creates one SessionLink. The trusted landing receipt is not a bearer grant. One immutable Attempt may create at most one SessionLink identity for its entire lifetime, even after unlink. Identical replay returns the original receipt/link; changed payload conflicts. A deliberate relink requires a new Attempt and Assignment generation or an explicit audited Owner recovery generation.
+After the DirectClient has returned verified session.create evidence, SO atomically consumes the exact principal/tenant/WorkItem revision/Spec/Assignment-generation/Attempt/Job/reservation/Session/account/evidence-bound local receipt, creates the immutable Assignment, creates one SessionLink, and appends audit/transition records. If any check fails, none of those rows commit; the remote Session is quarantined as unassigned_legacy for reconciliation.
 
-### Sender result receipt authentication
+### Landing evidence and trust
 
-Transport authentication (mTLS, service Bearer token, and the SO→Sender HMAC identity assertion) authenticates the request; it does not authenticate a persisted Sender result as an issuer-authentic receipt. A result digest alone is insufficient because the verifier must already trust the digest source. Before v2 Landing, Sender must issue a durable signed result envelope and SO must verify it independently. The canonical signed envelope contains at minimum: `protocol_version`, `alg`, `key_id`, `issuer`, `audience`, `issued_at`, `expires_at`, `receipt_id`, `tenant_id`, `principal_id`, `work_item_id`, `work_item_revision`, `spec_version`, `assignment_id`, `assignment_generation`, `attempt_id`, `reservation_id`, `sender_job_id`, `operation`, `request_digest`, `outcome`, `side_effect_certainty`, `failure_stage`, `actual_account`, `remote_session_id`, `remote_message_id`, `reply_digest`, `archive_ref`, `archive_digest`, and `result_digest`. Canonical serialization uses RFC 8785 JSON Canonicalization Scheme; protocol v1 uses Ed25519 (`alg=EdDSA`) and the signature covers the canonical envelope bytes excluding the detached `signature` field. Sender owns the Ed25519 private key; SO holds only pinned public verification keys. `key_id` selects the exact public key and `alg` is allowlisted, never negotiated from untrusted input. Rotation supports an overlap window with explicit `not_before`/`not_after`; a key revoked for compromise is rejected even for receipts issued during the overlap. Routine retirement preserves historical verification only when the key was valid at issuance and not compromised. Unknown/revoked keys fail closed. Key material is never stored in Job result JSON or returned to Worker/Reviewer sessions.
+The Landing receipt is not a bearer grant and is not an external Sender signature. It is an SO-internal record created only by the trusted DirectClient execution path. It binds at minimum:
 
-SO verifies signature, issuer/audience, key validity at `issued_at`, expiry policy, canonical digest, and exact binding to the existing Attempt, Sender Job, reservation, tenant, authenticated principal, Assignment generation and request digest. Receipt ID and Attempt consumption are unique; a valid identical replay returns the original Landing result, while a different signed envelope for the same Attempt is quarantined as a conflict. Expired, revoked, missing, malformed, mismatched, or unverifiable receipts cannot create Landing, SessionLink, Evidence or release a reservation. The result envelope is persisted durably by Sender and retained until SO acknowledges the exact result digest; it is not reconstructed from mutable Job projections after the fact. The detached `signature` is returned alongside the canonical envelope, never embedded in a mutable projection.
+- protocol/evidence version, tenant_id, principal_id, WorkItem ID/revision, Spec version;
+- reserved Assignment ID/generation, reservation revision, Attempt ID, Job ID, operation;
+- request/prompt digest, actual account, remote conversation ID, bootstrap user/assistant message IDs;
+- HTTP status, side-effect certainty, failure stage, reply completeness, reply digest;
+- archive relative reference, archive digest, archive size, creation time, and finalization result.
 
-V0.1 link/unlink/context handlers cannot consume or expose v2 Attempt/Assignment records. Legacy/manual links are `unassigned_legacy`: they cannot satisfy Worker/Reviewer execution, review, or Acceptance. Generic WorkItem read never grants access to all linked Session contexts or IDs.
+SO independently validates the exact conversation ID, authenticated owner account, complete bootstrap exchange, message parentage/order, reply digest, archive bytes, file type/owner/mode/link count, and exact Attempt/Job/reservation binding before Landing. A digest is not a substitute for checking the actual archive bytes. A valid identical receipt replay returns the original Landing result; a different receipt/evidence payload for the same Attempt is quarantined as a conflict.
+
+The SO process and protected SQLite database are the v1 trust boundary. SQLite constraints/triggers prevent mutation of immutable Attempt identity and receipt history; state transitions are committed transactionally. Filesystem permissions protect the DB and evidence archive. This does not defend against an attacker who can arbitrarily execute code in the SO process or modify the DB as its OS owner; that actor is already inside the trust boundary. A future independent execution/signing service requires a new ADR.
+
+V0.1 link/unlink/context handlers cannot consume or expose v2 Attempt/Assignment records. Legacy/manual links are unassigned_legacy: they cannot satisfy Worker/Reviewer execution, review, or Acceptance. Generic WorkItem read never grants access to all linked Session contexts or IDs.
 
 ## 7. Evidence and Acceptance
 
@@ -148,25 +207,37 @@ Required evidence includes:
 - Reviewer Assignment, Worker Assignment, Spec version, reviewed head SHA, prompt digest, findings, and decision;
 - authenticated Owner decision and current authorization reference.
 
-Acceptance is a separate Owner decision, not a status update. One SO transaction CAS-checks WorkItem revision, Spec version, active Worker/Reviewer generations, exact accepted head SHA, required Evidence, hard dependency Acceptances, Owner authority, and absence of unresolved Attempts; it appends Acceptance, projects `completed`, and releases the exact SessionLink atomically. CI green, Worker self-report, memory retrieval, callback receipt, or Issue closure alone is never Acceptance.
+### Acceptance and cancellation
 
-GitHub Issue closure is a separate idempotent external action. Persist a durable closure intent with canonical Issue reference, expected Issue snapshot digest, Acceptance/WorkItem IDs, idempotency key, and any explicit Owner override/reason. If GitHub closes but SO loses the response, re-query and reconcile actual GitHub state; do not create another Acceptance. If the source Issue materially changed, revalidate and require a fresh Owner decision.
+Acceptance is a separate Owner decision, not a status update. One SO SQLite transaction CAS-checks WorkItem revision, Spec version, active Worker/Reviewer generations, exact accepted head SHA, required Evidence, hard dependency Acceptances, current Owner authority, and absence of unresolved Attempts; it appends immutable Acceptance, projects completed, terminalizes the exact Assignment lifecycle, and releases its SessionLink atomically. CI green, Worker self-report, Memory retrieval, callback receipt, or Issue closure alone is never Acceptance.
+
+Cancellation is a separate immutable Owner-authorized transaction and never aliases Acceptance or generic finish/update:
+- Request carries stable request ID, canonical argument digest, reason, WorkItem revision, and authenticated Owner capability.
+- One SO transaction CAS-checks WorkItem revision and Owner capability, rejects any unresolved POST_STARTED/UNKNOWN Attempt, and rejects cancellation after Acceptance. SUBMITTED work must be reconciled and explicitly dispositioned before cancellation.
+- The transaction appends a Cancellation record, terminalizes eligible Assignment/reservation state, and releases only the exact safe SessionLinks. It cannot delete historical Attempts, Evidence, or links.
+- Acceptance and cancellation race on the same WorkItem revision; exactly one CAS commits. The loser re-reads and returns conflict/current terminal state. Identical request replay returns the original Cancellation ID; changed digest conflicts.
+- Reversing an Acceptance is not cancellation. It requires a new explicit Owner decision and an append-only superseding record; historical Acceptance remains immutable.
+- For workflow_version=1, work_item.finish(completed/cancelled) and generic work_item.update(status=terminal) are forbidden. Only Acceptance creates completed; only the cancellation transaction creates cancelled.
+
+### GitHub Issue closure
+
+GitHub Issue closure is a separate idempotent external action after Acceptance. Persist a durable closure intent with canonical Issue reference, expected Issue snapshot digest, Acceptance/WorkItem IDs, idempotency key, and any explicit Owner override/reason. If GitHub closes but SO loses the response, re-query and reconcile actual GitHub state; do not create another Acceptance. If the source Issue materially changed, revalidate and require a fresh Owner decision. Close only when every non-cancelled WorkItem slice is accepted or an explicit Owner override exists.
 
 ### Transaction boundaries and crash recovery (T1–T9)
 
-All SO-owned WorkItem/Spec/Assignment/Attempt/Evidence/Acceptance rows share the SO database. Sender Job/owner rows remain in the Sender database. No transaction spans both databases or a remote HTTP request.
+All WorkItem/Spec/Assignment/Reservation/Attempt/Job/receipt/Evidence/Acceptance rows share the SO database. There is no second Sender database and no transaction spans SQLite and remote HTTP. DirectClient executor scheduling is a wake-up only; the durable Job row is the queue.
 
 - **T1 — WorkItem creation:** one SO transaction authenticates the Owner principal, validates kind and canonical primary-Issue binding, creates WorkItem + immutable Spec v1 + owner/audit record, validates the dependency DAG, then commits. No remote Session is created.
-- **T2 — Assignment reservation + Attempt/outbox:** one SO transaction validates current Spec/eligibility, allocates a reserved Assignment ID and monotonic generation in the reservation projection (not an Assignment row), reserves the role slot with CAS, stores Attempt ID + stable Sender UUIDv4 idempotency key + encrypted exact payload reference/digest/context manifest, appends the prepared transition and dispatch-outbox row, then commits. No remote side effect may precede this commit.
-- **T3 — Sender enqueue:** outside the SO transaction, the dispatcher submits the exact payload with the stable key. Sender atomically stores Job + canonical payload digest/idempotency record. SO then records Job ID and acknowledges its outbox in a new transaction. If the enqueue response is lost, replay the exact same Attempt/key/payload and recover the same Job; never mint a new key for that transport-level recovery.
-- **T4 — remote Session landing:** after session.create, SO independently verifies the exact conversation ID, trusted owner account/principal and complete bootstrap exchange. One SO transaction checks that Attempt/generation is current and unconsumed, WorkItem/Spec remains eligible, role cardinality holds, and the Session has no other active link; it consumes the exact one-time authenticated landing receipt and atomically materializes the immutable Assignment row + SessionLink + audit/transition records from the reserved identity. If any check fails, none of those rows commit; the remote Session is quarantined/unassigned for reconciliation.
-- **T5 — Worker/Reviewer submit and harvest:** one SO transaction verifies Assignment/Spec/SessionLink and absence of another active Attempt for that Assignment, then stores the new Attempt + encrypted exact payload + outbox. Sender submit and reply harvest happen outside SO transactions and are separate evidence stages. HTTP 200 alone is remote acceptance, not verified reply evidence. Timeout after possible submission becomes UNKNOWN and cannot trigger another send.
+- **T2 — Reservation + Attempt + Job + receipt:** one SO transaction validates current Spec and account eligibility, allocates the reserved Assignment ID/generation, reserves the role slot with CAS, stores immutable Attempt ID + stable idempotency key + encrypted exact payload reference/digest/context manifest, inserts the sole queued Job and PREPARED receipt, appends audit/transition records, then commits. No remote side effect may precede this commit.
+- **T3 — DirectClient claim:** outside no remote call yet; the in-process bounded executor claims the Job using BEGIN IMMEDIATE and conditional queued→running update. It revalidates Attempt, owner, WorkItem/Spec, Assignment reservation, SessionLink (for send), account and prompt digest. Exactly one process may claim. If executor wake-up is lost, startup recovery reschedules the same queued Job.
+- **T4 — Session provisioning/Landing:** commit POST_STARTED in a short SO transaction immediately before the one session.create POST. The POST and bootstrap happen outside SQLite transactions. Parse and verify one unique conversation ID, account echo, bootstrap user/assistant message IDs, complete reply, and archive. Then one SO transaction validates the current reservation and consumes the exact local receipt, materializing Assignment + SessionLink + Evidence atomically. If the POST may have happened but evidence is incomplete, record UNKNOWN and quarantine; never POST again.
+- **T5 — Worker/Reviewer submit and harvest:** one SO transaction verifies the existing Assignment/Spec/SessionLink and absence of another active Attempt for that Assignment, then stores the new Attempt + Job + PREPARED receipt. Commit POST_STARTED immediately before the one session.send POST. HTTP 200 alone is remote acceptance, not verified reply evidence. Timeout after possible transmission becomes UNKNOWN. Verified evidence is persisted before finalization.
 - **T6 — Evidence and review:** append verified Worker output/commit/test/CI evidence against exact Assignment, Spec and head SHA. Only then provision a fresh Reviewer Assignment/Session for that exact review tuple. Reviewer output is append-only Evidence; the Orchestrator verifies read-only scope and exact head binding.
-- **T7 — Acceptance:** one SO transaction rechecks current Spec, Worker/Reviewer generations, exact accepted/reviewed head SHA, required test/CI and Reviewer Evidence, hard dependencies, Owner capability and absence of unresolved Attempts; inserts immutable Acceptance, projects WorkItem completed, terminalizes the exact Assignment lifecycle and releases its SessionLink atomically. Direct work_item.update(status=completed) is forbidden.
-- **T8 — GitHub Issue closure:** a separate idempotent GitHub operation after Acceptance. Re-read the Issue and all bound WorkItems; close only when every non-cancelled slice is accepted or an explicit Owner override exists. Persist closure intent and reconcile actual GitHub state after lost responses; never roll back Acceptance.
-- **T9 — Session retirement/unlink:** for cancellation, supersession or other retirement not already performed by T7, one SO transaction rejects unlink while an active Assignment or unresolved Attempt depends on the Session; otherwise it terminalizes/supersedes the Assignment, appends unlink/audit events and closes the SessionLink atomically. No partial state.
+- **T7 — Acceptance:** one SO transaction rechecks current Spec, Worker/Reviewer generations, exact accepted/reviewed head SHA, required test/CI and Reviewer Evidence, hard dependencies, Owner capability and absence of unresolved Attempts; inserts immutable Acceptance, projects WorkItem completed, terminalizes the exact Assignment lifecycle and releases its SessionLink atomically.
+- **T8 — GitHub closure:** a separate idempotent GitHub operation after Acceptance. Re-read the Issue and all bound WorkItems; close only when every non-cancelled slice is accepted or an explicit Owner override exists. Persist closure intent and reconcile actual GitHub state after lost responses; never roll back Acceptance.
+- **T9 — Cancellation/retirement/unlink:** one SO transaction requires Owner authority and a reason, rejects unlink while an active Assignment or unresolved Attempt depends on the Session, appends Cancellation/retirement/audit events, terminalizes the exact Assignment/reservation and closes only its safe SessionLink atomically. No partial state.
 
-Recovery invariants: crash before T2 commit leaves no Attempt/Job/remote side effect; crash after T2 resumes from outbox; crash after Sender enqueue but before SO acknowledgement recovers the same Job by the same key; crash after remote submit never resends UNKNOWN; crash after reply verification but before T4 landing repeats the idempotent one-time landing transaction; T7 commits Acceptance and completed projection together or neither; crash after T8 re-reads GitHub before retry. Missing or expired evidence never implies NOT_SUBMITTED.
+Recovery invariants: crash before T2 commit leaves no Attempt/Job/remote side effect; crash after T2 resumes the same queued Job; crash after Job claim but before POST_STARTED is safe to return to PREPARED only when no POST callback committed; crash after POST_STARTED never resends and becomes UNKNOWN absent positive evidence; crash after verified reply but before evidence persistence becomes UNKNOWN; crash after EVIDENCE_DURABLE repeats only local finalization; T4 Landing replay is idempotent and can create at most one Assignment/SessionLink; T7 Acceptance and completed projection commit together or neither; crash after T8 re-reads GitHub before retry.
 
 All mutating SO operations require durable receipts keyed by tenant, authenticated principal, tool, stable request ID, and canonical argument digest. A caller timeout after execution begins is indeterminate, not proof of failure. Same key + same digest returns the original result; changed digest conflicts. Authorization, grant, role, and Assignment generation are revalidated immediately before commit.
 
@@ -208,10 +279,29 @@ Events are optional wake-up/notification only. They are never workflow state, di
 
 ## 11. Production gates and current disposition
 
-Conceptual direction is accepted. The consolidated contract remains `ACCEPT_WITH_CHANGES`; production is BLOCKED and implementation is NOT AUTHORIZED until the P0 gates below are resolved and independently tested.
+**Owner architecture decision:** the in-process DirectClient + single SO SQLite topology and SO-internal evidence receipt model are selected. The obsolete independent Sender DB/enqueue and Ed25519 Sender issuer model are superseded by Sections 4–7 above.
 
-**P0:** #166 immutable WorkItemSpec/goal-to-Issue foundation; #172 canonical SO/Sender/Adapter source-and-binary lineage and reproducible builds; #177 AccountBusy hot-loop/head-of-line starvation and single-consumer capacity; #179 structured side-effect certainty and bounded reads; #183 Attempt-correlated Sender/landing; #208 one Attempt → at most one SessionLink; #196 Owner-only terminal/Acceptance/cancellation; #199/#201/#202 principal/Assignment-bound unlink/context/landing; #205 durable receipts for all SO mutations; #207 exact Adapter Session filter; #180/#198 revoked-account exclusion; #200 429 cooldown feedback; #188 filesystem isolation; #197 Job/idempotency/receipt/Event retention; #195 legacy Event backlog quarantine/reconciliation before any consumer activation (Events remain optional and disabled in core v1); server-enforced v2 and connector least privilege.
+**Contract status:** ACCEPT_WITH_CHANGES. The entity model and transaction topology are now aligned with #183, but the remaining P1 contracts (WorkItemSpec canonicalization, complete role/capability enforcement, Assignment provisioning, cancellation, legacy migration/adoption prohibition, and the full negative/concurrency/crash matrix) require independent review before the ADR can become ACCEPTED.
 
-**P1:** #204 scheduler eligibility, fencing and bounded consumers; #185 authoritative read/reconciliation and coherent timeout budgets; #181 prompt/archive cleanup that preserves in-flight evidence; #164/#165/#36 Adapter contract pin and hard I/O limits; full negative/concurrency/crash matrix; actual connector ACL tests; two complete cycles and restart reconstruction.
+**Production status:** BLOCKED. **Implementation status:** NOT AUTHORIZED for v2 Assignment/Spec/Acceptance or public submit until the P0 gates below are resolved and independently tested. PR #236 is a fail-closed Attempt/Job/receipt/evidence foundation only; it does not implement this ADR and must keep WORK_ITEM_SUBMIT_DISABLED.
 
-No implementation, schema migration, tool-surface change, service restart, or production mutation is authorized by this ADR.
+**P0 gates still open:**
+- #172 authoritative release/rollback provenance and reproducible deployment lineage;
+- #179 production Sender/runtime failures and session-read availability;
+- #183 Attempt-correlated send → verified Landing → SessionLink end-to-end;
+- #208 historical duplicate landing/Attempt reconciliation before any migration;
+- #196 immutable Owner Acceptance and cancellation lifecycle;
+- #201/#202 exact Assignment-scoped context and principal-bound Landing;
+- #180/#198 account reauthentication/health eligibility and revoked-account exclusion;
+- #200 429 cooldown propagation across all operation paths;
+- #188 production filesystem/database isolation.
+
+**Closed and not carried as open gates:** #177, #199, #205, #207, #197, #195, #204, #164, #165, #181, #36.
+
+**P1 gates still open:**
+- #185 authoritative read/reconciliation and coherent timeout budgets;
+- full negative/concurrency/crash matrix, including actual process-kill/restart at each POST/Landing/Acceptance boundary;
+- host-enforced connector ACL tests and verified OwnerSessionRef revocation;
+- two complete WorkItem cycles, including Reviewer rejection, Worker repair under the same Worker Assignment, fresh Reviewer Session for the new head, Owner Acceptance, restart, and recovery.
+
+No public submit activation, schema migration, service restart, deployment, or production data mutation is authorized by this ADR.
