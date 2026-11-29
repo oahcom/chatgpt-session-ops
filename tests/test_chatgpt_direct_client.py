@@ -1316,7 +1316,7 @@ def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_p
             client._active_accounts()
         except SessionOpsError as exc:
             assert exc.code == "DEPENDENCY_UNAVAILABLE"
-            assert "all ChatGPT sends are disabled" in exc.message
+            assert "all ChatGPT sends are disabled" in str(exc)
         else:
             raise AssertionError("unpersistable quarantine must disable all account admission")
     finally:
