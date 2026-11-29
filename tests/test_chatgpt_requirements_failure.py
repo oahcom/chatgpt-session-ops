@@ -174,7 +174,7 @@ def test_session_create_reply_archive_is_complete_and_idempotent(tmp_path, monke
     ]
     assert (tmp_path / "replies" / ("reply-aaaaaaaa-create-" + archive_key + ".md")).read_text(
         encoding="utf-8"
-    ) == "# reply for aaaaaaaa (prompt prompt.txt)\\n\\ncomplete reply\\n"
+    ) == "# reply for aaaaaaaa (prompt prompt.txt)\n\ncomplete reply\n"
 
 
 def test_attempt_create_persists_create_callbacks_with_pinned_account_and_message_id():
@@ -268,17 +268,18 @@ def test_reconcile_session_create_is_get_only_and_binds_exact_prompt_and_termina
 
     api = FakeAPI()
     prompt_file = tmp_path / "prompt.md"
+    archive_key = "c" * 32
     with mock.patch.object(
         sender, "_read_work_item_reply_archive",
         return_value={"archive_path": str(tmp_path / "reply.md"), "archive_sha256": "a" * 64, "archive_size": 10},
     ):
         result = sender.reconcile_session_create(
-            api, prompt_file, "ping", user_message_id, submitted_at
+            api, prompt_file, "ping", user_message_id, submitted_at, archive_key=archive_key
         )
     assert result["conversation_id"] == conversation_id
     assert result["account"] == "acct1"
     assert api.gets == [("GET", sender.API_BASE + "/backend-api/conversation/" + conversation_id)]
-    assert api.saved == [(conversation_id, "prompt.md", "pong", None)]
+    assert api.saved == [(conversation_id, "prompt.md", "pong", archive_key)]
 
     try:
         with mock.patch.object(
