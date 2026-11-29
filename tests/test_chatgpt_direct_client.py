@@ -85,7 +85,7 @@ def test_read_only_credential_vault_remains_eligible_for_account_preflight(tmp_p
 
 
 
-def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(tmp_path):
+def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     with patch.object(client._executor, "submit"):
         intent = client.enqueue(
@@ -117,9 +117,9 @@ def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(t
             pass
 
     fake_api = SimpleNamespace(session=FakeSession())
-    client._cli.ChatGPTAPI = lambda account: fake_api
-    client._cli.load_prompt_text = lambda _path: "owner binding"
-    client._cli.reconcile_session_create = lambda *_args, **_kwargs: {
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: fake_api)
+    monkeypatch.setattr(client._cli, "load_prompt_text", lambda _path: "owner binding")
+    monkeypatch.setattr(client._cli, "reconcile_session_create", lambda *_args, **_kwargs: {
         "conversation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "account": "acct1",
         "archive_path": str(tmp_path / "reply.md"),
@@ -127,9 +127,9 @@ def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(t
         "archive_size": 10,
         "reply_state": "captured",
         "receipt_durable": True,
-    }
-    client._store_owner = lambda *_args: None
-    client._owner = lambda *_args: {"account": "acct2"}
+    })
+    monkeypatch.setattr(client, "_store_owner", lambda *_args: None)
+    monkeypatch.setattr(client, "_owner", lambda *_args: {"account": "acct2"})
 
     with pytest.raises(SessionOpsError) as exc:
         client._reconcile_session_create(row)
