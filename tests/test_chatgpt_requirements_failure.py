@@ -1,6 +1,7 @@
 """Requirements preflight failures must preserve status and POST certainty."""
 from __future__ import annotations
 
+import pytest
 from unittest import mock
 
 from scripts import chatgpt_send as sender
