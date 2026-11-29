@@ -7767,7 +7767,9 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             os.close(directory_fd)
 
 
-def _verify_work_item_mapping(raw_body, user_message_id, prompt_text, assistant_digest, reply):
+def _verify_work_item_mapping(
+    raw_body, user_message_id, prompt_text, assistant_digest, reply, expected_conversation_id
+):
     """Prove that this prompt and this complete reply belong to the same mapping."""
     try:
         data = json.loads(raw_body)
@@ -7775,6 +7777,12 @@ def _verify_work_item_mapping(raw_body, user_message_id, prompt_text, assistant_
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "conversation mapping is not valid JSON", True
         ) from exc
+    if not isinstance(data, dict) or data.get("conversation_id") != expected_conversation_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN",
+            "conversation mapping identity does not match the SSE-resolved conversation",
+            True,
+        )
     mapping = data.get("mapping") if isinstance(data, dict) else None
     if not isinstance(mapping, dict):
         raise WorkItemSubmitEvidenceError(
@@ -8050,7 +8058,7 @@ def execute_work_item_submit(
                 "OUTCOME_UNKNOWN", "conversation mapping does not prove the complete reply", True
             )
         assistant_message_id = _verify_work_item_mapping(
-            mapping_body, user_message_id, prompt_text, digest, reply
+            mapping_body, user_message_id, prompt_text, digest, reply, actual_conv_id
         )
         archive = _read_work_item_reply_archive(
             api, archive_path, actual_conv_id, prompt_file, reply
