@@ -202,6 +202,70 @@ def test_chatgpt_send_uses_stable_message_id_and_persists_at_response_headers():
     assert events == ["headers", "sse_read_complete"]
 
 
+def test_reconcile_work_item_submit_uses_get_only_and_builds_verified_archive(tmp_path):
+    conv_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    assistant_id = str(uuid.uuid4())
+    prompt = "durable prompt"
+    reply = "verified assistant reply"
+    body = _mapping(user_id, assistant_id, prompt, reply, conv_id)
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    api.base_dir = str(tmp_path)
+    api.is_anon = False
+    api.req = lambda method, url, **kwargs: (
+        (200, body) if method == "GET" and url.endswith("/" + conv_id)
+        else (_ for _ in ()).throw(AssertionError("reconciliation must not POST"))
+    )
+    api.harvest_mapping_checked = sender.ChatGPTAPI.harvest_mapping_checked
+    evidence = sender.reconcile_work_item_submit(
+        api,
+        "att_" + str(uuid.uuid4()),
+        "wi_" + str(uuid.uuid4()),
+        conv_id,
+        "sl_" + str(uuid.uuid4()),
+        str(tmp_path / "prompt.txt"),
+        prompt,
+        user_id,
+        200,
+    )
+    assert evidence["send_certainty"] == "SUBMITTED"
+    assert evidence["http_status"] == 200
+    assert evidence["user_message_id"] == user_id
+    assert evidence["assistant_message_id"] == assistant_id
+    assert evidence["reply_sha256"] == sender.hashlib.sha256(reply.encode()).hexdigest()
+    assert evidence["reply_complete"] is True
+    assert evidence["archive_size"] > 0
+    assert Path(evidence["archive_path"]).read_text(encoding="utf-8") == (
+        "# reply for %s (prompt prompt.txt)\n\n%s\n" % (sender.id8(conv_id), reply)
+    )
+
+
+def test_reconcile_work_item_submit_fails_closed_when_message_is_not_in_get_mapping(tmp_path):
+    conv_id = str(uuid.uuid4())
+    body = _mapping(str(uuid.uuid4()), str(uuid.uuid4()), "different prompt", "reply", conv_id)
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    api.base_dir = str(tmp_path)
+    api.is_anon = False
+    api.req = lambda method, url, **kwargs: (200, body)
+    api.harvest_mapping_checked = sender.ChatGPTAPI.harvest_mapping_checked
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.reconcile_work_item_submit(
+            api,
+            "att_" + str(uuid.uuid4()),
+            "wi_" + str(uuid.uuid4()),
+            conv_id,
+            "sl_" + str(uuid.uuid4()),
+            str(tmp_path / "prompt.txt"),
+            "expected prompt",
+            str(uuid.uuid4()),
+            200,
+        )
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert not (tmp_path / "replies").exists()
+
+
 def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (429, "rate limited")
