@@ -5710,8 +5710,6 @@ class ChatGPTAPI:
         if not text:
             return None
         replies_dir = os.path.join(self.base_dir, "replies")
-        os.makedirs(replies_dir, mode=0o700, exist_ok=True)
-        directory_fd = None
         secure_directory_open = (
             hasattr(os, "O_NOFOLLOW")
             and hasattr(os, "O_DIRECTORY")
@@ -5721,6 +5719,10 @@ class ChatGPTAPI:
         )
         if getattr(self, "_require_secure_reply_archive", False) and not secure_directory_open:
             raise OSError("WorkItem evidence requires dir_fd/O_NOFOLLOW reply archive support")
+        # Do not create even the archive directory until secure WorkItem
+        # capability has been established. Ordinary sends keep the fallback.
+        os.makedirs(replies_dir, mode=0o700, exist_ok=True)
+        directory_fd = None
         if secure_directory_open:
             directory_fd = os.open(
                 replies_dir,
