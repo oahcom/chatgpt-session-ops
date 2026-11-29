@@ -435,6 +435,16 @@ class ChatGPTDirectClient:
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
 
     @staticmethod
+    def _is_requirements_pre_submit(api, status):
+        certainty = getattr(api, "last_send_certainty", None)
+        stage = getattr(api, "last_send_stage", None)
+        if certainty == "NOT_SUBMITTED" and stage == "requirements":
+            return True
+        # Compatibility with older/fake adapters that predate explicit
+        # certainty tracking: these statuses are authoritative rejections.
+        return certainty is None and status in (0, 401, 403, 429)
+
+    @staticmethod
     def _requirements_failure(api):
         status = getattr(api, "last_status", 0)
         if status == 429:
@@ -470,18 +480,12 @@ class ChatGPTDirectClient:
                     try:
                         status, path, conv = self._cli.send_prompt(api, None, prompt_path, new_chat=True)
                     except Exception as exc:
-                        if (
-                            getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
-                            and getattr(api, "last_send_stage", None) == "requirements"
-                        ):
+                        if self._is_requirements_pre_submit(api, getattr(api, "last_status", 0)):
                             raise self._requirements_failure(api) from exc
                         raise
                     conversation_id = str(getattr(conv, "id", None) or conv or "")
                     if status != 200 or not re.fullmatch(r"[0-9a-f-]{36}", conversation_id) or getattr(conv, "send_truncated", False):
-                        if (
-                            getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
-                            and getattr(api, "last_send_stage", None) == "requirements"
-                        ):
+                        if self._is_requirements_pre_submit(api, status):
                             raise self._requirements_failure(api)
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but was not fully verified; do not retry")
                     self._cli.record_conv(conversation_id, api.account, prompt_path)
@@ -531,17 +535,11 @@ class ChatGPTDirectClient:
         try:
             status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         except Exception as exc:
-            if (
-                getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
-                and getattr(api, "last_send_stage", None) == "requirements"
-            ):
+            if self._is_requirements_pre_submit(api, getattr(api, "last_status", 0)):
                 raise self._requirements_failure(api) from exc
             raise
         if status != 200 or getattr(conv, "send_truncated", False):
-            if (
-                getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
-                and getattr(api, "last_send_stage", None) == "requirements"
-            ):
+            if self._is_requirements_pre_submit(api, status):
                 raise self._requirements_failure(api)
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)

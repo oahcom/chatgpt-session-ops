@@ -505,3 +505,67 @@ def test_auto_create_all_429_maps_to_retryable_resource_exhausted(tmp_path):
     assert job["status"] == "failed"
     assert job["outcome_unknown"] is False
     assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": True}
+
+
+def test_get_job_is_scoped_to_exact_tenant_and_principal(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    queued = client.enqueue(
+        principal_id="principal-a", tenant_id="tenant-a", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="job-owner-boundary",
+    )
+    assert client.get_job(
+        principal_id="principal-a", tenant_id="tenant-a", job_id=queued["job_id"]
+    )["job_id"] == queued["job_id"]
+    for principal_id, tenant_id in (
+        ("principal-b", "tenant-a"), ("principal-a", "tenant-b")
+    ):
+        try:
+            client.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=queued["job_id"])
+        except SessionOpsError as exc:
+            assert exc.code == "NOT_FOUND"
+        else:
+            raise AssertionError("cross-principal or cross-tenant job read was allowed")
+
+
+def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path):
+    for operation in ("session.create", "session.send"):
+        client = make_client(tmp_path / operation.replace(".", "-"))
+
+        class DeferredExecutor:
+            def submit(self, function, *args):
+                return None
+
+        client._executor.shutdown(wait=True)
+        client._executor = DeferredExecutor()
+
+        class FakeApi:
+            account = "acct1"
+            last_send_certainty = None
+            last_status = 401
+
+        api = FakeApi()
+        client._cli = type("FakeCli", (), {
+            "ChatGPTAPI": staticmethod(lambda account: api),
+            "send_prompt": staticmethod(lambda *args, **kwargs: (401, None, None)),
+        })()
+        arguments = {"account": "acct1"}
+        if operation == "session.send":
+            client._store_owner("conv-1", "t1", "p1", "acct1")
+            arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+        queued = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation=operation,
+            arguments=arguments, idempotency_key=f"requirements-401-{operation}",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            client._execute_job(queued["job_id"])
+        job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] is False
+        assert job["error"] == {"code": "UNAUTHENTICATED", "retryable": False}
