@@ -63,7 +63,15 @@ def is_public_destination(value: Union[str, IPAddress]) -> bool:
             # An embedded public IPv4 address does not make a private,
             # link-local, or otherwise non-global outer IPv6 destination public.
             # Validate the actual IPv6 destination before considering its locator.
-            if not address.is_global:
+            if not (
+                address.is_global
+                and not address.is_private
+                and not address.is_loopback
+                and not address.is_link_local
+                and not address.is_reserved
+                and not address.is_multicast
+                and not address.is_unspecified
+            ):
                 return False
             embedded = ipaddress.IPv4Address(address.packed[12:16])
             return is_public_destination(embedded)
