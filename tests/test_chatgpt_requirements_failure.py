@@ -144,6 +144,115 @@ def test_attempt_create_stops_on_pre_post_dependency_failure_without_account_coo
     assert attempts[0]["submitted"] is False
 
 
+def test_requirements_rejects_invalid_pow_challenges_before_solving():
+    bodies = [
+        '{"token":"valid-token"}',
+        '{"token":"valid-token","proofofwork":null}',
+        '{"token":"valid-token","proofofwork":{}}',
+        '{"token":"valid-token","proofofwork":{"seed":"","difficulty":"07a120"}}',
+        '{"token":"valid-token","proofofwork":{"seed":"seed","difficulty":""}}',
+        '{"token":"valid-token","proofofwork":{"seed":7,"difficulty":"07a120"}}',
+        '{"token":"valid-token","proofofwork":{"seed":"seed","difficulty":7}}',
+        '{"token":"valid-token","proofofwork":{"seed":"seed","difficulty":"not-hex"}}',
+    ]
+    for body in bodies:
+        api = object.__new__(sender.ChatGPTAPI)
+        api.req = mock.Mock(return_value=(200, body))
+        with mock.patch.object(sender, "solve") as solve:
+            assert api.requirements() == (None, None), body
+            solve.assert_not_called()
+        assert api.last_requirements_failure == {
+            "status": 502, "kind": "invalid_pow_challenge"
+        }
+
+
+def test_real_requirements_parser_blocks_conversation_post_for_invalid_pow():
+    api = object.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    api.is_anon = False
+    api.last_status = 0
+    api.last_body = ""
+    api.last_headers = {}
+    api.req = mock.Mock(return_value=(
+        200,
+        '{"token":"valid-token","proofofwork":{"seed":"seed","difficulty":""}}',
+    ))
+    api.classify_failure = mock.Mock(return_value="dependency")
+    api.repair_proxy = mock.Mock()
+    api.send = mock.Mock(side_effect=AssertionError("conversation POST must not run"))
+
+    result = sender._send_prompt_impl(
+        api, None, "prompt.md", new_chat=True, thinking=False, text="prompt"
+    )
+
+    assert result == (502, None, None)
+    assert api.last_failure_stage == "requirements"
+    assert api.last_failure_submitted is False
+    assert api.last_failure_status == 502
+    api.send.assert_not_called()
+    api.repair_proxy.assert_not_called()
+
+
+def test_requirements_solves_only_a_valid_pow_challenge():
+    api = object.__new__(sender.ChatGPTAPI)
+    api.req = mock.Mock(return_value=(
+        200,
+        '{"token":"valid-token","proofofwork":{"seed":"seed-value","difficulty":"07a120"}}',
+    ))
+    with mock.patch.object(sender, "solve", return_value="valid-proof") as solve:
+        assert api.requirements() == ("valid-token", "valid-proof")
+    solve.assert_called_once_with("seed-value", "07a120")
+    assert api.last_requirements_failure is None
+
+
+def test_attempt_create_stops_when_429_cooldown_persistence_fails():
+    api = RequirementsFailureAPI(429, "rate limited")
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+
+    def fake_send_prompt(*args, **kwargs):
+        api.last_failure_stage = "requirements"
+        api.last_failure_submitted = False
+        return 429, None, None
+
+    with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+            mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt), \
+            mock.patch.object(sender, "mutate_rotation", side_effect=OSError("disk unavailable")):
+        status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
+
+    assert status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED"
+    assert conv is None
+    assert attempts[0]["stage"] == "requirements"
+    assert attempts[0]["submitted"] is False
+    assert attempts[0]["status"] == "COOLDOWN_PERSISTENCE_FAILED"
+    assert attempts[0]["cooldown_persisted"] is False
+    assert sender.LAST_CREATE_FAILURE["account"] == "acct1"
+    assert sender.LAST_CREATE_FAILURE["status"] == 429
+    assert sender.LAST_CREATE_FAILURE["submitted"] is False
+
+
+def test_create_rotation_stops_on_429_cooldown_persistence_failure():
+    state = {
+        "cursor": 0,
+        "unavailable": {},
+        "operator_disabled": [],
+        "failures": {},
+        "created": {},
+    }
+    with mock.patch.object(sender, "load_rotation", return_value=state), \
+            mock.patch.object(sender, "purge_expired", return_value=False), \
+            mock.patch.object(sender, "_rotation_primary", return_value=("acct1", "acct2")), \
+            mock.patch.object(sender, "rotation_plan", return_value=["acct1", "acct2"]), \
+            mock.patch.object(sender, "is_unavailable", return_value=False), \
+            mock.patch.object(
+                sender, "_attempt_create",
+                return_value=("PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None),
+            ) as attempt:
+        code = sender.create_chat_rotating("prompt.md", account="auto")
+    assert code == 5
+    attempt.assert_called_once()
+
+
 def test_create_rotation_stops_with_dependency_exit_code_before_anonymous_fallback():
     state = {
         "cursor": 0,
