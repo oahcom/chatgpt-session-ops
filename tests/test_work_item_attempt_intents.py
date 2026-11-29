@@ -62,6 +62,14 @@ def make_runtime(tmp_path: Path):
     return client, principal, work_item, conversation_id
 
 
+def unlink_current_link(authority, principal, session_id):
+    link = authority.get_active_link(principal, session_id)
+    if link is not None:
+        authority.unlink_session(
+            principal, session_id, expected_link_id=link.link_id
+        )
+
+
 def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
     return client.prepare_work_item_submit_intent(
         tenant_id=principal.tenant_id, principal_id=principal.principal_id,
@@ -1188,7 +1196,7 @@ def test_work_item_submit_requires_an_active_session_link(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
-    authority.unlink_session(principal, conversation_id)
+    unlink_current_link(authority, principal, conversation_id)
 
     with pytest.raises(SessionOpsError) as exc:
         submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -1204,8 +1212,12 @@ def test_active_session_link_cannot_be_unlinked_while_submit_is_unresolved(tmp_p
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
 
+    link_before_unlink = authority.get_active_link(principal, conversation_id)
+    assert link_before_unlink is not None
     with pytest.raises(InvalidTransition, match="submit Job is unresolved"):
-        authority.unlink_session(principal, conversation_id)
+        authority.unlink_session(
+            principal, conversation_id, expected_link_id=link_before_unlink.link_id
+        )
 
     with db_connection(authority._connect()) as conn:
         link = conn.execute(
@@ -2068,7 +2080,7 @@ def _record_attempt_landing(authority, session_id, work_item_id, attempt_id):
 def test_duplicate_landing_ingestion_before_link_returns_one_receipt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
 
     first = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
@@ -2087,7 +2099,7 @@ def test_duplicate_landing_ingestion_before_link_returns_one_receipt(tmp_path):
 def test_duplicate_landing_after_link_replays_receipt_and_link_identity(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
 
     receipt_id = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
@@ -2108,7 +2120,7 @@ def test_duplicate_landing_after_link_replays_receipt_and_link_identity(tmp_path
 def test_retry_after_unlink_cannot_relink_same_attempt_but_new_attempt_can(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     old_attempt = "att_" + str(uuid.uuid4())
     _record_attempt_landing(authority, session_id, work_item.work_item_id, old_attempt)
     first_link = authority.link_session(principal, session_id, work_item.work_item_id, old_attempt)
@@ -2127,7 +2139,7 @@ def test_retry_after_unlink_cannot_relink_same_attempt_but_new_attempt_can(tmp_p
 def test_concurrent_duplicate_landing_ingestion_returns_same_receipt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
     barrier = threading.Barrier(2)
     results = []
@@ -2156,7 +2168,7 @@ def test_concurrent_duplicate_landing_ingestion_returns_same_receipt(tmp_path):
 def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
     client, principal, work_item, session_id = make_runtime(tmp_path)
     authority = _attempt_authority(tmp_path)
-    authority.unlink_session(principal, session_id)
+    unlink_current_link(authority, principal, session_id)
     attempt_id = "att_" + str(uuid.uuid4())
     _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
     barrier = threading.Barrier(2)
