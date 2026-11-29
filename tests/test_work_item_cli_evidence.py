@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -220,3 +221,55 @@ def test_chatgpt_api_send_exposes_the_exact_user_message_id():
     assert status == 200
     assert api.last_user_message_id == captured["messages"][0]["id"]
     assert str(uuid.UUID(api.last_user_message_id)) == api.last_user_message_id
+
+
+def test_save_reply_creates_owner_only_archive_and_directory(tmp_path, capsys):
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    conv_id = str(uuid.uuid4())
+
+    archive_path = api.save_reply(conv_id, "prompt.txt", "complete reply")
+
+    assert archive_path
+    assert stat.S_IMODE((tmp_path / "replies").stat().st_mode) == 0o700
+    assert stat.S_IMODE(Path(archive_path).stat().st_mode) == 0o600
+    assert Path(archive_path).read_text(encoding="utf-8") == (
+        "# reply for %s (prompt prompt.txt)\n\ncomplete reply\n" % sender.id8(conv_id)
+    )
+    assert "saved reply" in capsys.readouterr().out
+
+
+def test_execute_work_item_submit_rejects_non_child_assistant_message(tmp_path, monkeypatch):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    body = json.loads(
+        _mapping(
+            expected["user_message_id"],
+            expected["assistant_message_id"],
+            expected["prompt"],
+            expected["reply"],
+        )
+    )
+    body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
+    args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_execute_work_item_submit_rejects_symlinked_reply_archive(tmp_path, monkeypatch):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    archive_path = expected["archive_path"]
+    archive_path.unlink()
+    target = tmp_path / "external-reply.txt"
+    target.write_text("external content", encoding="utf-8")
+    target.chmod(0o600)
+    archive_path.symlink_to(target)
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
