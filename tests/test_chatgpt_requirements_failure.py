@@ -47,6 +47,55 @@ class RequirementsFailureAPI:
         raise AssertionError("conversation POST must not run after requirements failure")
 
 
+def test_worker_send_does_not_sleep_on_conversation_history_429():
+    class StopBeforePost(Exception):
+        pass
+
+    class TailRateLimitedAPI:
+        account = "acct1"
+        is_anon = False
+
+        def __init__(self):
+            self.tail_calls = 0
+            self.parent_message_id = "not-called"
+
+        def live_tail_once(self, conv_id, timeout=90):
+            self.tail_calls += 1
+            return None, None, 429, '{"message":"rate limited"}'
+
+        def live_tail(self, *args, **kwargs):
+            raise AssertionError("durable worker must not call the sleeping live_tail retry path")
+
+        def classify_failure(self, status, body):
+            return "ratelimit"
+
+        def cached_tail(self, conv_id):
+            return None
+
+        def requirements(self):
+            return "requirements-token", "proof-token"
+
+        def send(self, conv_id, text, parent_message_id, *args, **kwargs):
+            self.parent_message_id = parent_message_id
+            raise StopBeforePost()
+
+    api = TailRateLimitedAPI()
+    with mock.patch.object(sender.time, "sleep") as sleep:
+        try:
+            sender._send_prompt_impl(
+                api, "existing-conversation", "prompt.md",
+                new_chat=False, thinking=False, text="prompt",
+            )
+        except StopBeforePost:
+            pass
+        else:
+            raise AssertionError("test send sentinel did not fire")
+
+    assert api.tail_calls == 1
+    assert api.parent_message_id is None
+    sleep.assert_not_called()
+
+
 def test_requirements_retains_authoritative_http_status():
     api = object.__new__(sender.ChatGPTAPI)
     api.req = mock.Mock(return_value=(429, "rate limited"))

@@ -50,6 +50,7 @@ from src.session_ops.mcp_server import TOOL_SCHEMAS
 from src.session_ops.scopes import (
     CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
+    SUPPORTED_SCOPES,
 )
 
 
@@ -92,6 +93,26 @@ class TestRequiredScopesForTool(unittest.TestCase):
         for name, scopes in expected.items():
             with self.subTest(tool=name):
                 self.assertEqual(required_scopes_for_tool(name), scopes)
+
+    def test_required_scopes_are_advertised(self):
+        for tool_name, scopes in TOOL_REQUIRED_SCOPES.items():
+            with self.subTest(tool=tool_name):
+                self.assertTrue(set(scopes).issubset(SUPPORTED_SCOPES))
+
+    def test_chatgpt_tools_reject_generic_session_scopes(self):
+        cases = (
+            ("chatgpt.session.create", CHATGPT_SESSION_WRITE_SCOPE, "session_ops.session.write"),
+            ("chatgpt.session.send", CHATGPT_SESSION_WRITE_SCOPE, "session_ops.session.write"),
+            ("chatgpt.session.list", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+            ("chatgpt.job.get", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+            ("chatgpt.session.read", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+        )
+        for tool_name, dedicated_scope, generic_scope in cases:
+            with self.subTest(tool=tool_name):
+                required = required_scopes_for_tool(tool_name)
+                self.assertIsNone(require_scopes(_context(dedicated_scope), required))
+                with self.assertRaises(ScopeError):
+                    require_scopes(_context(generic_scope), required)
 
     def test_unknown_tool_raises(self):
         for name in ("work_item.delete", "", "WORK_ITEM.GET"):

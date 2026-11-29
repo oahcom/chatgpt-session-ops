@@ -10,6 +10,7 @@ EVENTS_WRITE_SCOPE = CHATGPT_SESSION_WRITE_SCOPE
 SUPPORTED_SCOPES = (
     "session_ops.work_item.read",
     "session_ops.work_item.write",
+    "session_ops.work_item.delegate",
     "session_ops.session.read",
     "session_ops.session.write",
     "session_ops.context.read",

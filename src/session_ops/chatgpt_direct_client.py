@@ -710,7 +710,7 @@ class ChatGPTDirectClient:
                 "WHERE status='running' AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
-                (now, json.dumps({"code": "FINALIZATION_PENDING", "retryable": False})),
+                (now, json.dumps({"code": "FINALIZATION_PENDING", "retryable": True})),
             )
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
@@ -1233,9 +1233,20 @@ class ChatGPTDirectClient:
                         break
                     scheduled_now.append(row["job_id"])
                     break
-                if meta["account"] in active_accounts:
-                    continue
-                if meta["conversation_id"] and meta["conversation_id"] in active_conversations:
+                if (
+                    meta["account"] in active_accounts
+                    or (
+                        meta["conversation_id"]
+                        and meta["conversation_id"] in active_conversations
+                    )
+                ):
+                    # A blocked FIFO head reserves both dimensions. Otherwise
+                    # a later job could bypass it through the other dimension:
+                    # acct-A/conv-X blocked by acct-A must also block a later
+                    # acct-B/conv-X, which in turn must block acct-B/conv-Y.
+                    active_accounts.add(meta["account"])
+                    if meta["conversation_id"]:
+                        active_conversations.add(meta["conversation_id"])
                     continue
                 if active_count >= self.max_inflight:
                     break
@@ -1396,7 +1407,7 @@ class ChatGPTDirectClient:
                     "WHERE job_id=? AND status IN ('running','failed') "
                     "AND EXISTS (SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                     "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
-                    (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False,
+                    (json.dumps({"code": "FINALIZATION_PENDING", "retryable": True,
                                  "detail": type(exc).__name__}), _now(), job_id),
                 )
             return None
@@ -2219,7 +2230,7 @@ class ChatGPTDirectClient:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET status='failed',error_json=?,"
                         "outcome_unknown=0,completed_at=? WHERE job_id=? AND status='queued'",
-                        (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False}), _now(), job_id),
+                        (json.dumps({"code": "FINALIZATION_PENDING", "retryable": True}), _now(), job_id),
                     )
                     conn.execute("COMMIT")
                     self._executor.submit(self._finalize_work_item_job, job_id)
@@ -2342,8 +2353,9 @@ class ChatGPTDirectClient:
             return
         try:
             if row["operation"] == "work_item.submit.v1":
-                # Public MCP admission is registered in mcp_server and reaches
-                # this worker only after authenticated durable Attempt admission.
+                # The authenticated private v1 work_item.submit MCP admission
+                # tool is registered in mcp_server and reaches this worker only
+                # after durable Attempt admission. Production activation remains gated.
                 result = self._run_work_item_submit(row)
             else:
                 result = self._run_operation(row)
@@ -2388,7 +2400,11 @@ class ChatGPTDirectClient:
                     self._schedule_queued_jobs()
 
     def _record_job_failure(self, job_id, code, *, unknown, retryable=False):
-        """Commit Job failure and WorkItem receipt outcome in one transaction."""
+        """Commit Job failure and WorkItem receipt outcome in one transaction.
+
+        Retryability is retained only when the durable WorkItem receipt proves
+        that no conversation POST may have been accepted.
+        """
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
@@ -2445,6 +2461,7 @@ class ChatGPTDirectClient:
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
                     final_retryable = False
+            final_retryable = bool(final_retryable and not outcome_unknown)
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? "
                 "WHERE job_id=? AND status='running'",
@@ -2488,11 +2505,21 @@ class ChatGPTDirectClient:
                         else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
                     )
                     if code == "NOT_SUBMITTED":
-                        raise SessionOpsError("RESOURCE_EXHAUSTED", detail) from exc
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted
+                        ) from exc
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         detail + "; conversation POST may have been accepted",
                     ) from exc
+                if code == "NOT_SUBMITTED":
+                    status = getattr(exc, "status", None)
+                    if status in (0, 502, 503, 504):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "WorkItem requirements/proxy preflight failed before conversation POST",
+                            retryable=True,
+                        ) from exc
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
                 raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
@@ -2625,9 +2652,10 @@ class ChatGPTDirectClient:
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
         if status == 429 and send_certainty == "NOT_SUBMITTED":
-            # A definitive 429 from requirements preflight or the conversation
-            # POST is known not-submitted. Preserve that outcome, cool down only
-            # the bound account, and never rotate an existing conversation.
+            # A requirements-preflight 429 is known not-submitted because no
+            # conversation POST was made. A conversation-POST 429 remains UNKNOWN
+            # in ChatGPTAPI.send and never enters this branch. Cool only the bound
+            # account; existing conversations cannot rotate to another account.
             cooldown_persisted = self._cooldown_bound_account_after_429(account)
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"

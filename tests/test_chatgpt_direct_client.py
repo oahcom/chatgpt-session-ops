@@ -2217,6 +2217,30 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
     second.stop()
 
 
+def test_explicit_create_requirements_failure_is_dependency_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    with patch.object(client._cli, "load_rotation", side_effect=[
+        {"operator_disabled": []}, previous, previous
+    ]), patch.object(client._cli, "create_chat_rotating", return_value=4):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert exc.retryable is True
+            assert "no remote session create was submitted" in str(exc)
+        else:
+            raise AssertionError("pre-POST requirements failure was misreported as success")
+    assert client._cli.ROTATION_PRIMARY is None
+
+
 def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     runtime_dir = client.runtime_dir
@@ -2245,6 +2269,41 @@ def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monk
     )
     replacement.stop()
 
+
+def test_create_429_cooldown_persistence_failure_quarantines_without_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    failure = {
+        "account": "acct2",
+        "stage": "requirements",
+        "submitted": False,
+        "status": 429,
+        "cooldown_persisted": False,
+        "cooldown_seconds": 9,
+    }
+    quarantine_started = time.time()
+    with patch.object(client, "_validate_create_account", return_value=("acct1", "acct2")), \
+            patch.object(client._cli, "load_rotation", return_value=previous) as load_rotation, \
+            patch.object(client._cli, "create_chat_rotating", return_value=5), \
+            patch.object(client._cli, "LAST_CREATE_FAILURE", failure, create=True):
+        with pytest.raises(SessionOpsError) as raised:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-create-429-cooldown-persist-failure",
+            })
+
+    assert raised.value.code == "RESOURCE_EXHAUSTED"
+    assert raised.value.retryable is False
+    assert "before conversation POST" in str(raised.value)
+    assert client._account_health("acct2")[0] == "cooldown_persistence_failed"
+    assert client._account_health("acct1")[0] == "active"
+    assert client._account_health("acct2")[1].startswith("requirements HTTP 429")
+    assert quarantine_started + 8 <= client._emergency_quarantine_deadlines["acct2"] <= quarantine_started + 10
+    load_rotation.assert_called_once()  # do not re-read the failed rotation file after exit 5
 
 def test_explicit_create_requirements_failure_is_dependency_not_unknown(tmp_path):
     client = make_client(tmp_path)
