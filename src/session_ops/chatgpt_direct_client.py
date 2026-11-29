@@ -2700,21 +2700,51 @@ class ChatGPTDirectClient:
                         context["http_status"],
                     )
                 else:
-                    evidence = self._cli.execute_work_item_submit(
-                        api,
-                        context["attempt_id"],
-                        context["work_item_id"],
-                        context["conversation_id"],
-                        context["session_link_id"],
-                        row["prompt_path"],
-                        context["_prompt_text"],
-                        before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
-                            row["job_id"], context["attempt_id"], user_message_id
-                        ),
-                        on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
-                            row["job_id"], context["attempt_id"], user_message_id, status
-                        ),
-                    )
+                    try:
+                        evidence = self._cli.execute_work_item_submit(
+                            api,
+                            context["attempt_id"],
+                            context["work_item_id"],
+                            context["conversation_id"],
+                            context["session_link_id"],
+                            row["prompt_path"],
+                            context["_prompt_text"],
+                            before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
+                                row["job_id"], context["attempt_id"], user_message_id
+                            ),
+                            on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
+                                row["job_id"], context["attempt_id"], user_message_id, status
+                            ),
+                        )
+                    except Exception:
+                        # A transport/SSE failure after the HTTP 200 callback is
+                        # not a reason to abandon collection or ever POST again.
+                        # Re-read the durable checkpoint and switch to GET-only
+                        # reconciliation in this same collector if acceptance
+                        # was committed before the failure.
+                        with self._connect() as conn:
+                            accepted = conn.execute(
+                                "SELECT user_message_id,submitted_at,http_status "
+                                "FROM chatgpt_work_item_submit_receipts "
+                                "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
+                                (row["job_id"], context["attempt_id"]),
+                            ).fetchone()
+                        if not accepted or not accepted["submitted_at"]:
+                            raise
+                        context["user_message_id"] = accepted["user_message_id"]
+                        context["submitted_at"] = accepted["submitted_at"]
+                        context["http_status"] = accepted["http_status"]
+                        evidence = self._cli.reconcile_work_item_submit(
+                            api,
+                            context["attempt_id"],
+                            context["work_item_id"],
+                            context["conversation_id"],
+                            context["session_link_id"],
+                            row["prompt_path"],
+                            context["_prompt_text"],
+                            context["user_message_id"],
+                            context["http_status"],
+                        )
             except Exception as exc:
                 if context["submitted_at"] is not None:
                     raise SessionOpsError(
