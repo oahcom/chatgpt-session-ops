@@ -809,6 +809,127 @@ def test_read_session_after_message_id_and_response_contract(tmp_path):
     assert FakeAPI.calls == [("conv-1", CHATGPT_READ_HTTP_TIMEOUT_SECONDS)]
 
 
+def test_session_send_401_durably_marks_bound_account_auth_unavailable(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("conv-send-auth", "tenant-a", "principal-a", "acct1")
+
+    class FakeAPI:
+        last_send_certainty = "NOT_SUBMITTED"
+
+        def __init__(self):
+            self.session = SimpleNamespace(close=lambda: None)
+
+    with patch.object(client, "_active_accounts", return_value=("acct1", "acct2")), \
+            patch.object(client._cli, "load_rotation", return_value={}), \
+            patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()), \
+            patch.object(client._cli, "send_prompt", return_value=(401, None, None)):
+        with pytest.raises(SessionOpsError) as caught:
+            client._run_operation({
+                "operation": "session.send", "tenant_id": "tenant-a",
+                "principal_id": "principal-a", "requested_account": "auto",
+                "conversation_id": "conv-send-auth", "prompt_path": str(tmp_path / "prompt.txt"),
+            })
+
+    assert caught.value.code == "UNAUTHENTICATED"
+    assert client._account_health("acct1")[0] == "auth_unavailable"
+    assert "acct1" not in client._active_accounts()
+
+
+def test_session_create_401_durably_marks_failed_account(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    rejected = {"last": {"conv_id": "old"}, "unavailable": {
+        "acct1": {"reason": "upstream HTTP 401 unauthorized"}
+    }}
+    with patch.object(client, "_validate_create_account", return_value=("acct1",)), \
+            patch.object(client._cli, "load_rotation", side_effect=(previous, rejected)), \
+            patch.object(client._cli, "create_chat_rotating", return_value=1):
+        with pytest.raises(SessionOpsError) as caught:
+            client._run_operation({
+                "operation": "session.create", "requested_account": "acct1",
+                "prompt_path": str(tmp_path / "prompt.txt"), "tenant_id": "tenant-a",
+                "principal_id": "principal-a", "job_id": "create-auth-failure",
+            })
+
+    assert caught.value.code == "UNAUTHENTICATED"
+    assert client._account_health("acct1")[0] == "auth_unavailable"
+    assert "acct1" not in client._active_accounts()
+
+
+def test_auth_failure_does_not_override_operator_disabled_state(tmp_path):
+    client = make_client(tmp_path)
+    assert client._mark_account_auth_unavailable("acct4", "test HTTP 401") is True
+    assert client._account_health("acct4") == ("operator_disabled", "disabled in test")
+
+
+def test_read_session_401_durably_marks_bound_account_auth_unavailable(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("conv-auth", "tenant-a", "principal-a", "acct1")
+
+    class FakeAPI:
+        def live_tail_once(self, conversation_id, timeout):
+            return None, None, 401, "unauthorized"
+
+    with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()):
+        with pytest.raises(SessionOpsError) as caught:
+            client.read_session(
+                principal_id="principal-a", tenant_id="tenant-a",
+                conversation_id="conv-auth", limit=10,
+            )
+
+    assert caught.value.code == "UNAUTHENTICATED"
+    assert client._account_health("acct1")[0] == "auth_unavailable"
+    assert "HTTP 401" in client._account_health("acct1")[1]
+    assert "acct1" not in client._active_accounts()
+    assert "acct2" in client._active_accounts()
+
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    assert restarted._account_health("acct1")[0] == "auth_unavailable"
+    assert "acct1" not in restarted._active_accounts()
+
+
+def test_read_session_429_persists_retry_after_for_pinned_account(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("conv-rate", "tenant-a", "principal-a", "acct1")
+
+    class FakeAPI:
+        def _retry_after(self, fallback, body=None):
+            assert fallback == 60
+            assert body == "rate limited"
+            return 73
+
+        def live_tail_once(self, conversation_id, timeout):
+            return None, None, 429, "rate limited"
+
+    with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()):
+        with pytest.raises(SessionOpsError) as caught:
+            client.read_session(
+                principal_id="principal-a", tenant_id="tenant-a",
+                conversation_id="conv-rate", limit=10,
+            )
+
+    assert caught.value.code == "RESOURCE_EXHAUSTED"
+    assert caught.value.retryable is True
+    rotation = client._cli.load_rotation()
+    assert client._cli.is_unavailable(rotation, "acct1") is True
+    assert rotation["unavailable"]["acct1"]["reason"] == "HTTP 429 限速冷却"
+    entry = rotation["unavailable"]["acct1"]
+    assert entry["ttl"] == 73
+    assert entry["epoch"] + entry["ttl"] >= time.time() + 70
+    assert "acct1" not in client._active_accounts()
+    assert "acct2" in client._active_accounts()
+
+
 def test_read_session_preserves_upstream_failure_categories(tmp_path):
     cases = [
         (401, "unauthorized", "UNAUTHENTICATED"),
@@ -834,6 +955,9 @@ def test_read_session_preserves_upstream_failure_categories(tmp_path):
                     conversation_id="conv-1", limit=10,
                 )
         assert caught.value.code == expected_code
+        if status == 401:
+            assert client._account_health("acct1")[0] == "auth_unavailable"
+            assert "acct1" not in client._active_accounts()
         client.stop()
 
 
