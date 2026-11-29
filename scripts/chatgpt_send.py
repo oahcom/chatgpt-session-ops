@@ -7205,6 +7205,13 @@ def _send_prompt_impl(
             req_token, proof = api.requirements()
             if not req_token:
                 print("FAIL: no requirements token", flush=True)
+                # Preserve definitive upstream auth/rate-limit responses from
+                # the final requirements attempt. The caller can then mark
+                # this account unavailable/cooling down without ever treating
+                # a pre-POST failure as an ambiguous remote side effect.
+                last_status = getattr(api, "last_status", 0)
+                if last_status in (401, 403, 429):
+                    return last_status, None, None
                 return 0, None, None
 
         t0 = time.time()
