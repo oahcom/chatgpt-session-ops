@@ -55,11 +55,19 @@ MAX_STDOUT_BYTES = 65_536
 MAX_STDERR_BYTES = 4_096
 MAX_REQUEST_ID_BYTES = 128
 MAX_JSON_DEPTH = 64
+RESERVED_METADATA_KEY = "_so_contract"
 PROVENANCE_SOURCE_TYPES = frozenset(
     {"conversation", "user_instruction", "execution_result", "external_reference"}
 )
 _RFC3339_UTC = re.compile(
     r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|\+00:00)$"
+)
+
+
+_RUST_UNICODE_WHITESPACE = (
+    " \t\n\r\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003"
+    "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
+    "\u202f\u205f\u3000"
 )
 
 
@@ -90,7 +98,12 @@ def _valid_nonempty_text(value: Any, limit: int) -> bool:
         _utf8_size_bounded(value, limit)
     except ValueError:
         return False
-    return not value.isspace()
+    return not _is_blank_text(value)
+
+
+def _is_blank_text(value: str) -> bool:
+    """Match Rust char::is_whitespace/str::trim, excluding Python's extra C0 set."""
+    return not value.strip(_RUST_UNICODE_WHITESPACE)
 
 
 def _encode_json_bounded(value: Any, limit: int, *, newline: bool = False) -> bytearray:
@@ -701,7 +714,7 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_CONTENT", None, str(exc))
         if content_bytes > MAX_CONTENT_BYTES:
             raise MemoryAdapterError("INVALID_CONTENT", None, "content exceeds the 8192-byte UTF-8 limit")
-        if not content or content.isspace():
+        if not content or _is_blank_text(content):
             raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
         if not isinstance(provenance, MemoryProvenance):
             raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance must be a MemoryProvenance value")
@@ -716,6 +729,11 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
         if any(not isinstance(key, str) for key in metadata_value):
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
+        if RESERVED_METADATA_KEY in metadata_value:
+            raise MemoryAdapterError(
+                "INVALID_PROVENANCE", None,
+                "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
+            )
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
@@ -763,7 +781,7 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
         if query_bytes > MAX_QUERY_BYTES:
             raise MemoryAdapterError("INVALID_REQUEST", None, "query exceeds the 8192-byte UTF-8 limit")
-        if not query or query.isspace():
+        if not query or _is_blank_text(query):
             raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RESULTS:
             raise MemoryAdapterError("INVALID_REQUEST", None, "limit must be between 1 and 50")
@@ -823,7 +841,7 @@ class MemoryAdapterClient:
                 raw_content_bytes = _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES) if isinstance(raw_content, str) else MAX_CONTENT_BYTES + 1
             except ValueError:
                 raw_content_bytes = MAX_CONTENT_BYTES + 1
-            if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or raw_content.isspace():
+            if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or _is_blank_text(raw_content):
                 raise MemoryAdapterError(
                     "SERIALIZATION_ERROR", request_id,
                     "memory adapter returned content exceeding the 8192-byte UTF-8 limit",

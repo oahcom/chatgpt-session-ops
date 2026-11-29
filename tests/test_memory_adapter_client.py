@@ -272,6 +272,14 @@ elif scenario == "child_holds_pipes_after_parent_exit":
         with open(child_pid_file, "w", encoding="utf-8") as f:
             f.write(str(child.pid))
     emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_pipes_then_overflow":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as f:
+            f.write(str(child.pid))
+    sys.stdout.write("x" * 70000)
+    sys.stdout.flush()
 elif scenario == "child_holds_stdout_after_parent_exit":
     subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stderr=subprocess.DEVNULL)
     emit(ok({"memory_id": "mem-parent-exit"}))
@@ -820,6 +828,56 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
         self.assertEqual(self.invocations(), [])
 
+    def test_reserved_contract_metadata_key_is_rejected_before_spawn(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+                metadata={"_so_contract": {"provenance": {}}},
+            )
+        self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
+        self.assertEqual(self.invocations(), [])
+
+    def test_blank_text_semantics_match_rust_unicode_trim(self) -> None:
+        for character in ("\x1c", "\x1d", "\x1e", "\x1f"):
+            self.assertTrue(memory_adapter_client_module._valid_nonempty_text(
+                character, memory_adapter_client_module.MAX_REQUEST_BYTES
+            ))
+            stored = self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id=character,
+                content=character,
+                provenance=MemoryProvenance(
+                    "conversation", character, "2026-11-21T10:00:00Z"
+                ),
+            )
+            self.assertTrue(stored.memory_id)
+            retrieved = self.client("retrieve_empty").retrieve(
+                work_item_id=self.work_item_id,
+                query=character,
+                session_id=character,
+            )
+            self.assertEqual(retrieved.entries, ())
+
+        self.assertFalse(memory_adapter_client_module._valid_nonempty_text(
+            "\u2003", memory_adapter_client_module.MAX_REQUEST_BYTES
+        ))
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="\u2003",
+                provenance=self.provenance(),
+            )
+        self.assertEqual(caught.exception.code, "INVALID_CONTENT")
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("retrieve_empty").retrieve(
+                work_item_id=self.work_item_id, query="\u2003"
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+
     def test_cyclic_metadata_is_rejected_before_spawn(self) -> None:
         metadata: dict[str, object] = {}
         metadata["self"] = metadata
@@ -1131,16 +1189,14 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         with mock.patch.dict(os.environ, {"FAKE_CHILD_PID_FILE": str(pid_file)}), \
                 mock.patch("src.session_ops.memory_adapter_client.os.waitid",
                            side_effect=InterruptedError), \
-                mock.patch("src.session_ops.memory_adapter_client.os.write",
-                           side_effect=BrokenPipeError("injected request pipe failure")), \
                 mock.patch("src.session_ops.memory_adapter_client.os.killpg",
                            wraps=real_killpg) as killpg:
             with self.assertRaises(MemoryAdapterError) as caught:
-                self.client("child_holds_pipes_after_parent_exit", timeout_seconds=3)._invoke(
+                self.client("child_holds_pipes_then_overflow", timeout_seconds=3)._invoke(
                     "store", {}, "request-waitid-eintr"
                 )
         elapsed = time.monotonic() - started
-        self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
         self.assertLess(elapsed, 1.5, "EINTR retry must not make cleanup unbounded")
         killpg.assert_called()
         descendant_pid = int(pid_file.read_text(encoding="ascii"))

@@ -24,7 +24,9 @@ The JSON depth convention counts the root object/array as level 1: depth 64 is
 accepted and depth 65 is rejected, consistently for requests and responses. The
 client incrementally encodes and validates the complete request before spawning.
 Metadata is limited to 128 top-level properties; there is no separate
-serialized metadata-envelope byte cap. The complete request-frame limit bounds
+serialized metadata-envelope byte cap. Caller metadata may not contain the
+reserved top-level _so_contract key. Nonblank text checks use the same Unicode
+White_Space set as Rust str::trim (U+001C–U+001F are not whitespace). The complete request-frame limit bounds
 metadata together with all other request fields. The response must be exactly
 one LF-terminated JSON frame. Returned entries are validated before typed
 materialization, including WorkItem/session scope, content bytes, timestamps,
