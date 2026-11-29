@@ -4935,7 +4935,7 @@ class ChatGPTAPI:
     def classify_failure(status, body):
         """失败定性（用户裁定 2026-11-19）：先分清代理/网络问题还是上游限速/风控。
 
-        返回 'proxy' | 'ratelimit' | 'risk' | 'other'。
+        返回 'proxy' | 'auth' | 'ratelimit' | 'risk' | 'other'。
         - proxy：连接层失败（SSL EOF、重置、超时、status 0）→ 修代理，不计时死等。
         - ratelimit：429 或响应体带限速字段 → 按返回体时限退避。
         - risk：403 Unusual activity 等风控 → 补 cookie/PoW 流程。
