@@ -170,15 +170,19 @@ class AID2026011Tests(unittest.TestCase):
             calls.append(api.account)
             return 413, None, None
 
+        call_result = {}
         with (
             mock.patch.object(m, "ChatGPTAPI", StubAPI),
             mock.patch.object(m, "send_prompt", side_effect=fake_send_prompt),
             mock.patch.object(m, "_attempt_create", wraps=m._attempt_create) as attempt,
             mock.patch("builtins.print"),
         ):
-            result = m.create_chat_rotating("unused-prompt.txt")
+            result = m.create_chat_rotating("unused-prompt.txt", result_out=call_result)
 
         self.assertEqual(result, 1)
+        self.assertEqual(call_result["terminal_cause"], "HTTP_413")
+        self.assertEqual(call_result["outcomes"], {"acct1": 413})
+        self.assertFalse(hasattr(m, "LAST_CREATE_RESULT"), "create results must be call-local, never module-global")
         self.assertEqual(attempt.call_count, 1)
         self.assertEqual(calls, ["acct1"])
 
