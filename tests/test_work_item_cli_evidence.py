@@ -80,6 +80,7 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
         _api, _conv, _prompt_file, _new_chat, _thinking, **kwargs
     ):
         observed.update(kwargs)
+        observed["prompt_label"] = _prompt_file
         observed["new_chat"] = _new_chat
         observed["certainty_before_post"] = _api.last_send_certainty
         _api._last_reply_text = reply
@@ -103,6 +104,7 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
         "user_message_id": user_id,
         "assistant_message_id": assistant_id,
         "prompt": prompt,
+        "prompt_file": prompt_file,
         "reply": reply,
         "archive_path": archive_path,
     }
@@ -117,6 +119,7 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
 
     assert observed["_landing_attempt_id"] == expected["attempt_id"]
     assert observed["_landing_work_item_id"] == expected["work_item_id"]
+    assert observed["prompt_label"] == os.path.basename(expected["prompt_file"])
     assert "_landing_store" not in observed
     assert observed["new_chat"] is False
     assert observed["certainty_before_post"] == "NOT_SUBMITTED"
