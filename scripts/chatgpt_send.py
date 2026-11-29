@@ -7399,7 +7399,7 @@ def _send_prompt_impl(
                 api.last_send_certainty = "NOT_SUBMITTED"
                 print("FAIL: no requirements token", flush=True)
                 # requirements is a pre-POST gate. Preserve an authoritative
-                # HTTP failure so _attempt_create can cool down/rotate the
+                # HTTP failure so the caller can apply the correct account cooldown/rotation
                 # account; never collapse 401/403/429/5xx into status 0.
                 # HTTP 200 without a usable token is a malformed preflight,
                 # not a successful conversation POST.
