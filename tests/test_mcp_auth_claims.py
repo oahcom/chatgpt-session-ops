@@ -48,7 +48,6 @@ from src.session_ops.mcp_auth import (
 )
 from src.session_ops.mcp_server import TOOL_SCHEMAS
 from src.session_ops.scopes import (
-    CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
 )
 
