@@ -467,7 +467,6 @@ class ChatGPTDirectClient:
                     if (
                         exit_code == 1
                         and (not conversation_id or conversation_id == previous)
-                        and account in active
                     ):
                         raise SessionOpsError(
                             "DEPENDENCY_UNAVAILABLE",
