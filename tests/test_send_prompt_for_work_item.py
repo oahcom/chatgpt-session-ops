@@ -57,7 +57,9 @@ class FakeAPI:
     def req(self, method, url, timeout=120):
         return 404, ""
 
-    def save_reply(self, real_conv, prompt_file, archived):
+    def save_reply(self, real_conv, prompt_file, archived, *, require_secure=False):
+        if require_secure is not True:
+            raise AssertionError("WorkItem reply archives must require secure directory handles")
         path = self.root / (real_conv + ".md")
         path.write_text(archived, encoding="utf-8")
         return str(path)
@@ -129,7 +131,9 @@ class SendForWorkItemTests(unittest.TestCase):
         session_id = cid()
 
         class VanishingAPI(FakeAPI):
-            def save_reply(self, real_conv, prompt_file, archived):
+            def save_reply(self, real_conv, prompt_file, archived, *, require_secure=False):
+                if require_secure is not True:
+                    raise AssertionError("WorkItem reply archives must require secure directory handles")
                 return str(self.root / (real_conv + ".md"))  # never written
 
         api = VanishingAPI([session_id], root=self.root)
