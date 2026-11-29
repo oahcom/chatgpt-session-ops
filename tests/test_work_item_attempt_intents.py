@@ -373,3 +373,22 @@ def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(
             "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
         ).fetchone()[0] == job_status
     client.stop()
+
+
+@pytest.mark.parametrize("job_status", ["queued", "running"])
+def test_work_item_cannot_pause_while_submit_job_is_queued_or_running(tmp_path, job_status):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET status=? WHERE job_id=?", (job_status, result["job_id"]))
+
+    with pytest.raises(InvalidTransition, match="status cannot change while a submit Job"):
+        authority.set_status(principal, work_item.work_item_id, "paused")
+
+    with client._connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM work_items WHERE work_item_id=?", (work_item.work_item_id,)
+        ).fetchone()[0] == "active"
+    client.stop()

@@ -1198,6 +1198,10 @@ class SecureWorkItemStore:
                 raise AuthorityError("work item has changed; refresh and retry")
             current = row["status"]
             if current != status:
+                if self._has_in_flight_work_item_submit(conn, work_item_id):
+                    raise InvalidTransition(
+                        "WorkItem status cannot change while a submit Job is queued or running"
+                    )
                 if current in TERMINAL_STATUSES:
                     raise InvalidTransition(
                         "terminal work item %s cannot transition to %s"
@@ -1239,6 +1243,29 @@ class SecureWorkItemStore:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _has_in_flight_work_item_submit(conn: sqlite3.Connection, work_item_id: str) -> bool:
+        """Fail closed on a partial queue schema; otherwise check durable submit Jobs.
+
+        Call only while holding the caller's BEGIN IMMEDIATE transaction so
+        status changes serialize with submit admission and Job claim.
+        """
+        schema_count = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
+            "AND name IN ('chatgpt_work_item_attempts', 'chatgpt_jobs')"
+        ).fetchone()[0]
+        if schema_count == 1:
+            raise AuthorityError("ChatGPT submit queue schema is incomplete")
+        if schema_count == 0:
+            return False
+        return conn.execute(
+            "SELECT 1 FROM chatgpt_work_item_attempts AS a "
+            "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "
+            "WHERE a.work_item_id = ? AND a.operation = 'work_item.submit.v1' "
+            "AND j.status IN ('queued', 'running') LIMIT 1",
+            (work_item_id,),
+        ).fetchone() is not None
 
     def finish_work_item(
         self,
@@ -1286,24 +1313,10 @@ class SecureWorkItemStore:
             # active-WorkItem check; admitting/claiming first makes finishing
             # fail here.  Keep this conditional for authority-only databases
             # which do not install the ChatGPT queue schema.
-            chatgpt_queue_schema = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-                "AND name IN ('chatgpt_work_item_attempts', 'chatgpt_jobs')"
-            ).fetchone()[0]
-            if chatgpt_queue_schema == 1:
-                raise AuthorityError("ChatGPT submit queue schema is incomplete")
-            if chatgpt_queue_schema == 2:
-                in_flight_submit = conn.execute(
-                    "SELECT 1 FROM chatgpt_work_item_attempts AS a "
-                    "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "
-                    "WHERE a.work_item_id = ? AND a.operation = 'work_item.submit.v1' "
-                    "AND j.status IN ('queued', 'running') LIMIT 1",
-                    (work_item_id,),
-                ).fetchone()
-                if in_flight_submit is not None:
-                    raise InvalidTransition(
-                        "WorkItem cannot finish while a submit Job is queued or running"
-                    )
+            if self._has_in_flight_work_item_submit(conn, work_item_id):
+                raise InvalidTransition(
+                    "WorkItem cannot finish while a submit Job is queued or running"
+                )
             changed_at = _utc_now()
             conn.execute(
                 "UPDATE work_items SET status = ?, updated_at = ? WHERE work_item_id = ?",
