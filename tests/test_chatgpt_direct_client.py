@@ -837,6 +837,46 @@ def test_read_session_preserves_upstream_failure_categories(tmp_path):
         client.stop()
 
 
+@pytest.mark.parametrize(
+    ("retry_after_value", "cooldown_persisted", "expected_retryable"),
+    [(75, True, True), ("malformed", False, False)],
+)
+def test_read_session_429_cools_only_the_pinned_account(
+    tmp_path, retry_after_value, cooldown_persisted, expected_retryable
+):
+    client = make_client(tmp_path)
+    client._store_owner("conv-1", "tenant-a", "principal-a", "acct1")
+    cooldown_calls = []
+
+    class FakeAPI:
+        last_body = "rate limited"
+
+        def _retry_after(self, default, body):
+            return retry_after_value
+
+        def live_tail_once(self, conversation_id, timeout):
+            return None, None, 429, "rate limited"
+
+    def record_cooldown(account, *, cooldown_seconds=None):
+        cooldown_calls.append((account, cooldown_seconds))
+        return cooldown_persisted
+
+    with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()), patch.object(
+        client, "_cooldown_bound_account_after_429", side_effect=record_cooldown
+    ):
+        with pytest.raises(SessionOpsError) as caught:
+            client.read_session(
+                principal_id="principal-a", tenant_id="tenant-a",
+                conversation_id="conv-1", limit=10,
+            )
+
+    assert caught.value.code == "RESOURCE_EXHAUSTED"
+    assert caught.value.retryable is expected_retryable
+    expected_cooldown = 75.0 if retry_after_value == 75 else float(client._cli.COOLDOWN_429)
+    assert cooldown_calls == [("acct1", expected_cooldown)]
+    client.stop()
+
+
 def test_live_tail_once_uses_one_request_and_total_timeout(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     cli = client._load_cli()

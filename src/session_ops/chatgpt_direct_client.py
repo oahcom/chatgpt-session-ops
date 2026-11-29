@@ -2803,7 +2803,30 @@ class ChatGPTDirectClient:
             if status == 401:
                 raise SessionOpsError("UNAUTHENTICATED", detail)
             if status == 429:
-                raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+                retry_after = getattr(api, "_retry_after", None)
+                try:
+                    cooldown_seconds = (
+                        retry_after(60, getattr(api, "last_body", None))
+                        if callable(retry_after) else self._cli.COOLDOWN_429
+                    )
+                except Exception:
+                    cooldown_seconds = self._cli.COOLDOWN_429
+                try:
+                    cooldown_seconds = float(cooldown_seconds)
+                except (TypeError, ValueError, OverflowError):
+                    cooldown_seconds = float(self._cli.COOLDOWN_429)
+                cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
+                cooldown_persisted = self._cooldown_bound_account_after_429(
+                    owner["account"], cooldown_seconds=cooldown_seconds
+                )
+                detail = (
+                    detail + "; pinned account cooldown recorded"
+                    if cooldown_persisted else
+                    detail + "; pinned account quarantined because cooldown persistence failed"
+                )
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted
+                )
             if status == 404:
                 raise SessionOpsError("NOT_FOUND", detail)
             if status in (408, 504) or (
