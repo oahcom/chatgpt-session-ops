@@ -1412,6 +1412,27 @@ class ChatGPTDirectClient:
             if active_link is None:
                 raise SessionOpsError("NOT_FOUND", "conversation is not actively linked to this WorkItem")
             session_link_id = active_link["link_id"]
+            # A new idempotency key must not bypass an unresolved side effect
+            # for this WorkItem. Same-key replay was handled above; all other
+            # admissions wait for reconciliation/finalization of the prior
+            # Attempt, including ambiguous POST outcomes.
+            unresolved = conn.execute(
+                "SELECT 1 FROM chatgpt_jobs j "
+                "JOIN chatgpt_work_item_attempts a ON a.job_id=j.job_id "
+                "JOIN chatgpt_work_item_submit_receipts r "
+                "ON r.job_id=j.job_id AND r.attempt_id=a.attempt_id "
+                "WHERE a.work_item_id=? AND a.operation='work_item.submit.v1' "
+                "AND (j.status IN ('queued','running') "
+                "OR (j.status='failed' AND j.outcome_unknown=1) "
+                "OR r.state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) "
+                "LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if unresolved:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "WorkItem has an unresolved submit Attempt; reconcile it before creating another",
+                )
             health = conn.execute(
                 "SELECT state FROM chatgpt_account_health WHERE account=?",
                 (resolved_account,),
@@ -1969,7 +1990,12 @@ class ChatGPTDirectClient:
         if row is None:
             return
         try:
-            result = self._run_operation(row)
+            if row["operation"] == "work_item.submit.v1":
+                # The private WorkItem worker path is now connected. Public MCP
+                # registration remains disabled pending ADR-001 authorization.
+                result = self._run_work_item_submit(row)
+            else:
+                result = self._run_operation(row)
             if row["operation"] == "work_item.submit.v1":
                 # The WorkItem finalizer owns the only success commit. The
                 # generic worker must never publish a second, non-atomic one.
@@ -2020,7 +2046,11 @@ class ChatGPTDirectClient:
                     final_code = "FINALIZATION_PENDING"
                     outcome_unknown = False
                 elif state in ("PREPARED", "POST_STARTED"):
-                    next_state = "OUTCOME_UNKNOWN" if state == "POST_STARTED" and unknown else "NOT_SUBMITTED"
+                    # The durable checkpoint is the side-effect boundary.
+                    # Never trust a caller-provided `unknown=False` to downgrade
+                    # a post-started Attempt; only PREPARED is intrinsically safe
+                    # to classify as NOT_SUBMITTED here.
+                    next_state = "OUTCOME_UNKNOWN" if state == "POST_STARTED" else "NOT_SUBMITTED"
                     conn.execute(
                         "UPDATE chatgpt_work_item_submit_receipts SET state=? "
                         "WHERE job_id=? AND state=?",

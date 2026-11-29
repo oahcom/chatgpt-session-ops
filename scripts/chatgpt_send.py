@@ -5549,7 +5549,10 @@ class ChatGPTAPI:
         }, timeout=timeout)
         if 200 <= status < 300:
             self.last_send_certainty = "SUBMITTED"
-        elif status in (400, 401, 403, 404, 413, 422, 429):
+        elif status in (400, 401, 403, 404, 413, 422):
+            # A conversation POST 429 is not proven side-effect-free by the
+            # upstream contract. Keep UNKNOWN; only requirements preflight 429
+            # is safely NOT_SUBMITTED because no conversation POST was made.
             self.last_send_certainty = "NOT_SUBMITTED"
         return status, response
 
@@ -7549,7 +7552,7 @@ def _send_prompt_impl(
         if send_certainty is None:
             send_certainty = (
                 "NOT_SUBMITTED"
-                if st in (400, 401, 403, 404, 413, 422, 429)
+                if st in (400, 401, 403, 404, 413, 422)
                 else "UNKNOWN"
             )
         if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):

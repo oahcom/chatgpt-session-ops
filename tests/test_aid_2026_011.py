@@ -304,7 +304,8 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
+        # A conversation POST 429 has no verified no-side-effect guarantee.
+        self.assertEqual(api.last_send_certainty, "UNKNOWN")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
         with (
