@@ -60,6 +60,8 @@ ALL_SCOPES = (
     "session_ops.session.read",
     "session_ops.session.write",
     "session_ops.context.read",
+    "session_ops.chatgpt.session.read",
+    "session_ops.chatgpt.session.write",
 )
 
 
@@ -358,7 +360,31 @@ class MCPContractTests(unittest.TestCase):
         self.assert_error(result, "PERMISSION_DENIED")
         self.assertEqual(
             result["error"]["details"]["required_scopes"],
-            ["session_ops.work_item.write", "session_ops.session.write"],
+            ["session_ops.work_item.write", "session_ops.chatgpt.session.write"],
+        )
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_does_not_accept_legacy_session_write_scope(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(scopes=(
+                "session_ops.work_item.write",
+                "session_ops.session.write",
+            )),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "PERMISSION_DENIED")
+        self.assertEqual(
+            result["error"]["details"]["required_scopes"],
+            ["session_ops.work_item.write", "session_ops.chatgpt.session.write"],
         )
         self.assertEqual(session_ops.calls, [])
 
