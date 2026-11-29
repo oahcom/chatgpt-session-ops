@@ -45,7 +45,6 @@ _STDERR_LIMIT = 500
 MAX_REQUEST_BYTES = 65_536
 MAX_CONTENT_BYTES = 8_192
 MAX_QUERY_BYTES = 8_192
-MAX_METADATA_BYTES = 8_192
 MAX_METADATA_PROPERTIES = 128
 MAX_RESULTS = 50
 MAX_STDOUT_BYTES = 65_536
@@ -384,17 +383,6 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
         if any(not isinstance(key, str) for key in metadata_value):
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
-        envelope = {"provenance": {
-            "source_type": provenance.source_type,
-            "source_id": provenance.source_id,
-            "captured_at": provenance.captured_at,
-        }, "metadata": metadata_value}
-        try:
-            envelope_bytes = json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError, UnicodeError) as exc:
-            raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
-        if len(envelope_bytes) > MAX_METADATA_BYTES:
-            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata and provenance exceed the 8192-byte UTF-8 limit")
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,

@@ -9,15 +9,18 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Response frame, including LF | 65,536 bytes |
 | Stored content | 8,192 UTF-8 bytes |
 | Retrieval query | 8,192 UTF-8 bytes |
-| Compact provenance + metadata envelope | 8,192 UTF-8 bytes |
 | Top-level metadata properties | 128 |
 | Retrieved entries | 50 |
 | Session context entries | 6 |
 | Session context aggregate content | 49,152 UTF-8 bytes |
 | Request ID | 128 UTF-8 bytes |
 
-The client bounds serialization before spawning, drains child stdout/stderr with
-hard caps, and terminates/reaps the process group on timeout or output overflow.
+The client serializes the complete request and rejects frames larger than 65,536
+bytes before spawning. Metadata is limited to 128 top-level properties; there is
+no separate serialized metadata-envelope byte cap. The complete request-frame
+limit bounds metadata together with all other request fields. The client drains
+child stdout/stderr with hard caps and terminates/reaps the process group on
+timeout or output overflow.
 Returned content is validated before constructing typed results. The adapter
 applies matching limits and filters oversized historical SQLite content in SQL
 before decoding it; old rows are retained, not truncated or deleted.

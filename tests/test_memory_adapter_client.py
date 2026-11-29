@@ -721,39 +721,22 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             )
         self.assertEqual(caught.exception.code, "INVALID_REQUEST")
 
-    def test_metadata_envelope_exact_byte_limit_is_accepted_and_one_over_rejected(self) -> None:
-        client = self.client("store_ok")
-        provenance = self.provenance()
-        metadata = {"owner": ""}
-        envelope = {
-            "provenance": {
-                "source_type": provenance.source_type,
-                "source_id": provenance.source_id,
-                "captured_at": provenance.captured_at,
+    def test_metadata_over_8192_bytes_is_accepted_within_request_frame(self) -> None:
+        metadata = {
+            "large": "x" * 9_000,
+            "nested": {
+                "float": 1.25, "negative_zero": -0.0, "scientific": 1e-7,
+                "unicode": "雪とé", "escaped": 'quote: " slash: \\ newline: \\n',
             },
-            "metadata": metadata,
         }
-        base_size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
-        metadata["owner"] = "x" * (8192 - base_size)
-        exact_size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
-        self.assertEqual(exact_size, 8192)
-        client.store(
-            work_item_id=self.work_item_id,
-            session_id="session-001",
-            content="ok",
-            provenance=provenance,
-            metadata=metadata,
+        encoded = json.dumps(metadata, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        self.assertGreater(len(encoded), 8_192)
+        self.assertLess(len(encoded), 65_536)
+        stored = self.client("store_ok").store(
+            work_item_id=self.work_item_id, session_id="session-001",
+            content="ok", provenance=self.provenance(), metadata=metadata,
         )
-        metadata["owner"] += "x"
-        with self.assertRaises(MemoryAdapterError) as caught:
-            client.store(
-                work_item_id=self.work_item_id,
-                session_id="session-001",
-                content="ok",
-                provenance=provenance,
-                metadata=metadata,
-            )
-        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertTrue(stored.memory_id)
 
     def test_retrieved_content_is_bounded_by_utf8_bytes(self) -> None:
         with self.assertRaises(MemoryAdapterError) as caught:
