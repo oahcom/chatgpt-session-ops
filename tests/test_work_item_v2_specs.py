@@ -181,7 +181,8 @@ class WorkItemV2SpecTests(unittest.TestCase):
         self.assertEqual(len(first["prompt_policy_digest"]), 64)
         self.assertEqual(len(first["context_policy_digest"]), 64)
         self.assertEqual(len(first["capability_profile_digest"]), 64)
-        with self.store._connect() as conn:
+        conn = self.store._connect()
+        try:
             self.assertEqual(
                 conn.execute("SELECT state FROM work_item_assignment_reservations WHERE reservation_id=?",
                              (first["reservation_id"],)).fetchone()[0],
@@ -200,6 +201,8 @@ class WorkItemV2SpecTests(unittest.TestCase):
                 "SELECT count(*) FROM work_item_assignment_events WHERE reservation_id=?",
                 (first["reservation_id"],),
             ).fetchone()[0], 1)
+        finally:
+            conn.close()
         changed = dict(base_sha="f" * 40)
         with self.assertRaises(AuthorityError):
             self.store.reserve_work_item_assignment_v1(
