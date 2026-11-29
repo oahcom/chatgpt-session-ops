@@ -630,7 +630,7 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
         # the directory entry still names this exact file. closefd=False is
         # essential: closing here permits immediate inode-number reuse.
         with os.fdopen(
-            fd, "w", encoding="utf-8", newline="\\n", closefd=False
+            fd, "w", encoding="utf-8", newline="", closefd=False
         ) as f:
             f.write(text)
             f.flush()
