@@ -555,7 +555,18 @@ def test_process_lock_blocks_second_os_process_and_releases_on_stop(tmp_path):
     child = r"""
 import sys
 from pathlib import Path
-from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+from src.session_ops.chatgpt_direct_client import (
+    _ACTIVE_DIRECT_CLIENTS,
+    ChatGPTDirectClient,
+    SessionOpsError,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stop_direct_clients_after_each_test():
+    yield
+    for client in list(_ACTIVE_DIRECT_CLIENTS):
+        client.stop()
 
 database_path, repository_root, accounts_dir, runtime_dir = map(Path, sys.argv[1:])
 try:
