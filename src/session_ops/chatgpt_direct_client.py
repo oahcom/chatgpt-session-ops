@@ -2819,6 +2819,7 @@ class ChatGPTDirectClient:
             result = self._cli.reconcile_session_create(
                 api, prompt_path, prompt_text, receipt["user_message_id"],
                 receipt["submitted_at"], conversation_id=conversation_id,
+                archive_key=hashlib.sha256(row["job_id"].encode("utf-8")).hexdigest()[:32],
             )
             if result.get("account") != receipt["account"] or not result.get("conversation_id"):
                 raise SessionOpsError("OUTCOME_UNKNOWN", "session.create GET reconciliation identity mismatch")
