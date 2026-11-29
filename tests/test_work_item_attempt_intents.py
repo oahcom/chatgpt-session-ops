@@ -1742,3 +1742,55 @@ def test_pinned_account_is_revalidated_before_post_checkpoint(tmp_path, monkeypa
         receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone()
     assert receipt["state"] == "PREPARED"
     client.stop()
+
+
+def test_account_health_writer_cannot_interleave_post_checkpoint_transaction(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+    original_validate = client._validate_create_account
+    observed = {}
+    rotation_writer_started = threading.Event()
+    rotation_writer_done = threading.Event()
+    rotation_writer_thread = []
+
+    def disable_rotation_account():
+        rotation_writer_started.set()
+
+        def disable(state):
+            state["operator_disabled"] = sorted(
+                set(state.get("operator_disabled", [])) | {"acct1"}
+            )
+
+        client._cli.mutate_rotation(disable)
+        rotation_writer_done.set()
+
+    def validate_while_writer_attempts_disable(account):
+        rotation_writer = threading.Thread(target=disable_rotation_account, daemon=True)
+        rotation_writer_thread.append(rotation_writer)
+        rotation_writer.start()
+        assert rotation_writer_started.wait(5)
+        assert not rotation_writer_done.wait(0.05)
+        competing = sqlite3.connect(client.database_path, timeout=0, isolation_level=None)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                competing.execute(
+                    "UPDATE chatgpt_account_health SET state='disabled' WHERE account=?",
+                    (account,),
+                )
+            observed["writer_blocked"] = True
+        finally:
+            competing.close()
+        return original_validate(account)
+
+    monkeypatch.setattr(client, "_validate_create_account", validate_while_writer_attempts_disable)
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    assert rotation_writer_done.wait(5)
+    rotation_writer_thread[0].join(timeout=5)
+    assert not rotation_writer_thread[0].is_alive()
+    with db_connection(client._connect()) as conn:
+        receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone()
+    assert observed["writer_blocked"] is True
+    assert receipt["state"] == "POST_STARTED"
+    assert "acct1" in client._cli.load_rotation()["operator_disabled"]
+    client.stop()

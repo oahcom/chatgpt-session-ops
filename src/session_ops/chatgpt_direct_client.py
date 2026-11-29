@@ -1156,70 +1156,85 @@ class ChatGPTDirectClient:
 
     def mark_work_item_submit_post_started(self, job_id, attempt_id):
         """Durably cross the no-automatic-resend boundary before the remote POST."""
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            account_row = conn.execute(
-                "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=? AND attempt_id=?",
-                (job_id, attempt_id),
-            ).fetchone()
-            if account_row is None:
-                raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
-            # Revalidate under the same IMMEDIATE transaction that consumes
-            # the POST_STARTED receipt. This serializes against account-health
-            # writers so admission-time state cannot become stale in the gap.
-            try:
-                self._validate_create_account(account_row["account"])
-            except SessionOpsError as exc:
-                raise SessionOpsError(
-                    "NOT_SUBMITTED",
-                    "pinned WorkItem submit account is no longer active: %s" % exc,
-                ) from exc
-            receipt = conn.execute(
-                "SELECT r.state, r.attempt_id, r.job_id, j.status, j.operation "
-                "FROM chatgpt_work_item_submit_receipts r "
-                "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
-                "WHERE r.job_id=? AND r.attempt_id=?",
-                (job_id, attempt_id),
-            ).fetchone()
-            if not receipt or receipt["operation"] != "work_item.submit.v1":
-                raise SessionOpsError("NOT_FOUND", "WorkItem submit receipt not found")
-            if receipt["status"] != "running":
-                raise SessionOpsError("CONFLICT", "WorkItem submit job is not running")
-            if receipt["state"] == "POST_STARTED":
-                # _send_prompt_impl may retry only after a response classified
-                # by the transport as definitely NOT_SUBMITTED (for example
-                # an explicit upstream 403). Repeated callback is idempotent.
-                try:
-                    context = self._work_item_attempt_context(
-                        conn, job_id, allow_post_started=True
+        try:
+            # Rotation mutations (including operator-disable) use this same
+            # file lock. Hold it through account revalidation and the SQLite
+            # POST_STARTED commit so the authorization has one linearization point.
+            with self._cli._file_lock(
+                self._cli.ROTATION_FILE,
+                timeout=self._cli.LOCK_TIMEOUT_SEC,
+                strict=True,
+            ):
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    account_row = conn.execute(
+                        "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=? AND attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if account_row is None:
+                        raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
+                    # Revalidate under the same IMMEDIATE transaction that consumes
+                    # the POST_STARTED receipt. This serializes against account-health
+                    # writers so admission-time state cannot become stale in the gap.
+                    try:
+                        self._validate_create_account(account_row["account"])
+                    except SessionOpsError as exc:
+                        raise SessionOpsError(
+                            "NOT_SUBMITTED",
+                            "pinned WorkItem submit account is no longer active: %s" % exc,
+                        ) from exc
+                    receipt = conn.execute(
+                        "SELECT r.state, r.attempt_id, r.job_id, j.status, j.operation "
+                        "FROM chatgpt_work_item_submit_receipts r "
+                        "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                        "WHERE r.job_id=? AND r.attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if not receipt or receipt["operation"] != "work_item.submit.v1":
+                        raise SessionOpsError("NOT_FOUND", "WorkItem submit receipt not found")
+                    if receipt["status"] != "running":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit job is not running")
+                    if receipt["state"] == "POST_STARTED":
+                        # _send_prompt_impl may retry only after a response classified
+                        # by the transport as definitely NOT_SUBMITTED (for example
+                        # an explicit upstream 403). Repeated callback is idempotent.
+                        try:
+                            context = self._work_item_attempt_context(
+                                conn, job_id, allow_post_started=True
+                            )
+                        except SessionOpsError as exc:
+                            raise SessionOpsError(
+                                "OUTCOME_UNKNOWN",
+                                "POST_STARTED Attempt binding could not be revalidated: %s" % exc,
+                            ) from exc
+                        if context["attempt_id"] != attempt_id:
+                            raise SessionOpsError(
+                                "OUTCOME_UNKNOWN", "WorkItem submit Attempt binding changed after POST_STARTED"
+                            )
+                        conn.execute("COMMIT")
+                        return {"attempt_id": attempt_id, "job_id": job_id, "state": "POST_STARTED"}
+                    if receipt["state"] != "PREPARED":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit is not eligible for a remote POST")
+                    context = self._work_item_attempt_context(conn, job_id)
+                    if context["attempt_id"] != attempt_id or context["receipt_state"] != "PREPARED":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit Attempt binding changed before POST")
+                    now = _now()
+                    changed = conn.execute(
+                        "UPDATE chatgpt_work_item_submit_receipts "
+                        "SET state='POST_STARTED',post_started_at=? "
+                        "WHERE attempt_id=? AND job_id=? AND state='PREPARED'",
+                        (now, attempt_id, job_id),
                     )
-                except SessionOpsError as exc:
-                    raise SessionOpsError(
-                        "OUTCOME_UNKNOWN",
-                        "POST_STARTED Attempt binding could not be revalidated: %s" % exc,
-                    ) from exc
-                if context["attempt_id"] != attempt_id:
-                    raise SessionOpsError(
-                        "OUTCOME_UNKNOWN", "WorkItem submit Attempt binding changed after POST_STARTED"
-                    )
-                conn.execute("COMMIT")
-                return {"attempt_id": attempt_id, "job_id": job_id, "state": "POST_STARTED"}
-            if receipt["state"] != "PREPARED":
-                raise SessionOpsError("CONFLICT", "WorkItem submit is not eligible for a remote POST")
-            context = self._work_item_attempt_context(conn, job_id)
-            if context["attempt_id"] != attempt_id or context["receipt_state"] != "PREPARED":
-                raise SessionOpsError("CONFLICT", "WorkItem submit Attempt binding changed before POST")
-            now = _now()
-            changed = conn.execute(
-                "UPDATE chatgpt_work_item_submit_receipts "
-                "SET state='POST_STARTED',post_started_at=? "
-                "WHERE attempt_id=? AND job_id=? AND state='PREPARED'",
-                (now, attempt_id, job_id),
-            )
-            if changed.rowcount != 1:
-                raise SessionOpsError("CONFLICT", "WorkItem submit POST authorization was already consumed")
-            conn.execute("COMMIT")
-            return {"attempt_id": attempt_id, "job_id": job_id, "state": "POST_STARTED"}
+                    if changed.rowcount != 1:
+                        raise SessionOpsError("CONFLICT", "WorkItem submit POST authorization was already consumed")
+                    conn.execute("COMMIT")
+                    return {"attempt_id": attempt_id, "job_id": job_id, "state": "POST_STARTED"}
+
+        except self._cli.LockTimeout as exc:
+            raise SessionOpsError(
+                "NOT_SUBMITTED",
+                "account rotation state lock unavailable before POST",
+            ) from exc
 
     def persist_work_item_submit_evidence(self, job_id, attempt_id, api, evidence):
         """Persist verified CLI evidence before any local finalization attempt."""
