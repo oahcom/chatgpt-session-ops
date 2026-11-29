@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -30,6 +31,22 @@ def make_client(tmp_path):
 def test_active_accounts_excludes_disabled_accounts(tmp_path):
     client = make_client(tmp_path)
     assert client._active_accounts() == ("acct1", "acct2")
+
+
+def test_active_accounts_accepts_read_only_credentials(tmp_path):
+    client = make_client(tmp_path)
+    real_access = os.access
+
+    def read_only_access(path, mode, *args, **kwargs):
+        if Path(path).name in {"cookies.json", "access_token.txt"} and mode & os.W_OK:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    with patch(
+        "src.session_ops.chatgpt_direct_client.os.access",
+        side_effect=read_only_access,
+    ):
+        assert client._active_accounts() == ("acct1", "acct2")
 
 
 def test_default_send_queue_is_one_active_plus_eight_waiting(tmp_path):
