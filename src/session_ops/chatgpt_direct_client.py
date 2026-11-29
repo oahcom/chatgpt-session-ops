@@ -2703,8 +2703,23 @@ class ChatGPTDirectClient:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
+                    retry_after = getattr(api, "_retry_after", None)
+                    try:
+                        cooldown_seconds = (
+                            retry_after(60, getattr(api, "last_body", None))
+                            if callable(retry_after) else self._cli.COOLDOWN_429
+                        )
+                    except Exception:
+                        # A malformed/missing Retry-After must never prevent
+                        # the authoritative 429 from cooling the pinned account.
+                        cooldown_seconds = self._cli.COOLDOWN_429
+                    try:
+                        cooldown_seconds = float(cooldown_seconds)
+                    except (TypeError, ValueError, OverflowError):
+                        cooldown_seconds = float(self._cli.COOLDOWN_429)
+                    cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                     cooldown_persisted = self._cooldown_bound_account_after_429(
-                        context["account"]
+                        context["account"], cooldown_seconds=cooldown_seconds
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
@@ -2748,6 +2763,7 @@ class ChatGPTDirectClient:
                 raise SessionOpsError(
                     "FINALIZATION_PENDING",
                     "verified WorkItem evidence is durable; only local finalization may be retried",
+                    retryable=True,
                 )
             return finalized
         finally:
