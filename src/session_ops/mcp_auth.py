@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse, urlunparse
 
 from src.session_ops.authority import InvalidPrincipal, Principal
+from src.session_ops.network_security import is_public_destination
 from src.session_ops.scopes import (
     CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
@@ -593,7 +594,7 @@ def _resolve_validated_address(
 
     # Fail closed if even one DNS answer is private, loopback, link-local,
     # reserved, multicast, unspecified, or otherwise non-global.
-    if any(not address.is_global for address in addresses):
+    if any(not is_public_destination(address) for address in addresses):
         raise AuthenticationError(
             "%s URL resolves to a non-public network address" % description
         )
