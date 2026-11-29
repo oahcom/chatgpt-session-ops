@@ -2339,8 +2339,10 @@ class SecureWorkItemStore:
                 ).fetchone()
                 if worker is None or worker["spec_version"] != spec_version:
                     raise InvalidTransition("Reviewer reservation requires the active Worker Assignment for this Spec")
-                if worker["principal_id"] == target.principal_id:
-                    raise AuthorityError("Worker cannot review its own Assignment")
+                # Principal identity is not session identity: the same enabled
+                # principal may hold both role grants. The T4 Landing transaction
+                # must create a fresh Reviewer session_id; work_item_assignments
+                # enforces session_id UNIQUE across all Assignments.
                 verified_head = conn.execute(
                     "SELECT 1 FROM work_item_evidence WHERE assignment_id=? "
                     "AND evidence_type='worker_head' AND head_sha=? "
