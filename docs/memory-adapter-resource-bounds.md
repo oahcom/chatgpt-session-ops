@@ -1,6 +1,6 @@
 # Memory Adapter client resource bounds
 
-The SO Python client and Rust `memory-stdio` implementation share these v0.1
+The SO Python client and Rust memory-stdio implementation share these v0.1
 transport safety ceilings. All text limits are UTF-8 bytes, not character counts.
 
 | Resource | Limit |
@@ -14,24 +14,33 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Session context entries | 6 |
 | Session context aggregate content | 49,152 UTF-8 bytes |
 | Request ID | 128 UTF-8 bytes |
+| JSON nesting depth | 64 levels |
 
-The client serializes the complete request and rejects frames larger than 65,536
-bytes before spawning. Metadata is limited to 128 top-level properties; there is
-no separate serialized metadata-envelope byte cap. The complete request-frame
-limit bounds metadata together with all other request fields. The client drains
-child stdout/stderr with hard caps and terminates/reaps the process group on
-timeout or output overflow.
-Returned content is validated before constructing typed results. The adapter
-applies matching limits and filters oversized historical SQLite content in SQL
-before decoding it; old rows are retained, not truncated or deleted.
+The complete request-frame limit bounds metadata together with all other request
+fields; there is no separate serialized metadata-envelope byte cap. The client
+validates JSON trees and incrementally encodes within the request-frame budget
+before spawning. It requires exactly one LF-terminated response frame, validates
+work-item and requested session scope, and rejects malformed/non-finite scores,
+timestamps, provenance, and content before constructing typed results.
 
-The implementation reuses existing frozen v0.1 error codes
-(`INVALID_REQUEST`, `INVALID_CONTENT`, `SERIALIZATION_ERROR`) and does not add a
-new protocol error code. `max_chars` remains an independent character-count
-budget for retrieval output.
+On POSIX, nonblocking selectors apply one monotonic deadline to request writes,
+child execution, and EOF on both output streams. Timeout, pipe I/O failure,
+output overflow, or a background member remaining after a successful response
+causes process-group cleanup and direct-child reaping with bounded cleanup.
+The deadline is measured from invocation start, but synchronous process creation
+cannot itself be interrupted; bounded termination/reap grace is cleanup, not
+additional request-processing time.
 
-The Python client's existing per-call deadline covers request writing, child
-execution, and completion of both output streams. The budget numbers remain candidate ceilings pending owner/reviewer
-ratification. This change adds no MA v0.1 error code and makes no protocol-version
-change; it reuses the existing v0.1 error-code set. Owner/reviewer ratification
-of the candidate resource budgets remains required before merge/deploy.
+On Windows, the child starts suspended and is assigned to a kill-on-close Job
+Object before it is resumed. Bounded reader/writer workers share the same
+deadline; the Job contains descendants and is closed on every exit path. Windows
+containment remains unverified until the Windows CI job completes successfully.
+
+The adapter applies matching limits and filters oversized historical SQLite
+content in SQL before decoding it; old rows are retained, not truncated or
+deleted. The implementation reuses the frozen v0.1 error-code set and does not
+add a new protocol error code or protocol-version change. max_chars remains an
+independent character-count budget for retrieval output.
+
+The resource ceilings are candidate budgets pending owner/reviewer ratification;
+do not merge or deploy before that decision.

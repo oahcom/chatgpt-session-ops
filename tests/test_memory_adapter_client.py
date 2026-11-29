@@ -17,6 +17,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -29,12 +30,37 @@ from src.session_ops.memory_adapter_client import (  # noqa: E402
     MemoryAdapterError,
     MemoryProvenance,
 )
+from src.session_ops import memory_adapter_client as memory_adapter_client_module  # noqa: E402
+
+
+def _process_state(pid: int) -> str | None:
+    """Read process state portably on POSIX (procfs when present, otherwise ps)."""
+    if os.path.isdir("/proc"):
+        try:
+            raw = Path("/proc/%d/stat" % pid).read_text(encoding="ascii")
+        except OSError:
+            return None
+        fields = raw[raw.rfind(")") + 2:].split()
+        return fields[0] if fields else "UNKNOWN"
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=1.0, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "UNKNOWN"
+    state = result.stdout.strip()
+    return state[0] if result.returncode == 0 and state else None
 
 FAKE_ADAPTER = r'''
 import json, os, subprocess, sys, time
 
 scenario = os.environ.get("FAKE_SCENARIO", "store_ok")
 record = os.environ.get("FAKE_RECORD")
+
+if scenario == "no_stdin_read":
+    time.sleep(5)
+    sys.exit(0)
 
 raw = sys.stdin.readline()
 if record:
@@ -182,6 +208,33 @@ elif scenario == "retrieve_scope_violation":
             "score": 0.8,
         },
     ]}))
+elif scenario == "retrieve_wrong_session":
+    emit(ok({"entries": [{
+        "memory_id": "mem-1",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-002",
+        "content": "wrong session",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.85,
+    }]}))
+elif scenario == "retrieve_bad_score":
+    emit(ok({"entries": [{
+        "memory_id": "mem-1",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-001",
+        "content": "bad score",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": float("nan"),
+    }]}))
+elif scenario == "response_no_lf":
+    sys.stdout.write(json.dumps(ok({"memory_id": "mem-no-lf"})))
+elif scenario == "deep_response":
+    nested = {"leaf": "value"}
+    for _ in range(70):
+        nested = {"next": nested}
+    emit(ok({"memory_id": "mem-deep", "nested": nested}))
 elif scenario == "malformed_json":
     sys.stdout.write("this is not json\n")
 elif scenario == "two_lines":
@@ -212,6 +265,27 @@ elif scenario == "descendant_holds_pipes":
 elif scenario == "timeout":
     time.sleep(5)
     emit(ok({"memory_id": "mem-1"}))
+elif scenario == "child_holds_pipes_after_parent_exit":
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as f:
+            f.write(str(child.pid))
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stdout_after_parent_exit":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stderr=subprocess.DEVNULL)
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stderr_after_parent_exit":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.DEVNULL)
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stdin_after_parent_exit":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as f:
+            f.write(str(child.pid))
+    emit(ok({"memory_id": "mem-parent-exit"}))
 elif scenario.startswith("error_"):
     emit(fail(scenario[len("error_"):]))
 elif scenario == "unknown_error_code":
@@ -514,6 +588,7 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
             )
         self.assertEqual(ctx.exception.code, "ADAPTER_TIMEOUT")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
     def test_timeout_kills_pipe_holding_descendant_and_joins_all_threads(self) -> None:
         pid_file = Path(self.tmpdir) / "descendant.pid"
         os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
@@ -537,14 +612,8 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
         deadline = time.monotonic() + 1.0
         state = None
         while time.monotonic() < deadline:
-            try:
-                raw = Path("/proc/%d/stat" % descendant_pid).read_text(encoding="ascii")
-            except FileNotFoundError:
-                state = None
-                break
-            fields = raw[raw.rfind(")") + 2:].split()
-            state = fields[0] if fields else "UNKNOWN"
-            if state in ("Z", "X"):
+            state = _process_state(descendant_pid)
+            if state in ("Z", "X") or state is None:
                 break
             time.sleep(0.01)
         self.assertIn(
@@ -838,6 +907,7 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             self.client("stderr_over", timeout_seconds=3)._invoke("store", {}, "request-stderr-over")
         self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
     def test_output_overflow_kills_child_process_group(self) -> None:
         pid_file = Path(self.tmpdir) / "child.pid"
         os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
@@ -850,18 +920,200 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         deadline = time.monotonic() + 1.0
         state = None
         while time.monotonic() < deadline:
-            try:
-                raw = Path("/proc/%d/stat" % child_pid).read_text(encoding="ascii")
-            except FileNotFoundError:
-                state = None
-                break
-            fields = raw[raw.rfind(")") + 2:].split()
-            state = fields[0] if fields else "UNKNOWN"
-            if state in ("Z", "X"):
+            state = _process_state(child_pid)
+            if state in ("Z", "X") or state is None:
                 break
             time.sleep(0.01)
         self.assertIn(state, (None, "Z", "X"),
                       "process-group descendant is still active (state=%r)" % state)
+
+    def test_deadline_includes_inherited_output_pipes_after_parent_exit(self) -> None:
+        for scenario in (
+            "child_holds_stdout_after_parent_exit",
+            "child_holds_stderr_after_parent_exit",
+            "child_holds_pipes_after_parent_exit",
+        ):
+            started = time.monotonic()
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client(scenario, timeout_seconds=0.2)._invoke(
+                    "store", {}, "request-pipe-holder"
+                )
+            elapsed = time.monotonic() - started
+            self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT", scenario)
+            self.assertLess(elapsed, 1.0, "pipe EOF must be covered by the one wall-clock deadline")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux F_SETPIPE_SZ")
+    def test_deadline_includes_blocked_request_write(self) -> None:
+        import fcntl
+
+        real_popen = subprocess.Popen
+
+        def small_pipe_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            fcntl.fcntl(process.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+            return process
+
+        started = time.monotonic()
+        with mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen",
+                        side_effect=small_pipe_popen):
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("no_stdin_read", timeout_seconds=0.2)._invoke(
+                    "store", {"blob": "x" * 65000}, "request-write-timeout"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
+    def test_success_terminates_descendant_that_closed_all_output_pipes(self) -> None:
+        pid_file = Path(self.tmpdir) / "stdin-holder.pid"
+        os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
+        self.client("child_holds_stdin_after_parent_exit")._invoke(
+            "store", {}, "request-child-stdin"
+        )
+        descendant_pid = int(pid_file.read_text(encoding="ascii"))
+        deadline = time.monotonic() + 1.0
+        state = None
+        while time.monotonic() < deadline:
+            state = _process_state(descendant_pid)
+            if state in ("Z", "X") or state is None:
+                break
+            time.sleep(0.01)
+        self.assertIn(state, (None, "Z", "X"), "descendant survived completed adapter invocation")
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Object process containment")
+    def test_windows_job_terminates_descendant_holding_output_pipes(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("child_holds_pipes_after_parent_exit", timeout_seconds=0.2)._invoke(
+                "store", {}, "request-windows-job"
+            )
+        self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT")
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Object process accounting")
+    def test_windows_job_rejects_descendant_that_closed_all_output_pipes(self) -> None:
+        pid_file = Path(self.tmpdir) / "windows-stdin-holder.pid"
+        os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("child_holds_stdin_after_parent_exit")._invoke(
+                "store", {}, "request-windows-child-stdin"
+            )
+        self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
+
+    def test_windows_job_assignment_precedes_resume(self) -> None:
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.CreateJobObjectW.return_value = 123
+        fake_kernel32.SetInformationJobObject.return_value = True
+        fake_kernel32.AssignProcessToJobObject.return_value = True
+        fake_kernel32.ResumeThread.return_value = 1
+        process = SimpleNamespace(_handle=456, _thread=789, kill=mock.Mock(), wait=mock.Mock())
+        with mock.patch("ctypes.WinDLL", return_value=fake_kernel32, create=True):
+            job, kernel32 = memory_adapter_client_module._assign_windows_job(process)
+        self.assertEqual(job, 123)
+        self.assertIs(kernel32, fake_kernel32)
+        fake_kernel32.AssignProcessToJobObject.assert_called_once()
+        fake_kernel32.ResumeThread.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows Job Object API")
+    def test_windows_job_assignment_failure_never_resumes_child(self) -> None:
+        fake_kernel32 = mock.Mock()
+        fake_kernel32.CreateJobObjectW.return_value = 123
+        fake_kernel32.SetInformationJobObject.return_value = True
+        fake_kernel32.AssignProcessToJobObject.return_value = False
+        process = SimpleNamespace(_handle=456, _thread=789, kill=mock.Mock(), wait=mock.Mock())
+        with mock.patch("ctypes.WinDLL", return_value=fake_kernel32, create=True):
+            with self.assertRaises(OSError):
+                memory_adapter_client_module._assign_windows_job(process)
+        fake_kernel32.ResumeThread.assert_not_called()
+        process.kill.assert_called_once()
+
+    @unittest.skipUnless(os.name == "posix", "uses POSIX os.write pipe fault injection")
+    def test_partial_request_write_is_not_reported_as_success(self) -> None:
+        real_write = os.write
+        calls = 0
+
+        def partial_then_broken_pipe(fd, data):
+            nonlocal calls
+            if calls == 0:
+                calls += 1
+                return real_write(fd, data[:10])
+            raise BrokenPipeError("simulated early stdin close")
+
+        with mock.patch("src.session_ops.memory_adapter_client.os.write",
+                        side_effect=partial_then_broken_pipe):
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok")._invoke(
+                    "store", {"blob": "payload"}, "request-partial-write"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
+
+    def test_request_json_depth_is_bounded_before_serialization(self) -> None:
+        nested: dict[str, object] = {"leaf": "value"}
+        for _ in range(80):
+            nested = {"next": nested}
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+                metadata=nested,
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(self.invocations(), [])
+
+    def test_cyclic_metadata_is_rejected_before_spawn(self) -> None:
+        metadata: dict[str, object] = {}
+        metadata["self"] = metadata
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+                metadata=metadata,
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(self.invocations(), [])
+
+    def test_work_item_id_and_threshold_are_validated_before_spawn(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as bad_id:
+            self.client("retrieve_empty").retrieve(work_item_id="not-a-work-item", query="q")
+        self.assertEqual(bad_id.exception.code, "INVALID_ID")
+        for threshold in (float("nan"), float("inf"), -0.01, 1.01, True):
+            with self.assertRaises(MemoryAdapterError) as bad_threshold:
+                self.client("retrieve_empty").retrieve(
+                    work_item_id=self.work_item_id, query="q", threshold=threshold
+                )
+            self.assertEqual(bad_threshold.exception.code, "INVALID_REQUEST")
+        self.assertEqual(self.invocations(), [])
+
+    def test_retrieve_enforces_session_scope_and_finite_scores(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as wrong_session:
+            self.client("retrieve_wrong_session").retrieve(
+                work_item_id=self.work_item_id, session_id="session-001", query="q"
+            )
+        self.assertEqual(wrong_session.exception.code, "SCOPE_VIOLATION")
+        with self.assertRaises(MemoryAdapterError) as bad_score:
+            self.client("retrieve_bad_score").retrieve(
+                work_item_id=self.work_item_id, session_id="session-001", query="q"
+            )
+        self.assertEqual(bad_score.exception.code, "SERIALIZATION_ERROR")
+
+    def test_response_must_be_one_lf_terminated_json_line(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("response_no_lf").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+            )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_response_json_depth_is_bounded_after_parsing(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("deep_response")._invoke("store", {}, "request-deep-response")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
 
 
 if __name__ == "__main__":
