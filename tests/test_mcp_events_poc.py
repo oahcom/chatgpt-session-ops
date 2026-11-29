@@ -868,21 +868,41 @@ class MCPEventsStoreTests(unittest.TestCase):
             if b'"eventId"' in body:
                 calls.append((url, body, headers))
                 entered.set()
-                release.wait(timeout=2)
+                if not release.wait(timeout=5):
+                    raise TimeoutError("test did not release the first delivery worker")
                 return 204, b""
             payload = json.loads(body)
             return 200, json.dumps({"challenge": payload["challenge"]}).encode()
 
         self.store.post_json = blocking_post
         first_result = []
+        second_result = []
+        second_started = threading.Event()
         first = threading.Thread(target=lambda: first_result.append(self.store.deliver_pending()))
+
+        def run_second_worker():
+            second_started.set()
+            second_result.append(self.store.deliver_pending())
+
+        second = threading.Thread(target=run_second_worker)
         first.start()
-        self.assertTrue(entered.wait(timeout=1))
-        self.assertEqual(self.store.deliver_pending(), 0)
-        release.set()
+        try:
+            self.assertTrue(entered.wait(timeout=1))
+            second.start()
+            self.assertTrue(second_started.wait(timeout=1))
+            # The first worker already owns the in-process delivery barrier.
+            # The second call must not race another callback while it is held.
+            time.sleep(0.05)
+            self.assertEqual(calls and len(calls), 1)
+            self.assertEqual(second_result, [])
+        finally:
+            release.set()
         first.join(timeout=2)
+        second.join(timeout=2)
         self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
         self.assertEqual(first_result, [1])
+        self.assertEqual(second_result, [0])
         self.assertEqual(len(calls), 1)
 
     def test_lease_reclaim_between_validation_and_renewal_prevents_callback(self):
