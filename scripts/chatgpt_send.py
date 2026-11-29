@@ -5904,6 +5904,8 @@ class ChatGPTAPI:
             body = text[:limit]
             note = "\n> 已按 CHATGPT_REPLY_MAX_CHARS=%d 截断，原文 %d 字符\n" % (limit, len(text))
         archive_text = "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body)
+        if archive_key is not None and len(archive_text.encode("utf-8")) > 32 * 1024 * 1024:
+            raise OSError("deterministic evidence archive exceeds the 32 MiB evidence limit")
         try:
             if archive_key is not None:
                 if (
@@ -5925,6 +5927,14 @@ class ChatGPTAPI:
                         # A prior process may have created this exact per-Job
                         # archive and crashed before committing its receipt. Reuse
                         # it only if its bytes and filesystem identity are exact.
+                        current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                        opened_directory_stat = os.fstat(directory_fd)
+                        if (
+                            not stat.S_ISDIR(current_directory_stat.st_mode)
+                            or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                            != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                        ):
+                            raise OSError("reply archive directory changed before deterministic reuse")
                         archive_fd = os.open(
                             filename,
                             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
