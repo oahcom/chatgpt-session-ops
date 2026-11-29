@@ -746,10 +746,19 @@ A second process fails startup before database recovery can mark a live
 send has drained during shutdown; the systemd stop timeout must therefore remain
 longer than the maximum supported send duration.
 
-Each job is also claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
-conditional `queued` to `running` update. This is a second line of defence, not
-permission to run multiple service processes. The one consumer and the bounded
+Each job is claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
+conditional `queued` to `running` update. The one consumer and the bounded
 capacity of one active plus eight waiting jobs remain the production contract.
+
+A WorkItem receipt with a durable HTTP 200 response-header checkpoint retains
+its original `user_message_id`. If SSE collection fails or the process restarts,
+the same Attempt is reconciled only through a read-only GET on its pinned
+conversation and account. Recovery verifies the exact prompt/message identity,
+the direct terminal assistant child (`status=finished_successfully` and
+`end_turn=true`), the complete mapping, and the securely archived reply before
+normal evidence finalization. It never issues a second conversation POST.
+A `POST_STARTED` receipt without the immutable HTTP 200 checkpoint remains
+`OUTCOME_UNKNOWN` and is never automatically replayed.
 
 The `.lock` file contains no application data and is not a backup artifact.
 Do not delete it while the service is running; `flock` state is held by the
