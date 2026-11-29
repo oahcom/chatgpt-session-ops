@@ -459,6 +459,20 @@ class ChatGPTDirectClient:
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
                     account = last.get("account")
+                    # The CLI reserves exit code 2 for an ambiguous remote
+                    # side effect. Exit code 1 means every account attempt
+                    # ended with a definitive failure before a session was
+                    # verified (for example, requirements returned no token);
+                    # do not turn that known failure into OUTCOME_UNKNOWN.
+                    if (
+                        exit_code == 1
+                        and (not conversation_id or conversation_id == previous)
+                        and account in active
+                    ):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "all account attempts failed without a verified session create",
+                        )
                     if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
             self._store_owner(conversation_id, tenant_id, principal_id, account)
