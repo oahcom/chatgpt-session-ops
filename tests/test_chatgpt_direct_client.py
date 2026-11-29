@@ -1262,3 +1262,62 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
     finally:
         client.stop()
 
+
+
+def test_emergency_quarantine_survives_restart_when_sqlite_fallback_fails(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")):
+            client._quarantine_account("acct1", "429 cooldown persistence failed")
+        assert (client.runtime_dir / "account-quarantine.json").is_file()
+        assert "acct1" not in client._active_accounts()
+        database_path = client.database_path
+        repository_root = client.repository_root
+        accounts_dir = client.accounts_dir
+        runtime_dir = client.runtime_dir
+    finally:
+        client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+        assert restarted._active_accounts() == ("acct2",)
+    finally:
+        restarted.stop()
+
+
+def test_rotation_state_corruption_fails_closed_before_account_admission(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).write_text("{broken", encoding="utf-8")
+        try:
+            client._active_accounts()
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        else:
+            raise AssertionError("corrupt rotation state must not become an empty healthy state")
+    finally:
+        client.stop()
+
+
+def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")), patch.object(
+            client._cli, "_atomic_write", side_effect=OSError("marker filesystem unavailable")
+        ):
+            client._quarantine_account("acct1", "429 cooldown persistence failed")
+        try:
+            client._active_accounts()
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert "all ChatGPT sends are disabled" in exc.message
+        else:
+            raise AssertionError("unpersistable quarantine must disable all account admission")
+    finally:
+        client.stop()
