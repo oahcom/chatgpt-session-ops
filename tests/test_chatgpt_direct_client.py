@@ -1588,32 +1588,41 @@ def test_runtime_directory_tightening_cannot_follow_a_replaced_path(tmp_path, mo
     os.chmod(runtime_dir, 0o755)
     external = tmp_path / "external-runtime"
     external.mkdir(mode=0o755)
-    original_chmod = os.chmod
+    pinned = tmp_path / "runtime-pinned"
+    original_fchmod = os.fchmod
     swapped = False
 
-    def race_path_chmod(path, mode, *args, **kwargs):
+    def race_path_fchmod(fd, mode):
         nonlocal swapped
-        if Path(path) == runtime_dir and not swapped:
-            swapped = True
-            pinned = tmp_path / "runtime-pinned"
+        result = original_fchmod(fd, mode)
+        if mode == 0o700 and not swapped:
+            # Replace the path after the runtime directory is pinned/open.
+            # The implementation must chmod the held directory fd and reject
+            # the changed pathname, never follow the new symlink target.
             runtime_dir.rename(pinned)
             runtime_dir.symlink_to(external, target_is_directory=True)
-        return original_chmod(path, mode, *args, **kwargs)
+            swapped = True
+        return result
 
-    monkeypatch.setattr(os, "chmod", race_path_chmod)
-    replacement = ChatGPTDirectClient(
-        database_path,
-        repository_root=repository_root,
-        accounts_dir=accounts_dir,
-        runtime_dir=runtime_dir,
-    )
+    monkeypatch.setattr(os, "fchmod", race_path_fchmod)
     try:
-        assert not swapped
-        assert runtime_dir.is_dir() and not runtime_dir.is_symlink()
-        assert runtime_dir.stat().st_mode & 0o777 == 0o700
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+        assert swapped
+        assert runtime_dir.is_symlink()
         assert external.stat().st_mode & 0o777 == 0o755
+        assert pinned.stat().st_mode & 0o777 == 0o700
     finally:
-        replacement.stop()
+        if runtime_dir.is_symlink():
+            runtime_dir.unlink()
+        if pinned.exists():
+            pinned.rename(runtime_dir)
 
 
 def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
