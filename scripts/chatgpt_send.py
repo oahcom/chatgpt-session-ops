@@ -5499,11 +5499,32 @@ class ChatGPTAPI:
             self.last_requirements_failure = {"status": 502, "kind": "invalid_shape"}
             return None, None
         token = d.get("token")
-        if not isinstance(token, str) or not token:
+        if not isinstance(token, str) or not token.strip():
             self.last_requirements_failure = {"status": 502, "kind": "missing_token"}
             return None, None
-        p = _as_dict(d.get("proofofwork"))
-        return token, solve(p.get("seed", ""), p.get("difficulty", "0"))
+        challenge = d.get("proofofwork")
+        if not isinstance(challenge, dict):
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_pow_challenge"}
+            return None, None
+        seed = challenge.get("seed")
+        difficulty = challenge.get("difficulty")
+        # Never synthesize a proof from absent challenge fields. In particular,
+        # pow_solver.solve(seed, "") accepts the first candidate because the
+        # empty hash prefix compares equal to the empty difficulty string.
+        if (
+            not isinstance(seed, str) or not seed.strip()
+            or not isinstance(difficulty, str)
+            or not difficulty.strip()
+            or len(difficulty) > 8
+            or any(ch not in "0123456789abcdefABCDEF" for ch in difficulty)
+        ):
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_pow_challenge"}
+            return None, None
+        proof = solve(seed, difficulty)
+        if not isinstance(proof, str) or not proof.strip():
+            self.last_requirements_failure = {"status": 502, "kind": "pow_solver_failed"}
+            return None, None
+        return token, proof
 
     # ---------- send ----------
     def send(self, conv_id, text, parent_message_id, req_token, proof, timeout=420, model=None):
@@ -8051,7 +8072,31 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         if reason:
             mark_unavailable(s, name, reason, ttl)
 
-    st.update(mutate_rotation(failed))
+    try:
+        st.update(mutate_rotation(failed))
+    except OSError as exc:
+        if failure_stage == "requirements" and status == 429:
+            global LAST_CREATE_FAILURE
+            LAST_CREATE_FAILURE = {
+                "account": name,
+                "stage": "requirements",
+                "submitted": False,
+                "status": 429,
+                "cooldown_persisted": False,
+                "detail": "%s: %s" % (type(exc).__name__, exc),
+            }
+            attempts[-1].update({
+                "status": "COOLDOWN_PERSISTENCE_FAILED",
+                "cooldown_persisted": False,
+                "detail": LAST_CREATE_FAILURE["detail"],
+            })
+            print(
+                "CRITICAL: %s requirements 429 cooldown could not be persisted; "
+                "stop account rotation before any conversation POST" % name,
+                flush=True,
+            )
+            return "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None
+        raise
 
     print(
         "rotate: %s 建会话失败(st=%s)，切下一身份" % (name, status),
@@ -8078,6 +8123,9 @@ def _mark_success(st, name, conv, prompt_file, attempts):
                       "attempts": attempts}, ensure_ascii=False), flush=True)
 
 
+LAST_CREATE_FAILURE = None
+
+
 def create_chat_rotating(
     prompt_file, thinking=None, *, work_item_context=None, account=None
 ):
@@ -8089,6 +8137,8 @@ def create_chat_rotating(
 
     HTTP 413 是单次发送的终止结果，不允许轮换或匿名兜底。
     """
+    global LAST_CREATE_FAILURE
+    LAST_CREATE_FAILURE = None
     if account == "default":
         account = "acct1"
     if thinking is None:
@@ -8141,6 +8191,22 @@ def create_chat_rotating(
             thinking_requested,
         )
         outcomes[name] = status
+
+        if status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED":
+            print(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "terminal": True,
+                        "terminal_cause": "COOLDOWN_PERSISTENCE_FAILED",
+                        "remote_post_submitted": False,
+                        "attempts": attempts,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 5
 
         if status == "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE":
             print(
