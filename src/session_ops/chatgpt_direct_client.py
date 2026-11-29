@@ -1152,6 +1152,10 @@ class ChatGPTDirectClient:
             create_active = any(meta["is_create"] for meta in self._scheduled_jobs.values())
             unknown_send_active = False
             unknown_account_barrier = False
+            # A deferred send is a per-account/conversation FIFO blocker, but
+            # it is also a predecessor of any later create barrier. Do not let
+            # a create pass it merely because the deferred job is not in-flight.
+            deferred_send_before_create = False
             active_count = len(active_ids)
             for row in rows:
                 if row["status"] == "running":
@@ -1194,6 +1198,7 @@ class ChatGPTDirectClient:
                     # idempotent wake-up or process restart retries it.
                     if meta["is_create"]:
                         break
+                    deferred_send_before_create = True
                     active_accounts.add(meta["account"])
                     if meta["conversation_id"]:
                         active_conversations.add(meta["conversation_id"])
@@ -1201,7 +1206,7 @@ class ChatGPTDirectClient:
                 if meta["is_create"]:
                     # Create/rotation is an exclusive barrier: do not overlap
                     # it with any send or unresolved send, and do not let later sends pass it.
-                    if active_count or unknown_send_active:
+                    if active_count or unknown_send_active or deferred_send_before_create:
                         break
                     self._scheduled_jobs[row["job_id"]] = meta
                     try:
