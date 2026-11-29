@@ -1343,10 +1343,13 @@ class ChatGPTDirectClient:
     ):
         """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
 
-        This private v1 entrypoint persists the immutable Attempt/Job/receipt
-        contract and schedules the committed Job on the in-process executor.
-        It is not registered as a public MCP tool; callers must already hold
-        the verified WorkItem owner context.
+        This private v1 entrypoint backs the authenticated work_item.submit
+        MCP tool and persists the immutable Attempt/Job/receipt contract before
+        scheduling the committed Job on the in-process executor. The MCP
+        service requires session_ops.work_item.write and
+        session_ops.session.write and supplies tenant/principal from the
+        verified AuthContext. Never source those identities from tool arguments
+        or treat this as a generic enqueue API.
         """
         if self._closed:
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
