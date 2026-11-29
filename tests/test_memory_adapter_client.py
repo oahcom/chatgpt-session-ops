@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -807,8 +808,24 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         with self.assertRaises(MemoryAdapterError):
             self.client("child_stdout_flood", timeout_seconds=3)._invoke("store", {}, "request-child")
         child_pid = int(pid_file.read_text(encoding="utf-8"))
-        with self.assertRaises(ProcessLookupError):
-            os.kill(child_pid, 0)
+        # The descendant is not our direct child, so after SIGKILL it can
+        # briefly remain a zombie until init reaps it. It must never remain
+        # runnable/sleeping after the client returns.
+        deadline = time.monotonic() + 1.0
+        state = None
+        while time.monotonic() < deadline:
+            try:
+                raw = Path("/proc/%d/stat" % child_pid).read_text(encoding="ascii")
+            except FileNotFoundError:
+                state = None
+                break
+            fields = raw[raw.rfind(")") + 2:].split()
+            state = fields[0] if fields else "UNKNOWN"
+            if state in ("Z", "X"):
+                break
+            time.sleep(0.01)
+        self.assertIn(state, (None, "Z", "X"),
+                      "process-group descendant is still active (state=%r)" % state)
 
 
 if __name__ == "__main__":
