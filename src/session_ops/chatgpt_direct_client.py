@@ -918,6 +918,35 @@ class ChatGPTDirectClient:
                 flush=True,
             )
 
+    def _cooldown_bound_account_after_429(self, account: str) -> bool:
+        """Persist a definitive 429 cooldown for a pinned conversation account."""
+        reason = "HTTP 429 限速冷却"
+
+        def record_rate_limit(state):
+            failures = state.setdefault("failures", {})
+            failures[account] = int(failures.get(account, 0) or 0) + 1
+            self._cli.mark_unavailable(
+                state, account, reason, self._cli.COOLDOWN_429
+            )
+
+        cooldown_persisted = False
+        try:
+            rotation = self._cli.mutate_rotation(record_rate_limit)
+            cooldown = rotation.get("unavailable", {}).get(account)
+            cooldown_persisted = bool(
+                cooldown and cooldown.get("reason") == reason
+            )
+        except Exception:
+            # The upstream 429 is authoritative even if local state persistence fails.
+            cooldown_persisted = False
+        if not cooldown_persisted:
+            self._quarantine_account(
+                account,
+                "HTTP 429 received but rotation cooldown persistence failed; "
+                "manual account recovery required",
+            )
+        return cooldown_persisted
+
     def _load_rotation_state(self):
         """Read account rotation state before any send; failures are pre-submit."""
         try:
@@ -2037,6 +2066,18 @@ class ChatGPTDirectClient:
                 )
             except Exception as exc:
                 code = getattr(exc, "code", None)
+                if code == "NOT_SUBMITTED" and getattr(exc, "status", None) == 429:
+                    cooldown_persisted = self._cooldown_bound_account_after_429(
+                        context["account"]
+                    )
+                    detail = (
+                        "upstream rejected WorkItem send with HTTP 429; "
+                        "pinned account cooldown recorded"
+                        if cooldown_persisted
+                        else "upstream rejected WorkItem send with HTTP 429; "
+                             "pinned account quarantined because cooldown persistence failed"
+                    )
+                    raise SessionOpsError("RESOURCE_EXHAUSTED", detail) from exc
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
                 raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
@@ -2144,32 +2185,7 @@ class ChatGPTDirectClient:
             # A definitive 429 from requirements preflight or the conversation
             # POST is known not-submitted. Preserve that outcome, cool down only
             # the bound account, and never rotate an existing conversation.
-            reason = "HTTP 429 限速冷却"
-
-            def record_rate_limit(state):
-                failures = state.setdefault("failures", {})
-                failures[account] = int(failures.get(account, 0) or 0) + 1
-                self._cli.mark_unavailable(
-                    state, account, reason, self._cli.COOLDOWN_429
-                )
-
-            cooldown_persisted = False
-            try:
-                rotation = self._cli.mutate_rotation(record_rate_limit)
-                cooldown = rotation.get("unavailable", {}).get(account)
-                cooldown_persisted = bool(
-                    cooldown and cooldown.get("reason") == reason
-                )
-            except Exception:
-                # The upstream 429 is already authoritative. A local state-file
-                # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
-                cooldown_persisted = False
-            if not cooldown_persisted:
-                self._quarantine_account(
-                    account,
-                    "HTTP 429 received but rotation cooldown persistence failed; "
-                    "manual account recovery required",
-                )
+            cooldown_persisted = self._cooldown_bound_account_after_429(account)
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted

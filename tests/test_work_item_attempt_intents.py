@@ -1589,6 +1589,61 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
     client.stop()
 
 
+@pytest.mark.parametrize("crossed_post_checkpoint", [False, True])
+def test_work_item_definitive_429_cools_only_pinned_account_and_stays_not_submitted(
+    tmp_path, monkeypatch, crossed_post_checkpoint
+):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = type("FakeAPI", (), {"session": FakeSession()})()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+
+    def fake_execute(*_args, before_post=None, **_kwargs):
+        if crossed_post_checkpoint:
+            before_post()
+        raise client._cli.WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED",
+            "authoritative HTTP 429",
+            False,
+            status=429,
+        )
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_work_item_submit(row)
+    assert exc.value.code == "RESOURCE_EXHAUSTED"
+
+    # Whether the 429 came from requirements preflight or the explicit POST
+    # response, the pinned account is cooled down and the Attempt is not unknown.
+    rotation = client._cli.load_rotation()
+    assert rotation["unavailable"]["acct1"]["reason"] == "HTTP 429 限速冷却"
+    assert client._cli.is_unavailable(rotation, "acct1") is True
+    assert "acct2" not in rotation["unavailable"]
+
+    client._record_job_failure(intent["job_id"], exc.value.code, unknown=False)
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert json.loads(job["error_json"])["code"] == "RESOURCE_EXHAUSTED"
+    assert job["outcome_unknown"] == 0
+    assert receipt["state"] == "NOT_SUBMITTED"
+    client.stop()
+
+
 def test_disabled_worker_marks_prepared_attempt_not_submitted_without_network(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))

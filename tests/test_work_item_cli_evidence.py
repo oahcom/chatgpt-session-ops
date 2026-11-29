@@ -165,6 +165,29 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     assert evidence["archive_size"] == expected["archive_path"].stat().st_size
 
 
+def test_execute_work_item_submit_preserves_definitive_429_status_before_post(
+    tmp_path, monkeypatch
+):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+    checkpoints = []
+    monkeypatch.setattr(
+        sender,
+        "_send_prompt_impl",
+        lambda *_args, **_kwargs: (429, None, None),
+    )
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(
+            *args,
+            before_post=lambda: checkpoints.append("POST_STARTED"),
+        )
+
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.status == 429
+    assert exc.value.outcome_unknown is False
+    assert checkpoints == []
+
+
 def test_work_item_send_does_not_retry_explicit_403_after_post_started(monkeypatch):
     calls = {"send": 0, "warm": 0, "checkpoint": 0}
 

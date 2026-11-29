@@ -7828,10 +7828,11 @@ def _reply_state_of(status, reply, conv):
 class WorkItemSubmitEvidenceError(RuntimeError):
     """A WorkItem send failed before evidence could be safely handed to SO."""
 
-    def __init__(self, code, detail, outcome_unknown):
+    def __init__(self, code, detail, outcome_unknown, status=None):
         super().__init__(detail)
         self.code = code
         self.outcome_unknown = bool(outcome_unknown)
+        self.status = status
 
 
 def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply):
@@ -8183,6 +8184,7 @@ def execute_work_item_submit(
             "OUTCOME_UNKNOWN" if unknown else "NOT_SUBMITTED",
             "ChatGPT send did not return a verified 200 response (status=%s)" % status,
             unknown,
+            status=status,
         )
     if (
         certainty != "SUBMITTED"
