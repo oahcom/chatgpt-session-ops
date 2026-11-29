@@ -767,6 +767,12 @@ ownership is pinned. A pre-POST requirements 429 is retryable only after the
 cooldown was durably recorded; a 429 after the POST boundary remains
 `OUTCOME_UNKNOWN` and is never replayed.
 
+A retryable `NOT_SUBMITTED` preflight failure may be re-armed by replaying
+the same idempotency key after its pinned-account cooldown expires. It reuses
+the same immutable Attempt, restores a private prompt file, and requires the
+WorkItem and original SessionLink to remain active. `POST_STARTED` and
+`OUTCOME_UNKNOWN` are never re-armed.
+
 A WorkItem receipt in `EVIDENCE_DURABLE` has already completed the remote
 side effect. Retrying it is local-only finalization: the same idempotency key
 may wake the finalizer, but must never enqueue another conversation POST.
