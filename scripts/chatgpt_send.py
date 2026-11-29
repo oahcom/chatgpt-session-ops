@@ -8267,6 +8267,26 @@ def reconcile_work_item_submit(
         assistant_message_id = _verify_work_item_mapping(
             mapping_body, user_message_id, prompt_text, digest, reply, conv_id
         )
+        mapping_data = json.loads(_as_text(mapping_body))
+        mapping_nodes = mapping_data.get("mapping") if isinstance(mapping_data, dict) else None
+        terminal_messages = [
+            node.get("message")
+            for node in mapping_nodes.values()
+            if isinstance(node, dict)
+            and isinstance(node.get("message"), dict)
+            and node["message"].get("id") == assistant_message_id
+        ] if isinstance(mapping_nodes, dict) else []
+        if (
+            len(terminal_messages) != 1
+            or terminal_messages[0].get("status") != "finished_successfully"
+            or terminal_messages[0].get("end_turn") is not True
+            or terminal_messages[0].get("recipient") not in (None, "all")
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "GET mapping does not prove a terminal finished assistant turn",
+                True,
+            )
         if getattr(api, "account", None) != account:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem reconciliation", True
