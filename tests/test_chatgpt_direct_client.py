@@ -82,6 +82,67 @@ def test_read_only_credential_vault_remains_eligible_for_account_preflight(tmp_p
     client.stop()
 
 
+
+
+
+def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client._executor, "submit"):
+        intent = client.enqueue(
+            principal_id="p1",
+            tenant_id="t1",
+            operation="session.create",
+            arguments={"account": "acct1", "prompt": "owner binding"},
+            idempotency_key="123e4567-e89b-42d3-a456-426614174099",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running' WHERE job_id=?",
+            (intent["job_id"],),
+        )
+    user_message_id = "123e4567-e89b-42d3-a456-426614174098"
+    client.mark_session_create_post_started(
+        intent["job_id"], "acct1", user_message_id, allowed_accounts=("acct1", "acct2")
+    )
+    client.mark_session_create_submitted(
+        intent["job_id"], "acct1", user_message_id, 200
+    )
+    with client._connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)
+        ).fetchone())
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    fake_api = SimpleNamespace(session=FakeSession())
+    client._cli.ChatGPTAPI = lambda account: fake_api
+    client._cli.load_prompt_text = lambda _path: "owner binding"
+    client._cli.reconcile_session_create = lambda *_args, **_kwargs: {
+        "conversation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "account": "acct1",
+        "archive_path": str(tmp_path / "reply.md"),
+        "archive_sha256": "a" * 64,
+        "archive_size": 10,
+        "reply_state": "captured",
+        "receipt_durable": True,
+    }
+    client._store_owner = lambda *_args: None
+    client._owner = lambda *_args: {"account": "acct2"}
+
+    with pytest.raises(SessionOpsError) as exc:
+        client._reconcile_session_create(row)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    with client._connect() as conn:
+        receipt = conn.execute(
+            "SELECT state,conversation_id FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert tuple(receipt) == ("SUBMITTED", None)
+
+
 def test_session_create_does_not_mutate_process_environment(tmp_path):
     client = make_client(tmp_path)
     client._validate_create_account = lambda _requested: ("acct1",)
