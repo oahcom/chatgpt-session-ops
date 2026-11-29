@@ -50,7 +50,7 @@ def test_second_requirements_failure_preserves_final_401_status():
     with patch.object(chatgpt_send, "load_prompt_text", return_value="ping"), \
          patch.object(chatgpt_send.time, "sleep"), \
          patch.dict(os.environ, {"CHATGPT_THINKING": "0"}):
-        result = chatgpt_send.send_prompt(
+        result = chatgpt_send._send_prompt_impl(
             api, None, "unused-prompt", new_chat=True
         )
 
