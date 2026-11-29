@@ -718,7 +718,8 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
         if not isinstance(provenance, MemoryProvenance):
             raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance must be a MemoryProvenance value")
-        if (provenance.source_type not in PROVENANCE_SOURCE_TYPES
+        if (not isinstance(provenance.source_type, str)
+                or provenance.source_type not in PROVENANCE_SOURCE_TYPES
                 or not _valid_nonempty_text(provenance.source_type, MAX_REQUEST_BYTES)
                 or not _valid_nonempty_text(provenance.source_id, MAX_REQUEST_BYTES)
                 or not _valid_nonempty_text(provenance.captured_at, MAX_REQUEST_BYTES)

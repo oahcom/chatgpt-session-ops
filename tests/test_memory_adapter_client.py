@@ -816,16 +816,17 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         self.assertEqual(self.invocations(), [])
 
     def test_provenance_source_type_must_be_from_contract_enum(self) -> None:
-        with self.assertRaises(MemoryAdapterError) as caught:
-            self.client("store_ok").store(
-                work_item_id=self.work_item_id,
-                session_id="session-001",
-                content="small",
-                provenance=MemoryProvenance(
-                    "arbitrary_source", "source", "2026-11-21T10:00:00Z"
-                ),
-            )
-        self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
+        for source_type in ("arbitrary_source", []):
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok").store(
+                    work_item_id=self.work_item_id,
+                    session_id="session-001",
+                    content="small",
+                    provenance=MemoryProvenance(
+                        source_type, "source", "2026-11-21T10:00:00Z"
+                    ),
+                )
+            self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
         self.assertEqual(self.invocations(), [])
 
     def test_reserved_contract_metadata_key_is_rejected_before_spawn(self) -> None:
