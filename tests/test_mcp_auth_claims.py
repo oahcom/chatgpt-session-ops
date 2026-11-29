@@ -80,7 +80,7 @@ class TestRequiredScopesForTool(unittest.TestCase):
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.send"),
-            ("session_ops.chatgpt.session.write",),
+            ("session_ops.session.write",),
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.list"),
@@ -88,7 +88,7 @@ class TestRequiredScopesForTool(unittest.TestCase):
         )
         self.assertEqual(
             required_scopes_for_tool("chatgpt.session.read"),
-            ("session_ops.chatgpt.session.read",),
+            ("session_ops.session.read",),
         )
 
     def test_unknown_tool_raises(self):
