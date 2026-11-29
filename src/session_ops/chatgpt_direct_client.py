@@ -2592,6 +2592,14 @@ class ChatGPTDirectClient:
                         "OUTCOME_UNKNOWN",
                         detail + "; conversation POST may have been accepted",
                     ) from exc
+                if code == "NOT_SUBMITTED":
+                    status = getattr(exc, "status", None)
+                    if status in (0, 502, 503, 504):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "WorkItem requirements/proxy preflight failed before conversation POST",
+                            retryable=True,
+                        ) from exc
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
                 raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
@@ -2724,9 +2732,10 @@ class ChatGPTDirectClient:
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
         if status == 429 and send_certainty == "NOT_SUBMITTED":
-            # A definitive 429 from requirements preflight or the conversation
-            # POST is known not-submitted. Preserve that outcome, cool down only
-            # the bound account, and never rotate an existing conversation.
+            # A requirements-preflight 429 is known not-submitted because no
+            # conversation POST was made. A conversation-POST 429 remains UNKNOWN
+            # in ChatGPTAPI.send and never enters this branch. Cool only the bound
+            # account; existing conversations cannot rotate to another account.
             cooldown_persisted = self._cooldown_bound_account_after_429(account)
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
