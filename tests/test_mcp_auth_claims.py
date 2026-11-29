@@ -90,6 +90,10 @@ class TestRequiredScopesForTool(unittest.TestCase):
             required_scopes_for_tool("chatgpt.session.read"),
             ("session_ops.session.read",),
         )
+        self.assertEqual(
+            required_scopes_for_tool("chatgpt.job.get"),
+            ("session_ops.session.read",),
+        )
 
     def test_unknown_tool_raises(self):
         for name in ("work_item.delete", "", "WORK_ITEM.GET"):
