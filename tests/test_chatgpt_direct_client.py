@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import src.session_ops.chatgpt_direct_client as direct_client_module
 from src.session_ops.chatgpt_direct_client import (
     _ACTIVE_DIRECT_CLIENTS,
     CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
@@ -212,8 +213,10 @@ def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
                 ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
             )
         lock_path = tmp_path / "runtime" / ".chatgpt-direct-client.lock"
-        assert lock_path.exists()
+        database_lock_path = tmp_path / "mcp.sqlite3.lock"
+        assert lock_path.exists() and database_lock_path.exists()
         assert lock_path.stat().st_mode & 0o777 == 0o600
+        assert database_lock_path.stat().st_mode & 0o777 == 0o600
         alias = tmp_path / "queue-alias.sqlite3"
         alias.symlink_to(tmp_path / "mcp.sqlite3")
         child = """import sys
@@ -237,9 +240,10 @@ else:
     raise SystemExit(3)
 """
         repo_root = Path(__file__).resolve().parents[1]
-        for database_path, expected in (
-            (tmp_path / "other.sqlite3", "SERVICE_UNAVAILABLE"),
-            (alias, "PermissionError"),
+        for database_path, runtime_dir, expected in (
+            (tmp_path / "other.sqlite3", tmp_path / "runtime", "SERVICE_UNAVAILABLE"),
+            (tmp_path / "mcp.sqlite3", tmp_path / "other-runtime", "SERVICE_UNAVAILABLE"),
+            (alias, tmp_path / "runtime", "PermissionError"),
         ):
             result = subprocess.run(
                 [
@@ -249,7 +253,7 @@ else:
                     str(database_path),
                     str(repo_root),
                     str(tmp_path / "accounts"),
-                    str(tmp_path / "runtime"),
+                    str(runtime_dir),
                     expected,
                 ],
                 cwd=repo_root,
@@ -1068,6 +1072,39 @@ def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp
     assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-2"
 
 
+def test_explicit_create_requirements_503_is_dependency_unavailable_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    failed_preflight = {
+        "last": {"conv_id": "old"},
+        "unavailable": {
+            "acct2": {
+                "reason": "HTTP 503 requirements unavailable before conversation POST",
+                "ttl": 60,
+            }
+        },
+    }
+    with patch.object(
+        client._cli,
+        "load_rotation",
+        side_effect=[{"operator_disabled": []}, previous, failed_preflight],
+    ), patch.object(client._cli, "create_chat_rotating", return_value=1):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert "before conversation POST" in str(exc)
+        else:
+            raise AssertionError("requirements 503 was not classified as a pre-POST dependency failure")
+
+
 @pytest.mark.parametrize("reply_complete", [False, None])
 def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_again(
     tmp_path, reply_complete
@@ -1457,15 +1494,53 @@ def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rot
         client.stop()
 
 
-def test_gc_finalizer_releases_runtime_flock_before_cli_owner(tmp_path):
+def test_gc_finalizer_keeps_owner_lock_until_both_flocks_are_released(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     database_path = tmp_path / "replacement.sqlite3"
     repository_root = client.repository_root
     accounts_dir = client.accounts_dir
     runtime_dir = client.runtime_dir
+    holder = [client]
     del client
-    gc.collect()
 
+    entered_release = threading.Event()
+    allow_release = threading.Event()
+    original_release = direct_client_module._release_process_lock_files
+
+    def blocked_release(lock_files):
+        entered_release.set()
+        if not allow_release.wait(5):
+            raise AssertionError("finalizer did not receive permission to release its locks")
+        original_release(lock_files)
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", blocked_release
+    )
+
+    def collect_owner():
+        holder.clear()
+        gc.collect()
+
+    collector = threading.Thread(target=collect_owner)
+    collector.start()
+    try:
+        assert entered_release.wait(3), "GC finalizer did not begin lock release"
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+    finally:
+        allow_release.set()
+        collector.join(timeout=5)
+    assert not collector.is_alive()
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", original_release
+    )
     replacement = ChatGPTDirectClient(
         database_path,
         repository_root=repository_root,
@@ -1535,6 +1610,53 @@ def test_runtime_directory_is_tightened_before_cli_locking(tmp_path):
         assert runtime_dir.stat().st_mode & 0o777 == 0o700
     finally:
         replacement.stop()
+
+
+def test_runtime_directory_tightening_cannot_follow_a_replaced_path(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir, 0o755)
+    external = tmp_path / "external-runtime"
+    external.mkdir(mode=0o755)
+    pinned = tmp_path / "runtime-pinned"
+    original_fchmod = os.fchmod
+    swapped = False
+
+    def race_path_fchmod(fd, mode):
+        nonlocal swapped
+        result = original_fchmod(fd, mode)
+        if mode == 0o700 and not swapped:
+            # Replace the path after the runtime directory is pinned/open.
+            # The implementation must chmod the held directory fd and reject
+            # the changed pathname, never follow the new symlink target.
+            runtime_dir.rename(pinned)
+            runtime_dir.symlink_to(external, target_is_directory=True)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(os, "fchmod", race_path_fchmod)
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+        assert swapped
+        assert runtime_dir.is_symlink()
+        assert external.stat().st_mode & 0o777 == 0o755
+        assert pinned.stat().st_mode & 0o777 == 0o700
+    finally:
+        if runtime_dir.is_symlink():
+            runtime_dir.unlink()
+        if pinned.exists():
+            pinned.rename(runtime_dir)
 
 
 def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):

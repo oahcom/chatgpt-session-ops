@@ -7516,7 +7516,15 @@ def _send_prompt_impl(
             req_token, proof = api.requirements()
             if not req_token:
                 print("FAIL: no requirements token", flush=True)
-                return 0, None, None
+                # requirements is a pre-POST gate. Preserve an authoritative
+                # HTTP failure so _attempt_create can cool down/rotate the
+                # account; never collapse 401/403/429/5xx into status 0.
+                # HTTP 200 without a usable token is a malformed preflight,
+                # not a successful conversation POST.
+                requirements_status = getattr(api, "last_status", 0)
+                if requirements_status == 200:
+                    requirements_status = 0
+                return requirements_status, None, None
 
         t0 = time.time()
         # A16：思考模式单条实测可达 19 分钟，7 分钟会误杀；分档超时按是否思考给
@@ -8544,9 +8552,20 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         reason, ttl = "HTTP 403（PoW/风控，冷却后重试）", COOLDOWN_403
     elif status == 429:
         reason, ttl = "HTTP 429 限速冷却", COOLDOWN_429
-    elif status == 0 and name == "nologin":
+    elif status == 0 and name == "nologin" and getattr(api, "last_status", 0) != 200:
         reason, ttl = "匿名浏览器通道不可用（CDP/Turnstile）", 1800
-
+    elif status == 0:
+        last_status = getattr(api, "last_status", 0)
+        if last_status == 200:
+            reason = "requirements response missing token (HTTP 200); conversation POST not submitted"
+        else:
+            reason = "requirements transport failure before conversation POST (HTTP status unavailable)"
+        ttl = 60
+    elif type(status) is int and status >= 500:
+        reason, ttl = (
+            "HTTP %s requirements unavailable before conversation POST" % status,
+            60,
+        )
     def failed(s):
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
         if reason:
