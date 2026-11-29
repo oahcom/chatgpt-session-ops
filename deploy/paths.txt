@@ -1,9 +1,10 @@
 # Runtime entry point
 scripts/run_mcp_server.py
+
+# In-process ChatGPT execution dependencies
 scripts/chatgpt_send.py
 scripts/pow_solver.py
 
-# In-process ChatGPT execution dependency
 
 # Application package
 src/session_ops/__init__.py

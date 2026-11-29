@@ -108,11 +108,12 @@ were installed from that commit. Section 8 states what is.
 ## 1. Deployment authority
 
 `oahcom/chatgpt-session-ops` is the sole source repository for the MCP server
-and its ChatGPT runtime. `/opt/so-mcp` is deprecated: it is neither a source
-checkout nor a deployment target. The active deployment tree is
-`/srv/chatgpt-session-ops`; do not use the deprecated path as a development,
-repair, or deployment basis. The Gateway/sidecar path is not part of this
-deployment.
+and its ChatGPT runtime. `/srv/chatgpt-session-ops` is the immutable production
+deployment artifact built from that repository; it is not a second source tree
+and must not be edited independently. `/srv/chatgpt-session-ops-source` is a
+separate operator checkout, not the running deployment. The retired
+`/opt/so-mcp` path is not a deployment target; its preserved copy is migration
+rollback material only. The Gateway/sidecar path is not part of this deployment.
 
 The only deployment authority is a full Git commit SHA from
 `oahcom/chatgpt-session-ops`'s GitHub `main` history.
@@ -260,7 +261,7 @@ PY
 ```
 
 Do not put mutable rotation/ownership/proxy files or live credentials under
-`/opt/so-mcp`. `ChatGPTDirectClient` redirects the CLI's mutable state into
+`/srv/chatgpt-session-ops`. `ChatGPTDirectClient` redirects the CLI's mutable state into
 `/var/lib/so-mcp/chatgpt-session-ops`; account credentials remain in the
 separate `/var/lib/chatgpt-session-ops/accounts` vault. File-based proxy
 configuration, when used, is stored as `proxy.json` under the runtime path.
@@ -505,25 +506,24 @@ Both run before `uvicorn.run()`, so a bad value in any row is a failed start;
 only the message and the traceback frame differ.
 
 `SO_MCP_DB` is only checked against the literal `:memory:`, not for being
-absolute; a relative path resolves against `WorkingDirectory=/srv/chatgpt-session-ops`.
-The unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp` and
+absolute; a relative path resolves against `WorkingDirectory=/srv/chatgpt-session-ops`. The
+unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp` and
 `ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts`. The database must live
-under `/var/lib/so-mcp` or SQLite fails to create its WAL files at runtime. The
-same database file is used by the MCP service and trusted WorkItem delivery in
-`scripts/chatgpt_send.py` (`--db`, or `SO_MCP_DB`), preserving atomic WorkItem
-terminal-state publication and the Events outbox. A separate Events database
-is rejected.
-
+under `/var/lib/so-mcp` or SQLite fails to create its WAL files at runtime.
 The service's `chatgpt-sender` primary group grants read-only access to the
 existing credential vault; do not grant the MCP process write access to
 credentials. Account preflight requires only read access to `cookies.json` and
 `access_token.txt`; cookie warm-up writes are best-effort and may be skipped on
 the read-only vault. Writable CLI state and prompt files stay under the runtime
-directory.
+directory. The WorkItem database is also the Events outbox database; a separate
+Events database is rejected to preserve atomic terminal-state publication.
 
 `CHATGPT_SESSION_OPS_ACCOUNTS_DIR` and `CHATGPT_SESSION_OPS_RUNTIME_DIR` are the
 only runtime path settings for the in-process direct client. Do not override
-them to point into the application tree: it is intentionally read-only.
+them to point into `/srv/chatgpt-session-ops`: the application tree is
+intentionally read-only. The same `SO_MCP_DB` file is also what
+`scripts/chatgpt_send.py` opens for trusted WorkItem delivery (`--db`, or the
+`SO_MCP_DB` environment variable in that process), so both must name one path.
 
 `scripts/run_mcp_server.py` also reads `LOG_LEVEL` for the Python logger
 (`logging.basicConfig`). It is not validated, has no failure mode, and is not
@@ -1110,15 +1110,17 @@ The command needs permission to read the environment file and the database and
 to write `/etc/so-mcp/manifest.json`. The manifest records hashes and metadata
 for the external objects; it does not copy the environment file's contents.
 
-The extra allowlist entries above preserve pre-existing legacy files in the
-current `/opt/so-mcp` tree. In particular, `scripts/accounts/**` contains
-legacy credential material, `scripts/logs/**` contains conversation logs, and
-`scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth artifacts.
-They are intentionally excluded from the new release artifact but must remain
-untouched in the existing tree. Do not replace these patterns with a broad
-`scripts/**` wildcard, and do not delete or move the matched files as part of
-this deployment. Before deployment, verify that the root-only rollback
-snapshot covers every matched file.
+The extra allowlist entries are compatibility guards for files that may exist
+in a retired legacy deployment tree. In particular, `scripts/accounts/**`
+contains legacy credential material, `scripts/logs/**` contains conversation
+logs, and `scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth
+artifacts. They are intentionally excluded from the new release artifact.
+The retired `/opt/so-mcp` tree is preserved only in the migration backup under
+`/var/backups/so-mcp/migration-20261129/legacy-opt-so-mcp/`; do not copy these
+legacy files into the active `/srv/chatgpt-session-ops` deployment. Do not
+replace these patterns with a broad `scripts/**` wildcard, and do not delete
+or move the matched files from rollback material. Before any retirement
+cleanup, verify that the root-only rollback snapshot covers every matched file.
 
 The generator rejects a database path that is not absolute or does not name an
 existing file. That catches a mistyped path or an unmounted volume at

@@ -28,6 +28,7 @@ def test_service_uses_the_immutable_runtime_artifact():
     service = (root / "deploy" / "so-mcp.service").read_text()
     assert "WorkingDirectory=/srv/chatgpt-session-ops" in service
     assert "ExecStart=/srv/chatgpt-session-ops/.venv/bin/python -m scripts.run_mcp_server" in service
+    assert "/opt/so-mcp" not in service
     assert "SenderGatewayClient" not in service
     assert "Group=chatgpt-sender" in service
     assert "Environment=CHATGPT_SESSION_OPS_ACCOUNTS_DIR=/var/lib/chatgpt-session-ops/accounts" in service
