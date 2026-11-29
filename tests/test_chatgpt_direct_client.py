@@ -1339,4 +1339,3 @@ def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
         assert "operator recovery is required" in str(exc)
     else:
         raise AssertionError("startup must remain interlocked after unpersistable quarantine")
-
