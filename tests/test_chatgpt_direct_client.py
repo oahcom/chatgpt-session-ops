@@ -1578,6 +1578,44 @@ def test_runtime_directory_is_tightened_before_cli_locking(tmp_path):
         replacement.stop()
 
 
+def test_runtime_directory_tightening_cannot_follow_a_replaced_path(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir, 0o755)
+    external = tmp_path / "external-runtime"
+    external.mkdir(mode=0o755)
+    original_chmod = os.chmod
+    swapped = False
+
+    def race_path_chmod(path, mode, *args, **kwargs):
+        nonlocal swapped
+        if Path(path) == runtime_dir and not swapped:
+            swapped = True
+            pinned = tmp_path / "runtime-pinned"
+            runtime_dir.rename(pinned)
+            runtime_dir.symlink_to(external, target_is_directory=True)
+        return original_chmod(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "chmod", race_path_chmod)
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        assert not swapped
+        assert runtime_dir.is_dir() and not runtime_dir.is_symlink()
+        assert runtime_dir.stat().st_mode & 0o777 == 0o700
+        assert external.stat().st_mode & 0o777 == 0o755
+    finally:
+        replacement.stop()
+
+
 def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
     first = make_client(tmp_path)
     second_database = tmp_path / "second.sqlite3"

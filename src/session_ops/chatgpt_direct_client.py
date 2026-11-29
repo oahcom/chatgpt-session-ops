@@ -202,53 +202,103 @@ class ChatGPTDirectClient:
         """Enforce one process per DB and one process per account runtime.
 
         Acquire the durable queue DB lock first, then the shared account/runtime
-        lock. Every DirectClient follows this fixed order to avoid lock cycles.
+        lock. The runtime directory and lock entry stay pinned through openat so
+        a path replacement cannot redirect permission changes or lock creation.
         """
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        runtime_info = self.runtime_dir.lstat()
-        if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+        required_dir_flags = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
+        if (
+            any(not hasattr(os, flag) for flag in required_dir_flags)
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or not hasattr(os, "fchmod")
+        ):
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
-                "runtime directory must be a directory owned by the service user",
+                "secure runtime locking requires O_DIRECTORY, O_NOFOLLOW, dir_fd, and fchmod support",
             )
-        if runtime_info.st_mode & 0o077:
-            os.chmod(self.runtime_dir, 0o700)
 
-        lock_specs = (
-            (
-                Path(str(self.database_path) + ".lock"),
-                "another SO MCP process already owns this ChatGPT queue database",
-            ),
-            (
-                self.runtime_dir / ".chatgpt-direct-client.lock",
-                "another SO MCP process already owns this ChatGPT runtime directory",
-            ),
-        )
+        runtime_dir_fd = None
         lock_files = []
         try:
-            for lock_path, conflict_detail in lock_specs:
-                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-                fd = os.open(lock_path, flags, 0o600)
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+            runtime_info = os.fstat(runtime_dir_fd)
+            if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be a real directory owned by the service user",
+                )
+            if runtime_info.st_mode & 0o077:
+                os.fchmod(runtime_dir_fd, 0o700)
+                runtime_info = os.fstat(runtime_dir_fd)
+            if runtime_info.st_mode & 0o077:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be private (mode 0700)",
+                )
+            self._runtime_dir_identity = (runtime_info.st_dev, runtime_info.st_ino)
+
+            lock_specs = (
+                (
+                    Path(str(self.database_path) + ".lock"),
+                    None,
+                    "another SO MCP process already owns this ChatGPT queue database",
+                ),
+                (
+                    ".chatgpt-direct-client.lock",
+                    runtime_dir_fd,
+                    "another SO MCP process already owns this ChatGPT runtime directory",
+                ),
+            )
+            for lock_path, directory_fd, conflict_detail in lock_specs:
+                fd = None
                 try:
+                    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+                    if directory_fd is None:
+                        fd = os.open(lock_path, flags, 0o600)
+                    else:
+                        fd = os.open(lock_path, flags, 0o600, dir_fd=directory_fd)
                     info = os.fstat(fd)
-                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                    ):
                         raise SessionOpsError(
                             "DEPENDENCY_UNAVAILABLE",
-                            "direct ChatGPT process lock must be a regular file owned by the service user",
+                            "direct ChatGPT process lock must be a singly-linked regular file owned by the service user",
                         )
                     os.fchmod(fd, 0o600)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     except BlockingIOError as exc:
                         raise SessionOpsError("SERVICE_UNAVAILABLE", conflict_detail) from exc
-                    lock_files.append(os.fdopen(fd, "a+"))
-                except BaseException:
-                    os.close(fd)
-                    raise
+                    lock_file = os.fdopen(fd, "a+")
+                    fd = None
+                    lock_files.append(lock_file)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+
+            # Confirm the path still names the directory whose fd owns the lock.
+            path_info = os.stat(self.runtime_dir, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(path_info.st_mode)
+                or (path_info.st_dev, path_info.st_ino) != self._runtime_dir_identity
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed while process locks were being acquired",
+                )
             return tuple(lock_files)
         except BaseException:
             _release_process_lock_files(lock_files)
             raise
+        finally:
+            if runtime_dir_fd is not None:
+                os.close(runtime_dir_fd)
 
     def _release_process_lock(self) -> None:
         lock_files = self._process_lock_files
@@ -270,30 +320,53 @@ class ChatGPTDirectClient:
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
-        self.prompt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        runtime_info = self.runtime_dir.lstat()
-        if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
-            raise SessionOpsError(
-                "DEPENDENCY_UNAVAILABLE",
-                "runtime directory must be a directory owned by the service user",
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
             )
-        if runtime_info.st_mode & 0o077:
-            # Tighten an existing legacy directory rather than silently using
-            # a world/group-readable location for credentials and quarantine state.
-            try:
-                os.chmod(self.runtime_dir, 0o700)
-            except OSError as exc:
+        except OSError as exc:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime directory must be a real directory") from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
-                    "runtime directory permissions cannot be made private",
-                ) from exc
-            runtime_info = self.runtime_dir.lstat()
-        if runtime_info.st_mode & 0o077:
-            raise SessionOpsError(
-                "DEPENDENCY_UNAVAILABLE",
-                "runtime directory must be private (mode 0700)",
-            )
+                    "runtime directory must be a directory owned by the service user",
+                )
+            expected_identity = getattr(self, "_runtime_dir_identity", None)
+            if expected_identity and (runtime_info.st_dev, runtime_info.st_ino) != expected_identity:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed after process lock acquisition",
+                )
+            if runtime_info.st_mode & 0o077:
+                os.fchmod(runtime_dir_fd, 0o700)
+                runtime_info = os.fstat(runtime_dir_fd)
+            if runtime_info.st_mode & 0o077:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be private (mode 0700)",
+                )
+        finally:
+            os.close(runtime_dir_fd)
+
+        # Create children only after the pinned runtime root is private.
+        self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
+        prompt_stat = self.prompt_dir.lstat()
+        if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+        prompt_dir_fd = os.open(
+            self.prompt_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            if not stat.S_ISDIR(os.fstat(prompt_dir_fd).st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+            os.fchmod(prompt_dir_fd, 0o700)
+        finally:
+            os.close(prompt_dir_fd)
         (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
         self._sync_runtime_accounts()
 
