@@ -128,8 +128,16 @@ def main():
     try:
         if service_vault:
             auth_root = os.path.abspath(os.environ["CHATGPT_AUTH_DIR"])
-            ensure_directory(auth_root, directory_mode, target_gid)
-            outdir = os.path.join(auth_root, acct)
+            root_info = os.lstat(auth_root)
+            if not stat.S_ISDIR(root_info.st_mode):
+                die("CHATGPT_AUTH_DIR must be a real directory, not a symlink")
+            if os.geteuid() != 0 and root_info.st_uid != os.geteuid():
+                die("CHATGPT_AUTH_DIR must be owned by the provisioning user")
+            if root_info.st_gid != target_gid or not (root_info.st_mode & stat.S_IXGRP):
+                die("CHATGPT_AUTH_DIR must be traversable by CHATGPT_AUTH_GID")
+            accounts_root = os.path.join(auth_root, "accounts")
+            ensure_directory(accounts_root, directory_mode, target_gid)
+            outdir = os.path.join(accounts_root, acct)
             ensure_directory(outdir, directory_mode, target_gid)
         elif acct == "acct1":
             # acct1's legacy location is the scripts directory; do not chmod it.
