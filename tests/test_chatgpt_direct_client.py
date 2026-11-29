@@ -1206,3 +1206,45 @@ def test_429_with_unknown_send_certainty_does_not_mark_account_cooldown(tmp_path
             assert "acct1" not in client._cli.load_rotation()["unavailable"]
     finally:
         client.stop()
+
+def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429-persist-failure", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="NOT_SUBMITTED")
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 429, None, None
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ), patch.object(client._cli, "mutate_rotation", side_effect=OSError("disk unavailable")):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={
+                    "conversation_id": "c429-persist-failure",
+                    "prompt": "send once",
+                    "account": "auto",
+                },
+                idempotency_key="known-429-persist-failure",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is False
+            assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
+
