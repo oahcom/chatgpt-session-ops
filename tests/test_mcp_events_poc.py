@@ -10,6 +10,7 @@ import time
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -1299,4 +1300,64 @@ class TestDefaultPinnedTransportLifecycle(unittest.TestCase):
         self.assertEqual(
             [json.loads(request.data.decode("utf-8")).get("type") for request in requests],
             ["verification", None],
+        )
+
+
+class TestCallbackRedirectRejected(unittest.TestCase):
+    def test_callback_post_does_not_follow_redirect(self):
+        url = "https://callback.example.test/events"
+        redirected = "https://attacker.example.test/collect"
+        requests = []
+        captured = {}
+
+        class PinnedHandler:
+            def __init__(self, pinned_ip, *, deadline=None, total_timeout=None):
+                captured["pinned_ip"] = pinned_ip
+
+            def cancel_deadlines(self):
+                pass
+
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    302,
+                    "Found",
+                    {"Location": redirected},
+                    io.BytesIO(b"redirect"),
+                )
+
+        def build_opener(*handlers):
+            captured["handlers"] = handlers
+            return Opener()
+
+        with (
+            patch(
+                "src.session_ops.mcp_events._resolve_validated_address",
+                return_value="93.184.216.34",
+            ),
+            patch("src.session_ops.mcp_events._PinnedHTTPSHandler", PinnedHandler),
+            patch(
+                "src.session_ops.mcp_events.urllib.request.build_opener",
+                side_effect=build_opener,
+            ),
+        ):
+            status, body = _post_public_https(
+                url, b'{"type":"verification"}', {"Content-Type": "application/json"}
+            )
+
+        self.assertEqual(status, 302)
+        self.assertEqual(body, b"redirect")
+        self.assertEqual(len(requests), 1, "the redirect target must never be requested")
+        self.assertEqual(captured["pinned_ip"], "93.184.216.34")
+        redirect_handler = next(
+            handler for handler in captured["handlers"]
+            if isinstance(handler, urllib.request.HTTPRedirectHandler)
+        )
+        self.assertIsNone(
+            redirect_handler.redirect_request(
+                requests[0], None, 302, "Found",
+                {"Location": redirected}, redirected,
+            )
         )
