@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -203,6 +204,11 @@ elif scenario == "bad_version":
 elif scenario == "crash":
     sys.stderr.write("boom\n")
     sys.exit(3)
+elif scenario == "descendant_holds_pipes":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    with open(os.environ["FAKE_CHILD_PID_FILE"], "w", encoding="utf-8") as f:
+        f.write(str(child.pid))
+    # The direct child exits, but the descendant inherits both output pipes.
 elif scenario == "timeout":
     time.sleep(5)
     emit(ok({"memory_id": "mem-1"}))
@@ -507,6 +513,53 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
                 provenance=self.provenance(),
             )
         self.assertEqual(ctx.exception.code, "ADAPTER_TIMEOUT")
+
+    def test_timeout_kills_pipe_holding_descendant_and_joins_all_threads(self) -> None:
+        pid_file = Path(self.tmpdir) / "descendant.pid"
+        os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
+        client = self.client("descendant_holds_pipes", timeout_seconds=0.3)
+        started = time.monotonic()
+        with self.assertRaises(MemoryAdapterError) as ctx:
+            client.store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="c",
+                provenance=self.provenance(),
+            )
+        elapsed = time.monotonic() - started
+        self.assertEqual(ctx.exception.code, "ADAPTER_TIMEOUT")
+        self.assertLessEqual(
+            elapsed, 1.3,
+            "call exceeded the 0.3s deadline plus finite cleanup allowance",
+        )
+
+        descendant_pid = int(pid_file.read_text(encoding="ascii"))
+        deadline = time.monotonic() + 1.0
+        state = None
+        while time.monotonic() < deadline:
+            try:
+                raw = Path("/proc/%d/stat" % descendant_pid).read_text(encoding="ascii")
+            except FileNotFoundError:
+                state = None
+                break
+            fields = raw[raw.rfind(")") + 2:].split()
+            state = fields[0] if fields else "UNKNOWN"
+            if state in ("Z", "X"):
+                break
+            time.sleep(0.01)
+        self.assertIn(
+            state, (None, "Z", "X"),
+            "pipe-holding descendant is still active (state=%r)" % state,
+        )
+        leaked = [
+            thread.name for thread in threading.enumerate()
+            if thread.is_alive() and thread.name in {
+                "memory-adapter-request-writer",
+                "memory-adapter-stdout-drain",
+                "memory-adapter-stderr-drain",
+            }
+        ]
+        self.assertEqual(leaked, [], "adapter worker threads leaked")
 
     def test_non_zero_exit_maps_to_adapter_crashed(self) -> None:
         # Assertion 22

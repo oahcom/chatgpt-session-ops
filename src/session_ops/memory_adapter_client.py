@@ -14,6 +14,7 @@ import os
 import signal
 import subprocess
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -107,7 +108,8 @@ def _bounded(text: str | None) -> str:
 def _run_bounded_process(
     command: Sequence[str], request: bytes, timeout_seconds: float
 ) -> tuple[int, bytes, bytes, bool, bool]:
-    """Run one adapter call while bounding both output pipes in memory."""
+    """Run one adapter call under a single deadline and bound both output pipes."""
+    deadline = time.monotonic() + timeout_seconds
     process = subprocess.Popen(
         list(command),
         stdin=subprocess.PIPE,
@@ -119,6 +121,9 @@ def _run_bounded_process(
     )
     overflow = threading.Event()
     output: dict[str, bytes] = {"stdout": b"", "stderr": b""}
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
 
     def stop_group() -> None:
         try:
@@ -146,10 +151,16 @@ def _run_bounded_process(
             pipe.close()
 
     stdout_thread = threading.Thread(
-        target=drain, args=("stdout", process.stdout, MAX_STDOUT_BYTES), daemon=True
+        target=drain,
+        args=("stdout", process.stdout, MAX_STDOUT_BYTES),
+        name="memory-adapter-stdout-drain",
+        daemon=True,
     )
     stderr_thread = threading.Thread(
-        target=drain, args=("stderr", process.stderr, MAX_STDERR_BYTES), daemon=True
+        target=drain,
+        args=("stderr", process.stderr, MAX_STDERR_BYTES),
+        name="memory-adapter-stderr-drain",
+        daemon=True,
     )
     stdout_thread.start()
     stderr_thread.start()
@@ -163,31 +174,66 @@ def _run_bounded_process(
         finally:
             process.stdin.close()
 
-    writer = threading.Thread(target=write_request, daemon=True)
+    writer = threading.Thread(
+        target=write_request,
+        name="memory-adapter-request-writer",
+        daemon=True,
+    )
     writer.start()
+
     timed_out = False
     try:
-        process.wait(timeout=timeout_seconds)
+        process.wait(timeout=remaining())
     except subprocess.TimeoutExpired:
         timed_out = True
-        stop_group()
-        process.wait()
+
     if overflow.is_set():
         stop_group()
-        process.wait()
-    writer.join(timeout=1)
-    stdout_thread.join(timeout=2)
-    stderr_thread.join(timeout=2)
-    if writer.is_alive() or stdout_thread.is_alive() or stderr_thread.is_alive():
-        # A descendant may have inherited a pipe after the direct child exited.
-        # Do not return while a reader/writer can remain blocked indefinitely.
-        stop_group()
-        process.wait()
-        writer.join()
-        stdout_thread.join()
-        stderr_thread.join()
-    return process.returncode, output["stdout"], output["stderr"], timed_out, overflow.is_set()
 
+    # The writer, direct-child wait, and both pipe drains share the same
+    # absolute deadline. A direct child may exit while a descendant keeps the
+    # inherited stdout/stderr descriptors open, so process.wait() alone is not
+    # sufficient to establish completion.
+    for thread in (writer, stdout_thread, stderr_thread):
+        thread.join(timeout=remaining())
+
+    if time.monotonic() >= deadline:
+        timed_out = True
+
+    if any(thread.is_alive() for thread in (writer, stdout_thread, stderr_thread)):
+        if time.monotonic() >= deadline:
+            timed_out = True
+        stop_group()
+
+    if timed_out or overflow.is_set():
+        stop_group()
+
+    # Reap the direct child and finish thread cleanup with a separate, finite
+    # cleanup budget. Never perform an unbounded wait/join after the deadline.
+    cleanup_seconds = 0.25
+    try:
+        process.wait(timeout=cleanup_seconds)
+    except subprocess.TimeoutExpired:
+        stop_group()
+        process.kill()
+        try:
+            process.wait(timeout=cleanup_seconds)
+        except subprocess.TimeoutExpired:
+            # The process was killed; preserve bounded return even if the OS
+            # has not made the exit observable within the cleanup allowance.
+            pass
+
+    cleanup_deadline = time.monotonic() + cleanup_seconds
+    for thread in (writer, stdout_thread, stderr_thread):
+        thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+
+    return (
+        process.returncode if process.returncode is not None else -signal.SIGKILL,
+        output["stdout"],
+        output["stderr"],
+        timed_out,
+        overflow.is_set(),
+    )
 
 class MemoryAdapterClient:
     def __init__(
