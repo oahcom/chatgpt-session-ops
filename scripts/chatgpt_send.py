@@ -4942,6 +4942,8 @@ class ChatGPTAPI:
         """
         if status == 0:
             return "proxy"
+        if status == 401:
+            return "auth"
         b = body or ""
         if b.startswith("EXC"):
             return "proxy"
@@ -7189,6 +7191,12 @@ def _send_prompt_impl(
             kind = api.classify_failure(getattr(api, "last_status", 0),
                                         getattr(api, "last_body", ""))
             print("requirements 失败，定性=%s" % kind, flush=True)
+            if kind == "auth":
+                # A 401 is an account credential failure, not a transient
+                # condition worth a blind 60-second retry. Return the
+                # definitive pre-POST status so rotation can quarantine this
+                # account and continue with the next eligible identity.
+                return 401, None, None
             if kind == "proxy":
                 api.repair_proxy()
                 time.sleep(3)
