@@ -2146,6 +2146,7 @@ def test_failure_after_durable_evidence_becomes_finalize_only_pending(tmp_path):
     client.stop()
 
 
+@pytest.mark.parametrize("receipt_state", ["POST_STARTED", "OUTCOME_UNKNOWN"])
 def test_uncertain_work_item_submit_states_are_never_retryable(tmp_path, receipt_state):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     try:
