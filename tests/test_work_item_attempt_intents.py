@@ -188,3 +188,46 @@ def test_partial_prompt_write_failure_removes_created_file(tmp_path, monkeypatch
 
     assert list(client.prompt_dir.iterdir()) == []
     client.stop()
+
+
+def test_existing_session_job_key_conflicts_with_work_item_submit(tmp_path):
+    import hashlib
+
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    effective_args = {"account": "auto", "conversation_id": conversation_id, "prompt": "hello"}
+    payload_hash = hashlib.sha256(json.dumps(
+        {"operation": "session.send", "arguments": effective_args},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8")).hexdigest()
+    with client._connect() as conn:
+        conn.execute(
+            "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,created_at,payload_hash) "
+            "VALUES(?,?,?,?,?,'failed',?,?,?,?)",
+            ("cgj_" + str(uuid.uuid4()), principal.tenant_id, principal.principal_id,
+             "session.send", key, conversation_id, "auto", "2026-01-01T00:00:00Z", payload_hash),
+        )
+
+    with pytest.raises(SessionOpsError) as exc:
+        submit(client, principal, work_item, conversation_id, key)
+    assert exc.value.code == "CONFLICT"
+    with client._connect() as conn:
+        assert conn.execute("SELECT count(*) FROM chatgpt_work_item_attempts").fetchone()[0] == 0
+    client.stop()
+
+
+def test_work_item_attempt_key_conflicts_with_existing_enqueue_operation(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    submit(client, principal, work_item, conversation_id, key)
+
+    with pytest.raises(SessionOpsError) as exc:
+        client.enqueue(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            operation="session.send",
+            arguments={"conversation_id": conversation_id, "prompt": "hello"},
+            idempotency_key=key,
+        )
+    assert exc.value.code == "CONFLICT"
+    client.stop()

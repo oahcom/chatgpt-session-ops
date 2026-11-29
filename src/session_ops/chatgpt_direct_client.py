@@ -614,20 +614,34 @@ class ChatGPTDirectClient:
             request_digest = hashlib.sha256(json.dumps(
                 canonical_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
             ).encode("utf-8")).hexdigest()
-            existing = conn.execute(
-                "SELECT a.attempt_id, a.job_id, a.request_digest, j.status, j.created_at "
-                "FROM chatgpt_work_item_attempts a JOIN chatgpt_jobs j ON j.job_id=a.job_id "
-                "WHERE a.tenant_id=? AND a.principal_id=? AND a.operation=? AND a.idempotency_key=?",
-                (tenant_id, principal_id, operation, idempotency_key),
+            # Match enqueue()'s cross-operation idempotency contract. The
+            # database's historical UNIQUE constraint includes operation,
+            # so this lookup is required to prevent another operation from
+            # reusing the same tenant/principal key.
+            existing_job = conn.execute(
+                "SELECT job_id, operation, payload_hash, status, created_at "
+                "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+                (tenant_id, principal_id, idempotency_key),
             ).fetchone()
-            if existing:
-                if existing["request_digest"] != request_digest:
-                    raise SessionOpsError("CONFLICT", "idempotency key conflicts with a different WorkItem submit request")
+            if existing_job:
+                if existing_job["operation"] != operation or existing_job["payload_hash"] != request_digest:
+                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+                existing_attempt = conn.execute(
+                    "SELECT attempt_id, job_id, request_digest FROM chatgpt_work_item_attempts "
+                    "WHERE job_id=? AND tenant_id=? AND principal_id=? AND idempotency_key=?",
+                    (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
+                ).fetchone()
+                if (
+                    not existing_attempt
+                    or existing_attempt["job_id"] != existing_job["job_id"]
+                    or existing_attempt["request_digest"] != request_digest
+                ):
+                    raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
                 return {
-                    "attempt_id": existing["attempt_id"], "job_id": existing["job_id"],
-                    "operation": operation, "status": existing["status"],
-                    "created_at": existing["created_at"], "conversation_id": conversation_id,
+                    "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
+                    "operation": operation, "status": existing_job["status"],
+                    "created_at": existing_job["created_at"], "conversation_id": conversation_id,
                     "request_digest": request_digest,
                 }
 
