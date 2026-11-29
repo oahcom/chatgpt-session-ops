@@ -205,6 +205,18 @@ def test_requirements_solves_only_a_valid_pow_challenge():
     assert api.last_requirements_failure is None
 
 
+def test_requirements_normalizes_uppercase_pow_difficulty():
+    api = object.__new__(sender.ChatGPTAPI)
+    api.req = mock.Mock(return_value=(
+        200,
+        '{"token":"valid-token","proofofwork":{"seed":"seed-value","difficulty":"07A120"}}',
+    ))
+    with mock.patch.object(sender, "solve", return_value="valid-proof") as solve:
+        assert api.requirements() == ("valid-token", "valid-proof")
+    solve.assert_called_once_with("seed-value", "07a120")
+    assert api.last_requirements_failure is None
+
+
 def test_attempt_create_stops_when_429_cooldown_persistence_fails():
     api = RequirementsFailureAPI(429, "rate limited")
     state = {"failures": {}, "unavailable": {}}
