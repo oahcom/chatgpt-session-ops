@@ -653,8 +653,9 @@ class ChatGPTDirectClient:
                 );
             """)
             # CREATE TRIGGER IF NOT EXISTS leaves an older definition in place.
-            # Replace it on every initialization so existing DBs cannot downgrade
-            # POST_STARTED to NOT_SUBMITTED after a remote POST may have begun.
+            # Reinstall the legacy-column-safe transition guard here; the
+            # accepted-checkpoint extension is installed after its additive
+            # columns have been migrated below.
             conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
             conn.execute(
                 "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
@@ -663,8 +664,6 @@ class ChatGPTDirectClient:
                 "OLD.state = NEW.state OR "
                 "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
                 "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
-                "(OLD.state='OUTCOME_UNKNOWN' AND NEW.state='EVIDENCE_DURABLE' "
-                "AND OLD.submitted_at IS NOT NULL AND OLD.http_status=200 AND OLD.user_message_id IS NOT NULL) OR "
                 "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
                 ") "
                 "BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END"
@@ -720,6 +719,22 @@ class ChatGPTDirectClient:
                         "ALTER TABLE chatgpt_work_item_submit_receipts ADD COLUMN %s %s"
                         % (column, declaration)
                     )
+            # The accepted-checkpoint transition can only be installed
+            # after legacy databases have the three additive columns.
+            conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
+            conn.execute(
+                "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
+                "BEFORE UPDATE OF state ON chatgpt_work_item_submit_receipts "
+                "WHEN NOT ("
+                "OLD.state = NEW.state OR "
+                "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
+                "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
+                "(OLD.state='OUTCOME_UNKNOWN' AND NEW.state='EVIDENCE_DURABLE' "
+                "AND OLD.submitted_at IS NOT NULL AND OLD.http_status=200 AND OLD.user_message_id IS NOT NULL) OR "
+                "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
+                ") "
+                "BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END"
+            )
             # Recreate after the additive migration so the trigger always
             # protects the session-link identity on old and new databases.
             conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_identity_immutable")
