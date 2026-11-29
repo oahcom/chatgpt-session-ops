@@ -1071,6 +1071,39 @@ def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp
     assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-2"
 
 
+def test_explicit_create_requirements_503_is_dependency_unavailable_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    failed_preflight = {
+        "last": {"conv_id": "old"},
+        "unavailable": {
+            "acct2": {
+                "reason": "HTTP 503 requirements unavailable before conversation POST",
+                "ttl": 60,
+            }
+        },
+    }
+    with patch.object(
+        client._cli,
+        "load_rotation",
+        side_effect=[{"operator_disabled": []}, previous, failed_preflight],
+    ), patch.object(client._cli, "create_chat_rotating", return_value=1):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert "before conversation POST" in str(exc)
+        else:
+            raise AssertionError("requirements 503 was not classified as a pre-POST dependency failure")
+
+
 @pytest.mark.parametrize("reply_complete", [False, None])
 def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_again(
     tmp_path, reply_complete

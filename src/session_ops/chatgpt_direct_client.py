@@ -1002,6 +1002,8 @@ class ChatGPTDirectClient:
                                 raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
                             if "403" in reason:
                                 raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
+                            if "requirements" in reason or "HTTP 5" in reason:
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
                         elif exit_code == 1:
                             reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
                             if active and all("429" in reason for reason in reasons):
@@ -1010,6 +1012,8 @@ class ChatGPTDirectClient:
                                 raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
                             if any("403" in reason for reason in reasons):
                                 raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                            if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
                             raise SessionOpsError("RESOURCE_EXHAUSTED", "no active account could create a ChatGPT session")
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
                 finally:

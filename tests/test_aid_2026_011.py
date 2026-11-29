@@ -306,6 +306,170 @@ class AID2026011Tests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
 
+    def test_requirements_429_is_preserved_and_rotates_before_conversation_post(self):
+        """A repeated requirements 429 is pre-POST and must cool down the account."""
+        created = []
+
+        class Requirements429API:
+            def __init__(self, account):
+                self.account = account
+                self.is_anon = False
+                self.last_status = 429
+                self.last_body = '{"message":"rate limited"}'
+                self.requirements_calls = 0
+                self.send_calls = 0
+
+            def requirements(self):
+                self.requirements_calls += 1
+                self.last_status = 429
+                return None, None
+
+            def classify_failure(self, status, body):
+                return "rate_limit"
+
+            def _retry_after(self, fallback, body):
+                return 0
+
+            def send(self, *args, **kwargs):
+                self.send_calls += 1
+                raise AssertionError("conversation POST must not run without requirements")
+
+        def make_api(account):
+            api = Requirements429API(account)
+            created.append(api)
+            return api
+
+        def send_prompt(api, *_args, **_kwargs):
+            return m._send_prompt_impl(
+                api,
+                None,
+                "prompt.md",
+                new_chat=True,
+                thinking=False,
+                text="task body",
+            )
+
+        with (
+            mock.patch.object(m, "ChatGPTAPI", side_effect=make_api),
+            mock.patch.object(m, "send_prompt", side_effect=send_prompt),
+            mock.patch.object(m.time, "sleep"),
+            mock.patch("builtins.print"),
+        ):
+            state = m.load_rotation()
+            attempts = []
+            status, conversation_id = m._attempt_create(
+                state, "acct1", "prompt.md", attempts
+            )
+
+        self.assertEqual(status, 429)
+        self.assertIsNone(conversation_id)
+        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].send_calls, 0)
+        saved = self.read_rotation()
+        self.assertEqual(
+            saved["unavailable"]["acct1"]["reason"],
+            "HTTP 429 限速冷却",
+        )
+        self.assertEqual(
+            saved["unavailable"]["acct1"]["ttl"],
+            m.COOLDOWN_429,
+        )
+
+    def test_requirements_429_cools_first_account_and_continues_to_next_account(self):
+        created = []
+
+        class Requirements429API:
+            def __init__(self, account):
+                self.account = account
+                self.is_anon = False
+                self.last_status = 429
+                self.last_body = '{"message":"rate limited"}'
+                self.requirements_calls = 0
+                self.send_calls = 0
+
+            def requirements(self):
+                self.requirements_calls += 1
+                self.last_status = 429
+                return None, None
+
+            def classify_failure(self, status, body):
+                return "rate_limit"
+
+            def _retry_after(self, fallback, body):
+                return 0
+
+            def send(self, *args, **kwargs):
+                self.send_calls += 1
+                raise AssertionError("first account must not submit a conversation POST")
+
+        def make_api(account):
+            api = Requirements429API(account)
+            created.append(api)
+            return api
+
+        def send_prompt(api, *_args, **_kwargs):
+            if api.account == "acct1":
+                return m._send_prompt_impl(
+                    api,
+                    None,
+                    "prompt.md",
+                    new_chat=True,
+                    thinking=False,
+                    text="task body",
+                )
+            return 200, None, m.ConvRef("conv-from-acct2")
+
+        with (
+            mock.patch.object(m, "ChatGPTAPI", side_effect=make_api),
+            mock.patch.object(m, "send_prompt", side_effect=send_prompt),
+            mock.patch.object(m.time, "sleep"),
+            mock.patch("builtins.print"),
+        ):
+            result = m.create_chat_rotating(
+                "prompt.md",
+                work_item_context={"job_id": "job-1"},
+            )
+
+        self.assertEqual(result, 0)
+        self.assertEqual([api.account for api in created], ["acct1", "acct2"])
+        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].send_calls, 0)
+        saved = self.read_rotation()
+        self.assertEqual(saved["unavailable"]["acct1"]["reason"], "HTTP 429 限速冷却")
+        self.assertEqual(saved["unavailable"]["acct1"]["ttl"], m.COOLDOWN_429)
+        self.assertEqual(saved["last"]["account"], "acct2")
+
+    def test_requirements_503_is_preserved_as_pre_post_dependency_failure(self):
+        class Requirements503API:
+            account = "acct1"
+            is_anon = False
+            last_status = 503
+            last_body = "upstream unavailable"
+
+            def requirements(self):
+                self.last_status = 503
+                return None, None
+
+            def classify_failure(self, status, body):
+                return "upstream"
+
+            def _retry_after(self, fallback, body):
+                return 0
+
+            def send(self, *args, **kwargs):
+                raise AssertionError("conversation POST must not run after failed requirements")
+
+        with mock.patch.object(m.time, "sleep"):
+            result = m._send_prompt_impl(
+                Requirements503API(),
+                None,
+                "prompt.md",
+                new_chat=True,
+                thinking=False,
+                text="task body",
+            )
+        self.assertEqual(result, (503, None, None))
+
     def test_send_transport_error_raises_unknown_outcome(self):
         class AmbiguousAPI:
             account = "acct1"
