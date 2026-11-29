@@ -85,12 +85,16 @@ class ChatGPTDirectClient:
         self._lifecycle_lock = threading.Lock()
         self._closed = False
         self._emergency_unavailable_accounts = set()
+        self._emergency_quarantine_deadlines = {}
+        self._quarantine_storage_failed = False
+        self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
         self._process_lock_file = self._acquire_process_lock()
         try:
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
             self._cli = self._load_cli()
+            self._load_emergency_quarantine()
             self._recover_queued_jobs()
         except BaseException:
             try:
@@ -352,6 +356,58 @@ class ChatGPTDirectClient:
         # constructor already resolves runtime_dir/accounts/acctN correctly.
         return cli
 
+    def _load_emergency_quarantine(self):
+        """Load the independent, restart-durable fallback for failed rotation writes."""
+        path = self._emergency_quarantine_path
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine is unreadable; refusing startup",
+            ) from exc
+        if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("accounts"), dict):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine has an invalid schema; refusing startup",
+            )
+        now = time.time()
+        for account, item in raw["accounts"].items():
+            if not re.fullmatch(r"acct[1-9][0-9]*", account) or not isinstance(item, dict):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid entry; refusing startup",
+                )
+            try:
+                deadline = float(item["until"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid deadline; refusing startup",
+                ) from exc
+            if deadline > now:
+                self._emergency_quarantine_deadlines[account] = deadline
+                self._emergency_unavailable_accounts.add(account)
+
+    def _persist_emergency_quarantine(self):
+        payload = {
+            "version": 1,
+            "accounts": {
+                account: {
+                    "until": deadline,
+                    "reason": "cooldown persistence failed",
+                }
+                for account, deadline in self._emergency_quarantine_deadlines.items()
+                if deadline > time.time()
+            },
+        }
+        self._cli._atomic_write(
+            str(self._emergency_quarantine_path),
+            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+        )
+
     def _account_health(self, account: str) -> tuple[str, str]:
         with self._connect() as conn:
             row = conn.execute(
@@ -361,8 +417,17 @@ class ChatGPTDirectClient:
         return (row["state"], row["reason"]) if row else ("active", "")
 
     def _quarantine_account(self, account: str, reason: str):
-        """Fail closed if the primary rotation cooldown could not be persisted."""
+        """Persist an emergency cooldown independently of rotation and SQLite state."""
+        deadline = time.time() + float(self._cli.COOLDOWN_429)
         self._emergency_unavailable_accounts.add(account)
+        self._emergency_quarantine_deadlines[account] = deadline
+        marker_persisted = False
+        try:
+            self._persist_emergency_quarantine()
+            marker_persisted = True
+        except Exception:
+            pass
+        database_persisted = False
         try:
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -373,11 +438,20 @@ class ChatGPTDirectClient:
                            updated_at=excluded.updated_at""",
                     (account, reason, _now()),
                 )
+            database_persisted = True
         except Exception:
-            # The in-process quarantine remains active even if the fallback
-            # SQLite write also fails. Restart recovery then requires operator
-            # inspection of the rotation-state persistence failure.
             pass
+        if not marker_persisted and not database_persisted:
+            # Neither durable fallback accepted the quarantine. Disable every
+            # subsequent account admission in this process rather than risk a
+            # second send. The definitive upstream 429 remains RESOURCE_EXHAUSTED.
+            self._quarantine_storage_failed = True
+            print(
+                "CRITICAL: account quarantine could not be persisted; "
+                "all subsequent ChatGPT sends are disabled",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _load_rotation_state(self):
         """Read account rotation state before any send; failures are pre-submit."""
@@ -398,9 +472,16 @@ class ChatGPTDirectClient:
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
-        emergency_unavailable = getattr(
-            self, "_emergency_unavailable_accounts", set()
-        )
+        if getattr(self, "_quarantine_storage_failed", False):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account quarantine persistence failed; all ChatGPT sends are disabled",
+            )
+        emergency_unavailable = {
+            account
+            for account in getattr(self, "_emergency_unavailable_accounts", set())
+            if getattr(self, "_emergency_quarantine_deadlines", {}).get(account, float("inf")) > time.time()
+        }
         return tuple(
             account for account in accounts
             if health.get(account, "active") == "active"
