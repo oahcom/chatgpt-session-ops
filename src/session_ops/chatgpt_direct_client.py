@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import weakref
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -103,6 +104,9 @@ class ChatGPTDirectClient:
                 "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
             )
         self._process_cli_owner_acquired = True
+        self._process_cli_owner_finalizer = weakref.finalize(
+            self, _PROCESS_CLI_OWNER_LOCK.release
+        )
         try:
             self._process_lock_file = self._acquire_process_lock()
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -159,6 +163,9 @@ class ChatGPTDirectClient:
         if not getattr(self, "_process_cli_owner_acquired", False):
             return
         self._process_cli_owner_acquired = False
+        finalizer = getattr(self, "_process_cli_owner_finalizer", None)
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
         _PROCESS_CLI_OWNER_LOCK.release()
 
     def _acquire_process_lock(self) -> Any:
