@@ -834,6 +834,9 @@ def test_read_session_preserves_upstream_failure_categories(tmp_path):
                     conversation_id="conv-1", limit=10,
                 )
         assert caught.value.code == expected_code
+        if status == 401:
+            assert client._account_health("acct1")[0] == "auth_unavailable"
+            assert "acct1" not in client._active_accounts()
         client.stop()
 
 
@@ -1966,3 +1969,19 @@ def test_explicit_create_requirements_failure_is_dependency_not_unknown(tmp_path
         else:
             raise AssertionError("pre-POST requirements failure was misreported as success")
     assert client._cli.ROTATION_PRIMARY is None
+
+
+
+def test_auth_unavailable_transition_is_durable_and_excludes_account(tmp_path):
+    client = make_client(tmp_path)
+    assert "acct1" in client._active_accounts()
+
+    client._mark_account_auth_unavailable(
+        "acct1", "session.send upstream HTTP 401; authorized reauthentication required"
+    )
+
+    state, reason = client._account_health("acct1")
+    assert state == "auth_unavailable"
+    assert "HTTP 401" in reason
+    assert "acct1" not in client._active_accounts()
+    client.stop()
