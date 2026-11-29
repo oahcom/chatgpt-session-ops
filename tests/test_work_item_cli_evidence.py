@@ -38,6 +38,9 @@ def _mapping(user_id, assistant_id, prompt, reply, conversation_id):
                         "author": {"role": "assistant"},
                         "content": {"content_type": "text", "parts": [reply]},
                         "create_time": 2.0,
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
                     }
                 },
             }
@@ -239,6 +242,35 @@ def test_reconcile_work_item_submit_uses_get_only_and_builds_verified_archive(tm
     assert Path(evidence["archive_path"]).read_text(encoding="utf-8") == (
         "# reply for %s (prompt prompt.txt)\n\n%s\n" % (sender.id8(conv_id), reply)
     )
+
+
+def test_reconcile_work_item_submit_rejects_partial_assistant_message(tmp_path):
+    conv_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    assistant_id = str(uuid.uuid4())
+    body = json.loads(_mapping(user_id, assistant_id, "prompt", "partial reply", conv_id))
+    body["mapping"]["assistant-node"]["message"]["status"] = "in_progress"
+    body["mapping"]["assistant-node"]["message"]["end_turn"] = False
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    api.base_dir = str(tmp_path)
+    api.is_anon = False
+    api.req = lambda method, url, **kwargs: (200, json.dumps(body))
+    api.harvest_mapping_checked = sender.ChatGPTAPI.harvest_mapping_checked
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.reconcile_work_item_submit(
+            api,
+            "att_" + str(uuid.uuid4()),
+            "wi_" + str(uuid.uuid4()),
+            conv_id,
+            "sl_" + str(uuid.uuid4()),
+            str(tmp_path / "prompt.txt"),
+            "prompt",
+            user_id,
+            200,
+        )
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert not (tmp_path / "replies").exists()
 
 
 def test_reconcile_work_item_submit_fails_closed_when_message_is_not_in_get_mapping(tmp_path):
