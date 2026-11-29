@@ -359,12 +359,22 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _load_rotation_state(self):
+        """Read account rotation state before any send; failures are pre-submit."""
+        try:
+            return self._cli.load_rotation()
+        except Exception as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account rotation state cannot be read; send was not attempted",
+            ) from exc
+
     def _active_accounts(self):
         # The vault is intentionally read-only. Validate cookie/token structure
         # from the runtime mirror; writable state remains under runtime_dir.
         self._sync_runtime_accounts()
         accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
-        rotation = self._cli.load_rotation()
+        rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
@@ -385,7 +395,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError("INVALID_ARGUMENT", "invalid account")
         if requested_account not in active:
             state, reason = self._account_health(requested_account)
-            operator_disabled = set(self._cli.load_rotation().get("operator_disabled", []))
+            operator_disabled = set(self._load_rotation_state().get("operator_disabled", []))
             if requested_account in operator_disabled:
                 detail = f"account {requested_account} is operator-disabled"
             elif requested_account not in self._available_credential_accounts():
@@ -630,6 +640,13 @@ class ChatGPTDirectClient:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
+        rotation = self._load_rotation_state()
+        if self._cli.is_unavailable(rotation, account):
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "recorded session account is rate limited and cooling down; "
+                "conversation ownership prevents account rotation",
+            )
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
@@ -646,14 +663,23 @@ class ChatGPTDirectClient:
                     state, account, reason, self._cli.COOLDOWN_429
                 )
 
-            rotation = self._cli.mutate_rotation(record_rate_limit)
-            cooldown = rotation.get("unavailable", {}).get(account)
-            detail = "upstream rejected send with HTTP 429; account cooldown recorded"
-            if not cooldown or cooldown.get("reason") != reason:
-                detail = (
-                    "upstream rejected send with HTTP 429; account cooldown "
-                    "could not be confirmed persisted"
+            cooldown_persisted = False
+            try:
+                rotation = self._cli.mutate_rotation(record_rate_limit)
+                cooldown = rotation.get("unavailable", {}).get(account)
+                cooldown_persisted = bool(
+                    cooldown and cooldown.get("reason") == reason
                 )
+            except Exception:
+                # The upstream 429 is already authoritative. A local state-file
+                # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
+                cooldown_persisted = False
+            detail = (
+                "upstream rejected send with HTTP 429; account cooldown recorded"
+                if cooldown_persisted
+                else "upstream rejected send with HTTP 429; account cooldown "
+                     "could not be confirmed persisted"
+            )
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
         if (
             status != 200
