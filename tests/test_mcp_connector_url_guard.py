@@ -219,3 +219,41 @@ class TestMalformedPort(GuardTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTransitionAddressRejections(GuardTestCase):
+    """The CLI and MCP auth resolver share the same transition-address policy."""
+
+    def test_private_transition_addresses_rejected_with_patched_dns(self):
+        cases = (
+            "2002:c0a8:0101::1",
+            "2002::1",
+            "2001:0000:c0a8:0101:0000:0000:f7f7:f7f7",
+            "2001:0000:0808:0808:0000:0000:3f57:fefe",
+            "::ffff:c0a8:0101",
+        )
+        for ip in cases:
+            with self.subTest(ip=ip):
+                with mock.patch.object(
+                    socket, "getaddrinfo", _resolver({"callback.example.test": (ip,)})
+                ):
+                    self.assert_rejected(
+                        "https://callback.example.test/mcp",
+                        "UNSAFE_ENDPOINT",
+                        f"callback.example.test resolves to {ipaddress.ip_address(ip)}",
+                    )
+
+    def test_public_transition_addresses_and_controls_allowed(self):
+        cases = (
+            "2002:0808:0808::1",
+            "2001:0000:0808:0808:0000:0000:f7f7:f7f7",
+            "::ffff:0808:0808",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        )
+        for ip in cases:
+            with self.subTest(ip=ip):
+                with mock.patch.object(
+                    socket, "getaddrinfo", _resolver({"callback.example.test": (ip,)})
+                ):
+                    self.assert_allowed("https://callback.example.test/mcp")

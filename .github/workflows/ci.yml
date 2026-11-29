@@ -495,6 +495,27 @@ jobs:
           print("PASS: the pinned SDK was exercised, not skipped")
           PY
 
+  ipv6-transition-security:
+    name: IPv6 transition SSRF security (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install MCP dependencies
+        run: python -m pip install --disable-pip-version-check -r requirements-mcp.txt
+      - name: Run resolver, connector, callback verification and delivery regressions
+        run: |
+          python -m unittest -v \
+            tests.test_mcp_auth_fetch_guards \
+            tests.test_mcp_connector_url_guard \
+            tests.test_mcp_events_poc
+
   e2e:
     name: e2e against real memory-stdio
     needs: unit

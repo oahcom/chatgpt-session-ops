@@ -30,6 +30,7 @@ Run with:
     python -m unittest tests.test_mcp_auth_fetch_guards
 """
 
+import ipaddress
 import socket
 import ssl
 import time
@@ -982,3 +983,62 @@ class TestDownloadJwks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTransitionAddressDestinations(unittest.TestCase):
+    """Transition IPv6 destinations are checked via their embedded IPv4."""
+
+    @staticmethod
+    def record(ip):
+        if ":" in ip:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 443, 0, 0))]
+        return public_record(ip)
+
+    def assert_resolver_rejects(self, ip):
+        with patch(
+            "src.session_ops.mcp_auth.socket.getaddrinfo",
+            return_value=self.record(ip),
+        ):
+            with self.assertRaises(AuthenticationError) as ctx:
+                _resolve_validated_address(
+                    "https://callback.example.test/events", "MCP Events callback"
+                )
+        self.assertEqual(
+            str(ctx.exception),
+            "MCP Events callback URL resolves to a non-public network address",
+        )
+
+    def assert_resolver_accepts(self, ip):
+        with patch(
+            "src.session_ops.mcp_auth.socket.getaddrinfo",
+            return_value=self.record(ip),
+        ):
+            self.assertEqual(
+                _resolve_validated_address(
+                    "https://callback.example.test/events", "MCP Events callback"
+                ),
+                str(ipaddress.ip_address(ip)),
+            )
+
+    def test_public_and_private_6to4(self):
+        self.assert_resolver_accepts("2002:0808:0808::1")
+        self.assert_resolver_rejects("2002:c0a8:0101::1")
+        self.assert_resolver_rejects("2002::1")
+
+    def test_teredo_rejects_private_server_and_public_client(self):
+        self.assert_resolver_rejects(
+            "2001:0000:c0a8:0101:0000:0000:f7f7:f7f7"
+        )
+
+    def test_teredo_rejects_public_server_and_private_client(self):
+        self.assert_resolver_rejects(
+            "2001:0000:0808:0808:0000:0000:3f57:fefe"
+        )
+
+    def test_public_and_private_ipv4_mapped_ipv6(self):
+        self.assert_resolver_accepts("::ffff:0808:0808")
+        self.assert_resolver_rejects("::ffff:c0a8:0101")
+
+    def test_public_ipv4_and_ipv6_controls(self):
+        self.assert_resolver_accepts("93.184.216.34")
+        self.assert_resolver_accepts("2606:4700:4700::1111")
