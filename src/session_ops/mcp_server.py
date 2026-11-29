@@ -1582,7 +1582,7 @@ class MCPToolService:
                         conversation_id=args["session_id"],
                         prompt=args["prompt"],
                         idempotency_key=args["idempotency_key"],
-                        account=args["account"],
+                        account=args.get("account", "auto"),
                     ),
                     mutation=True,
                 )
