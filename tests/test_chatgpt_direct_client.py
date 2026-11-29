@@ -1305,8 +1305,12 @@ def test_rotation_state_corruption_fails_closed_before_account_admission(tmp_pat
         client.stop()
 
 
-def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_path):
+def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
     client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
     try:
         with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")), patch.object(
             client._cli, "_atomic_write", side_effect=OSError("marker filesystem unavailable")
@@ -1319,5 +1323,20 @@ def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_p
             assert "all ChatGPT sends are disabled" in str(exc)
         else:
             raise AssertionError("unpersistable quarantine must disable all account admission")
+        assert (runtime_dir / ".account-quarantine-fatal").is_file()
     finally:
         client.stop()
+
+    try:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "operator recovery is required" in str(exc)
+    else:
+        raise AssertionError("startup must remain interlocked after unpersistable quarantine")
+
