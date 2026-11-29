@@ -597,7 +597,10 @@ Outbound callback URL validation checks every A/AAAA answer, inspects
 embedded IPv4 locators in 6to4, Teredo, ISATAP, the RFC 6052 NAT64 well-known
 prefix and IPv4-mapped IPv6 addresses (while rejecting the RFC 8215 local-use
 NAT64 prefix), pins the validated destination while retaining TLS hostname verification,
-and refuses HTTP redirects. Do not weaken these checks or add an alternate
+and refuses HTTP redirects. This generic validator cannot infer arbitrary
+network-specific RFC 6052 prefixes; if the deployment uses one, explicitly
+block it at egress or add it to a configured destination policy before
+exposing callback delivery. Do not weaken these checks or add an alternate
 callback transport without a separate SSRF review.
 
 Check readiness from the host:

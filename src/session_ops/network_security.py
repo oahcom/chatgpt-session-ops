@@ -20,6 +20,10 @@ def is_public_destination(value: Union[str, IPAddress]) -> bool:
     For 6to4, Teredo, ISATAP, NAT64, and IPv4-mapped IPv6, the embedded IPv4
     endpoint(s) determine reachability. This deliberately avoids relying on the
     runtime-specific is_global classification of the transition prefix.
+
+    Only standardized NAT64 well-known/local-use prefixes are identifiable
+    without deployment-specific configuration; network-specific RFC 6052
+    prefixes must be supplied to policy or blocked by network egress controls.
     """
     try:
         address = ipaddress.ip_address(value)
