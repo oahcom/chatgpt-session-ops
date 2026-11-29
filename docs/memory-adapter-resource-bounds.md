@@ -17,6 +17,9 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Request ID | 128 UTF-8 bytes |
 | JSON nesting depth | 64 levels |
 
+Provenance timestamps use one strict UTC RFC3339 lexical form: uppercase T,
+uppercase Z or +00:00, and at most nine fractional-second digits.
+
 The JSON depth convention counts the root object/array as level 1: depth 64 is
 accepted and depth 65 is rejected, consistently for requests and responses. The
 client incrementally encodes and validates the complete request before spawning.

@@ -59,7 +59,7 @@ PROVENANCE_SOURCE_TYPES = frozenset(
     {"conversation", "user_instruction", "execution_result", "external_reference"}
 )
 _RFC3339_UTC = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|\+00:00)$"
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|\+00:00)$"
 )
 
 

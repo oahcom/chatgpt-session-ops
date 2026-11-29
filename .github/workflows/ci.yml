@@ -9,12 +9,11 @@ permissions:
   contents: read
 
 env:
-  # Pinned Memory Adapter commit matching MA main at the time of this update.
-  # src/bin/memory-stdio.rs has existed since 2f30234 and has the same blob at
-  # this revision; this SHA locks the exact MA baseline validated by the SO E2E suite.
+  # Pin the paired MA follow-up so this E2E gate exercises the exact JSON-depth
+  # and UTC timestamp implementation reviewed in ai-memory-adapter PR #45.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
   # SHA in the same PR that depends on it.
-  MA_PINNED_SHA: dc48b81117ff58fd4cd10edadea411c775172fef
+  MA_PINNED_SHA: b0f1ba5896e28ee7f44e08ac9645ebcdc20baa88
 
 jobs:
   unit:
