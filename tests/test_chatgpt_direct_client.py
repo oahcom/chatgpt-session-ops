@@ -345,3 +345,53 @@ def test_create_rotation_ambiguous_exit_remains_outcome_unknown(tmp_path):
         assert exc.code == "OUTCOME_UNKNOWN"
     else:
         raise AssertionError("ambiguous create result was not quarantined")
+
+def test_pinned_create_requirements_failure_is_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class FakeAPI:
+        account = "acct1"
+        last_send_certainty = None
+
+    client._cli.ChatGPTAPI = lambda account: FakeAPI()
+    client._cli.send_prompt = lambda *args, **kwargs: (401, None, None)
+    row = {
+        "tenant_id": "tenant-a",
+        "principal_id": "principal-a",
+        "requested_account": "acct1",
+        "prompt_path": "/tmp/prompt.txt",
+    }
+
+    try:
+        client._run_operation(row)
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "before remote submission" in str(exc)
+    else:
+        raise AssertionError("pre-submit pinned create failure was accepted")
+
+
+def test_send_requirements_failure_is_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("conv-1", "tenant-a", "principal-a", "acct1")
+
+    class FakeAPI:
+        last_send_certainty = None
+
+    client._cli.ChatGPTAPI = lambda account: FakeAPI()
+    client._cli.send_prompt = lambda *args, **kwargs: (401, None, None)
+    row = {
+        "tenant_id": "tenant-a",
+        "principal_id": "principal-a",
+        "requested_account": "auto",
+        "conversation_id": "conv-1",
+        "prompt_path": "/tmp/prompt.txt",
+    }
+
+    try:
+        client._run_operation(row)
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "before remote submission" in str(exc)
+    else:
+        raise AssertionError("pre-submit send failure was accepted")
