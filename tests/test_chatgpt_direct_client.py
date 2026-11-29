@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import src.session_ops.chatgpt_direct_client as direct_client_module
 from src.session_ops.chatgpt_direct_client import (
     _ACTIVE_DIRECT_CLIENTS,
     CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
@@ -1459,15 +1460,53 @@ def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rot
         client.stop()
 
 
-def test_gc_finalizer_releases_runtime_flock_before_cli_owner(tmp_path):
+def test_gc_finalizer_keeps_owner_lock_until_both_flocks_are_released(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     database_path = tmp_path / "replacement.sqlite3"
     repository_root = client.repository_root
     accounts_dir = client.accounts_dir
     runtime_dir = client.runtime_dir
+    holder = [client]
     del client
-    gc.collect()
 
+    entered_release = threading.Event()
+    allow_release = threading.Event()
+    original_release = direct_client_module._release_process_lock_files
+
+    def blocked_release(lock_files):
+        entered_release.set()
+        if not allow_release.wait(5):
+            raise AssertionError("finalizer did not receive permission to release its locks")
+        original_release(lock_files)
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", blocked_release
+    )
+
+    def collect_owner():
+        holder.clear()
+        gc.collect()
+
+    collector = threading.Thread(target=collect_owner)
+    collector.start()
+    try:
+        assert entered_release.wait(3), "GC finalizer did not begin lock release"
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+    finally:
+        allow_release.set()
+        collector.join(timeout=5)
+    assert not collector.is_alive()
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", original_release
+    )
     replacement = ChatGPTDirectClient(
         database_path,
         repository_root=repository_root,
