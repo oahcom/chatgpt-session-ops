@@ -621,8 +621,10 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(name, flags, 0o600, dir_fd=directory_fd)
-    created_stat = os.fstat(fd)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError("new reply archive has unexpected type or link count")
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
             fd = -1  # ownership transferred to the file object
@@ -633,14 +635,10 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
     except BaseException:
         if fd >= 0:
             os.close(fd)
-        try:
-            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
-            if (current.st_dev, current.st_ino) == (created_stat.st_dev, created_stat.st_ino):
-                os.unlink(name, dir_fd=directory_fd)
-        except FileNotFoundError:
-            pass
-        except OSError:
-            pass
+        # POSIX has no atomic compare-and-unlink-by-inode operation. A
+        # stat-then-unlink cleanup could delete a same-UID replacement made
+        # between those calls. Keep any failed partial archive private
+        # (0600) for later reconciliation rather than unlinking by name.
         raise
 
 

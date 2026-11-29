@@ -512,3 +512,36 @@ def test_reply_archive_reopen_uses_nonblocking_and_rejects_fifo(tmp_path, monkey
     )
     with pytest.raises(OSError, match="unexpected type"):
         api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
+
+
+def test_exclusive_archive_fstat_failure_closes_fd_without_unlinking_replacement(tmp_path, monkeypatch):
+    directory_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    name = "reply-fstat-failure.md"
+    original_open = os.open
+    original_fstat = os.fstat
+    original_unlink = os.unlink
+    created_fds = []
+
+    def replace_then_fail(fd):
+        if not created_fds:
+            created_fds.append(fd)
+            original_unlink(name, dir_fd=directory_fd)
+            replacement_fd = original_open(
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
+            )
+            os.close(replacement_fd)
+            raise OSError("simulated fstat failure")
+        return original_fstat(fd)
+
+    monkeypatch.setattr(sender.os, "fstat", replace_then_fail)
+    with pytest.raises(OSError, match="simulated fstat failure"):
+        sender._atomic_create_exclusive_at(directory_fd, name, "payload")
+    monkeypatch.setattr(sender.os, "fstat", original_fstat)
+
+    with pytest.raises(OSError):
+        original_fstat(created_fds[0])
+    replacement = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    assert stat.S_ISREG(replacement.st_mode)
+    assert replacement.st_size == 0
+    original_unlink(name, dir_fd=directory_fd)
+    os.close(directory_fd)
