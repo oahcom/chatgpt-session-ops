@@ -1,12 +1,12 @@
 # ADR-001: Durable WorkItem Orchestration and Evidence-Gated Acceptance
 
 - **Status:** Proposed design baseline; conceptual direction accepted by independent review, contract remains `ACCEPT_WITH_CHANGES`.
-- **Implementation status:** BLOCKED / NOT AUTHORIZED.
+- **Implementation status:** AUTHORIZED FOR CODE / TEST / INDEPENDENT REVIEW / PR WORK ONLY; PRODUCTION BLOCKED.
 - **Owner:** Session Ops (SO).
 - **Canonical decision record:** [SO #166](https://github.com/oahcom/chatgpt-session-ops/issues/166).
 - **Related contracts:** [SO #183](https://github.com/oahcom/chatgpt-session-ops/issues/183), [Brain #458](https://github.com/oahcom/AiMemoryBrainArchitecture/issues/458).
 
-This ADR consolidates the durable orchestration contract. It is a documentation-only decision record; it does not authorize production deployment, schema migration, tool-surface activation, or production data mutation.
+This ADR consolidates the durable orchestration contract. Owner authorization permits source/schema implementation, tests, independent review, and PR work within the scope recorded below. It does not authorize production schema migration, production data mutation, public tool activation, service restart, deployment, or live ChatGPT sends.
 
 ### Owner disposition (2026-11-29)
 
@@ -19,6 +19,19 @@ The Owner disposition delegated in the working session selects the architecture 
 - A result receipt is an SO-internal evidence/checkpoint record, not a separately authenticated Sender issuer. The same process signing and verifying its own receipt would not establish an independent trust boundary; the v1 contract therefore does not require Ed25519 Sender signatures.
 
 This resolves the ADR's former Sender topology / signed-receipt ambiguity. The normative contract remains ACCEPT_WITH_CHANGES until the remaining Assignment, provisioning, role/capability, cancellation, migration, and production-gate requirements below are independently reviewed.
+
+### Owner implementation authorization (2026-11-29)
+
+Owner decision recorded on PR #209 (comment `7255345116`) authorizes implementation work, tests, independent review, and PR delivery for the original end-to-end convergence scope, including:
+
+- WorkItem submit worker and the Attempt-correlated execution/evidence path;
+- WorkItemSpec, Assignment ID/generation and role/capability enforcement;
+- distinct Worker and Reviewer lifecycle and exact-head review evidence;
+- Owner Acceptance and cancellation transactions;
+- SessionLink provisioning, landing, unlink and lifecycle fencing;
+- ChatGPT Work Events return/wake-up path and original-conversation auto-resume behavior.
+
+This authorization supersedes earlier `NOT AUTHORIZED` wording **for code and PR implementation only**. It does not waive independent review, acceptance tests, or the production gates. New source/schema/migration code may be developed and tested against disposable/local databases; no production database migration or data mutation is authorized. Public submit and Events consumers must remain fail-closed/unavailable in production until real Work OAuth/subscription/handshake and original-conversation auto-resume are independently demonstrated, along with observability, release provenance, and rollback acceptance. No deployment, service restart, credential/secret change, or live ChatGPT send is authorized by this decision.
 
 ## 1. Context and non-negotiable boundaries
 
@@ -283,7 +296,7 @@ Events are optional wake-up/notification only. They are never workflow state, di
 
 **Contract status:** ACCEPT_WITH_CHANGES. The entity model and transaction topology are now aligned with #183, but the remaining P1 contracts (WorkItemSpec canonicalization, complete role/capability enforcement, Assignment provisioning, cancellation, legacy migration/adoption prohibition, and the full negative/concurrency/crash matrix) require independent review before the ADR can become ACCEPTED.
 
-**Production status:** BLOCKED. **Implementation status:** NOT AUTHORIZED for v2 Assignment/Spec/Acceptance or public submit until the P0 gates below are resolved and independently tested. PR #236 is a fail-closed Attempt/Job/receipt/evidence foundation only; it does not implement this ADR and must keep WORK_ITEM_SUBMIT_DISABLED.
+**Production status:** BLOCKED. **Implementation status:** AUTHORIZED for source/schema development, tests, independent review, and PR work covering v2 WorkItemSpec/Assignment/roles/Acceptance/cancellation, the submit worker, SessionLink lifecycle, and Events return path. This is not production authorization. Public submit/Events activation must remain feature-disabled until the P0/P1 release gates below are independently demonstrated. PR #236 is the fail-closed Attempt/Job/receipt/evidence foundation; subsequent implementation PRs must build on it without bypassing its no-resend and evidence gates.
 
 **P0 gates still open:**
 - #172 authoritative release/rollback provenance and reproducible deployment lineage;
@@ -304,4 +317,4 @@ Events are optional wake-up/notification only. They are never workflow state, di
 - host-enforced connector ACL tests and verified OwnerSessionRef revocation;
 - two complete WorkItem cycles, including Reviewer rejection, Worker repair under the same Worker Assignment, fresh Reviewer Session for the new head, Owner Acceptance, restart, and recovery.
 
-No public submit activation, schema migration, service restart, deployment, or production data mutation is authorized by this ADR.
+No public submit or Events activation, production schema migration/data mutation, service restart, deployment, credential/secret change, or live ChatGPT send is authorized by this ADR. Local/disposable schema implementation and migration tests are within the Owner code/PR authorization.
