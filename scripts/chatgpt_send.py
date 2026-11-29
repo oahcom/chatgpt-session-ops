@@ -7397,15 +7397,40 @@ def _send_prompt_impl(
     if new_chat:
         tail = None  # 新会话无 parent
     else:
-        tail, raw = api.live_tail(conv_id, tries=2)
+        live_tail_once = getattr(api, "live_tail_once", None)
+        if callable(live_tail_once):
+            # Durable workers must not sleep through the conversation-history
+            # rate-limit bucket. A missing parent is safe: the SSE first event
+            # remains the authoritative landing-conversation check.
+            tail, raw, tail_status, tail_error = live_tail_once(conv_id, timeout=90)
+            if tail_status == 200:
+                tail = api.tail_from_mapping(raw)
+            else:
+                kind = api.classify_failure(tail_status, tail_error or "")
+                print(
+                    "GET %s -> %s (single attempt, 定性=%s；不阻塞 worker)"
+                    % (id8(conv_id), tail_status, kind),
+                    flush=True,
+                )
+                if kind == "proxy":
+                    api.repair_proxy()
+                    time.sleep(3)
+                    tail, raw, tail_status, tail_error = live_tail_once(conv_id, timeout=90)
+                    if tail_status == 200:
+                        tail = api.tail_from_mapping(raw)
+            if not tail:
+                tail = api.cached_tail(conv_id)
+                print("using cached tail:", tail, flush=True)
+        else:
+            # Compatibility for lightweight legacy API adapters used by callers/tests.
+            tail, raw = api.live_tail(conv_id, tries=2)
+            if not tail:
+                tail = api.cached_tail(conv_id)
+                print("using cached tail:", tail, flush=True)
         if not tail:
-            tail = api.cached_tail(conv_id)
-            print("using cached tail:", tail, flush=True)
-        if not tail:
-            # 2026-11-20：GET /backend-api/conversation/{id} 有独立配额桶
-            # （x-oai-history-detail-rate-limited，retry-after 58s）。
-            # 实测省略 parent_message_id 仍落原会话（test_no_parent.py LANDED），
-            # 落点由 SSE 首事件唯一 conversation_id 证明，故降级而非失败。
+            # GET /conversation has an independent quota bucket. Omitting
+            # parent_message_id still lands in the existing conversation; the
+            # SSE first event proves the actual conversation id.
             print("no parent_message_id —— 省略 parent 投递（落点由 SSE 校验）", flush=True)
 
     if thinking is None:
