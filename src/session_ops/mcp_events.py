@@ -451,6 +451,15 @@ class MCPEventsStore:
                    GROUP BY status_class"""
             ).fetchall()
             outbox_count = int(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0])
+            events_without_subscribers = int(
+                db.execute(
+                    """SELECT count(*) FROM event_outbox e
+                       WHERE e.name='chatgpt.job.completed'
+                         AND NOT EXISTS (
+                             SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id
+                         )"""
+                ).fetchone()[0]
+            )
         database_path = Path(self.database)
         try:
             database_bytes = database_path.stat().st_size
@@ -466,6 +475,7 @@ class MCPEventsStore:
         return {
             "outbox": {
                 "events": outbox_count,
+                "events_without_subscribers": events_without_subscribers,
                 "pending": delivery_counts.get("pending", 0),
                 "sending": delivery_counts.get("sending", 0),
                 "delivered": delivery_counts.get("delivered", 0),

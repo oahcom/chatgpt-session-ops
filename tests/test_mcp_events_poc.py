@@ -401,6 +401,19 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM event_key_metadata").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id='evt_key_loss'").fetchone()[0], 1)
 
+    def test_health_snapshot_counts_events_without_matching_subscribers(self):
+        self.publish_job_completed(
+            "tenant-a", "issuer:user-a", "job-no-subscribers", "Finished",
+            event_id="evt_no_subscribers_private",
+        )
+
+        snapshot = self.store.health_snapshot()
+        self.assertEqual(snapshot["outbox"]["events"], 1)
+        self.assertEqual(snapshot["outbox"]["events_without_subscribers"], 1)
+        serialized = json.dumps(snapshot, sort_keys=True)
+        self.assertNotIn("evt_no_subscribers_private", serialized)
+        self.assertNotIn("job-no-subscribers", serialized)
+
     def test_health_snapshot_reports_aggregate_delivery_metrics_without_identifiers(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
