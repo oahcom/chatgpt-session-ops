@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -782,6 +783,11 @@ class ChatGPTDirectClient:
             if existing:
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+                if existing["status"] == "queued":
+                    # A prior worker may have exhausted bounded claim retries
+                    # while the database was busy. An idempotent replay is a
+                    # safe way to schedule the same still-queued Job again.
+                    self._executor.submit(self._execute_job, existing["job_id"])
                 return self._job_payload(existing)
         if operation == "session.create":
             self._validate_create_account(requested_account)
@@ -798,6 +804,8 @@ class ChatGPTDirectClient:
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
+        existing_payload = None
+        existing_job_id = None
         with self._db_lock, self._connect() as conn:
             # Serialize capacity check + insert across concurrent MCP requests.
             conn.execute("BEGIN IMMEDIATE")
@@ -807,19 +815,29 @@ class ChatGPTDirectClient:
                     Path(prompt_path).unlink(missing_ok=True)
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                return self._job_payload(existing)
-            outstanding = conn.execute(
-                "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
-            ).fetchone()[0]
-            if outstanding >= self.max_queue_size:
-                if prompt_path:
-                    Path(prompt_path).unlink(missing_ok=True)
-                raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
-                    f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
-                )
-            conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
-                VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
+                existing_payload = self._job_payload(existing)
+                if existing["status"] == "queued":
+                    existing_job_id = existing["job_id"]
+            else:
+                outstanding = conn.execute(
+                    "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+                ).fetchone()[0]
+                if outstanding >= self.max_queue_size:
+                    if prompt_path:
+                        Path(prompt_path).unlink(missing_ok=True)
+                    raise SessionOpsError(
+                        "RESOURCE_EXHAUSTED",
+                        f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
+                    )
+                conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
+                    VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
+        if existing_payload is not None:
+            if existing_job_id is not None:
+                try:
+                    self._executor.submit(self._execute_job, existing_job_id)
+                except RuntimeError:
+                    pass
+            return existing_payload
         try:
             self._executor.submit(self._execute_job, job_id)
         except RuntimeError:
@@ -1491,9 +1509,23 @@ class ChatGPTDirectClient:
             if directory_fd is not None:
                 os.close(directory_fd)
         return True
-
-    def _execute_job(self, job_id):
-        row = self._claim_job(job_id)
+    def _execute_job(self, job_id, claim_retry=0):
+        try:
+            row = self._claim_job(job_id)
+        except sqlite3.OperationalError as exc:
+            # Claim acquisition is pre-POST. Busy/locked errors leave the Job
+            # queued and are safe to retry with bounded backoff. Other SQLite
+            # failures remain visible to the executor caller/diagnostics.
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            retry_delays = (0.05, 0.1, 0.2)
+            if claim_retry < len(retry_delays):
+                time.sleep(retry_delays[claim_retry])
+                self._executor.submit(
+                    self._execute_job, job_id, claim_retry + 1
+                )
+            return
         if row is None:
             return
         try:

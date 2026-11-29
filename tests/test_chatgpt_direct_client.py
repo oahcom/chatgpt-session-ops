@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 import os
+import sqlite3
 import threading
 import time
 
@@ -447,6 +448,266 @@ def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
         assert send_retry_after_restart["status"] == "succeeded"
     finally:
         restarted_again.stop()
+
+
+def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
+    client1 = make_client(tmp_path)
+    # Bypass the production singleton flock deliberately: this test models
+    # two independently initialized client instances contending on the same
+    # SQLite file, which is the DB-level invariant under test.
+    client2 = object.__new__(ChatGPTDirectClient)
+    client2.database_path = client1.database_path
+    client2.prompt_dir = client1.prompt_dir
+    client2._db_lock = threading.RLock()
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client1._executor.shutdown(wait=True)
+    client1._executor = DeferredExecutor()
+
+    queued = client1.enqueue(
+        principal_id="p1",
+        tenant_id="t1",
+        operation="session.create",
+        arguments={"account": "auto"},
+        idempotency_key="cross-process-claim",
+    )
+    job_id = queued["job_id"]
+
+    calls = []
+    calls_lock = threading.Lock()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def fake_run(row):
+        with calls_lock:
+            calls.append(row["job_id"])
+        entered.set()
+        assert release.wait(5), "test did not release the single winning claimant"
+        return {
+            "conversation_id": "c1",
+            "account": "acct1",
+            "receipt_durable": True,
+        }
+
+    client1._run_operation = fake_run
+    client2._run_operation = fake_run
+    claim_barrier = threading.Barrier(2)
+    claim_results = []
+    claim_results_lock = threading.Lock()
+    both_claims_done = threading.Event()
+
+    def synchronize_claim(client):
+        original_claim = client._claim_job
+
+        def claim(job_id):
+            claim_barrier.wait(timeout=5)
+            result = original_claim(job_id)
+            with claim_results_lock:
+                claim_results.append(result)
+                if len(claim_results) == 2:
+                    both_claims_done.set()
+            return result
+
+        client._claim_job = claim
+
+    synchronize_claim(client1)
+    synchronize_claim(client2)
+    errors = []
+
+    def execute(client):
+        try:
+            client._execute_job(job_id)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=execute, args=(client1,)),
+        threading.Thread(target=execute, args=(client2,)),
+    ]
+    for thread in threads:
+        thread.start()
+
+    try:
+        assert entered.wait(5), "neither client claimed the queued job"
+        # The winner remains inside the fake remote operation until both
+        # independent clients have completed their actual claim attempt.
+        assert both_claims_done.wait(5), "both clients did not attempt the claim"
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sum(result is not None for result in claim_results) == 1
+    assert calls == [job_id]
+    result = client1.get_job(principal_id="p1", tenant_id="t1", job_id=job_id)
+    assert result["status"] == "succeeded"
+
+
+
+def test_process_lock_blocks_second_os_process_and_releases_on_stop(tmp_path):
+    client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = Path(__file__).resolve().parents[1]
+    child = r"""
+import sys
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+
+database_path, repository_root, accounts_dir, runtime_dir = map(Path, sys.argv[1:])
+try:
+    other = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+except SessionOpsError as exc:
+    if exc.code != "SERVICE_UNAVAILABLE":
+        raise
+    print("LOCKED")
+else:
+    other.stop()
+    raise SystemExit("second process unexpectedly acquired the queue lock")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repository_root), env.get("PYTHONPATH", "")) if part
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(database_path),
+            str(repository_root),
+            str(tmp_path / "accounts"),
+            str(tmp_path / "runtime"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "LOCKED"
+
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    restarted.stop()
+
+
+def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
+    client = make_client(tmp_path)
+
+    class RecordingExecutor:
+        def __init__(self):
+            self.submissions = []
+
+        def submit(self, function, *args):
+            self.submissions.append((function, args))
+
+        def shutdown(self, wait=True, cancel_futures=True):
+            return None
+
+    client._executor.shutdown(wait=True)
+    executor = RecordingExecutor()
+    client._executor = executor
+    both_passed_first_lookup = threading.Barrier(2)
+    client._validate_create_account = lambda _account: both_passed_first_lookup.wait(timeout=5)
+    results = []
+    errors = []
+
+    def enqueue_same_job():
+        try:
+            results.append(client.enqueue(
+                principal_id="p1",
+                tenant_id="t1",
+                operation="session.create",
+                arguments={"account": "auto"},
+                idempotency_key="concurrent-second-lookup",
+            ))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=enqueue_same_job) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    try:
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        assert len(results) == 2
+        job_ids = {result["job_id"] for result in results}
+        assert len(job_ids) == 1
+        job_id = next(iter(job_ids))
+        assert all(result["status"] == "queued" for result in results)
+        assert executor.submissions == [
+            (client._execute_job, (job_id,)),
+            (client._execute_job, (job_id,)),
+        ]
+    finally:
+        client.stop()
+
+
+def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
+    client = make_client(tmp_path)
+
+    class RecordingExecutor:
+        def __init__(self):
+            self.submissions = []
+
+        def submit(self, function, *args):
+            self.submissions.append((function, args))
+
+    client._executor.shutdown(wait=True)
+    executor = RecordingExecutor()
+    client._executor = executor
+    queued = client.enqueue(
+        principal_id="p1",
+        tenant_id="t1",
+        operation="session.create",
+        arguments={"account": "auto"},
+        idempotency_key="busy-claim-retry",
+    )
+    job_id = queued["job_id"]
+    executor.submissions.clear()
+
+    def busy_claim(_job_id):
+        raise sqlite3.OperationalError("database is locked")
+
+    client._claim_job = busy_claim
+    client._execute_job(job_id)
+    assert len(executor.submissions) == 1
+    function, args = executor.submissions.pop()
+    assert function == client._execute_job
+    assert args == (job_id, 1)
+    # Exhaustion leaves the durable row queued rather than marking a remote
+    # operation failed or unknown; a later idempotent replay can recover it.
+    client._execute_job(job_id, claim_retry=3)
+    assert executor.submissions == []
+    assert client.get_job(principal_id="p1", tenant_id="t1", job_id=job_id)["status"] == "queued"
+
+    replay = client.enqueue(
+        principal_id="p1",
+        tenant_id="t1",
+        operation="session.create",
+        arguments={"account": "auto"},
+        idempotency_key="busy-claim-retry",
+    )
+    assert replay["job_id"] == job_id
+    assert executor.submissions == [(client._execute_job, (job_id,))]
 
 
 def test_idempotency_key_rejects_different_payload_or_operation(tmp_path):
