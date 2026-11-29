@@ -129,6 +129,7 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
 
     assert checkpoints == ["POST_STARTED"]
     assert observed["_before_post_callback"] is not None
+    assert observed["_allow_403_retry"] is False
     assert observed["_landing_attempt_id"] == expected["attempt_id"]
     assert observed["_landing_work_item_id"] == expected["work_item_id"]
     assert observed["prompt_label"] == os.path.basename(expected["prompt_file"])
@@ -162,6 +163,44 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     ).hexdigest()
     assert expected["archive_path"].exists()
     assert evidence["archive_size"] == expected["archive_path"].stat().st_size
+
+
+def test_work_item_send_does_not_retry_explicit_403_after_post_started(monkeypatch):
+    calls = {"send": 0, "warm": 0, "checkpoint": 0}
+
+    class FakeAPI:
+        account = "acct1"
+        is_anon = False
+        last_truncated = False
+        last_partial_path = None
+
+        def live_tail(self, *_args, **_kwargs):
+            return "parent-message", "{}"
+
+        def requirements(self):
+            return "requirements-token", "proof-token"
+
+        def send(self, *_args, **_kwargs):
+            calls["send"] += 1
+            self.last_send_certainty = "NOT_SUBMITTED"
+            return 403, "Unusual activity"
+
+        def warm_cookies(self):
+            calls["warm"] += 1
+
+    api = FakeAPI()
+    result = sender._send_prompt_impl(
+        api,
+        str(uuid.uuid4()),
+        "prompt.txt",
+        thinking=False,
+        text="immutable work item prompt",
+        _before_post_callback=lambda: calls.update(checkpoint=calls["checkpoint"] + 1),
+        _allow_403_retry=False,
+    )
+
+    assert result == (403, None, None)
+    assert calls == {"send": 1, "warm": 0, "checkpoint": 1}
 
 
 def test_execute_work_item_create_uses_new_chat_and_returns_actual_session_id(

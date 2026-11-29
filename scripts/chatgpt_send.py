@@ -7364,6 +7364,7 @@ def _send_prompt_impl(
     _landing_work_item_id=None,
     _landing_attempt_id=None,
     _before_post_callback=None,
+    _allow_403_retry=True,
 ):
     """完整投递流程：tail → requirements+PoW → POST → 收割 → 落盘。
 
@@ -7488,7 +7489,14 @@ def _send_prompt_impl(
             print("SEND_TIMEOUT_MARK pfile=%s budget=%ss st=%s partial_path=%s"
                   % (pfile, send_timeout, st,
                      getattr(api, "last_partial_path", None) or "-"), flush=True)
-        if st == 403 and "Unusual activity" in (resp or "") and attempt == 1:
+        if (
+            _allow_403_retry
+            and st == 403
+            and "Unusual activity" in (resp or "")
+            and attempt == 1
+        ):
+            # WorkItem submit disables this retry: another POST requires a
+            # durable NOT_SUBMITTED receipt transition, not process-local certainty.
             print("403 Unusual activity —— 补 Cloudflare cookie 并重跑 requirements + PoW 重试一次", flush=True)
             api.warm_cookies()
             time.sleep(3)
@@ -8057,6 +8065,7 @@ def execute_work_item_submit(
             _landing_work_item_id=work_item_id,
             _landing_attempt_id=attempt_id,
             _before_post_callback=before_post,
+            _allow_403_retry=False,
         )
     except Exception as exc:
         try:
