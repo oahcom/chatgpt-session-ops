@@ -557,6 +557,27 @@ def test_deferred_create_remains_a_global_fifo_barrier(tmp_path):
         assert "deferred-send-after" not in submitted
 
 
+def test_deferred_send_remains_a_predecessor_of_later_create_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "deferred-before-create", "deferred-before-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_create(client, "create-after-deferred", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "send-after-create", "send-after-conv", "acct2", "2026-11-29T00:00:03Z")
+    client._deferred_claim_jobs.add("deferred-before-create")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == []
+        # The SQLite claim guard must agree with the scheduler. The later
+        # create remains queued and cannot spin through repeated wake-ups.
+        assert client._claim_job("create-after-deferred") is None
+        client._schedule_queued_jobs()
+        assert submitted == []
+        client._wake_queued_job("deferred-before-create")
+        assert submitted == ["deferred-before-create"]
+        assert "create-after-deferred" not in submitted
+        assert "send-after-create" not in submitted
+
+
 def test_multiworker_scheduler_keeps_create_as_an_exclusive_fifo_barrier(tmp_path):
     client = make_client(tmp_path, max_workers=8, max_inflight=3)
     _insert_queued_send(client, "before-create", "conv-before", "acct1", "2026-11-29T00:00:01Z")
