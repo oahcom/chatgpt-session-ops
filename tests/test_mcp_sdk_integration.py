@@ -168,7 +168,19 @@ class MCPSDKIntegrationTests(unittest.TestCase):
 
         self.assertIsInstance(result, self.types.ListToolsResult)
         actual_names = {tool.name for tool in result.tools}
-        self.assertEqual(actual_names, set(TOOL_SCHEMAS))
+        self.assertEqual(actual_names, set(TOOL_SCHEMAS) - {"work_item.submit"})
+
+    def test_real_tools_list_exposes_submit_only_after_explicit_enable(self):
+        server = self._find_server()
+        handler = self._handler(server, "tools/list")
+        context = self._request_context("tools/list")
+        self.service.work_item_submit_enabled = True
+        try:
+            result = asyncio.run(handler(context, None))
+            actual_names = {tool.name for tool in result.tools}
+            self.assertIn("work_item.submit", actual_names)
+        finally:
+            self.service.work_item_submit_enabled = False
 
     def test_events_handlers_register_and_advertise_capability(self):
         import base64
