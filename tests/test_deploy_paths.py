@@ -12,6 +12,7 @@ def test_deploy_manifest_contains_only_live_mcp_event_modules():
         "scripts/run_mcp_server.py",
         "scripts/chatgpt_send.py",
         "scripts/pow_solver.py",
+        "src/session_ops/scopes.py",
         "src/session_ops/mcp_events.py",
         "src/session_ops/chatgpt_direct_client.py",
         "src/session_ops/mcp_event_dispatcher.py",
