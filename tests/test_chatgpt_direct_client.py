@@ -1333,7 +1333,8 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
-        assert api.requirements_calls == 2
+        assert result["error"]["retryable"] is True
+        assert api.requirements_calls == 1
         assert api.send_calls == 0
         cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
         assert cooldown["reason"] == "HTTP 429 限速冷却"
@@ -1413,7 +1414,8 @@ def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
-        assert api.requirements_calls == 2
+        assert result["error"]["retryable"] is True
+        assert api.requirements_calls == 1
         assert api.send_calls == 0
     finally:
         client.stop()
@@ -1846,3 +1848,27 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
         runtime_dir=tmp_path / "runtime",
     )
     second.stop()
+
+
+def test_explicit_create_requirements_failure_is_dependency_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    with patch.object(client._cli, "load_rotation", side_effect=[
+        {"operator_disabled": []}, previous, previous
+    ]), patch.object(client._cli, "create_chat_rotating", return_value=4):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert exc.retryable is True
+            assert "no remote session create was submitted" in str(exc)
+        else:
+            raise AssertionError("pre-POST requirements failure was misreported as success")
+    assert client._cli.ROTATION_PRIMARY is None
