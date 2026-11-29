@@ -28,6 +28,12 @@ import json
 import unittest
 
 from src.session_ops.authority import Principal
+from src.session_ops.scopes import (
+    CHATGPT_SESSION_READ_SCOPE,
+    CHATGPT_SESSION_WRITE_SCOPE,
+    SUPPORTED_SCOPES,
+)
+from src.session_ops.mcp_server import TOOL_SCHEMAS
 from src.session_ops.mcp_auth import (
     MAX_TOKEN_BYTES,
     TOOL_REQUIRED_SCOPES,
@@ -73,6 +79,21 @@ class TestRequiredScopesForTool(unittest.TestCase):
                 self.assertEqual(required_scopes_for_tool(name), expected)
         self.assertIsInstance(required_scopes_for_tool("work_item.get"), tuple)
 
+    def test_every_registered_chatgpt_tool_has_dedicated_scope(self):
+        expected = {
+            "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
+        }
+        for name, scopes in expected.items():
+            with self.subTest(tool=name):
+                self.assertEqual(required_scopes_for_tool(name), scopes)
+        self.assertEqual(set(TOOL_SCHEMAS) - set(TOOL_REQUIRED_SCOPES), set())
+        for scopes in TOOL_REQUIRED_SCOPES.values():
+            self.assertTrue(set(scopes).issubset(SUPPORTED_SCOPES))
+
     def test_unknown_tool_raises(self):
         for name in ("work_item.delete", "", "WORK_ITEM.GET"):
             with self.subTest(tool=name):
@@ -96,6 +117,21 @@ class TestRequireScopes(unittest.TestCase):
                 self.assertEqual(
                     str(ctx.exception), "verified authentication context required"
                 )
+
+    def test_chatgpt_tools_do_not_accept_generic_session_scopes(self):
+        cases = (
+            ("chatgpt.session.create", CHATGPT_SESSION_WRITE_SCOPE, "session_ops.session.write"),
+            ("chatgpt.session.send", CHATGPT_SESSION_WRITE_SCOPE, "session_ops.session.write"),
+            ("chatgpt.session.list", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+            ("chatgpt.job.get", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+            ("chatgpt.session.read", CHATGPT_SESSION_READ_SCOPE, "session_ops.session.read"),
+        )
+        for tool_name, dedicated_scope, generic_scope in cases:
+            with self.subTest(tool=tool_name):
+                required = required_scopes_for_tool(tool_name)
+                self.assertIsNone(require_scopes(_context(dedicated_scope), required))
+                with self.assertRaises(ScopeError):
+                    require_scopes(_context(generic_scope), required)
 
     def test_missing_scope_raises_scope_error(self):
         auth = _context("session_ops.work_item.read")

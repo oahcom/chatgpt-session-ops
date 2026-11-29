@@ -2066,8 +2066,9 @@ class ChatGPTDirectClient:
             return
         try:
             if row["operation"] == "work_item.submit.v1":
-                # The private WorkItem worker path is now connected. Public MCP
-                # registration remains disabled pending ADR-001 authorization.
+                # The authenticated private work_item.submit MCP admission
+                # tool routes here. Source registration is not production
+                # activation; deployment/live use remain separately gated.
                 result = self._run_work_item_submit(row)
             else:
                 result = self._run_operation(row)
@@ -2161,8 +2162,9 @@ class ChatGPTDirectClient:
     def _run_work_item_submit(self, row):
         """Private Attempt-aware worker: CLI → durable receipt → atomic finalization.
 
-        It is reachable only through the internal WorkItem worker dispatch; no
-        public MCP submit tool is registered by this change.
+        It is reachable only after the authenticated work_item.submit MCP
+        admission path has validated the caller and owner-bound SessionLink.
+        Generic enqueue cannot dispatch this operation.
         """
         context = row.get("_work_item_attempt") if isinstance(row, dict) else None
         if not isinstance(context, dict):
