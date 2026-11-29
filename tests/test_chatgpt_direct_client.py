@@ -85,6 +85,111 @@ def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
     assert retry["status"] == "succeeded"
 
 
+def test_create_requirements_failure_is_retryable_and_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+
+    api = FakeApi()
+    client._cli = type("FakeCli", (), {
+        "ChatGPTAPI": staticmethod(lambda account: api),
+        "send_prompt": staticmethod(lambda *args, **kwargs: (0, None, None)),
+    })()
+
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="pre-post-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_requirements_exception_is_retryable_and_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+
+    api = FakeApi()
+
+    def fail_before_post(*args, **kwargs):
+        raise RuntimeError("requirements token unavailable")
+
+    client._cli = type("FakeCli", (), {
+        "ChatGPTAPI": staticmethod(lambda account: api),
+        "send_prompt": staticmethod(fail_before_post),
+    })()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="pre-post-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_failure_after_post_may_have_started_remains_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "UNKNOWN"
+        last_send_stage = "conversation_post"
+
+    api = FakeApi()
+    client._cli = type("FakeCli", (), {
+        "ChatGPTAPI": staticmethod(lambda account: api),
+        "send_prompt": staticmethod(lambda *args, **kwargs: (0, None, None)),
+    })()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="post-uncertain-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
 def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
     client1 = make_client(tmp_path)
     client2 = ChatGPTDirectClient(
@@ -305,3 +410,98 @@ def test_read_session_after_message_id_and_response_contract(tmp_path):
     }]
     assert result["complete"] is True
     assert result["next_after_message_id"] is None
+
+
+def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcomes=None):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ()
+        LAST_CREATE_RESULT = {"terminal_cause": terminal_cause, "outcomes": outcomes or {}}
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path):
+            return exit_code
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key=f"auto-create-{terminal_cause}",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    return client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+
+
+def test_auto_create_all_pre_submit_failures_are_retryable(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 1, "ALL_ACCOUNTS_FAILED")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_auto_create_http_413_is_terminal_not_outcome_unknown(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 1, "HTTP_413")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": False}
+
+
+def test_auto_create_unknown_outcome_remains_non_retryable(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 2, "OUTCOME_UNKNOWN")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def test_create_requirements_429_is_retryable_resource_exhausted(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+        last_status = 429
+
+    api = FakeApi()
+    client._cli = type("FakeCli", (), {
+        "ChatGPTAPI": staticmethod(lambda account: api),
+        "send_prompt": staticmethod(lambda *args, **kwargs: (429, None, None)),
+    })()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="requirements-429-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": True}
+
+
+def test_auto_create_all_429_maps_to_retryable_resource_exhausted(tmp_path):
+    job = _run_auto_create_terminal_result(
+        tmp_path, 1, "ANON_FALLBACK_BLOCKED", {"acct1": 429, "acct2": 429}
+    )
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": True}

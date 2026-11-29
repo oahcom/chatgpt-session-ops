@@ -435,6 +435,7 @@ def _send_exit_code(status, conv=None):
 ROTATION_ORDER = ("acct1", "acct2", "acct3", "acct4", "acct5", "acct6", "nologin")
 ROTATION_PRIMARY = ("acct1", "acct2", "acct3", "acct4", "acct5", "acct6")
 ROTATION_FALLBACK = ("nologin",)
+LAST_CREATE_RESULT = {}
 ROTATION_FILE = os.path.join(BASE, "account-rotation.json")
 CONV_MAP_FILE = os.path.join(BASE, "conv-accounts.json")
 ANON_SESSIONS_FILE = os.path.join(BASE, "anon-sessions.json")
@@ -7126,6 +7127,12 @@ def _send_prompt_impl(
     不改模型选择。
     text 已给定时**不再读文件**——保证发送内容与日志留存内容是同一份。
     """
+    # Until ChatGPTAPI.send begins the conversation POST, no remote
+    # conversation side effect can have occurred. send() upgrades this to
+    # UNKNOWN immediately before writing the request, then to SUBMITTED or
+    # NOT_SUBMITTED once an authoritative response is available.
+    api.last_send_certainty = "NOT_SUBMITTED"
+    api.last_send_stage = "preflight"
     if conv_id:
         conv_id = safe_id(conv_id, "conv_id")
     if text is None:
@@ -7178,6 +7185,7 @@ def _send_prompt_impl(
             )
 
     st, resp = 0, ""
+    api.last_send_stage = "requirements"
     for attempt in (1, 2):
         req_token, proof = api.requirements()
         if not req_token:
@@ -7193,10 +7201,25 @@ def _send_prompt_impl(
                 api.repair_proxy()
                 time.sleep(3)
             else:
-                time.sleep(api._retry_after(60, getattr(api, "last_body", "")))
+                if kind == "ratelimit" and not conv_id:
+                    # A new-session create can safely rotate to another
+                    # account immediately; do not park the worker on this
+                    # account's Retry-After window.
+                    print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
+                    return 429, None, None
+                # Existing conversations are pinned to their account, so
+                # honor the server's Retry-After. Unclassified 200-without-
+                # token responses get only a short preflight retry.
+                default_delay = 60 if kind == "ratelimit" else 5
+                time.sleep(api._retry_after(default_delay, getattr(api, "last_body", "")))
             req_token, proof = api.requirements()
             if not req_token:
                 print("FAIL: no requirements token", flush=True)
+                last_status = getattr(api, "last_status", 0)
+                # Preserve authoritative auth/rate-limit responses so the
+                # account rotator can cool down 401/403/429 correctly.
+                if last_status in (401, 403, 429):
+                    return last_status, None, None
                 return 0, None, None
 
         t0 = time.time()
@@ -7211,6 +7234,7 @@ def _send_prompt_impl(
             send_timeout = override
             print("timeout: %ss (source=%s)"
                   % (send_timeout, SEND_TIMEOUT_SOURCE or "env"), flush=True)
+        api.last_send_stage = "conversation_post"
         st, resp = api.send(conv_id, text, tail, req_token, proof, model=model,
                             timeout=send_timeout)
         send_certainty = getattr(api, "last_send_certainty", None)
@@ -7614,6 +7638,10 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None):
     回复落盘失败无法撤销已发生的交互，因此不阻断返回；但该轮只有 begin 没有 end，
     读取端（iter_turns）会把它显示成未完成（reply_state=unrecorded），不是成功。
     """
+    # log_begin and requirements/PoW are pre-POST operations. Keep their
+    # failures distinguishable from a socket failure after POST may be sent.
+    api.last_send_certainty = "NOT_SUBMITTED"
+    api.last_send_stage = "prompt_prepare"
     # R373-07：一次读取、整轮复用，绝不在发送后重读文件补写日志
     text = load_prompt_text(prompt_file)
 
@@ -7713,6 +7741,21 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         return status, None
 
     except Exception as e:
+        if (
+            getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
+            and getattr(api, "last_send_stage", None) == "requirements"
+        ):
+            attempts.append({
+                "account": name,
+                "status": 0,
+                "detail": "requirements failed before conversation POST",
+            })
+            print(
+                "rotate: %s requirements 前置阶段失败，未发送 conversation POST；安全轮转（%s）"
+                % (name, type(e).__name__),
+                flush=True,
+            )
+            return 0, None
         # An exception after entering send_prompt does not prove that the
         # remote POST was never accepted. Stop account rotation: another
         # account could create a duplicate remote session for this intent.
@@ -7816,6 +7859,13 @@ def create_chat_rotating(prompt_file, thinking=None):
         st = mutate_rotation(purge_expired)
 
     outcomes, attempts, skipped = {}, [], {}
+    global LAST_CREATE_RESULT
+    LAST_CREATE_RESULT = {
+        "outcomes": outcomes,
+        "attempts": attempts,
+        "skipped": skipped,
+        "terminal_cause": None,
+    }
 
     for name in ROTATION_PRIMARY:
         if is_unavailable(st, name):
@@ -7861,6 +7911,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
+            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
             return 2
 
         # Terminal failure: stop immediately.
@@ -7880,10 +7931,12 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
+            LAST_CREATE_RESULT["terminal_cause"] = "HTTP_413"
             return 1
 
         if conv:
             _mark_success(st, name, conv, prompt_file, attempts)
+            LAST_CREATE_RESULT["terminal_cause"] = "SUCCESS"
             return _send_exit_code(status, conv)
 
         if status == 200:
@@ -7903,6 +7956,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
+            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
             return 0
 
     # 强制思考模式：四个登录态都不能提供 -t- 模型时，
@@ -7937,6 +7991,7 @@ def create_chat_rotating(prompt_file, thinking=None):
             ),
             flush=True,
         )
+        LAST_CREATE_RESULT["terminal_cause"] = "THINKING_MODEL_UNAVAILABLE"
         return 1
 
     block = anon_fallback_block_reason(st, outcomes)
@@ -7959,6 +8014,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 "勿用于需留存的长任务",
                 flush=True,
             )
+            LAST_CREATE_RESULT["terminal_cause"] = "SUCCESS"
             return _send_exit_code(status, conv)
 
         if status == 200:
@@ -7978,6 +8034,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
+            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
             return 0
 
         outcomes["nologin"] = status
@@ -7995,6 +8052,9 @@ def create_chat_rotating(prompt_file, thinking=None):
             ensure_ascii=False,
         ),
         flush=True,
+    )
+    LAST_CREATE_RESULT["terminal_cause"] = (
+        "ANON_FALLBACK_BLOCKED" if block is not None else "ALL_ACCOUNTS_FAILED"
     )
     return 1
 
