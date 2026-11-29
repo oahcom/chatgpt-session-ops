@@ -1690,3 +1690,55 @@ def test_failure_after_durable_evidence_becomes_finalize_only_pending(tmp_path):
     finalized = client._finalize_work_item_job(result["job_id"])
     assert finalized and finalized["attempt_id"] == result["attempt_id"]
     client.stop()
+
+
+def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    api, evidence = make_durable_evidence(client, intent, work_item, conversation_id)
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api.session = FakeSession()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+    def fake_execute(*args, before_post=None, **kwargs):
+        assert callable(before_post)
+        before_post()
+        return evidence
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    monkeypatch.setattr(
+        client, "persist_work_item_submit_evidence",
+        lambda *a, **kw: (_ for _ in ()).throw(SessionOpsError("CONFLICT", "simulated local persistence failure")),
+    )
+
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_work_item_submit(row)
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    client._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
+    with db_connection(client._connect()) as conn:
+        job = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)).fetchone()
+        receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone()
+    assert job["status"] == "failed" and job["outcome_unknown"] == 1
+    assert receipt["state"] == "OUTCOME_UNKNOWN"
+    client.stop()
+
+
+def test_pinned_account_is_revalidated_before_post_checkpoint(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+
+    def disabled(_account):
+        raise SessionOpsError("RESOURCE_EXHAUSTED", "account disabled after admission")
+
+    monkeypatch.setattr(client, "_validate_create_account", disabled)
+    with pytest.raises(SessionOpsError) as exc:
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    assert exc.value.code == "NOT_SUBMITTED"
+    with db_connection(client._connect()) as conn:
+        receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone()
+    assert receipt["state"] == "PREPARED"
+    client.stop()

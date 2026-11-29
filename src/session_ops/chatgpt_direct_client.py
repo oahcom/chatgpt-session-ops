@@ -1156,6 +1156,23 @@ class ChatGPTDirectClient:
 
     def mark_work_item_submit_post_started(self, job_id, attempt_id):
         """Durably cross the no-automatic-resend boundary before the remote POST."""
+        # Revalidate the pinned account at the last possible point before the
+        # irreversible POST boundary. Admission-time health can become stale
+        # while a queued Job waits for a worker.
+        with self._connect() as account_conn:
+            account_row = account_conn.execute(
+                "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=? AND attempt_id=?",
+                (job_id, attempt_id),
+            ).fetchone()
+        if account_row is None:
+            raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
+        try:
+            self._validate_create_account(account_row["account"])
+        except SessionOpsError as exc:
+            raise SessionOpsError(
+                "NOT_SUBMITTED",
+                "pinned WorkItem submit account is no longer active: %s" % exc,
+            ) from exc
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             receipt = conn.execute(
@@ -1629,9 +1646,19 @@ class ChatGPTDirectClient:
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
                 raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
-            self.persist_work_item_submit_evidence(
-                row["job_id"], context["attempt_id"], api, evidence
-            )
+            # The CLI has returned verified SUBMITTED evidence. From this
+            # point onward, *any* local validation/archive/SQLite failure is
+            # ambiguous with respect to the remote side effect. Never let a
+            # local CONFLICT downgrade POST_STARTED to NOT_SUBMITTED.
+            try:
+                self.persist_work_item_submit_evidence(
+                    row["job_id"], context["attempt_id"], api, evidence
+                )
+            except Exception as exc:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN",
+                    "remote WorkItem send returned evidence but local evidence persistence failed",
+                ) from exc
             finalized = self._finalize_work_item_job(row["job_id"])
             if finalized is None:
                 raise SessionOpsError(

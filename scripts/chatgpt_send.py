@@ -621,10 +621,11 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = os.open(name, flags, 0o600, dir_fd=directory_fd)
+    created_stat = os.fstat(fd)
     try:
+        os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            fd = -1  # fd ownership transferred to the file object
-            os.fchmod(f.fileno(), 0o600)
+            fd = -1  # ownership transferred to the file object
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
@@ -633,7 +634,9 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
         if fd >= 0:
             os.close(fd)
         try:
-            os.unlink(name, dir_fd=directory_fd)
+            current = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) == (created_stat.st_dev, created_stat.st_ino):
+                os.unlink(name, dir_fd=directory_fd)
         except FileNotFoundError:
             pass
         except OSError:
@@ -5711,7 +5714,16 @@ class ChatGPTAPI:
         replies_dir = os.path.join(self.base_dir, "replies")
         os.makedirs(replies_dir, mode=0o700, exist_ok=True)
         directory_fd = None
-        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod") and os.open in getattr(os, "supports_dir_fd", set()):
+        secure_directory_open = (
+            hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NONBLOCK")
+            and hasattr(os, "fchmod")
+            and os.open in getattr(os, "supports_dir_fd", set())
+        )
+        if getattr(self, "_require_secure_reply_archive", False) and not secure_directory_open:
+            raise OSError("WorkItem evidence requires dir_fd/O_NOFOLLOW reply archive support")
+        if secure_directory_open:
             directory_fd = os.open(
                 replies_dir,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
@@ -5765,7 +5777,7 @@ class ChatGPTAPI:
                         raise OSError("reply archive directory changed during creation")
                     archive_fd = os.open(
                         filename,
-                        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
                         dir_fd=directory_fd,
                     )
                     archive_stat = os.fstat(archive_fd)
@@ -7958,6 +7970,12 @@ def execute_work_item_submit(
             "session.create requires the durable ping-bootstrap and task-send evidence path",
             False,
         )
+    if not callable(before_post):
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED",
+            "a durable POST_STARTED checkpoint callback is required before remote send",
+            False,
+        )
     if not isinstance(session_link_id, str) or not re.fullmatch(
         r"sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
         session_link_id,
@@ -7991,6 +8009,19 @@ def execute_work_item_submit(
     if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
         raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "WorkItem submit requires one pinned login account", False)
     expected_account = account
+    if not (
+        hasattr(os, "O_NOFOLLOW")
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NONBLOCK")
+        and hasattr(os, "fchmod")
+        and os.open in getattr(os, "supports_dir_fd", set())
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED",
+            "this platform cannot safely create a trusted WorkItem reply archive",
+            False,
+        )
+    api._require_secure_reply_archive = True
 
     try:
         turn_id, begin_path = log_begin(api, conv_id, prompt_label, prompt_text)

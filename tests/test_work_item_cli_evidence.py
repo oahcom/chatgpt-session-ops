@@ -160,6 +160,7 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     assert evidence["archive_sha256"] == sender.hashlib.sha256(
         expected["archive_path"].read_bytes()
     ).hexdigest()
+    assert expected["archive_path"].exists()
     assert evidence["archive_size"] == expected["archive_path"].stat().st_size
 
 
@@ -191,10 +192,29 @@ def test_execute_work_item_submit_fails_closed_without_complete_evidence(
     args, _observed, _expected = _runtime(tmp_path, monkeypatch, **kwargs)
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
+
+
+def test_execute_work_item_submit_requires_durable_post_checkpoint(tmp_path, monkeypatch):
+    args, observed, _expected = _runtime(tmp_path, monkeypatch)
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert observed == {}
+
+
+def test_execute_work_item_submit_fails_closed_without_secure_archive_platform(tmp_path, monkeypatch):
+    args, observed, _expected = _runtime(tmp_path, monkeypatch)
+    monkeypatch.delattr(sender.os, "O_NOFOLLOW", raising=False)
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, before_post=lambda: observed.update(post=True))
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert observed == {}
 
 
 def test_execute_work_item_submit_requires_assistant_to_follow_its_exact_user_message(
@@ -211,7 +231,7 @@ def test_execute_work_item_submit_requires_assistant_to_follow_its_exact_user_me
     body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -236,7 +256,7 @@ def test_execute_work_item_submit_rejects_missing_or_mismatched_mapping_conversa
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -247,7 +267,7 @@ def test_execute_work_item_submit_rejects_invalid_attempt_before_send(tmp_path, 
     args = (args[0], "att_not-a-uuid", *args[2:])
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "NOT_SUBMITTED"
     assert exc.value.outcome_unknown is False
@@ -380,7 +400,7 @@ def test_execute_work_item_submit_rejects_non_child_assistant_message(tmp_path, 
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -396,7 +416,7 @@ def test_execute_work_item_submit_rejects_symlinked_reply_archive(tmp_path, monk
     archive_path.symlink_to(target)
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -410,7 +430,7 @@ def test_mapping_get_transport_reset_is_outcome_unknown(tmp_path, monkeypatch):
 
     args[0].req = reset
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
 
@@ -422,7 +442,7 @@ def test_non_string_assistant_message_id_is_rejected(tmp_path, monkeypatch):
         _mapping(expected["user_message_id"], 123, expected["prompt"], expected["reply"], expected["conversation_id"]),
     )
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
 
@@ -433,6 +453,59 @@ def test_fifo_reply_archive_is_rejected_without_blocking(tmp_path, monkeypatch):
     archive_path.unlink()
     os.mkfifo(archive_path, 0o600)
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args)
+        sender.execute_work_item_submit(*args, before_post=lambda: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
+
+
+def test_work_item_reply_archive_fails_closed_without_secure_dirfd_support(tmp_path, monkeypatch):
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    api._require_secure_reply_archive = True
+    monkeypatch.setattr(sender.os, "supports_dir_fd", set())
+
+    with pytest.raises(OSError, match="requires dir_fd/O_NOFOLLOW"):
+        api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
+    assert list((tmp_path / "replies").iterdir()) == []
+
+
+def test_execute_work_item_submit_does_not_post_without_secure_dirfd_support(
+    tmp_path, monkeypatch
+):
+    args, observed, _expected = _runtime(tmp_path, monkeypatch)
+    post_started = []
+    monkeypatch.setattr(sender.os, "supports_dir_fd", set())
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(
+            *args, before_post=lambda: post_started.append(True)
+        )
+
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert post_started == []
+    assert observed == {}
+
+
+def test_reply_archive_reopen_uses_nonblocking_and_rejects_fifo(tmp_path, monkeypatch):
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    original_create = sender._atomic_create_exclusive_at
+    original_open = os.open
+    archive_names = set()
+
+    def replace_with_fifo(directory_fd, filename, text):
+        original_create(directory_fd, filename, text)
+        archive_names.add(filename)
+        os.unlink(filename, dir_fd=directory_fd)
+        os.mkfifo(filename, dir_fd=directory_fd)
+
+    def assert_nonblocking_open(path, flags, *args, **kwargs):
+        if path in archive_names and kwargs.get("dir_fd") is not None:
+            assert flags & os.O_NONBLOCK
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(sender, "_atomic_create_exclusive_at", replace_with_fifo)
+    monkeypatch.setattr(sender.os, "open", assert_nonblocking_open)
+    with pytest.raises(OSError, match="unexpected type"):
+        api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
