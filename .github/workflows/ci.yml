@@ -142,6 +142,19 @@ jobs:
           import re
           import sys
 
+          # Guard the guard: prevent over-escaped patterns from silently
+          # matching literal backslashes instead of pytest's numeric summary.
+          samples = (
+              (r"(\d+) tests? collected", "25 tests collected", "25"),
+              (r"(\d+) passed", "25 passed in 1.2s", "25"),
+          )
+          for pattern, sample, expected in samples:
+              match = re.search(pattern, sample)
+              if not match or match.group(1) != expected:
+                  sys.exit("pytest summary parser self-check failed: %r" % pattern)
+          if not re.search(r"\d+ (?:failed|error|skipped|xfailed|xpassed)", "1 skipped"):
+              sys.exit("pytest skip/failure parser self-check failed")
+
           collected = Path("direct-client-collect.log").read_text()
           collection = re.search(r"(\d+) tests? collected", collected)
           if not collection:
