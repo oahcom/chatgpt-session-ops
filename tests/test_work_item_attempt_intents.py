@@ -439,6 +439,8 @@ def test_known_not_submitted_failure_does_not_block_work_item_status_change(tmp_
 
     updated = authority.set_status(principal, work_item.work_item_id, "paused")
     assert updated.status == "paused"
+    finished = authority.finish_work_item(principal, work_item.work_item_id, "completed")
+    assert finished.status == "completed"
     client.stop()
 
 
