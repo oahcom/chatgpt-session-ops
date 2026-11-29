@@ -1769,9 +1769,10 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
         (True, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN", True),
     ],
 )
+@pytest.mark.parametrize("retry_after_behavior", ["valid", "missing", "malformed", "raises"])
 def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     tmp_path, monkeypatch, crossed_post_checkpoint, expected_code,
-    expected_receipt, expect_cooldown,
+    expected_receipt, expect_cooldown, retry_after_behavior,
 ):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -1782,11 +1783,16 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         def close(self):
             pass
 
-    api = type("FakeAPI", (), {
-        "session": FakeSession(),
-        "last_body": '{"message":"rate limited"}',
-        "_retry_after": lambda self, fallback, body=None: 75,
-    })()
+    api = type("FakeAPI", (), {"session": FakeSession()})()
+    if retry_after_behavior == "valid":
+        api._retry_after = lambda fallback, body=None: 75
+    elif retry_after_behavior == "malformed":
+        api._retry_after = lambda fallback, body=None: "not-a-number"
+    elif retry_after_behavior == "raises":
+        def invalid_retry_after(fallback, body=None):
+            raise RuntimeError("malformed Retry-After metadata")
+        api._retry_after = invalid_retry_after
+    api.last_body = '{"message":"rate limited"}'
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
 
     def fake_execute(*_args, before_post=None, **_kwargs):
@@ -1807,7 +1813,8 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     rotation = client._cli.load_rotation()
     assert ("acct1" in rotation["unavailable"]) is expect_cooldown
     if expect_cooldown:
-        assert rotation["unavailable"]["acct1"]["ttl"] == 75
+        expected_ttl = 75 if retry_after_behavior == "valid" else client._cli.COOLDOWN_429
+        assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
     assert "acct2" not in rotation["unavailable"]
 
     client._record_job_failure(
@@ -2166,25 +2173,72 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
         assert json.loads(job["error_json"])["retryable"] is True
         assert receipt["state"] == "EVIDENCE_DURABLE"
 
-        # An idempotent replay can request a local-only finalization retry.
-        # Run it synchronously for the test; it must never enqueue the POST path.
+        # Concurrent same-key replays may enqueue more than one local
+        # finalizer, but none may route back through the conversation POST.
+        scheduled = []
         monkeypatch.setattr(
             client._executor,
             "submit",
-            lambda fn, *args, **kwargs: fn(*args, **kwargs),
+            lambda fn, *args, **kwargs: scheduled.append((fn, args)),
         )
-        replay = client.prepare_work_item_submit_intent(
-            tenant_id=principal.tenant_id,
-            principal_id=principal.principal_id,
-            work_item_id=work_item.work_item_id,
-            conversation_id=conversation_id,
-            prompt="hello",
-            idempotency_key=idempotency_key,
-            dispatch=True,
-        )
-        assert replay["attempt_id"] == intent["attempt_id"]
-        assert replay["job_id"] == intent["job_id"]
-        assert replay["scheduled"] is True
+        replay_results = []
+        replay_errors = []
+        replay_barrier = threading.Barrier(3)
+
+        def replay_same_key():
+            try:
+                replay_barrier.wait()
+                replay_results.append(client.prepare_work_item_submit_intent(
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    work_item_id=work_item.work_item_id,
+                    conversation_id=conversation_id,
+                    prompt="hello",
+                    idempotency_key=idempotency_key,
+                    dispatch=True,
+                ))
+            except Exception as replay_error:
+                replay_errors.append(replay_error)
+
+        replay_threads = [threading.Thread(target=replay_same_key) for _ in range(2)]
+        for thread in replay_threads:
+            thread.start()
+        replay_barrier.wait()
+        for thread in replay_threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in replay_threads)
+        assert replay_errors == []
+        assert len(replay_results) == 2
+        assert all(result["attempt_id"] == intent["attempt_id"] for result in replay_results)
+        assert all(result["job_id"] == intent["job_id"] for result in replay_results)
+        assert all(result["scheduled"] is True for result in replay_results)
+        assert len(scheduled) == 2
+        assert all(fn == client._finalize_work_item_job for fn, _args in scheduled)
+        assert all(args == (intent["job_id"],) for _fn, args in scheduled)
+
+        # Execute both local finalizers concurrently to prove the authority
+        # transaction is idempotent and the POST count remains exactly one.
+        finalize_barrier = threading.Barrier(3)
+        finalize_results = []
+        finalize_errors = []
+
+        def run_finalizer(fn, args):
+            try:
+                finalize_barrier.wait()
+                finalize_results.append(fn(*args))
+            except Exception as finalize_error:
+                finalize_errors.append(finalize_error)
+
+        finalize_threads = [
+            threading.Thread(target=run_finalizer, args=task) for task in scheduled
+        ]
+        for thread in finalize_threads:
+            thread.start()
+        finalize_barrier.wait()
+        for thread in finalize_threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in finalize_threads)
+        assert finalize_errors == []
 
         with db_connection(client._connect()) as conn:
             job = conn.execute(
@@ -2199,7 +2253,7 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
         assert job["outcome_unknown"] == 0
         assert receipt["state"] == "FINALIZED"
         assert calls == ["POST"]
-        assert finalization_calls == [intent["job_id"], intent["job_id"]]
+        assert finalization_calls.count(intent["job_id"]) == 3
     finally:
         client.stop()
 
