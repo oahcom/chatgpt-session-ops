@@ -130,11 +130,8 @@ class ChatGPTDirectClient:
             raise ValueError("max_workers must be an integer from 1 through 30")
         if max_inflight is None:
             max_inflight = min(max_workers, 4)
-        if (
-            type(max_inflight) is not int
-            or not 1 <= max_inflight <= min(max_workers, 4)
-        ):
-            raise ValueError("max_inflight must be from 1 through min(max_workers, 4)")
+        if type(max_inflight) is not int or not 1 <= max_inflight <= 4:
+            raise ValueError("max_inflight must be an integer from 1 through 4")
         if (
             type(max_queue_size) is not int
             or not max_inflight <= max_queue_size <= 64
@@ -1028,15 +1025,25 @@ class ChatGPTDirectClient:
                 flush=True,
             )
 
-    def _cooldown_bound_account_after_429(self, account: str) -> bool:
-        """Persist a definitive 429 cooldown for a pinned conversation account."""
+    def _cooldown_bound_account_after_429(
+        self, account: str, *, cooldown_seconds=None
+    ) -> bool:
+        """Persist a definitive, bounded 429 cooldown for a pinned account."""
         reason = "HTTP 429 限速冷却"
+        try:
+            cooldown = float(
+                self._cli.COOLDOWN_429
+                if cooldown_seconds is None else cooldown_seconds
+            )
+        except (TypeError, ValueError, OverflowError):
+            cooldown = float(self._cli.COOLDOWN_429)
+        cooldown = max(5.0, min(cooldown, 3600.0))
 
         def record_rate_limit(state):
             failures = state.setdefault("failures", {})
             failures[account] = int(failures.get(account, 0) or 0) + 1
             self._cli.mark_unavailable(
-                state, account, reason, self._cli.COOLDOWN_429
+                state, account, reason, int(cooldown)
             )
 
         cooldown_persisted = False
@@ -1054,6 +1061,7 @@ class ChatGPTDirectClient:
                 account,
                 "HTTP 429 received but rotation cooldown persistence failed; "
                 "manual account recovery required",
+                cooldown_seconds=cooldown,
             )
         return cooldown_persisted
 
@@ -1551,6 +1559,14 @@ class ChatGPTDirectClient:
         with self._dispatch_lock:
             return job_id in self._scheduled_jobs
 
+    def _dispatch_finalization_job(self, job_id):
+        """Best-effort local-only retry for an already durable receipt."""
+        try:
+            self._executor.submit(self._finalize_work_item_job, job_id)
+        except RuntimeError:
+            return False
+        return True
+
     def prepare_work_item_submit_intent(
         self, *, tenant_id, principal_id, work_item_id, conversation_id,
         prompt, idempotency_key, account="auto", dispatch=True,
@@ -1665,7 +1681,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at, requested_account "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -1678,7 +1694,7 @@ class ChatGPTDirectClient:
                     (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
                 ).fetchone()
                 existing_receipt = conn.execute(
-                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id "
+                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
                     "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
                     (existing_attempt["attempt_id"],) if existing_attempt else ("",),
                 ).fetchone()
@@ -1699,11 +1715,23 @@ class ChatGPTDirectClient:
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
-                scheduled = (
-                    self._dispatch_queued_work_item_job(existing_job["job_id"])
-                    if dispatch and existing_job["status"] == "queued"
-                    else False
-                )
+                scheduled = False
+                if dispatch and existing_job["status"] == "queued":
+                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
+                elif (
+                    dispatch
+                    and existing_job["status"] == "failed"
+                    and existing_receipt["state"] == "EVIDENCE_DURABLE"
+                ):
+                    try:
+                        prior_error = json.loads(existing_job["error_json"] or "{}")
+                    except (TypeError, ValueError):
+                        prior_error = {}
+                    if prior_error.get("code") == "FINALIZATION_PENDING":
+                        # Same-key replay may retry only the local finalizer.
+                        # The durable receipt is the source of truth; never
+                        # route this Job back through the conversation POST.
+                        scheduled = self._dispatch_finalization_job(existing_job["job_id"])
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
                     "operation": operation, "status": existing_job["status"],
@@ -2665,8 +2693,23 @@ class ChatGPTDirectClient:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
+                    retry_after = getattr(api, "_retry_after", None)
+                    try:
+                        cooldown_seconds = (
+                            retry_after(60, getattr(api, "last_body", None))
+                            if callable(retry_after) else self._cli.COOLDOWN_429
+                        )
+                    except Exception:
+                        # A malformed/missing Retry-After must never prevent
+                        # the authoritative 429 from cooling the pinned account.
+                        cooldown_seconds = self._cli.COOLDOWN_429
+                    try:
+                        cooldown_seconds = float(cooldown_seconds)
+                    except (TypeError, ValueError, OverflowError):
+                        cooldown_seconds = float(self._cli.COOLDOWN_429)
+                    cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                     cooldown_persisted = self._cooldown_bound_account_after_429(
-                        context["account"]
+                        context["account"], cooldown_seconds=cooldown_seconds
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
@@ -2702,6 +2745,7 @@ class ChatGPTDirectClient:
                 raise SessionOpsError(
                     "FINALIZATION_PENDING",
                     "verified WorkItem evidence is durable; only local finalization may be retried",
+                    retryable=True,
                 )
             return finalized
         finally:
