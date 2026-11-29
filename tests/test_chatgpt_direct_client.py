@@ -426,6 +426,77 @@ def _insert_queued_create(client, job_id, created_at):
         )
 
 
+def test_single_dispatcher_can_feed_four_collectors(tmp_path):
+    client = make_client(tmp_path, max_workers=1, max_inflight=4, max_queue_size=9)
+    for account in ("acct3", "acct6"):
+        root = client.accounts_dir / account
+        root.mkdir(mode=0o700)
+        (root / "cookies.json").write_text(
+            json.dumps([{"name": "session", "value": "test-cookie", "domain": ".chatgpt.com"}]),
+            encoding="utf-8",
+        )
+        (root / "access_token.txt").write_text("test-token", encoding="utf-8")
+    jobs = (
+        ("one-dispatcher-a1", "one-dispatcher-conv-a1", "acct1"),
+        ("one-dispatcher-a2", "one-dispatcher-conv-a2", "acct2"),
+        ("one-dispatcher-a3", "one-dispatcher-conv-a3", "acct3"),
+        ("one-dispatcher-a6", "one-dispatcher-conv-a6", "acct6"),
+    )
+    for index, (job_id, conversation_id, account) in enumerate(jobs, start=1):
+        _insert_queued_send(
+            client, job_id, conversation_id, account,
+            "2026-11-29T00:00:%02dZ" % index,
+        )
+
+    lock = threading.Lock()
+    started = set()
+    all_started = threading.Event()
+    release = threading.Event()
+
+    def hold_collector(row):
+        with lock:
+            started.add(row["job_id"])
+            if len(started) == 4:
+                all_started.set()
+        assert release.wait(5), "collector did not receive release"
+        return {
+            "conversation_id": row["conversation_id"],
+            "account": row["requested_account"],
+            "receipt_durable": True,
+        }
+
+    client._run_operation = hold_collector
+    client._schedule_queued_jobs()
+    try:
+        assert all_started.wait(3), (
+            "one dispatcher did not hand off four distinct-account jobs "
+            "to the four collector threads: %r" % sorted(started)
+        )
+        assert client._executor._max_workers == 1
+        assert client._collector_executor._max_workers == 4
+        with client._connect() as conn:
+            running = conn.execute(
+                "SELECT count(*) FROM chatgpt_jobs WHERE status='running'"
+            ).fetchone()[0]
+        assert running == 4
+    finally:
+        release.set()
+
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        states = {
+            job_id: client.get_job(
+                principal_id="p1", tenant_id="t1", job_id=job_id
+            )["status"]
+            for job_id, _, _ in jobs
+        }
+        if all(state == "succeeded" for state in states.values()):
+            break
+        time.sleep(0.01)
+    assert states == {job_id: "succeeded" for job_id, _, _ in jobs}
+    client.stop()
+
+
 def test_dispatcher_worker_is_free_while_collector_holds_sse_operation(tmp_path):
     client = make_client(tmp_path, max_workers=1, max_inflight=1)
     _insert_queued_send(client, "collector-held", "collector-conv", "acct1", "2026-11-29T00:00:01Z")
