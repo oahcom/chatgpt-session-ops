@@ -521,6 +521,7 @@ def test_reply_archive_regular_file_replacement_is_rejected_by_inode(tmp_path, m
     original_create = sender._atomic_create_exclusive_at
 
     def replace_with_regular_file(directory_fd, filename, text):
+        # Keep the original inode pinned so the replacement cannot reuse it.
         identity = original_create(directory_fd, filename, text)
         replacement_name = filename + ".replacement"
         replacement_fd = os.open(
