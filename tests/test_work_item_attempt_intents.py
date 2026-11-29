@@ -211,6 +211,28 @@ def test_attempt_context_rejects_invalid_prompt_file(tmp_path, mutation):
     client.stop()
 
 
+def test_claim_rejects_invalid_prompt_as_known_not_submitted(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        prompt_path = Path(conn.execute(
+            "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()[0])
+    prompt_path.unlink()
+
+    assert client._claim_job(result["job_id"]) is None
+    with client._connect() as conn:
+        job = conn.execute(
+            "SELECT status, outcome_unknown, error_json, prompt_path "
+            "FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] == 0
+    assert json.loads(job["error_json"])["code"] == "CONFLICT"
+    assert job["prompt_path"] is None
+    client.stop()
+
+
 @pytest.mark.parametrize("status", ["completed", "cancelled", "paused"])
 def test_attempt_context_rejects_non_active_work_item(tmp_path, status):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
@@ -572,3 +594,70 @@ def test_job_claim_and_work_item_pause_serialize_across_sqlite_connections(tmp_p
             "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
         ).fetchone()[0] == "running"
     client.stop()
+def test_work_item_job_claim_validates_attempt_in_same_transaction(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+
+    claimed = client._claim_job(intent["job_id"])
+
+    assert claimed["status"] == "running"
+    assert claimed["_work_item_attempt"]["attempt_id"] == intent["attempt_id"]
+    assert claimed["_work_item_attempt"]["_prompt_text"] == "hello"
+    client.stop()
+
+
+def test_work_item_job_claim_fails_closed_on_binding_mismatch_without_send(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        prompt_path = conn.execute(
+            "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE chatgpt_jobs SET conversation_id=? WHERE job_id=?",
+            (str(uuid.uuid4()), intent["job_id"]),
+        )
+
+    assert client._claim_job(intent["job_id"]) is None
+    with client._connect() as conn:
+        job = conn.execute(
+            "SELECT status, outcome_unknown, error_json, prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] == 0
+    assert json.loads(job["error_json"])["code"] == "CONFLICT"
+    assert job["prompt_path"] is None
+    assert not Path(prompt_path).exists()
+    client.stop()
+
+
+def test_restart_marks_interrupted_work_item_submit_unknown_without_resend(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?",
+            ("2026-11-29T00:00:00Z", intent["job_id"]),
+        )
+    client.stop()
+
+    restarted = ChatGPTDirectClient(
+        tmp_path / "work-items.sqlite3",
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    authority = SecureWorkItemStore(restarted.database_path)
+    authority.initialize()
+    with restarted._connect() as conn:
+        job = conn.execute(
+            "SELECT status, outcome_unknown, error_json FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] == 1
+    assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+    with pytest.raises(InvalidTransition):
+        authority.finish_work_item(principal, work_item.work_item_id, "completed")
+    restarted.stop()

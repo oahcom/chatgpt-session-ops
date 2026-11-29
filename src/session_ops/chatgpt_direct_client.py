@@ -710,7 +710,13 @@ class ChatGPTDirectClient:
         """Return immutable Attempt context only after cross-checking its job row."""
         conn = self._connect()
         try:
-            row = conn.execute(
+            return self._work_item_attempt_context(conn, job_id)
+        finally:
+            conn.close()
+
+    def _work_item_attempt_context(self, conn, job_id):
+        """Validate and load a WorkItem Attempt using the caller's transaction."""
+        row = conn.execute(
                 "SELECT a.*, j.operation AS job_operation, j.tenant_id AS job_tenant_id, "
                 "j.principal_id AS job_principal_id, j.conversation_id AS job_conversation_id, "
                 "j.idempotency_key AS job_idempotency_key, j.payload_hash AS job_payload_hash, "
@@ -724,9 +730,7 @@ class ChatGPTDirectClient:
                 "JOIN work_item_owners o ON o.work_item_id=a.work_item_id "
                 "JOIN chatgpt_session_owners so ON so.conversation_id=a.conversation_id "
                 "WHERE a.job_id=?", (job_id,),
-            ).fetchone()
-        finally:
-            conn.close()
+        ).fetchone()
         if row is None:
             raise SessionOpsError("NOT_FOUND", "WorkItem Attempt not found")
         if (
@@ -836,22 +840,66 @@ class ChatGPTDirectClient:
                 os.close(directory_fd)
 
     def _claim_job(self, job_id):
-        """Atomically transition one durable job from queued to running."""
+        """Claim a job; WorkItem authority validation shares the claim transaction."""
+        prompt_to_cleanup = None
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            claimed = conn.execute(
-                "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=? AND status='queued'",
-                (_now(), job_id),
-            )
-            if claimed.rowcount != 1:
-                conn.execute("COMMIT")
-                return None
-            row = conn.execute(
-                "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='running'",
+            queued = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='queued'",
                 (job_id,),
             ).fetchone()
-            conn.execute("COMMIT")
-            return row
+            if queued is None:
+                conn.execute("COMMIT")
+                return None
+
+            attempt_context = None
+            if queued["operation"] == "work_item.submit.v1":
+                try:
+                    # This checks Attempt ↔ Job ↔ WorkItem ↔ owner ↔ session,
+                    # plus the exact prompt bytes and digest, while the same
+                    # IMMEDIATE transaction excludes finish/pause/admission.
+                    attempt_context = self._work_item_attempt_context(conn, job_id)
+                except SessionOpsError as exc:
+                    # No remote I/O has started. Persist a known-not-submitted
+                    # failure rather than leaving an unclaimable queued row.
+                    prompt_to_cleanup = queued["prompt_path"]
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',error_json=?,"
+                        "outcome_unknown=0,completed_at=?,prompt_path=NULL "
+                        "WHERE job_id=? AND status='queued'",
+                        (json.dumps({"code": exc.code, "retryable": False}), _now(), job_id),
+                    )
+                    conn.execute("COMMIT")
+                    row = None
+                else:
+                    row = None
+            else:
+                row = None
+
+            if queued["operation"] != "work_item.submit.v1" or attempt_context is not None:
+                claimed = conn.execute(
+                    "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=? AND status='queued'",
+                    (_now(), job_id),
+                )
+                if claimed.rowcount != 1:
+                    conn.execute("COMMIT")
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='running'",
+                    (job_id,),
+                ).fetchone()
+                conn.execute("COMMIT")
+                if attempt_context is not None:
+                    claimed_row = dict(row)
+                    claimed_row["_work_item_attempt"] = attempt_context
+                    return claimed_row
+                return row
+        if prompt_to_cleanup:
+            try:
+                Path(prompt_to_cleanup).unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
 
     def _execute_job(self, job_id):
         row = self._claim_job(job_id)
