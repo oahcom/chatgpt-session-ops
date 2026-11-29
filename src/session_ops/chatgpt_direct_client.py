@@ -632,6 +632,29 @@ class ChatGPTDirectClient:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
+        send_certainty = getattr(api, "last_send_certainty", None)
+        if status == 429 and send_certainty == "NOT_SUBMITTED":
+            # A definitive 429 means the upstream rejected this POST. Preserve
+            # that known outcome, cool down only the session's bound account,
+            # and never rotate an existing conversation to another account.
+            reason = "HTTP 429 限速冷却"
+
+            def record_rate_limit(state):
+                failures = state.setdefault("failures", {})
+                failures[account] = int(failures.get(account, 0) or 0) + 1
+                self._cli.mark_unavailable(
+                    state, account, reason, self._cli.COOLDOWN_429
+                )
+
+            rotation = self._cli.mutate_rotation(record_rate_limit)
+            cooldown = rotation.get("unavailable", {}).get(account)
+            detail = "upstream rejected send with HTTP 429; account cooldown recorded"
+            if not cooldown or cooldown.get("reason") != reason:
+                detail = (
+                    "upstream rejected send with HTTP 429; account cooldown "
+                    "could not be confirmed persisted"
+                )
+            raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
         if (
             status != 200
             or getattr(conv, "send_truncated", False)

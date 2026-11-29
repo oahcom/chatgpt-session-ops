@@ -1099,3 +1099,92 @@ def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_agai
             assert len(send_calls) == 1
     finally:
         client.stop()
+
+
+def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="NOT_SUBMITTED")
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 429, None, None
+
+    arguments = {
+        "conversation_id": "c429",
+        "prompt": "send once",
+        "account": "auto",
+    }
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is False
+            assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
+            assert cooldown["reason"] == "HTTP 429 限速冷却"
+            assert cooldown["ttl"] == client._cli.COOLDOWN_429
+
+            replay = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-key",
+            )
+            assert replay["job_id"] == first["job_id"]
+            assert replay["error"]["code"] == "RESOURCE_EXHAUSTED"
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
+
+
+def test_429_with_unknown_send_certainty_does_not_mark_account_cooldown(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429-unknown", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="UNKNOWN")
+
+    def fake_send(_api, conversation_id, prompt_path):
+        return 429, None, None
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "c429-unknown", "prompt": "send once", "account": "auto"},
+                idempotency_key="unknown-429-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is True
+            assert result["error"]["code"] == "OUTCOME_UNKNOWN"
+            assert "acct1" not in client._cli.load_rotation()["unavailable"]
+    finally:
+        client.stop()
