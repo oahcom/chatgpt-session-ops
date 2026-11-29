@@ -108,9 +108,12 @@ were installed from that commit. Section 8 states what is.
 ## 1. Deployment authority
 
 `oahcom/chatgpt-session-ops` is the sole source repository for the MCP server
-and its ChatGPT runtime. `/opt/so-mcp` is only an immutable deployment artifact
-built from that repository; it is not a second source tree and must not be
-edited independently. The Gateway/sidecar path is not part of this deployment.
+and its ChatGPT runtime. `/srv/chatgpt-session-ops` is the immutable production
+deployment artifact built from that repository; it is not a second source tree
+and must not be edited independently. `/srv/chatgpt-session-ops-source` is a
+separate operator checkout, not the running deployment. The retired
+`/opt/so-mcp` path is not a deployment target; its preserved copy is migration
+rollback material only. The Gateway/sidecar path is not part of this deployment.
 
 The only deployment authority is a full Git commit SHA from
 `oahcom/chatgpt-session-ops`'s GitHub `main` history.
@@ -136,7 +139,7 @@ Create a clean candidate from that exact commit:
 ```bash
 COMMIT='<FULL_40_HEX_SHA>'
 SHORT="$(git rev-parse --short=12 "$COMMIT")"
-TMP="/opt/so-mcp.new-$SHORT"
+TMP="/srv/chatgpt-session-ops.new-$SHORT"
 
 test "$(git cat-file -t "$COMMIT")" = commit
 test ! -e "$TMP"
@@ -174,6 +177,8 @@ test ! -e "$TMP/deploy"
 test ! -e "$TMP/docs"
 test ! -e "$TMP/references"
 test ! -e "$TMP/.github"
+test -f "$TMP/scripts/chatgpt_send.py"
+test -f "$TMP/scripts/pow_solver.py"
 test ! -e "$TMP/scripts/continue_full.py"
 test ! -e "$TMP/scripts/extract_auth.py"
 test ! -e "$TMP/scripts/mcp_connector.py"
@@ -192,7 +197,7 @@ archive makes the application tree one immutable Git snapshot.
 
 ## 2. Production directory layout
 
-The active tree is `/opt/so-mcp`.
+The active tree is `/srv/chatgpt-session-ops`.
 
 The application tree is immutable at runtime. The service unit sets:
 
@@ -256,18 +261,18 @@ PY
 ```
 
 Do not put mutable rotation/ownership/proxy files or live credentials under
-`/opt/so-mcp`. `ChatGPTDirectClient` redirects the CLI's mutable state into
+`/srv/chatgpt-session-ops`. `ChatGPTDirectClient` redirects the CLI's mutable state into
 `/var/lib/so-mcp/chatgpt-session-ops`; account credentials remain in the
 separate `/var/lib/chatgpt-session-ops/accounts` vault. File-based proxy
 configuration, when used, is stored as `proxy.json` under the runtime path.
 
 The immediately previous tree is retained as:
 
-`/opt/so-mcp.prev-<12-character-short-sha>`
+`/srv/chatgpt-session-ops.prev-<12-character-short-sha>`
 
 A candidate is unpacked into:
 
-`/opt/so-mcp.new-<12-character-short-sha>`
+`/srv/chatgpt-session-ops.new-<12-character-short-sha>`
 
 Do not leave timestamped `.bak-*` files in the application tree.
 Files such as `mcp_auth.py.bak-1795566998` are deployment debris, not
@@ -299,15 +304,28 @@ when all of the following hold:
   switch. Do not leave a venv at a different path merely because its directory
   was moved.
 
-If any condition is not established, rebuild the environment from the pinned
-dependency process. An unchanged requirements file alone is not proof that the
-existing environment is valid.
+If any condition is not established, rebuild the environment from the
+requirements file in the candidate tree. Use copied interpreters so the
+application tree contains no symlinks; Python creates a redundant `lib64 ->
+lib` symlink on some Linux builds, which can be removed after venv creation.
+
+```bash
+python3 -m venv --copies "$TMP/.venv"
+if [ -L "$TMP/.venv/lib64" ] && [ "$(readlink "$TMP/.venv/lib64")" = "lib" ]; then
+  rm "$TMP/.venv/lib64"
+fi
+"$TMP/.venv/bin/python" -m pip install -r "$TMP/requirements-mcp.txt"
+"$TMP/.venv/bin/python" -m pip check
+```
+
+An unchanged requirements file alone is not proof that an existing environment
+is valid.
 
 At minimum, check the environment before the switch:
 
 ```bash
-/opt/so-mcp/.venv/bin/python --version
-/opt/so-mcp/.venv/bin/python -m pip check
+/srv/chatgpt-session-ops/.venv/bin/python --version
+/srv/chatgpt-session-ops/.venv/bin/python -m pip check
 ```
 
 `pip check` finds dependency conflicts between installed packages. It does not
@@ -318,24 +336,24 @@ Switch the directories only after the database backup and candidate
 checks have succeeded:
 
 ```bash
-PREV="/opt/so-mcp.prev-$SHORT"
+PREV="/srv/chatgpt-session-ops.prev-$SHORT"
 
-test -d /opt/so-mcp
+test -d /srv/chatgpt-session-ops
 test ! -e "$PREV"
-mv /opt/so-mcp "$PREV"
-mv "$TMP" /opt/so-mcp
+mv /srv/chatgpt-session-ops "$PREV"
+mv "$TMP" /srv/chatgpt-session-ops
 ```
 
 Do not `touch` the new directory. Its mtime is an observation, not evidence;
 section 8 explains why and what replaced that condition.
 
-The service uses `WorkingDirectory=/opt/so-mcp`; this directory swap
+The service uses `WorkingDirectory=/srv/chatgpt-session-ops`; this directory swap
 keeps the configured path stable. There is a short interval between
 the two `mv` operations in which the path is absent. Perform the swap
 during the deployment window and immediately request the restart.
 
 Keep only the current tree and the immediately previous complete tree
-under `/opt`. Remove older previous trees only after the new version
+under `/srv`. Remove older previous trees only after the new version
 has passed its observation period and rollback retention policy.
 
 ## 2a. Where the listener is allowed to be
@@ -402,7 +420,7 @@ environment file described next.
 
 ```
 EnvironmentFile=/etc/so-mcp/so-mcp.env
-ExecStart=/opt/so-mcp/.venv/bin/python -m scripts.run_mcp_server
+ExecStart=/srv/chatgpt-session-ops/.venv/bin/python -m scripts.run_mcp_server
 ```
 
 `scripts/run_mcp_server.py` `load_config()` reads its configuration only from
@@ -457,7 +475,7 @@ SO_MCP_TENANT_CLAIM=tenant_id
 #SO_MCP_PORT=8791
 #UVICORN_LOG_LEVEL=info
 #SO_MCP_DISCOVERY_URL=http://127.0.0.1:8080/realms/so-mcp/.well-known/openid-configuration
-#SO_MCP_MEMORY_STDIO='["/opt/so-mcp/bin/mem-adapter","--token=<redacted>"]'
+#SO_MCP_MEMORY_STDIO='["/srv/chatgpt-session-ops/bin/mem-adapter","--token=<redacted>"]'
 ```
 
 ### What each variable must contain
@@ -488,10 +506,24 @@ Both run before `uvicorn.run()`, so a bad value in any row is a failed start;
 only the message and the traceback frame differ.
 
 `SO_MCP_DB` is only checked against the literal `:memory:`, not for being
-absolute; a relative path resolves against `WorkingDirectory=/opt/so-mcp`. The
-unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp` and `ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts`. The database must live under `/var/lib/so-mcp` or SQLite fails to create its WAL files at runtime. The service's `chatgpt-sender` primary group grants read-only access to the existing credential vault; do not grant the MCP process write access to credentials. Account preflight requires only read access to `cookies.json` and `access_token.txt`; cookie warm-up writes are best-effort and may be skipped on the read-only vault. Writable CLI state and prompt files stay under the runtime directory. The WorkItem database is also the Events outbox database; a separate Events database is rejected to preserve atomic terminal-state publication.
+absolute; a relative path resolves against `WorkingDirectory=/srv/chatgpt-session-ops`. The
+unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp` and
+`ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts`. The database must live
+under `/var/lib/so-mcp` or SQLite fails to create its WAL files at runtime.
+The service's `chatgpt-sender` primary group grants read-only access to the
+existing credential vault; do not grant the MCP process write access to
+credentials. Account preflight requires only read access to `cookies.json` and
+`access_token.txt`; cookie warm-up writes are best-effort and may be skipped on
+the read-only vault. Writable CLI state and prompt files stay under the runtime
+directory. The WorkItem database is also the Events outbox database; a separate
+Events database is rejected to preserve atomic terminal-state publication.
 
-`CHATGPT_SESSION_OPS_ACCOUNTS_DIR` and `CHATGPT_SESSION_OPS_RUNTIME_DIR` are the only runtime path settings for the in-process direct client. Do not override them to point into `/opt/so-mcp`: the application tree is intentionally read-only.
+`CHATGPT_SESSION_OPS_ACCOUNTS_DIR` and `CHATGPT_SESSION_OPS_RUNTIME_DIR` are the
+only runtime path settings for the in-process direct client. Do not override
+them to point into `/srv/chatgpt-session-ops`: the application tree is
+intentionally read-only. The same `SO_MCP_DB` file is also what
+`scripts/chatgpt_send.py` opens for trusted WorkItem delivery (`--db`, or the
+`SO_MCP_DB` environment variable in that process), so both must name one path.
 
 `scripts/run_mcp_server.py` also reads `LOG_LEVEL` for the Python logger
 (`logging.basicConfig`). It is not validated, has no failure mode, and is not
@@ -683,7 +715,7 @@ must be an executable file.
 
 ```bash
 # valid: JSON array of strings
-SO_MCP_MEMORY_STDIO='["/opt/so-mcp/bin/mem-adapter","--token=abc"]'
+SO_MCP_MEMORY_STDIO='["/srv/chatgpt-session-ops/bin/mem-adapter","--token=abc"]'
 
 # invalid: a shell command line is not JSON, startup fails
 SO_MCP_MEMORY_STDIO=mem-adapter --token=abc
@@ -889,18 +921,18 @@ identify what to fix.
 
 The code rollback target is the immediately previous complete tree:
 
-`/opt/so-mcp.prev-<previous-short-sha>`
+`/srv/chatgpt-session-ops.prev-<previous-short-sha>`
 
 Do not reconstruct a rollback by copying selected `.py` files.
 
 ```bash
-FAILED="/opt/so-mcp"
-ROLLBACK="/opt/so-mcp.prev-<previous-short-sha>"
-FAILED_HOLD="/opt/so-mcp.failed-$(date -u +%Y%m%dT%H%M%SZ)"
+FAILED="/srv/chatgpt-session-ops"
+ROLLBACK="/srv/chatgpt-session-ops.prev-<previous-short-sha>"
+FAILED_HOLD="/srv/chatgpt-session-ops.failed-$(date -u +%Y%m%dT%H%M%SZ)"
 
 test -d "$ROLLBACK"
 mv "$FAILED" "$FAILED_HOLD"
-mv "$ROLLBACK" /opt/so-mcp
+mv "$ROLLBACK" /srv/chatgpt-session-ops
 sudo systemctl restart --no-block so-mcp
 ```
 
@@ -921,7 +953,7 @@ before doing so.
 
 ## 6. Retiring stage and A/B deployment remnants
 
-`/opt/so-mcp.stage` and `/opt/so-mcp.ab` are not production
+`/srv/chatgpt-session-ops.stage` and `/srv/chatgpt-session-ops.ab` are not production
 deployment targets. They have no systemd unit and no listener. They
 must not remain as runnable alternate application trees.
 
@@ -948,7 +980,7 @@ sudo install -d -o root -g root -m 0700 "$RETIRE"
 LIST="$(mktemp)"
 trap 'rm -f "$LIST"' EXIT
 
-for ROOT in /opt/so-mcp.stage /opt/so-mcp.ab; do
+for ROOT in /srv/chatgpt-session-ops.stage /srv/chatgpt-session-ops.ab; do
   [ -d "$ROOT" ] || continue
 
   NAME="$(basename "$ROOT")"
@@ -1017,7 +1049,7 @@ After verifying all found database files have corresponding valid
 snapshots:
 
 ```bash
-sudo rm -rf -- /opt/so-mcp.stage /opt/so-mcp.ab
+sudo rm -rf -- /srv/chatgpt-session-ops.stage /srv/chatgpt-session-ops.ab
 ```
 
 Do not delete the retirement snapshots as part of this cleanup.
@@ -1078,15 +1110,17 @@ The command needs permission to read the environment file and the database and
 to write `/etc/so-mcp/manifest.json`. The manifest records hashes and metadata
 for the external objects; it does not copy the environment file's contents.
 
-The extra allowlist entries above preserve pre-existing legacy files in the
-current `/opt/so-mcp` tree. In particular, `scripts/accounts/**` contains
-legacy credential material, `scripts/logs/**` contains conversation logs, and
-`scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth artifacts.
-They are intentionally excluded from the new release artifact but must remain
-untouched in the existing tree. Do not replace these patterns with a broad
-`scripts/**` wildcard, and do not delete or move the matched files as part of
-this deployment. Before deployment, verify that the root-only rollback
-snapshot covers every matched file.
+The extra allowlist entries are compatibility guards for files that may exist
+in a retired legacy deployment tree. In particular, `scripts/accounts/**`
+contains legacy credential material, `scripts/logs/**` contains conversation
+logs, and `scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth
+artifacts. They are intentionally excluded from the new release artifact.
+The retired `/opt/so-mcp` tree is preserved only in the migration backup under
+`/var/backups/so-mcp/migration-20261129/legacy-opt-so-mcp/`; do not copy these
+legacy files into the active `/srv/chatgpt-session-ops` deployment. Do not
+replace these patterns with a broad `scripts/**` wildcard, and do not delete
+or move the matched files from rollback material. Before any retirement
+cleanup, verify that the root-only rollback snapshot covers every matched file.
 
 The generator rejects a database path that is not absolute or does not name an
 existing file. That catches a mistyped path or an unmounted volume at
@@ -1158,16 +1192,16 @@ or `*.bak-*`.
 Run:
 
 ```bash
-sudo /opt/so-mcp/.venv/bin/python /opt/so-mcp/tools/verify_deploy.py \
-  --root /opt/so-mcp \
+sudo /srv/chatgpt-session-ops/.venv/bin/python /srv/chatgpt-session-ops/tools/verify_deploy.py \
+  --root /srv/chatgpt-session-ops \
   --manifest /etc/so-mcp/manifest.json
 ```
 
 Use `--strict` when EOL drift must also block acceptance:
 
 ```bash
-sudo /opt/so-mcp/.venv/bin/python /opt/so-mcp/tools/verify_deploy.py \
-  --root /opt/so-mcp \
+sudo /srv/chatgpt-session-ops/.venv/bin/python /srv/chatgpt-session-ops/tools/verify_deploy.py \
+  --root /srv/chatgpt-session-ops \
   --manifest /etc/so-mcp/manifest.json \
   --strict
 ```
@@ -1285,7 +1319,7 @@ wildcards that happen to cover a subtree.
 Confirm the deployed tree holds no links before trusting a pass:
 
 ```bash
-sudo find /opt/so-mcp -type l -print
+sudo find /srv/chatgpt-session-ops -type l -print
 ```
 
 Any output invalidates the run. Check the recorded commit the same way before
@@ -1366,7 +1400,7 @@ hold:
    `deploy/paths.txt` — content, file type, and presence.
 3. **Production equality.** `verify_deploy.py` passes against the production
    root and the manifest, in both the default and `--strict` modes, and
-   `find /opt/so-mcp -type l -print` returns nothing (section 7).
+   `find /srv/chatgpt-session-ops -type l -print` returns nothing (section 7).
 
 The verifier compares each deployed file against the manifest, which records
 both a blob ID for the path and the digest of the deployed content. A file
@@ -1428,12 +1462,12 @@ check as not performed rather than as passed.
 Then, on the production host:
 
 ```bash
-sudo /opt/so-mcp/.venv/bin/python /opt/so-mcp/tools/verify_deploy.py \
-  --root /opt/so-mcp \
+sudo /srv/chatgpt-session-ops/.venv/bin/python /srv/chatgpt-session-ops/tools/verify_deploy.py \
+  --root /srv/chatgpt-session-ops \
   --manifest /etc/so-mcp/manifest.json
 
-sudo /opt/so-mcp/.venv/bin/python /opt/so-mcp/tools/verify_deploy.py \
-  --root /opt/so-mcp \
+sudo /srv/chatgpt-session-ops/.venv/bin/python /srv/chatgpt-session-ops/tools/verify_deploy.py \
+  --root /srv/chatgpt-session-ops \
   --manifest /etc/so-mcp/manifest.json \
   --strict
 ```
@@ -1493,7 +1527,7 @@ that unsound:
   Any commit that leaves the managed paths untouched — documentation, tests,
   CI — advances the tip and turns a correct deployment into a reported
   failure.
-- The cheapest way to satisfy it was `touch /opt/so-mcp`. That fabricates the
+- The cheapest way to satisfy it was `touch /srv/chatgpt-session-ops`. That fabricates the
   evidence the condition was meant to establish, and it does so without
   changing a single deployed byte.
 
@@ -1507,7 +1541,7 @@ first was a documentation-only commit that advanced the tip without touching a
 managed path. A second production example confirmed the same failure mode on
 2026-11-25. The
 deployment changed only `tools/verify_deploy.py`, using an atomic file
-replacement; it did not replace the `/opt/so-mcp` directory. The directory
+replacement; it did not replace the `/srv/chatgpt-session-ops` directory. The directory
 mtime was `12:31:39`, while the installed manifest was regenerated and
 installed at `16:43:03`. The old directory-mtime condition would therefore have
 reported a failure even though the new verifier passed in both default and
@@ -1613,7 +1647,7 @@ verify_strict       PASS — 9/9 files verified, 3 external objects
 restart             PASS — 12:56:17 CST, MainPID 3287710
 health_checks       /healthz=200; /so-mcp=401; /so-mcp/healthz=401;
                     /.well-known/oauth-protected-resource/so-mcp=200
-previous_tree       /opt/so-mcp.prev-f9d88c523370
+previous_tree       /srv/chatgpt-session-ops.prev-f9d88c523370
 backup              /var/backups/so-mcp/pre-15dca1ac/
 ```
 

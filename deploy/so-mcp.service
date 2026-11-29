@@ -11,7 +11,7 @@ Type=simple
 User=ubuntu
 Group=chatgpt-sender
 
-WorkingDirectory=/opt/so-mcp
+WorkingDirectory=/srv/chatgpt-session-ops
 
 EnvironmentFile=/etc/so-mcp/so-mcp.env
 Environment=PYTHONUNBUFFERED=1
@@ -19,7 +19,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=CHATGPT_SESSION_OPS_ACCOUNTS_DIR=/var/lib/chatgpt-session-ops/accounts
 Environment=CHATGPT_SESSION_OPS_RUNTIME_DIR=/var/lib/so-mcp/chatgpt-session-ops
 
-ExecStart=/opt/so-mcp/.venv/bin/python -m scripts.run_mcp_server
+ExecStart=/srv/chatgpt-session-ops/.venv/bin/python -m scripts.run_mcp_server
 
 Restart=on-failure
 RestartSec=5s
