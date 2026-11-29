@@ -31,8 +31,7 @@ new protocol error code. `max_chars` remains an independent character-count
 budget for retrieval output.
 
 The Python client's existing per-call deadline covers request writing, child
-execution, and completion of both output streams. The budget numbers remain
-candidate ceilings pending owner/reviewer ratification. The implementation reuses
-existing v0.1 error codes until the paired protocol decision explicitly approves
-`RESOURCE_EXHAUSTED` as an additive v0.1 code or requires a protocol-version bump;
-do not merge or deploy before that decision.
+execution, and completion of both output streams. The budget numbers remain candidate ceilings pending owner/reviewer
+ratification. This change adds no MA v0.1 error code and makes no protocol-version
+change; it reuses the existing v0.1 error-code set. Owner/reviewer ratification
+of the candidate resource budgets remains required before merge/deploy.
