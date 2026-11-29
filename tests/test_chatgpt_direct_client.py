@@ -37,7 +37,7 @@ def _stop_direct_clients_after_each_test():
             _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
-def make_client(tmp_path):
+def make_client(tmp_path, **client_kwargs):
     tmp_path.mkdir(parents=True, exist_ok=True)
     os.chmod(tmp_path, 0o700)
     accounts = tmp_path / "accounts"
@@ -54,6 +54,7 @@ def make_client(tmp_path):
         repository_root=Path(__file__).resolve().parents[1],
         accounts_dir=accounts,
         runtime_dir=tmp_path / "runtime",
+        **client_kwargs,
     )
     with client._connect() as conn:
         conn.execute(
@@ -351,19 +352,337 @@ def test_default_send_queue_is_one_active_plus_eight_waiting(tmp_path):
     assert client.max_queue_size == 9
 
 
-def test_direct_send_queue_rejects_capacity_above_nine(tmp_path):
+def test_direct_send_queue_rejects_capacity_above_sixty_four(tmp_path):
     try:
         ChatGPTDirectClient(
             tmp_path / "mcp.sqlite3",
             repository_root=Path(__file__).resolve().parents[1],
             accounts_dir=tmp_path / "accounts",
             runtime_dir=tmp_path / "runtime",
-            max_queue_size=10,
+            max_queue_size=65,
         )
     except ValueError as exc:
-        assert "at most nine outstanding jobs" in str(exc)
+        assert "at most 64" in str(exc)
     else:
-        raise AssertionError("direct send queue accepted capacity above nine")
+        raise AssertionError("direct send queue accepted capacity above sixty-four")
+
+
+def test_from_env_configures_bounded_worker_pool(tmp_path):
+    with patch.dict(os.environ, {
+        "SO_MCP_CHATGPT_WORKERS": "30",
+        "SO_MCP_CHATGPT_MAX_QUEUE": "32",
+    }), patch.object(ChatGPTDirectClient, "__init__", return_value=None) as init:
+        ChatGPTDirectClient.from_env(tmp_path / "jobs.sqlite3")
+    assert init.call_args.kwargs["max_workers"] == 30
+    assert init.call_args.kwargs["max_queue_size"] == 32
+    assert init.call_args.kwargs["max_inflight"] == 4
+
+
+def test_direct_send_queue_rejects_unsafe_inflight_limits(tmp_path):
+    for kwargs in (
+        {"max_workers": 30, "max_inflight": 5},
+        {"max_workers": 2, "max_inflight": 3},
+        {"max_workers": 4, "max_inflight": 0},
+        {"max_workers": 4, "max_inflight": True},
+        {"max_workers": 31},
+    ):
+        try:
+            ChatGPTDirectClient(
+                tmp_path / "mcp.sqlite3",
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+                **kwargs,
+            )
+        except ValueError:
+            continue
+        raise AssertionError(f"direct send queue accepted unsafe inflight limit: {kwargs!r}")
+
+
+def _insert_queued_send(client, job_id, conversation_id, account, created_at):
+    with client._connect() as conn:
+        conn.execute(
+            "INSERT INTO chatgpt_session_owners VALUES(?,?,?,?,?)",
+            (conversation_id, "t1", "p1", account, created_at),
+        )
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(
+                job_id,tenant_id,principal_id,operation,idempotency_key,status,
+                conversation_id,requested_account,created_at,payload_hash
+            ) VALUES(?,?,?,'session.send',?,'queued',?,?,?,?)""",
+            (job_id, "t1", "p1", job_id + "-key", conversation_id,
+             account, created_at, "hash-" + job_id),
+        )
+
+
+def _insert_queued_create(client, job_id, created_at):
+    with client._connect() as conn:
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(
+                job_id,tenant_id,principal_id,operation,idempotency_key,status,
+                requested_account,created_at,payload_hash
+            ) VALUES(?,?,?,'session.create',?,'queued','auto',?,?)""",
+            (job_id, "t1", "p1", job_id + "-key", created_at, "hash-" + job_id),
+        )
+
+
+def test_multiworker_scheduler_runs_distinct_accounts_and_serializes_each_account(tmp_path):
+    client = make_client(
+        tmp_path, max_workers=30, max_inflight=3, max_queue_size=32,
+    )
+    _insert_queued_send(client, "send-a1", "conv-a1", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "send-a1-later", "conv-a2", "acct1", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "send-a2", "conv-b1", "acct2", "2026-11-29T00:00:03Z")
+    _insert_queued_send(client, "send-a4", "conv-d1", "acct4", "2026-11-29T00:00:04Z")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["send-a1", "send-a2", "send-a4"]
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='send-a1'")
+        assert client._release_dispatch_reservation("send-a1") is True
+        client._schedule_queued_jobs()
+        assert submitted == ["send-a1", "send-a2", "send-a4", "send-a1-later"]
+    assert client._executor._max_workers == 30
+    assert client.max_inflight == 3
+
+
+def test_unknown_send_holds_its_account_and_conversation_until_reconciled(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "unknown-send", "unknown-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "blocked-same-account", "other-conv-acct1", "acct1", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "allowed-other-account", "other-conv-acct2", "acct2", "2026-11-29T00:00:03Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='unknown-send'"
+        )
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["allowed-other-account"]
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='succeeded',outcome_unknown=0 WHERE job_id='unknown-send'")
+        client._schedule_queued_jobs()
+        assert submitted == ["allowed-other-account", "blocked-same-account"]
+
+
+def test_unknown_create_holds_global_rotation_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_create(client, "unknown-create", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "send-after-unknown-create", "conv-after-unknown-create", "acct2", "2026-11-29T00:00:02Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='unknown-create'"
+        )
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+    assert submitted == []
+
+
+def test_claim_refuses_send_when_same_account_has_unknown_outcome(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "claim-unknown", "claim-unknown-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "claim-after-unknown", "claim-after-unknown-conv", "acct1", "2026-11-29T00:00:02Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='claim-unknown'"
+        )
+    assert client._claim_job("claim-after-unknown") is None
+
+
+def test_deferred_claim_job_remains_a_fifo_blocker_for_its_account(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "deferred-first", "deferred-conv-1", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "deferred-later", "deferred-conv-2", "acct1", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "deferred-other", "deferred-conv-3", "acct2", "2026-11-29T00:00:03Z")
+    client._deferred_claim_jobs.add("deferred-first")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["deferred-other"]
+        client._wake_queued_job("deferred-first")
+        assert submitted == ["deferred-other", "deferred-first"]
+        assert "deferred-later" not in submitted
+
+
+def test_deferred_create_remains_a_global_fifo_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_create(client, "deferred-create", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "deferred-send-after", "deferred-conv-after", "acct2", "2026-11-29T00:00:02Z")
+    client._deferred_claim_jobs.add("deferred-create")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == []
+        client._wake_queued_job("deferred-create")
+        assert submitted == ["deferred-create"]
+        assert "deferred-send-after" not in submitted
+
+
+def test_multiworker_scheduler_keeps_create_as_an_exclusive_fifo_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=8, max_inflight=3)
+    _insert_queued_send(client, "before-create", "conv-before", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_create(client, "create-barrier", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "after-create", "conv-after", "acct2", "2026-11-29T00:00:03Z")
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["before-create"]
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='before-create'")
+        client._release_dispatch_reservation("before-create")
+        client._schedule_queued_jobs()
+        assert submitted == ["before-create", "create-barrier"]
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='create-barrier'")
+        client._release_dispatch_reservation("create-barrier")
+        client._schedule_queued_jobs()
+        assert submitted == ["before-create", "create-barrier", "after-create"]
+
+
+def test_job_claim_enforces_same_account_fifo_even_if_scheduler_is_bypassed(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "claim-first", "claim-conv-1", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "claim-second", "claim-conv-2", "acct1", "2026-11-29T00:00:02Z")
+    assert client._claim_job("claim-second") is None
+    first = client._claim_job("claim-first")
+    assert first is not None and first["status"] == "running"
+    assert client._claim_job("claim-second") is None
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='claim-first'")
+    second = client._claim_job("claim-second")
+    assert second is not None and second["status"] == "running"
+
+
+def test_job_claim_keeps_session_create_as_an_exclusive_fifo_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "barrier-send-before", "barrier-conv-before", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_create(client, "barrier-create", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "barrier-send-after", "barrier-conv-after", "acct2", "2026-11-29T00:00:03Z")
+
+    assert client._claim_job("barrier-create") is None
+    before = client._claim_job("barrier-send-before")
+    assert before is not None and before["status"] == "running"
+    assert client._claim_job("barrier-create") is None
+    assert client._claim_job("barrier-send-after") is None
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='barrier-send-before'")
+    create = client._claim_job("barrier-create")
+    assert create is not None and create["status"] == "running"
+    assert client._claim_job("barrier-send-after") is None
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id='barrier-create'")
+    after = client._claim_job("barrier-send-after")
+    assert after is not None and after["status"] == "running"
+
+
+def test_shutdown_drains_active_pool_and_restart_recovers_waiting_jobs(tmp_path):
+    client = make_client(tmp_path, max_workers=8, max_inflight=2, max_queue_size=12)
+    _insert_queued_send(client, "shutdown-a", "shutdown-conv-a", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "shutdown-b", "shutdown-conv-b", "acct2", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "shutdown-c", "shutdown-conv-c", "acct4", "2026-11-29T00:00:03Z")
+    entered = threading.Barrier(2)
+    release = threading.Event()
+
+    def first_run(row):
+        entered.wait(timeout=4)
+        assert release.wait(4)
+        return {"conversation_id": row["conversation_id"], "account": "acct1", "receipt_durable": True}
+
+    client._run_operation = first_run
+    client._schedule_queued_jobs()
+    # Both active sends are executing, while the third remains durable/queued.
+    with client._connect() as conn:
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            running = conn.execute("SELECT count(*) FROM chatgpt_jobs WHERE status='running'").fetchone()[0]
+            if running == 2:
+                break
+            time.sleep(0.01)
+        assert running == 2
+
+    stopper = threading.Thread(target=client.stop)
+    stopper.start()
+    deadline = time.time() + 2
+    while time.time() < deadline and not client._closed:
+        time.sleep(0.01)
+    assert client._closed is True
+    release.set()
+    stopper.join(timeout=5)
+    assert not stopper.is_alive()
+    with client._connect() as conn:
+        states = dict(conn.execute("SELECT job_id,status FROM chatgpt_jobs"))
+    assert states == {"shutdown-a": "succeeded", "shutdown-b": "succeeded", "shutdown-c": "queued"}
+
+    def recovered_run(_client, row):
+        return {"conversation_id": row["conversation_id"], "account": "acct4", "receipt_durable": True}
+
+    with patch.object(ChatGPTDirectClient, "_run_operation", recovered_run):
+        restarted = ChatGPTDirectClient(
+            client.database_path,
+            repository_root=client.repository_root,
+            accounts_dir=client.accounts_dir,
+            runtime_dir=client.runtime_dir,
+            max_workers=8,
+            max_inflight=2,
+            max_queue_size=12,
+        )
+        try:
+            deadline = time.time() + 4
+            while time.time() < deadline:
+                result = restarted.get_job(
+                    principal_id="p1", tenant_id="t1", job_id="shutdown-c"
+                )
+                if result["status"] == "succeeded":
+                    break
+                time.sleep(0.02)
+            assert result["status"] == "succeeded", result
+        finally:
+            restarted.stop()
+
+
+def test_four_distinct_account_sends_execute_concurrently_without_live_network(tmp_path):
+    client = make_client(tmp_path, max_workers=30, max_inflight=4, max_queue_size=32)
+    accounts = ("acct1", "acct2", "acct4", "acct5")
+    job_ids = tuple("parallel-" + account for account in accounts)
+    for index, (account, job_id) in enumerate(zip(accounts, job_ids), 1):
+        _insert_queued_send(
+            client, job_id, "parallel-conv-" + account, account,
+            f"2026-11-29T00:00:0{index}Z",
+        )
+    barrier = threading.Barrier(4)
+    started = set()
+    started_lock = threading.Lock()
+
+    def fake_run(row):
+        with started_lock:
+            started.add(row["job_id"])
+        barrier.wait(timeout=4)
+        return {
+            "conversation_id": row["conversation_id"],
+            "account": row["conversation_id"].replace("parallel-conv-", ""),
+            "receipt_durable": True,
+        }
+
+    client._run_operation = fake_run
+    client._schedule_queued_jobs()
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        with client._connect() as conn:
+            states = {
+                row["job_id"]: row["status"]
+                for row in conn.execute(
+                    "SELECT job_id,status FROM chatgpt_jobs WHERE job_id IN (?,?,?,?)",
+                    job_ids,
+                )
+            }
+        if len(states) == 4 and all(state == "succeeded" for state in states.values()):
+            break
+        time.sleep(0.02)
+    assert started == set(job_ids)
+    assert states == {job_id: "succeeded" for job_id in job_ids}
+    assert client.max_workers == 30 and client.max_inflight == 4
 
 
 def test_direct_send_queue_rejects_non_integer_capacity_and_worker_values(tmp_path):
@@ -674,10 +993,8 @@ def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
         assert len(job_ids) == 1
         job_id = next(iter(job_ids))
         assert all(result["status"] == "queued" for result in results)
-        assert executor.submissions == [
-            (client._execute_job, (job_id,)),
-            (client._execute_job, (job_id,)),
-        ]
+        # The scheduler deduplicates wake-ups for the same durable Job.
+        assert executor.submissions == [(client._execute_job, (job_id,))]
     finally:
         client.stop()
 
@@ -1072,6 +1389,42 @@ def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp
     assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-2"
 
 
+def test_create_429_cooldown_persistence_failure_quarantines_without_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    failure = {
+        "account": "acct2",
+        "stage": "requirements",
+        "submitted": False,
+        "status": 429,
+        "cooldown_persisted": False,
+        "cooldown_seconds": 9,
+    }
+    quarantine_started = time.time()
+    with patch.object(client, "_validate_create_account", return_value=("acct1", "acct2")), \
+            patch.object(client._cli, "load_rotation", return_value=previous) as load_rotation, \
+            patch.object(client._cli, "create_chat_rotating", return_value=5), \
+            patch.object(client._cli, "LAST_CREATE_FAILURE", failure, create=True):
+        with pytest.raises(SessionOpsError) as raised:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-create-429-cooldown-persist-failure",
+            })
+
+    assert raised.value.code == "RESOURCE_EXHAUSTED"
+    assert raised.value.retryable is False
+    assert "before conversation POST" in str(raised.value)
+    assert client._account_health("acct2")[0] == "cooldown_persistence_failed"
+    assert client._account_health("acct1")[0] == "active"
+    assert client._account_health("acct2")[1].startswith("requirements HTTP 429")
+    assert quarantine_started + 8 <= client._emergency_quarantine_deadlines["acct2"] <= quarantine_started + 10
+    load_rotation.assert_called_once()  # do not re-read the failed rotation file after exit 5
+
+
 def test_explicit_create_requirements_503_is_dependency_unavailable_not_unknown(tmp_path):
     client = make_client(tmp_path)
     previous = {"last": {"conv_id": "old"}}
@@ -1324,6 +1677,7 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+        assert result["error"]["retryable"] is True
         assert api.requirements_calls == 1
         assert api.send_calls == 0
         cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
@@ -1404,6 +1758,7 @@ def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+        assert result["error"]["retryable"] is True
         assert api.requirements_calls == 1
         assert api.send_calls == 0
     finally:
@@ -1837,6 +2192,30 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
         runtime_dir=tmp_path / "runtime",
     )
     second.stop()
+
+
+def test_explicit_create_requirements_failure_is_dependency_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    with patch.object(client._cli, "load_rotation", side_effect=[
+        {"operator_disabled": []}, previous, previous
+    ]), patch.object(client._cli, "create_chat_rotating", return_value=4):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert exc.retryable is True
+            assert "no remote session create was submitted" in str(exc)
+        else:
+            raise AssertionError("pre-POST requirements failure was misreported as success")
+    assert client._cli.ROTATION_PRIMARY is None
 
 
 def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monkeypatch):

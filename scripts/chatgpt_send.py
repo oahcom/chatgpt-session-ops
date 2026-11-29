@@ -4958,6 +4958,9 @@ class ChatGPTAPI:
         self.last_headers = {}
         self.last_body = ""
         self.last_status = 0
+        # Keep requirements-stage failures separate from conversation POST
+        # certainty. A failed preflight must never be reported as an unknown
+        # remote side effect.
         self.last_requirements_failure = None
         self.last_failure_stage = None
         self.last_failure_submitted = None
@@ -7513,6 +7516,12 @@ def _send_prompt_impl(
     api.last_failure_status = None
     api.last_send_certainty = "NOT_SUBMITTED"
 
+    # Clear per-operation state when an API instance is reused. Requirements
+    # failures are pre-POST and therefore definitely NOT_SUBMITTED.
+    api.last_failure_stage = None
+    api.last_failure_submitted = None
+    api.last_failure_status = None
+
     if api.is_anon:
         # 匿名态 POST 恒 403（Turnstile），必须走浏览器通道
         return send_anon(api, conv_id, prompt_file, text)
@@ -7520,18 +7529,40 @@ def _send_prompt_impl(
     if new_chat:
         tail = None  # 新会话无 parent
     else:
-        if callable(getattr(api, "live_tail_once", None)):
-            tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
+        live_tail_once = getattr(api, "live_tail_once", None)
+        if callable(live_tail_once):
+            # Durable workers must not sleep through the conversation-history
+            # rate-limit bucket. A missing parent is safe: the SSE first event
+            # remains the authoritative landing-conversation check.
+            tail, raw, tail_status, tail_error = live_tail_once(conv_id, timeout=90)
+            if tail_status == 200:
+                tail = api.tail_from_mapping(raw)
+            else:
+                kind = api.classify_failure(tail_status, tail_error or "")
+                print(
+                    "GET %s -> %s (single attempt, 定性=%s；不阻塞 worker)"
+                    % (id8(conv_id), tail_status, kind),
+                    flush=True,
+                )
+                if kind == "proxy":
+                    api.repair_proxy()
+                    time.sleep(3)
+                    tail, raw, tail_status, tail_error = live_tail_once(conv_id, timeout=90)
+                    if tail_status == 200:
+                        tail = api.tail_from_mapping(raw)
+            if not tail:
+                tail = api.cached_tail(conv_id)
+                print("using cached tail:", tail, flush=True)
         else:
+            # Compatibility for lightweight legacy API adapters used by callers/tests.
             tail, raw = api.live_tail(conv_id, tries=2)
+            if not tail:
+                tail = api.cached_tail(conv_id)
+                print("using cached tail:", tail, flush=True)
         if not tail:
-            tail = api.cached_tail(conv_id)
-            print("using cached tail:", tail, flush=True)
-        if not tail:
-            # 2026-11-20：GET /backend-api/conversation/{id} 有独立配额桶
-            # （x-oai-history-detail-rate-limited，retry-after 58s）。
-            # 实测省略 parent_message_id 仍落原会话（test_no_parent.py LANDED），
-            # 落点由 SSE 首事件唯一 conversation_id 证明，故降级而非失败。
+            # GET /conversation has an independent quota bucket. Omitting
+            # parent_message_id still lands in the existing conversation; the
+            # SSE first event proves the actual conversation id.
             print("no parent_message_id —— 省略 parent 投递（落点由 SSE 校验）", flush=True)
 
     if thinking is None:
@@ -8833,6 +8864,8 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
+            # Exit code 3 is already reserved for truncated sends. Use 4 for
+            # a definitive requirements preflight failure (no POST submitted).
             return 4
 
         if status == "OUTCOME_UNKNOWN":

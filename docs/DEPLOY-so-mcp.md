@@ -618,8 +618,9 @@ callback/SQLite operation and 3 seconds for its thread to exit. The ChatGPT CLI
 socket timeout can be 420 seconds in normal mode or 1800 seconds in thinking
 mode. On ASGI shutdown, `ChatGPTDirectClient.stop()` cancels queued executor
 futures (their durable DB rows remain `queued` for restart recovery) and waits
-for the single active remote operation to finish. The additional budget covers
-the 5-second Uvicorn graceful-shutdown window and margin. Do not lower this
+for the bounded active remote set (at most four operations) to finish. The
+additional budget covers the 5-second Uvicorn graceful-shutdown window and
+margin. Do not lower this
 below 1900 seconds unless the CLI maximum is reduced and the shutdown path is
 retested.
 
@@ -742,14 +743,38 @@ second MCP process, replica, or ad-hoc worker against the same database.
 `/var/lib/so-mcp/work-items.sqlite3.lock` for its lifetime. The lock file is
 created mode `0600` inside the service's writable `/var/lib/so-mcp` directory.
 A second process fails startup before database recovery can mark a live
-`running` job as `OUTCOME_UNKNOWN`. The lock is released only after the active
-send has drained during shutdown; the systemd stop timeout must therefore remain
-longer than the maximum supported send duration.
+`running` job as `OUTCOME_UNKNOWN`. The lock is released only after the bounded
+active send set has drained during shutdown; the systemd stop timeout must
+therefore remain longer than the maximum supported send duration.
 
-Each job is also claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
-conditional `queued` to `running` update. This is a second line of defence, not
-permission to run multiple service processes. The one consumer and the bounded
-capacity of one active plus eight waiting jobs remain the production contract.
+The in-process thread-pool ceiling is configured by `SO_MCP_CHATGPT_WORKERS`
+(1–30). It is not the upstream request concurrency limit. Remote I/O is
+separately capped by `SO_MCP_CHATGPT_MAX_INFLIGHT` (1–4, default 4 when the
+thread-pool ceiling is at least 4). The current VM profile deliberately caps
+upstream SSE streams at four: production previously observed a single SSE
+response near 49.5 MB on a roughly 3.6 GiB VM, so 30 simultaneous streams would
+create an avoidable memory/OOM risk. `SO_MCP_CHATGPT_MAX_QUEUE` controls total
+queued plus running durable jobs (maximum 64); with 30 pool threads its default
+is 32. These settings do not authorize increasing upstream concurrency above
+four without a separate measured memory/latency review.
+
+The dispatcher schedules at most one outstanding send per pinned account and
+per conversation. Sends on different accounts may run concurrently. A
+`session.create` is an exclusive FIFO barrier because it mutates account
+rotation state; sends before it drain first, and later sends wait until it
+finishes. SQLite `BEGIN IMMEDIATE` claim checks enforce the same-account,
+same-conversation, and create-barrier ordering even if a caller bypasses the
+in-process scheduler. A failed Job with `outcome_unknown=1` remains a durable
+reservation blocker: sends on its known account/conversation wait for explicit
+reconciliation; an unknown create or unresolvable account blocks new sends and
+rotation. UNKNOWN is never treated as a free worker/account slot and is never
+automatically replayed. The process lock remains mandatory; these claim checks
+are not permission to run multiple service processes.
+
+Each job is claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
+conditional `queued` to `running` update. The default direct-client constructor
+retains one active job plus eight waiting jobs for compatibility; the service
+`from_env()` configuration reads the explicit worker/queue/inflight settings.
 
 The `.lock` file contains no application data and is not a backup artifact.
 Do not delete it while the service is running; `flock` state is held by the

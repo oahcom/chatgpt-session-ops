@@ -107,9 +107,12 @@ class ChatGPTDirectClient:
         runtime_dir: str | Path,
         legacy_database_path: str | Path | None = None,
         max_workers: int = 1,
-        # Capacity includes the active job: one executor slot plus eight
-        # durable queued jobs. Keep this aligned with the MCP admission bound.
+        # Capacity includes active and queued jobs. The default retains the
+        # original one-active-plus-eight-waiting admission bound.
         max_queue_size: int = 9,
+        # Remote I/O is separately bounded below the thread-pool size. The
+        # VM profile currently permits at most four simultaneous upstream SSEs.
+        max_inflight: int | None = None,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -122,18 +125,29 @@ class ChatGPTDirectClient:
         self.accounts_dir = Path(accounts_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.prompt_dir = self.runtime_dir / "prompts"
-        # One in-process queue consumer only. Do not fan out CLI children
-        # before durable account reservations and signed receipts exist.
+        if type(max_workers) is not int or not 1 <= max_workers <= 30:
+            raise ValueError("max_workers must be an integer from 1 through 30")
+        if max_inflight is None:
+            max_inflight = min(max_workers, 4)
         if (
-            type(max_workers) is not int
-            or max_workers != 1
-            or type(max_queue_size) is not int
-            or not 1 <= max_queue_size <= 9
+            type(max_inflight) is not int
+            or not 1 <= max_inflight <= min(max_workers, 4)
         ):
-            raise ValueError("the direct ChatGPT queue requires one consumer and at most nine outstanding jobs")
+            raise ValueError("max_inflight must be from 1 through min(max_workers, 4)")
+        if (
+            type(max_queue_size) is not int
+            or not max_inflight <= max_queue_size <= 64
+        ):
+            raise ValueError("max_queue_size must cover max_inflight and be at most 64")
         self.max_workers = max_workers
+        self.max_inflight = max_inflight
         self.max_queue_size = max_queue_size
         self._db_lock = threading.RLock()
+        self._dispatch_lock = threading.RLock()
+        # Reservations cover queued futures as well as running jobs. Each
+        # account and conversation has at most one outstanding remote send.
+        self._scheduled_jobs = {}
+        self._deferred_claim_jobs = set()
         self._rotation_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._closed = False
@@ -181,6 +195,13 @@ class ChatGPTDirectClient:
     @classmethod
     def from_env(cls, database_path: str | Path):
         root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
+        max_workers = int(os.environ.get("SO_MCP_CHATGPT_WORKERS", "1"))
+        max_queue_size = int(os.environ.get(
+            "SO_MCP_CHATGPT_MAX_QUEUE", str(max(9, max_workers + 2))
+        ))
+        max_inflight = int(os.environ.get(
+            "SO_MCP_CHATGPT_MAX_INFLIGHT", str(min(max_workers, 4))
+        ))
         return cls(
             database_path,
             repository_root=root,
@@ -189,6 +210,9 @@ class ChatGPTDirectClient:
             # Legacy metadata is migrated once by the root-owned migration
             # command; the running MCP service never reads the old database.
             legacy_database_path=None,
+            max_workers=max_workers,
+            max_queue_size=max_queue_size,
+            max_inflight=max_inflight,
         )
 
     def start(self) -> None:
@@ -204,8 +228,8 @@ class ChatGPTDirectClient:
                 return
             self._closed = True
         # Queued jobs remain status='queued' in SQLite and are recovered on
-        # the next process start. Only the single active remote operation is
-        # allowed to finish before the service exits.
+        # the next process start. The bounded active set drains; queued futures
+        # are cancelled and remain durable for restart recovery.
         try:
             self._executor.shutdown(wait=True, cancel_futures=True)
         finally:
@@ -906,13 +930,15 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
-    def _quarantine_account(self, account: str, reason: str, *, cooldown_seconds=None):
+    def _quarantine_account(
+        self, account: str, reason: str, *, cooldown_seconds: int | float | None = None
+    ):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
         try:
-            cooldown = float(self._cli.COOLDOWN_429 if cooldown_seconds is None else cooldown_seconds)
+            cooldown = int(self._cli.COOLDOWN_429 if cooldown_seconds is None else cooldown_seconds)
         except (TypeError, ValueError, OverflowError):
-            cooldown = float(self._cli.COOLDOWN_429)
-        cooldown = max(5.0, min(cooldown, 3600.0))
+            cooldown = int(self._cli.COOLDOWN_429)
+        cooldown = max(5, min(cooldown, 3600))
         deadline = time.time() + cooldown
         self._emergency_unavailable_accounts.add(account)
         self._emergency_quarantine_deadlines[account] = deadline
@@ -1094,14 +1120,173 @@ class ChatGPTDirectClient:
             os.close(dir_fd)
         return str(path)
 
+    @staticmethod
+    def _dispatch_row_metadata(row):
+        operation = row["operation"]
+        if operation == "session.create":
+            return {"account": None, "conversation_id": None, "is_create": True}
+        return {
+            "account": row["account"] or ("unresolved:" + row["job_id"]),
+            "conversation_id": row["conversation_id"],
+            "is_create": False,
+        }
+
+    def _schedule_queued_jobs(self):
+        """Schedule FIFO-safe work, one send per account/conversation, max four inflight."""
+        scheduled_now = []
+        with self._dispatch_lock:
+            if self._closed:
+                return ()
+            with self._connect() as conn:
+                existing_tables = {
+                    row[0] for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+                joins = []
+                account_columns = ["j.resolved_account"]
+                if "chatgpt_work_item_attempts" in existing_tables:
+                    joins.append(
+                        "LEFT JOIN chatgpt_work_item_attempts a ON a.job_id=j.job_id"
+                    )
+                    account_columns.append("a.account")
+                if "chatgpt_session_owners" in existing_tables:
+                    joins.append(
+                        "LEFT JOIN chatgpt_session_owners o ON o.conversation_id=j.conversation_id"
+                    )
+                    account_columns.append("o.account")
+                account_expr = (
+                    account_columns[0] if len(account_columns) == 1
+                    else "COALESCE(" + ",".join(account_columns) + ")"
+                )
+                rows = conn.execute(
+                    "SELECT j.job_id,j.operation,j.conversation_id,j.created_at,j.status,"
+                    "j.outcome_unknown," + account_expr + " AS account FROM chatgpt_jobs j "
+                    + " ".join(joins)
+                    + " WHERE j.status IN ('queued','running') "
+                    + "OR (j.status='failed' AND j.outcome_unknown=1) "
+                    + "ORDER BY j.created_at,j.job_id"
+                ).fetchall()
+
+            active_ids = set(self._scheduled_jobs)
+            active_accounts = {
+                meta["account"] for meta in self._scheduled_jobs.values()
+                if meta["account"] is not None
+            }
+            active_conversations = {
+                meta["conversation_id"] for meta in self._scheduled_jobs.values()
+                if meta["conversation_id"]
+            }
+            create_active = any(meta["is_create"] for meta in self._scheduled_jobs.values())
+            unknown_send_active = False
+            unknown_account_barrier = False
+            active_count = len(active_ids)
+            for row in rows:
+                if row["status"] == "running":
+                    if row["job_id"] in active_ids:
+                        continue
+                    meta = self._dispatch_row_metadata(row)
+                    active_ids.add(row["job_id"])
+                    active_count += 1
+                    if meta["is_create"]:
+                        create_active = True
+                    if meta["account"] is not None:
+                        active_accounts.add(meta["account"])
+                    if meta["conversation_id"]:
+                        active_conversations.add(meta["conversation_id"])
+                elif row["status"] == "failed" and row["outcome_unknown"]:
+                    # UNKNOWN is a durable reservation, not a completed slot.
+                    # Never schedule another operation against its account or
+                    # conversation until an explicit reconciliation resolves it.
+                    meta = self._dispatch_row_metadata(row)
+                    if meta["is_create"]:
+                        create_active = True
+                    else:
+                        unknown_send_active = True
+                        if meta["account"].startswith("unresolved:"):
+                            unknown_account_barrier = True
+                        else:
+                            active_accounts.add(meta["account"])
+                        if meta["conversation_id"]:
+                            active_conversations.add(meta["conversation_id"])
+
+            if active_count >= self.max_inflight or create_active or unknown_account_barrier:
+                return ()
+
+            for row in rows:
+                if row["status"] != "queued" or row["job_id"] in active_ids:
+                    continue
+                meta = self._dispatch_row_metadata(row)
+                if row["job_id"] in self._deferred_claim_jobs:
+                    # A claim-busy Job remains a FIFO blocker until an
+                    # idempotent wake-up or process restart retries it.
+                    if meta["is_create"]:
+                        break
+                    active_accounts.add(meta["account"])
+                    if meta["conversation_id"]:
+                        active_conversations.add(meta["conversation_id"])
+                    continue
+                if meta["is_create"]:
+                    # Create/rotation is an exclusive barrier: do not overlap
+                    # it with any send or unresolved send, and do not let later sends pass it.
+                    if active_count or unknown_send_active:
+                        break
+                    self._scheduled_jobs[row["job_id"]] = meta
+                    try:
+                        self._executor.submit(self._execute_job, row["job_id"])
+                    except RuntimeError:
+                        self._scheduled_jobs.pop(row["job_id"], None)
+                        break
+                    scheduled_now.append(row["job_id"])
+                    break
+                if (
+                    meta["account"] in active_accounts
+                    or (
+                        meta["conversation_id"]
+                        and meta["conversation_id"] in active_conversations
+                    )
+                ):
+                    # A blocked FIFO head reserves both dimensions. Otherwise
+                    # a later job could bypass it through the other dimension:
+                    # acct-A/conv-X blocked by acct-A must also block a later
+                    # acct-B/conv-X, which in turn must block acct-B/conv-Y.
+                    active_accounts.add(meta["account"])
+                    if meta["conversation_id"]:
+                        active_conversations.add(meta["conversation_id"])
+                    continue
+                if active_count >= self.max_inflight:
+                    break
+                # Reserve before submit: a very fast future may finish before
+                # ThreadPoolExecutor.submit returns to this thread.
+                self._scheduled_jobs[row["job_id"]] = meta
+                try:
+                    self._executor.submit(self._execute_job, row["job_id"])
+                except RuntimeError:
+                    self._scheduled_jobs.pop(row["job_id"], None)
+                    break
+                scheduled_now.append(row["job_id"])
+                active_ids.add(row["job_id"])
+                active_count += 1
+                active_accounts.add(meta["account"])
+                if meta["conversation_id"]:
+                    active_conversations.add(meta["conversation_id"])
+        return tuple(scheduled_now)
+
+    def _release_dispatch_reservation(self, job_id):
+        dispatch_lock = getattr(self, "_dispatch_lock", None)
+        if dispatch_lock is None:
+            return False
+        with dispatch_lock:
+            return self._scheduled_jobs.pop(job_id, None) is not None
+
+    def _wake_queued_job(self, job_id):
+        with self._dispatch_lock:
+            self._deferred_claim_jobs.discard(job_id)
+        self._schedule_queued_jobs()
+
     def _recover_queued_jobs(self):
-        """Resubmit durable jobs accepted before the previous process stopped."""
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT job_id FROM chatgpt_jobs WHERE status='queued' ORDER BY created_at, job_id"
-            ).fetchall()
-        for row in rows:
-            self._executor.submit(self._execute_job, row["job_id"])
+        """Reschedule durable jobs left queued by the previous process."""
+        self._schedule_queued_jobs()
 
     def _recover_finalization_jobs(self):
         """Replay only local finalization for already durable WorkItem evidence."""
@@ -1257,10 +1442,8 @@ class ChatGPTDirectClient:
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
                 if existing["status"] == "queued":
-                    # A prior worker may have exhausted bounded claim retries
-                    # while the database was busy. An idempotent replay is a
-                    # safe way to schedule the same still-queued Job again.
-                    self._executor.submit(self._execute_job, existing["job_id"])
+                    # Idempotent replay is a safe wake-up for the same durable Job.
+                    self._wake_queued_job(existing["job_id"])
                 return self._job_payload(existing)
         if operation == "session.create":
             self._validate_create_account(requested_account)
@@ -1306,17 +1489,10 @@ class ChatGPTDirectClient:
                     VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
         if existing_payload is not None:
             if existing_job_id is not None:
-                try:
-                    self._executor.submit(self._execute_job, existing_job_id)
-                except RuntimeError:
-                    pass
+                self._wake_queued_job(existing_job_id)
             return existing_payload
-        try:
-            self._executor.submit(self._execute_job, job_id)
-        except RuntimeError:
-            # Shutdown raced with admission after the durable insert. Leave the
-            # job queued for restart recovery rather than dropping or replaying it.
-            pass
+        # The durable insert is authoritative; executor scheduling is only a wake-up.
+        self._schedule_queued_jobs()
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
     @staticmethod
@@ -1336,11 +1512,9 @@ class ChatGPTDirectClient:
         Executor shutdown races leave the Job queued for the next process start;
         they must never roll back or misreport the already durable Attempt.
         """
-        try:
-            self._executor.submit(self._execute_job, job_id)
-        except RuntimeError:
-            return False
-        return True
+        self._wake_queued_job(job_id)
+        with self._dispatch_lock:
+            return job_id in self._scheduled_jobs
 
     def _dispatch_finalization_job(self, job_id):
         """Best-effort local-only retry for an already durable receipt."""
@@ -1997,6 +2171,74 @@ class ChatGPTDirectClient:
                 conn.execute("COMMIT")
                 return None
 
+            # Defense in depth: even if a caller bypasses the in-process
+            # scheduler, SQLite claim order prevents concurrent sends on the
+            # same account/conversation and keeps create as an exclusive FIFO barrier.
+            operation = queued["operation"]
+            earlier = "(p.created_at < ? OR (p.created_at = ? AND p.job_id < ?))"
+            if operation == "session.create":
+                predecessor = conn.execute(
+                    "SELECT 1 FROM chatgpt_jobs p WHERE p.job_id<>? "
+                    "AND p.operation IN ('session.create','session.send','work_item.submit.v1') "
+                    "AND (p.status IN ('queued','running') OR "
+                    "(p.status='failed' AND p.outcome_unknown=1)) "
+                    "AND (p.status='running' OR (p.status='failed' AND p.outcome_unknown=1) OR "
+                    + earlier + ") LIMIT 1",
+                    (job_id, queued["created_at"], queued["created_at"], job_id),
+                ).fetchone()
+                if predecessor:
+                    conn.execute("COMMIT")
+                    return None
+            elif operation in ("session.send", "work_item.submit.v1"):
+                if operation == "work_item.submit.v1":
+                    account_row = conn.execute(
+                        "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                else:
+                    account_row = conn.execute(
+                        "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
+                        (queued["conversation_id"],),
+                    ).fetchone()
+                bound_account = queued["resolved_account"] or (account_row["account"] if account_row else None)
+                unknown_account = conn.execute(
+                    "SELECT 1 FROM chatgpt_jobs p "
+                    "LEFT JOIN chatgpt_work_item_attempts pa ON pa.job_id=p.job_id "
+                    "LEFT JOIN chatgpt_session_owners po ON po.conversation_id=p.conversation_id "
+                    "WHERE p.status='failed' AND p.outcome_unknown=1 "
+                    "AND p.operation IN ('session.send','work_item.submit.v1') "
+                    "AND COALESCE(p.resolved_account,pa.account,po.account) IS NULL LIMIT 1"
+                ).fetchone()
+                if unknown_account:
+                    conn.execute("COMMIT")
+                    return None
+                create_predecessor = conn.execute(
+                    "SELECT 1 FROM chatgpt_jobs p WHERE p.operation='session.create' "
+                    "AND (p.status IN ('queued','running') OR "
+                    "(p.status='failed' AND p.outcome_unknown=1)) AND p.job_id<>? "
+                    "AND (p.status='running' OR (p.status='failed' AND p.outcome_unknown=1) OR "
+                    + earlier + ") LIMIT 1",
+                    (job_id, queued["created_at"], queued["created_at"], job_id),
+                ).fetchone()
+                if create_predecessor:
+                    conn.execute("COMMIT")
+                    return None
+                send_predecessor = conn.execute(
+                    "SELECT 1 FROM chatgpt_jobs p "
+                    "LEFT JOIN chatgpt_work_item_attempts pa ON pa.job_id=p.job_id "
+                    "LEFT JOIN chatgpt_session_owners po ON po.conversation_id=p.conversation_id "
+                    "WHERE p.job_id<>? AND p.operation IN ('session.send','work_item.submit.v1') "
+                    "AND ((p.status IN ('queued','running') AND " + earlier + ") "
+                    "OR (p.status='failed' AND p.outcome_unknown=1)) "
+                    "AND (p.conversation_id=? OR (? IS NOT NULL AND "
+                    "COALESCE(p.resolved_account,pa.account,po.account)=?)) LIMIT 1",
+                    (job_id, queued["created_at"], queued["created_at"], job_id,
+                     queued["conversation_id"], bound_account, bound_account),
+                ).fetchone()
+                if send_predecessor:
+                    conn.execute("COMMIT")
+                    return None
+
             attempt_context = None
             if queued["operation"] == "work_item.submit.v1":
                 receipt_state = conn.execute(
@@ -2112,11 +2354,23 @@ class ChatGPTDirectClient:
             retry_delays = (0.05, 0.1, 0.2)
             if claim_retry < len(retry_delays):
                 time.sleep(retry_delays[claim_retry])
-                self._executor.submit(
-                    self._execute_job, job_id, claim_retry + 1
-                )
+                try:
+                    self._executor.submit(
+                        self._execute_job, job_id, claim_retry + 1
+                    )
+                except RuntimeError:
+                    if self._release_dispatch_reservation(job_id):
+                        self._schedule_queued_jobs()
+                return
+            with self._dispatch_lock:
+                if job_id in self._scheduled_jobs:
+                    self._deferred_claim_jobs.add(job_id)
+            if self._release_dispatch_reservation(job_id):
+                self._schedule_queued_jobs()
             return
         if row is None:
+            if self._release_dispatch_reservation(job_id):
+                self._schedule_queued_jobs()
             return
         try:
             if row["operation"] == "work_item.submit.v1":
@@ -2140,21 +2394,36 @@ class ChatGPTDirectClient:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
-            self._record_job_failure(job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN"), retryable=exc.retryable)
+            self._record_job_failure(
+                job_id,
+                exc.code,
+                unknown=(exc.code == "OUTCOME_UNKNOWN"),
+                retryable=exc.retryable,
+            )
         except Exception:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
-            with self._connect() as conn:
-                row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row and row["prompt_path"] and self._cleanup_prompt_file(row["prompt_path"]):
+            try:
                 with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
-                        (job_id, row["prompt_path"]),
-                    )
+                    prompt_row = conn.execute(
+                        "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                if prompt_row and prompt_row["prompt_path"] and self._cleanup_prompt_file(prompt_row["prompt_path"]):
+                    with self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
+                            (job_id, prompt_row["prompt_path"]),
+                        )
+            finally:
+                if self._release_dispatch_reservation(job_id):
+                    self._schedule_queued_jobs()
 
     def _record_job_failure(self, job_id, code, *, unknown, retryable=False):
-        """Commit Job failure and WorkItem receipt outcome in one transaction."""
+        """Commit Job failure and WorkItem receipt outcome in one transaction.
+
+        Retryability is retained only when the durable WorkItem receipt proves
+        that no conversation POST may have been accepted.
+        """
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
@@ -2272,7 +2541,9 @@ class ChatGPTDirectClient:
                         else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
                     )
                     if code == "NOT_SUBMITTED":
-                        raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted) from exc
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted
+                        ) from exc
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         detail + "; conversation POST may have been accepted",
@@ -2360,17 +2631,16 @@ class ChatGPTDirectClient:
                             "and this job will not retry automatically",
                             retryable=False,
                         )
-                    if exit_code == 4:
-                        raise SessionOpsError(
-                            "DEPENDENCY_UNAVAILABLE",
-                            "ChatGPT requirements could not be obtained before the conversation POST; "
-                            "no remote session create was submitted",
-                            retryable=True,
-                        )
                     state = self._cli.load_rotation()
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
                     account = last.get("account")
+                    if exit_code == 4:
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "ChatGPT requirements could not be obtained before the conversation POST; no remote session create was submitted",
+                            retryable=True,
+                        )
                     if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
                         unavailable = state.get("unavailable", {})
                         if requested != "auto":

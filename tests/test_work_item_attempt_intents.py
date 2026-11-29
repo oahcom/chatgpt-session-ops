@@ -1137,6 +1137,7 @@ def test_evidence_durable_receipt_blocks_finish_until_atomic_finalization(tmp_pa
     assert job["prompt_path"] == prompt_path
     assert Path(prompt_path).is_file()
     assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+    assert json.loads(job["error_json"])["retryable"] is True
 
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
@@ -1817,9 +1818,11 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
     assert "acct2" not in rotation["unavailable"]
 
+    assert exc.value.retryable is (expected_receipt == "NOT_SUBMITTED")
     client._record_job_failure(
         intent["job_id"], exc.value.code,
         unknown=(exc.value.code == "OUTCOME_UNKNOWN"),
+        retryable=exc.value.retryable,
     )
     with db_connection(client._connect()) as conn:
         job = conn.execute(
@@ -1832,6 +1835,7 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         ).fetchone()
     assert job["status"] == "failed"
     assert json.loads(job["error_json"])["code"] == expected_code
+    assert json.loads(job["error_json"])["retryable"] is (expected_receipt == "NOT_SUBMITTED")
     assert job["outcome_unknown"] == int(expected_code == "OUTCOME_UNKNOWN")
     assert receipt["state"] == expected_receipt
     client.stop()

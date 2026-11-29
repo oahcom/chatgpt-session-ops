@@ -328,7 +328,7 @@ class AID2026011Tests(unittest.TestCase):
         self.assertEqual(saved["unavailable"]["nologin"]["ttl"], 1800)
 
     def test_requirements_429_is_preserved_and_rotates_before_conversation_post(self):
-        """A repeated requirements 429 is pre-POST and must cool down the account."""
+        """A requirements 429 is pre-POST and must cool down the account immediately."""
         created = []
 
         class Requirements429API:
