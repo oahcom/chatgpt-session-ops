@@ -10,12 +10,14 @@ import ipaddress
 from typing import Union
 
 IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE_PREFIX = ipaddress.IPv6Network("64:ff9b:1::/48")
 
 
 def is_public_destination(value: Union[str, IPAddress]) -> bool:
     """Return whether an IP destination is publicly routable.
 
-    For 6to4, Teredo, ISATAP, and IPv4-mapped IPv6, the embedded IPv4
+    For 6to4, Teredo, ISATAP, NAT64, and IPv4-mapped IPv6, the embedded IPv4
     endpoint(s) determine reachability. This deliberately avoids relying on the
     runtime-specific is_global classification of the transition prefix.
     """
@@ -25,6 +27,14 @@ def is_public_destination(value: Union[str, IPAddress]) -> bool:
         return False
 
     if isinstance(address, ipaddress.IPv6Address):
+        # RFC 8215 reserves this prefix for local-use translation only.
+        if address in _NAT64_LOCAL_USE_PREFIX:
+            return False
+        # RFC 6052's /96 well-known prefix embeds the complete IPv4 address
+        # in the low 32 bits. Validate it explicitly across Python versions.
+        if address in _NAT64_WELL_KNOWN_PREFIX:
+            return is_public_destination(ipaddress.IPv4Address(address.packed[12:16]))
+
         mapped = address.ipv4_mapped
         if mapped is not None:
             return is_public_destination(mapped)

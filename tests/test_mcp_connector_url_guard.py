@@ -233,6 +233,9 @@ class TestTransitionAddressRejections(GuardTestCase):
             "::ffff:c0a8:0101",
             "2001:4860:4860::5efe:0a00:0001",
             "2001:4860:4860::200:5efe:0a00:0001",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
         )
         for ip in cases:
             with self.subTest(ip=ip):
@@ -252,6 +255,7 @@ class TestTransitionAddressRejections(GuardTestCase):
             "::ffff:0808:0808",
             "2001:4860:4860::5efe:0808:0808",
             "2001:4860:4860::200:5efe:0808:0808",
+            "64:ff9b::808:808",
             "93.184.216.34",
             "2606:4700:4700::1111",
         )

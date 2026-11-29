@@ -1047,6 +1047,14 @@ class TestTransitionAddressDestinations(unittest.TestCase):
         self.assert_resolver_accepts("2001:4860:4860::5efe:0808:0808")
         self.assert_resolver_accepts("2001:4860:4860::200:5efe:0808:0808")
 
+    def test_nat64_well_known_prefix_checks_embedded_ipv4(self):
+        self.assert_resolver_rejects("64:ff9b::7f00:1")
+        self.assert_resolver_rejects("64:ff9b::a00:1")
+        self.assert_resolver_accepts("64:ff9b::808:808")
+
+    def test_nat64_local_use_prefix_is_rejected(self):
+        self.assert_resolver_rejects("64:ff9b:1::a00:1")
+
     def test_public_ipv4_and_ipv6_controls(self):
         self.assert_resolver_accepts("93.184.216.34")
         self.assert_resolver_accepts("2606:4700:4700::1111")
