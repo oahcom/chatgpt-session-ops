@@ -3581,6 +3581,29 @@ class TestLandingMismatch(TmpBase):
 class TestSlotsAndLease(TmpBase):
     """B8 原子领槽 + B15 租约回收的回归（审查要求的实现证据）。"""
 
+    def test_00_proc_start_time_stable_after_process_churn(self):
+        """After earlier test classes, fd/child churn must not make this live lock stale."""
+        pid = os.getpid()
+        before = m._proc_start_time(pid)
+        self.assertIsNotNone(before)
+        lock = os.path.join(self.tmp, "proc-start-stable.lock")
+        with open(lock, "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, "process_start_time": before,
+                       "created_at": time.time() - 999}, f)
+
+        for _ in range(32):
+            fd = os.open(os.devnull, os.O_RDONLY)
+            os.close(fd)
+        for _ in range(5):
+            subprocess.run([sys.executable, "-c", "pass"], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        after = m._proc_start_time(pid)
+        self.assertEqual(after, before, "进程身份不能随 fd/子进程活动改变")
+        self.assertEqual(m._proc_state(pid), m.PROC_ALIVE)
+        self.assertFalse(m._try_reclaim_stale(lock), "活进程持有的锁不得被回收")
+        self.assertTrue(os.path.exists(lock), "活锁必须保留")
+
     def test_release_slot_non_path_returns_false(self):
         """F-37：slot_path 不是路径时返回 False（契约值），不得让 os.path 炸 TypeError。"""
         for bad in ([1], True, float("inf"), {"p": 1}, object()):
