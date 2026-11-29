@@ -684,3 +684,48 @@ def test_legacy_adapter_status_zero_is_not_known_not_submitted():
     # OUTCOME_UNKNOWN rather than being treated as safe to retry.
     assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 0) is False
     assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 413) is True
+
+
+def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class LegacyApi:
+        account = "acct1"
+        last_status = 0
+        # Deliberately no last_send_certainty attribute: this models an older
+        # adapter whose POST may have been written before the transport error.
+
+    api = LegacyApi()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ()
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            raise RuntimeError("connection dropped after conversation POST began")
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "acct1", "prompt": "test"},
+        idempotency_key="legacy-status-zero-after-post",
+    )
+    client._execute_job(queued["job_id"])
+    job = client.get_job(
+        principal_id="p1", tenant_id="t1", job_id=queued["job_id"]
+    )
+
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
