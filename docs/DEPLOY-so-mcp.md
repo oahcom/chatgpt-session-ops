@@ -757,6 +757,8 @@ can feed four collectors, and a larger dispatcher pool does not raise the four
 stream memory ceiling. The account/conversation reservation remains held until
 collection and evidence finalization complete, so releasing a dispatcher
 thread does not permit a second send on the same account or conversation.
+A send deferred behind an occupied account remains a FIFO predecessor of any
+later `session.create` barrier; a create cannot pass an earlier deferred send.
 
 The current VM profile deliberately caps active upstream SSE streams at four:
 production previously observed a single SSE response near 49.5 MB on a roughly
