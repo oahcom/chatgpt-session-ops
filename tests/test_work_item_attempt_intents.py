@@ -1024,12 +1024,12 @@ def test_post_started_checkpoint_is_committed_before_remote_io_and_single_use(tm
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(intent["job_id"])["status"] == "running"
 
-    first = client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    first = client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     assert first == {
         "attempt_id": intent["attempt_id"], "job_id": intent["job_id"], "state": "POST_STARTED"
     }
     with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     assert exc.value.code == "OUTCOME_UNKNOWN"
     with db_connection(client._connect()) as conn:
         receipt = conn.execute(
@@ -1245,7 +1245,7 @@ def test_post_started_marker_reentry_after_prompt_tamper_remains_outcome_unknown
     client, _principal, _work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, _principal, _work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(intent["job_id"])["status"] == "running"
-    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
 
     with db_connection(client._connect()) as conn:
         prompt_path = conn.execute(
@@ -1255,7 +1255,7 @@ def test_post_started_marker_reentry_after_prompt_tamper_remains_outcome_unknown
     Path(prompt_path).chmod(0o600)
 
     with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     assert exc.value.code == "OUTCOME_UNKNOWN"
     client.stop()
 
@@ -1827,7 +1827,7 @@ def test_existing_receipt_trigger_is_migrated_to_forbid_post_started_downgrade(t
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     row = client._claim_job(intent["job_id"])
     assert row is not None
-    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     db_path = client.database_path
     accounts_dir = client.accounts_dir
     runtime_dir = client.runtime_dir
@@ -1896,7 +1896,7 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
         intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
         row = client._claim_job(intent["job_id"])
         assert row is not None
-        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
         client._record_job_failure(intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False)
         with db_connection(client._connect()) as conn:
             job = conn.execute(
@@ -1940,7 +1940,7 @@ def test_post_started_failure_is_persisted_as_unknown_without_requeue(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(intent["job_id"]) is not None
-    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
 
     client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
 
@@ -2036,9 +2036,12 @@ def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path
 
     api.session = FakeSession()
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
-    def fake_execute(*args, before_post=None, **kwargs):
+    def fake_execute(*args, before_post=None, on_submitted=None, **kwargs):
         assert callable(before_post)
-        before_post()
+        user_message_id = evidence["user_message_id"]
+        before_post(user_message_id)
+        if on_submitted is not None:
+            on_submitted(user_message_id, 200, {})
         return evidence
     monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
     monkeypatch.setattr(
@@ -2058,6 +2061,36 @@ def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path
     client.stop()
 
 
+def test_mark_work_item_submit_submitted_checkpoint_is_persisted_and_immutable(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+    user_message_id = str(uuid.uuid4())
+    client.mark_work_item_submit_post_started(
+        intent["job_id"], intent["attempt_id"], user_message_id
+    )
+    checkpoint = client.mark_work_item_submit_submitted(
+        intent["job_id"], intent["attempt_id"], user_message_id, 200
+    )
+    assert checkpoint["state"] == "SUBMITTED"
+    with db_connection(client._connect()) as conn:
+        receipt = conn.execute(
+            "SELECT state,user_message_id,submitted_at,http_status "
+            "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        assert receipt["state"] == "POST_STARTED"
+        assert receipt["user_message_id"] == user_message_id
+        assert receipt["submitted_at"]
+        assert receipt["http_status"] == 200
+        with pytest.raises(sqlite3.IntegrityError, match="acceptance checkpoint is immutable"):
+            conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET user_message_id=? WHERE job_id=?",
+                (str(uuid.uuid4()), intent["job_id"]),
+            )
+    client.stop()
+
+
 def test_pinned_account_is_revalidated_before_post_checkpoint(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -2068,7 +2101,7 @@ def test_pinned_account_is_revalidated_before_post_checkpoint(tmp_path, monkeypa
 
     monkeypatch.setattr(client, "_validate_create_account", disabled)
     with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     assert exc.value.code == "NOT_SUBMITTED"
     with db_connection(client._connect()) as conn:
         receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone()
@@ -2116,7 +2149,7 @@ def test_account_health_writer_cannot_interleave_post_checkpoint_transaction(tmp
         return original_validate(account)
 
     monkeypatch.setattr(client, "_validate_create_account", validate_while_writer_attempts_disable)
-    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
     assert rotation_writer_done.wait(5)
     rotation_writer_thread[0].join(timeout=5)
     assert not rotation_writer_thread[0].is_alive()
