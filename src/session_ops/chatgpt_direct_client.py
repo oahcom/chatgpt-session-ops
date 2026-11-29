@@ -770,7 +770,7 @@ class ChatGPTDirectClient:
             )
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                "outcome_unknown=0,error_json=NULL WHERE status='running' "
+                "outcome_unknown=0,error_json=NULL WHERE status IN ('running','failed') "
                 "AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                 "WHERE r.job_id=chatgpt_jobs.job_id "
