@@ -1219,6 +1219,7 @@ def test_restart_keeps_durable_evidence_in_finalize_only_state(tmp_path, monkeyp
     assert job["prompt_path"] == prompt_path
     assert Path(prompt_path).is_file()
     assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+    assert json.loads(job["error_json"])["retryable"] is True
     assert receipt_state == "EVIDENCE_DURABLE"
 
     authority = SecureWorkItemStore(restarted.database_path)
@@ -1765,9 +1766,10 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
         (True, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN", True),
     ],
 )
+@pytest.mark.parametrize("retry_after_behavior", ["valid", "missing", "malformed", "raises"])
 def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     tmp_path, monkeypatch, crossed_post_checkpoint, expected_code,
-    expected_receipt, expect_cooldown,
+    expected_receipt, expect_cooldown, retry_after_behavior,
 ):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -1779,6 +1781,15 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
             pass
 
     api = type("FakeAPI", (), {"session": FakeSession()})()
+    if retry_after_behavior == "valid":
+        api._retry_after = lambda fallback, body=None: 75
+    elif retry_after_behavior == "malformed":
+        api._retry_after = lambda fallback, body=None: "not-a-number"
+    elif retry_after_behavior == "raises":
+        def invalid_retry_after(fallback, body=None):
+            raise RuntimeError("malformed Retry-After metadata")
+        api._retry_after = invalid_retry_after
+    api.last_body = '{"message":"rate limited"}'
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
 
     def fake_execute(*_args, before_post=None, **_kwargs):
@@ -1798,6 +1809,9 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
 
     rotation = client._cli.load_rotation()
     assert ("acct1" in rotation["unavailable"]) is expect_cooldown
+    if expect_cooldown:
+        expected_ttl = 75 if retry_after_behavior == "valid" else client._cli.COOLDOWN_429
+        assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
     assert "acct2" not in rotation["unavailable"]
 
     assert exc.value.retryable is (expected_receipt == "NOT_SUBMITTED")
@@ -1821,6 +1835,36 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     assert job["outcome_unknown"] == int(expected_code == "OUTCOME_UNKNOWN")
     assert receipt["state"] == expected_receipt
     client.stop()
+
+
+def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fails(
+    tmp_path, monkeypatch,
+):
+    client, _, _, _ = make_runtime(tmp_path)
+    quarantines = []
+
+    def fail_rotation(_mutator):
+        raise OSError("simulated rotation-state write failure")
+
+    monkeypatch.setattr(client._cli, "mutate_rotation", fail_rotation)
+    monkeypatch.setattr(
+        client,
+        "_quarantine_account",
+        lambda account, reason, **kwargs: quarantines.append(
+            (account, reason, kwargs)
+        ),
+    )
+    try:
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=75
+        ) is False
+        assert len(quarantines) == 1
+        account, reason, kwargs = quarantines[0]
+        assert account == "acct1"
+        assert "cooldown persistence failed" in reason
+        assert kwargs["cooldown_seconds"] == 75
+    finally:
+        client.stop()
 
 
 def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
@@ -2032,10 +2076,189 @@ def test_failure_after_durable_evidence_becomes_finalize_only_pending(tmp_path):
         receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (result["job_id"],)).fetchone()
     assert job["status"] == "failed" and job["outcome_unknown"] == 0
     assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+    assert json.loads(job["error_json"])["retryable"] is True
     assert receipt["state"] == "EVIDENCE_DURABLE"
     finalized = client._finalize_work_item_job(result["job_id"])
     assert finalized and finalized["attempt_id"] == result["attempt_id"]
     client.stop()
+
+
+@pytest.mark.parametrize("receipt_state", ["POST_STARTED", "OUTCOME_UNKNOWN"])
+def test_uncertain_work_item_submit_states_are_never_retryable(tmp_path, receipt_state):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        assert client._claim_job(intent["job_id"]) is not None
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"], str(uuid.uuid4()))
+        if receipt_state == "OUTCOME_UNKNOWN":
+            client._record_job_failure(
+                intent["job_id"], "OUTCOME_UNKNOWN", unknown=True, retryable=True
+            )
+        else:
+            client._record_job_failure(
+                intent["job_id"], "LOCAL_FAILURE", unknown=False, retryable=True
+            )
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 1
+        assert json.loads(job["error_json"])["retryable"] is False
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+    finally:
+        client.stop()
+
+
+def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
+    row = client._claim_job(intent["job_id"])
+    api, evidence = make_durable_evidence(client, intent, work_item, conversation_id)
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api.session = FakeSession()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+
+    def fake_execute(*_args, before_post=None, on_submitted=None, **_kwargs):
+        calls.append("POST")
+        assert callable(before_post)
+        assert callable(on_submitted)
+        user_message_id = evidence["user_message_id"]
+        before_post(user_message_id)
+        on_submitted(user_message_id, 200, {})
+        return evidence
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    original_finalize = SecureWorkItemStore.finalize_work_item_submit
+    finalization_calls = []
+
+    def fail_first_finalization(store, principal_arg, job_id, attempt_id):
+        finalization_calls.append(job_id)
+        if len(finalization_calls) == 1:
+            raise RuntimeError("simulated transient local finalization failure")
+        return original_finalize(store, principal_arg, job_id, attempt_id)
+
+    monkeypatch.setattr(
+        SecureWorkItemStore,
+        "finalize_work_item_submit",
+        fail_first_finalization,
+    )
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            client._run_work_item_submit(row)
+        assert exc.value.code == "FINALIZATION_PENDING"
+        assert exc.value.retryable is True
+
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 0
+        assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+        assert json.loads(job["error_json"])["retryable"] is True
+        assert receipt["state"] == "EVIDENCE_DURABLE"
+
+        # Concurrent same-key replays may enqueue more than one local
+        # finalizer, but none may route back through the conversation POST.
+        scheduled = []
+        monkeypatch.setattr(
+            client._executor,
+            "submit",
+            lambda fn, *args, **kwargs: scheduled.append((fn, args)),
+        )
+        replay_results = []
+        replay_errors = []
+        replay_barrier = threading.Barrier(3)
+
+        def replay_same_key():
+            try:
+                replay_barrier.wait()
+                replay_results.append(client.prepare_work_item_submit_intent(
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    work_item_id=work_item.work_item_id,
+                    conversation_id=conversation_id,
+                    prompt="hello",
+                    idempotency_key=idempotency_key,
+                    dispatch=True,
+                ))
+            except Exception as replay_error:
+                replay_errors.append(replay_error)
+
+        replay_threads = [threading.Thread(target=replay_same_key) for _ in range(2)]
+        for thread in replay_threads:
+            thread.start()
+        replay_barrier.wait()
+        for thread in replay_threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in replay_threads)
+        assert replay_errors == []
+        assert len(replay_results) == 2
+        assert all(result["attempt_id"] == intent["attempt_id"] for result in replay_results)
+        assert all(result["job_id"] == intent["job_id"] for result in replay_results)
+        assert all(result["scheduled"] is True for result in replay_results)
+        assert len(scheduled) == 2
+        assert all(fn == client._finalize_work_item_job for fn, _args in scheduled)
+        assert all(args == (intent["job_id"],) for _fn, args in scheduled)
+
+        # Execute both local finalizers concurrently to prove the authority
+        # transaction is idempotent and the POST count remains exactly one.
+        finalize_barrier = threading.Barrier(3)
+        finalize_results = []
+        finalize_errors = []
+
+        def run_finalizer(fn, args):
+            try:
+                finalize_barrier.wait()
+                finalize_results.append(fn(*args))
+            except Exception as finalize_error:
+                finalize_errors.append(finalize_error)
+
+        finalize_threads = [
+            threading.Thread(target=run_finalizer, args=task) for task in scheduled
+        ]
+        for thread in finalize_threads:
+            thread.start()
+        finalize_barrier.wait()
+        for thread in finalize_threads:
+            thread.join(timeout=5)
+        assert all(not thread.is_alive() for thread in finalize_threads)
+        assert finalize_errors == []
+
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "succeeded"
+        assert job["outcome_unknown"] == 0
+        assert receipt["state"] == "FINALIZED"
+        assert calls == ["POST"]
+        assert finalization_calls.count(intent["job_id"]) == 3
+    finally:
+        client.stop()
 
 
 def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path, monkeypatch):
