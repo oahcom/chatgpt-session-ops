@@ -13,10 +13,26 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.session_ops.chatgpt_direct_client import (
+    _ACTIVE_DIRECT_CLIENTS,
     CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
     ChatGPTDirectClient,
     SessionOpsError,
 )
+
+
+@pytest.fixture(autouse=True)
+def _stop_direct_clients_after_each_test():
+    yield
+    for client in list(_ACTIVE_DIRECT_CLIENTS):
+        if hasattr(getattr(client, "_executor", None), "shutdown"):
+            client.stop()
+        else:
+            # Some claim-race tests replace the already-shutdown executor with
+            # a lightweight recorder; release only the lifecycle locks there.
+            client._closed = True
+            client._release_process_lock()
+            client._release_process_cli_owner()
+            _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
 def make_client(tmp_path):
@@ -194,7 +210,7 @@ def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
                    ) VALUES(?,?,?,?,?,'running',?,?)""",
                 ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
             )
-        lock_path = tmp_path / "mcp.sqlite3.lock"
+        lock_path = tmp_path / "runtime" / ".chatgpt-direct-client.lock"
         assert lock_path.exists()
         assert lock_path.stat().st_mode & 0o777 == 0o600
         alias = tmp_path / "queue-alias.sqlite3"
@@ -221,7 +237,7 @@ else:
 """
         repo_root = Path(__file__).resolve().parents[1]
         for database_path, expected in (
-            (tmp_path / "mcp.sqlite3", "SERVICE_UNAVAILABLE"),
+            (tmp_path / "other.sqlite3", "SERVICE_UNAVAILABLE"),
             (alias, "PermissionError"),
         ):
             result = subprocess.run(
@@ -583,7 +599,7 @@ else:
             sys.executable,
             "-c",
             child,
-            str(database_path),
+            str(tmp_path / "second.sqlite3"),
             str(repository_root),
             str(tmp_path / "accounts"),
             str(tmp_path / "runtime"),
@@ -813,6 +829,7 @@ def test_read_session_preserves_upstream_failure_categories(tmp_path):
                     conversation_id="conv-1", limit=10,
                 )
         assert caught.value.code == expected_code
+        client.stop()
 
 
 def test_live_tail_once_uses_one_request_and_total_timeout(tmp_path, monkeypatch):
@@ -1439,39 +1456,34 @@ def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rot
         client.stop()
 
 
-def test_shared_runtime_quarantine_updates_merge_across_clients(tmp_path):
+def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
     first = make_client(tmp_path)
-    second = ChatGPTDirectClient(
-        tmp_path / "second.sqlite3",
-        repository_root=first.repository_root,
-        accounts_dir=first.accounts_dir,
-        runtime_dir=first.runtime_dir,
-    )
-    barrier = threading.Barrier(2)
-    errors = []
-
-    def quarantine(client, account):
-        try:
-            barrier.wait(timeout=2)
-            client._quarantine_account(account, "429 cooldown persistence failed")
-        except Exception as exc:
-            errors.append(exc)
-
-    threads = [
-        threading.Thread(target=quarantine, args=(first, "acct1")),
-        threading.Thread(target=quarantine, args=(second, "acct2")),
-    ]
+    second_database = tmp_path / "second.sqlite3"
     try:
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join(timeout=5)
-        assert not errors
-        assert all(not thread.is_alive() for thread in threads)
-        marker = json.loads((first.runtime_dir / "account-quarantine.json").read_text(encoding="utf-8"))
-        assert set(marker["accounts"]) == {"acct1", "acct2"}
-        assert "acct2" not in first._active_accounts()
-        assert "acct1" not in second._active_accounts()
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                second_database,
+                repository_root=first.repository_root,
+                accounts_dir=first.accounts_dir,
+                runtime_dir=first.runtime_dir,
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(SessionOpsError) as different_runtime:
+            ChatGPTDirectClient(
+                tmp_path / "third.sqlite3",
+                repository_root=first.repository_root,
+                accounts_dir=first.accounts_dir,
+                runtime_dir=tmp_path / "other-runtime",
+            )
+        assert different_runtime.value.code == "SERVICE_UNAVAILABLE"
     finally:
         first.stop()
-        second.stop()
+
+    # The process-global CLI owner is released only after stop completes.
+    second = ChatGPTDirectClient(
+        second_database,
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    second.stop()
