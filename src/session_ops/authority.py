@@ -1339,7 +1339,7 @@ class SecureWorkItemStore:
             # active-WorkItem check; admitting/claiming first makes finishing
             # fail here.  Keep this conditional for authority-only databases
             # which do not install the ChatGPT queue schema.
-            if self._has_in_flight_work_item_submit(conn, work_item_id):
+            if self._has_in_flight_work_item_submit(conn, work_item_id, principal.tenant_id, principal.principal_id):
                 raise InvalidTransition(
                     "WorkItem cannot finish while a submit Job is unresolved"
                 )
