@@ -522,15 +522,24 @@ def test_reply_archive_regular_file_replacement_is_rejected_by_inode(tmp_path, m
 
     def replace_with_regular_file(directory_fd, filename, text):
         identity = original_create(directory_fd, filename, text)
-        os.unlink(filename, dir_fd=directory_fd)
+        replacement_name = filename + ".replacement"
         replacement_fd = os.open(
-            filename,
+            replacement_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             0o600,
             dir_fd=directory_fd,
         )
         with os.fdopen(replacement_fd, "w", encoding="utf-8") as replacement:
             replacement.write("attacker-controlled replacement")
+        original_identity = os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)
+        replacement_identity = os.stat(replacement_name, dir_fd=directory_fd, follow_symlinks=False)
+        assert (original_identity.st_dev, original_identity.st_ino) != (
+            replacement_identity.st_dev, replacement_identity.st_ino
+        )
+        os.unlink(filename, dir_fd=directory_fd)
+        os.rename(
+            replacement_name, filename, src_dir_fd=directory_fd, dst_dir_fd=directory_fd
+        )
         return identity
 
     monkeypatch.setattr(sender, "_atomic_create_exclusive_at", replace_with_regular_file)
