@@ -221,7 +221,7 @@ else:
 """
         repo_root = Path(__file__).resolve().parents[1]
         for database_path, expected in (
-            (tmp_path / "mcp.sqlite3", "SERVICE_UNAVAILABLE"),
+            (tmp_path / "other.sqlite3", "SERVICE_UNAVAILABLE"),
             (alias, "PermissionError"),
         ):
             result = subprocess.run(
@@ -1450,6 +1450,14 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
                 runtime_dir=first.runtime_dir,
             )
         assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(SessionOpsError) as different_runtime:
+            ChatGPTDirectClient(
+                tmp_path / "third.sqlite3",
+                repository_root=first.repository_root,
+                accounts_dir=first.accounts_dir,
+                runtime_dir=tmp_path / "other-runtime",
+            )
+        assert different_runtime.value.code == "SERVICE_UNAVAILABLE"
     finally:
         first.stop()
 
