@@ -2036,10 +2036,139 @@ def test_failure_after_durable_evidence_becomes_finalize_only_pending(tmp_path):
         receipt = conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (result["job_id"],)).fetchone()
     assert job["status"] == "failed" and job["outcome_unknown"] == 0
     assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+    assert json.loads(job["error_json"])["retryable"] is True
     assert receipt["state"] == "EVIDENCE_DURABLE"
     finalized = client._finalize_work_item_job(result["job_id"])
     assert finalized and finalized["attempt_id"] == result["attempt_id"]
     client.stop()
+
+
+def test_uncertain_work_item_submit_states_are_never_retryable(tmp_path, receipt_state):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        assert client._claim_job(intent["job_id"]) is not None
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+        if receipt_state == "OUTCOME_UNKNOWN":
+            client._record_job_failure(
+                intent["job_id"], "OUTCOME_UNKNOWN", unknown=True, retryable=True
+            )
+        else:
+            client._record_job_failure(
+                intent["job_id"], "LOCAL_FAILURE", unknown=False, retryable=True
+            )
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 1
+        assert json.loads(job["error_json"])["retryable"] is False
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+    finally:
+        client.stop()
+
+
+def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
+    row = client._claim_job(intent["job_id"])
+    api, evidence = make_durable_evidence(client, intent, work_item, conversation_id)
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api.session = FakeSession()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+
+    def fake_execute(*_args, before_post=None, **_kwargs):
+        calls.append("POST")
+        assert callable(before_post)
+        before_post()
+        return evidence
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    original_finalize = SecureWorkItemStore.finalize_work_item_submit
+    finalization_calls = []
+
+    def fail_first_finalization(store, principal_arg, job_id, attempt_id):
+        finalization_calls.append(job_id)
+        if len(finalization_calls) == 1:
+            raise RuntimeError("simulated transient local finalization failure")
+        return original_finalize(store, principal_arg, job_id, attempt_id)
+
+    monkeypatch.setattr(
+        SecureWorkItemStore,
+        "finalize_work_item_submit",
+        fail_first_finalization,
+    )
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            client._run_work_item_submit(row)
+        assert exc.value.code == "FINALIZATION_PENDING"
+        assert exc.value.retryable is True
+
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 0
+        assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
+        assert json.loads(job["error_json"])["retryable"] is True
+        assert receipt["state"] == "EVIDENCE_DURABLE"
+
+        # An idempotent replay can request a local-only finalization retry.
+        # Run it synchronously for the test; it must never enqueue the POST path.
+        monkeypatch.setattr(
+            client._executor,
+            "submit",
+            lambda fn, *args, **kwargs: fn(*args, **kwargs),
+        )
+        replay = client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id,
+            conversation_id=conversation_id,
+            prompt="hello",
+            idempotency_key=idempotency_key,
+            dispatch=True,
+        )
+        assert replay["attempt_id"] == intent["attempt_id"]
+        assert replay["job_id"] == intent["job_id"]
+        assert replay["scheduled"] is True
+
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "succeeded"
+        assert job["outcome_unknown"] == 0
+        assert receipt["state"] == "FINALIZED"
+        assert calls == ["POST"]
+        assert finalization_calls == [intent["job_id"], intent["job_id"]]
+    finally:
+        client.stop()
+
 
 
 def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path, monkeypatch):
