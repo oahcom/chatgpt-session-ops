@@ -84,6 +84,18 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.store.link_session(self.principal, session_id, item.work_item_id, attempt_id)
         return item, session_id
 
+    def test_health_snapshot_counts_terminal_events_without_matching_subscribers(self):
+        item, _source_session = self._create_linked_item()
+        self.store.finish_work_item(self.principal, item.work_item_id, "completed")
+
+        snapshot = self.events.health_snapshot()
+        self.assertEqual(snapshot["outbox"]["events"], 1)
+        self.assertEqual(snapshot["outbox"]["events_without_subscribers"], 1)
+        self.assertEqual(snapshot["outbox"]["pending"], 0)
+        self.assertEqual(self.callback.requests, [])
+        serialized = json.dumps(snapshot, sort_keys=True)
+        self.assertNotIn(item.work_item_id, serialized)
+
     def test_terminal_transition_atomically_enqueues_one_event_for_work_item(self):
         self._subscribe()
         item, source_session = self._create_linked_item()
