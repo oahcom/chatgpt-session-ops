@@ -956,15 +956,25 @@ class ChatGPTDirectClient:
                 flush=True,
             )
 
-    def _cooldown_bound_account_after_429(self, account: str) -> bool:
-        """Persist a definitive 429 cooldown for a pinned conversation account."""
+    def _cooldown_bound_account_after_429(
+        self, account: str, *, cooldown_seconds=None
+    ) -> bool:
+        """Persist a definitive, bounded 429 cooldown for a pinned account."""
         reason = "HTTP 429 限速冷却"
+        try:
+            cooldown = float(
+                self._cli.COOLDOWN_429
+                if cooldown_seconds is None else cooldown_seconds
+            )
+        except (TypeError, ValueError, OverflowError):
+            cooldown = float(self._cli.COOLDOWN_429)
+        cooldown = max(5.0, min(cooldown, 3600.0))
 
         def record_rate_limit(state):
             failures = state.setdefault("failures", {})
             failures[account] = int(failures.get(account, 0) or 0) + 1
             self._cli.mark_unavailable(
-                state, account, reason, self._cli.COOLDOWN_429
+                state, account, reason, int(cooldown)
             )
 
         cooldown_persisted = False
@@ -982,6 +992,7 @@ class ChatGPTDirectClient:
                 account,
                 "HTTP 429 received but rotation cooldown persistence failed; "
                 "manual account recovery required",
+                cooldown_seconds=cooldown,
             )
         return cooldown_persisted
 
@@ -2237,8 +2248,23 @@ class ChatGPTDirectClient:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
+                    retry_after = getattr(api, "_retry_after", None)
+                    try:
+                        cooldown_seconds = (
+                            retry_after(60, getattr(api, "last_body", None))
+                            if callable(retry_after) else self._cli.COOLDOWN_429
+                        )
+                    except Exception:
+                        # A malformed/missing Retry-After must never prevent
+                        # the authoritative 429 from cooling the pinned account.
+                        cooldown_seconds = self._cli.COOLDOWN_429
+                    try:
+                        cooldown_seconds = float(cooldown_seconds)
+                    except (TypeError, ValueError, OverflowError):
+                        cooldown_seconds = float(self._cli.COOLDOWN_429)
+                    cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                     cooldown_persisted = self._cooldown_bound_account_after_429(
-                        context["account"]
+                        context["account"], cooldown_seconds=cooldown_seconds
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
