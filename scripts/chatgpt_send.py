@@ -7537,6 +7537,16 @@ def _send_prompt_impl(
     # r1d/r1e 实证：提示词 11 个 derive、26 个 test 到达会话时全部消失）。
     # 若将来确实要支持注释头，改成显式标记（如 `//prompt-comment:`）再删。
     pfile = os.path.basename(prompt_file)
+    api.last_failure_stage = None
+    api.last_failure_submitted = None
+    api.last_failure_status = None
+    api.last_send_certainty = "NOT_SUBMITTED"
+
+    # Clear per-operation state when an API instance is reused. Requirements
+    # failures are pre-POST and therefore definitely NOT_SUBMITTED.
+    api.last_failure_stage = None
+    api.last_failure_submitted = None
+    api.last_failure_status = None
 
     # Clear per-operation state when an API instance is reused. Requirements
     # failures are pre-POST and therefore definitely NOT_SUBMITTED.
@@ -8750,6 +8760,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
             "HTTP %s requirements unavailable before conversation POST" % status,
             60,
         )
+
     def failed(s):
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
         if reason:

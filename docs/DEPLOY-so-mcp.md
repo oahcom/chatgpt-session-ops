@@ -632,12 +632,18 @@ worker, scheduler, queue, or external metrics dependency.
 
 The MCP resource metadata advertises the existing scopes
 `session_ops.chatgpt.session.read` and `session_ops.chatgpt.session.write`.
-Events do not introduce a separate OAuth scope: `events/list` requires the
-read scope, while `events/subscribe` and `events/unsubscribe` require the
-write scope. `work_item.finish` requires `session_ops.work_item.write` and
-is additionally restricted to the immutable WorkItem owner. This is only the
-resource-server contract; it does not prove that
-the configured authorization server/client actually issues those scopes.
+The ChatGPT session tools use this dedicated scope pair: create/send require
+`session_ops.chatgpt.session.write`; list/job.get/read require
+`session_ops.chatgpt.session.read`. Events reuse the same authorization
+contract and do not introduce a separate OAuth scope: `events/list` requires
+the read scope, while `events/subscribe` and `events/unsubscribe` require the
+write scope. The private `work_item.submit` admission tool separately requires
+both `session_ops.work_item.write` and `session_ops.chatgpt.session.write`, and is
+restricted to the authenticated WorkItem owner and an existing owner-bound
+SessionLink. `work_item.finish` requires `session_ops.work_item.write` and is
+additionally restricted to the immutable WorkItem owner. This is only the
+resource-server contract; it does not prove that the configured authorization
+server/client actually issues those scopes.
 
 Before enabling Events, obtain a token through the real ChatGPT OAuth flow
 and verify (without logging the token) that its verified `scope` claim
@@ -1694,6 +1700,42 @@ never measured, and do not omit the line: a reader must be able to tell
 
 ## WorkItem Submit public-surface gate
 
-The `work_item.submit` schema and worker implementation may exist in source while remaining unavailable to MCP clients. The server-side flag `SO_MCP_WORK_ITEM_SUBMIT_ENABLED` defaults to `false`. With the flag unset or false, `tools/list` omits `work_item.submit` and direct dispatch returns `NOT_FOUND`; callers cannot bypass the list filter by guessing the tool name.
+The `work_item.submit` schema and worker implementation may exist in source while remaining unavailable to MCP clients. **Source registration is not public activation.** The server-side flag `SO_MCP_WORK_ITEM_SUBMIT_ENABLED` defaults to `false`. With the flag unset or false, `tools/list` omits `work_item.submit` and direct dispatch returns `NOT_FOUND`; callers cannot bypass the list filter by guessing the tool name.
+
+### OAuth scope contract
+
+`src/session_ops/mcp_auth.py` defines an explicit required-scope tuple for every
+entry in `TOOL_SCHEMAS`. The contract is one-to-one (currently 17/17); adding a
+tool requires adding its scope mapping and updating the contract tests in the
+same change. The `chatgpt.*` tools use the dedicated ChatGPT scopes below, not
+the legacy generic `session_ops.session.*` scopes.
+
+| MCP tool | All required OAuth scopes |
+|---|---|
+| `work_item.create` | `session_ops.work_item.write` |
+| `work_item.submit` | `session_ops.work_item.write`, `session_ops.chatgpt.session.write` |
+| `work_item.get` | `session_ops.work_item.read` |
+| `work_item.list` | `session_ops.work_item.read` |
+| `work_item.update` | `session_ops.work_item.write` |
+| `work_item.finish` | `session_ops.work_item.write` |
+| `work_item.grant` | `session_ops.work_item.write`, `session_ops.access.manage` |
+| `work_item.revoke` | `session_ops.work_item.write`, `session_ops.access.manage` |
+| `session.link` | `session_ops.session.write`, `session_ops.work_item.write` |
+| `session.unlink` | `session_ops.session.write`, `session_ops.work_item.write` |
+| `session.list` | `session_ops.session.read`, `session_ops.work_item.read` |
+| `session.context` | `session_ops.context.read`, `session_ops.session.read`, `session_ops.work_item.read` |
+| `chatgpt.session.create` | `session_ops.chatgpt.session.write` |
+| `chatgpt.session.send` | `session_ops.chatgpt.session.write` |
+| `chatgpt.session.read` | `session_ops.chatgpt.session.read` |
+| `chatgpt.session.list` | `session_ops.chatgpt.session.read` |
+| `chatgpt.job.get` | `session_ops.chatgpt.session.read` |
+
+In particular, `work_item.submit` requires **both** WorkItem write authority
+and the dedicated ChatGPT session write scope. A token containing only
+`session_ops.session.write` does not satisfy this contract. The supported scope
+set advertised by the MCP bearer challenge is defined centrally in
+`src/session_ops/scopes.py`; the actual OAuth issuer must still be configured
+to issue the required scopes and verified claims. Source-level mapping tests
+do not prove that the external issuer grants them.
 
 Do not set this flag in production until the ADR #209 release gates have independently passed: real ChatGPT Work OAuth scope issuance, subscription/handshake, same-conversation idle-to-terminal-event processing and auto-resume, observability, release provenance, and rehearsed rollback. A successful CI run or local staging smoke test is not authorization to enable the public tool. Invalid flag values fail startup rather than implicitly enabling the feature.
