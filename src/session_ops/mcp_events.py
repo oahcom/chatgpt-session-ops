@@ -28,6 +28,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+
 from src.session_ops.mcp_auth import (
     _PinnedHTTPSHandler,
     _resolve_validated_address,
@@ -162,7 +164,9 @@ class MCPEventsStore:
     ) -> None:
         if database == ":memory:":
             raise ValueError("MCP Events requires a file-backed SQLite database")
-        self.database = database
+        self.database = (
+            database if database == ":memory:" else str(Path(database).expanduser().resolve())
+        )
         # All store instances using this DB share the unsubscribe/delivery
         # barrier. This guarantee is process-local; multi-process MCP is not
         # supported until a cross-process barrier exists.
@@ -194,13 +198,7 @@ class MCPEventsStore:
             "sha256",
         )
         self._key_check = hmac.digest(encryption_key, _KEY_CHECK_CONTEXT, "sha256")
-        if database != ":memory:":
-            path = Path(database)
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            if path.parent.stat().st_mode & 0o077:
-                raise PermissionError("MCP Events database directory must not be accessible by group or others")
-            if path.exists() and path.stat().st_mode & 0o077:
-                raise PermissionError("MCP Events database must not be accessible by group or others")
+        prepare_private_sqlite_path(self.database)
         with self._db() as db:
             db.executescript(
                 """
@@ -349,14 +347,17 @@ class MCPEventsStore:
                 }
                 if "verification_fingerprint" not in verification_columns:
                     raise RuntimeError("MCP Events callback verification schema is incomplete")
-        if database != ":memory:":
-            os.chmod(database, 0o600)
-
     def _connect(self) -> sqlite3.Connection:
+        prepare_private_sqlite_path(self.database)
         db = sqlite3.connect(self.database, timeout=5)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA foreign_keys=ON")
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys=ON")
+            secure_sqlite_artifacts(self.database)
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     @contextmanager
     def _db(self):
@@ -372,7 +373,12 @@ class MCPEventsStore:
             db.rollback()
             raise
         finally:
-            db.close()
+            try:
+                # The first WAL transition or a later write may create
+                # sidecars after _connect() has returned.
+                secure_sqlite_artifacts(self.database)
+            finally:
+                db.close()
 
     def _increment_metric(self, name: str, amount: int = 1) -> None:
         with self._metrics_lock:

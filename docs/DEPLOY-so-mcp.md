@@ -716,7 +716,27 @@ The `.lock` file contains no application data and is not a backup artifact.
 Do not delete it while the service is running; `flock` state is held by the
 process file descriptor, not by the lock file's contents.
 
-## 3. Database backup and migration accounting
+## 3. SQLite confidentiality invariant
+
+All SO-owned file-backed SQLite databases (the WorkItem/authority/Events
+store) and their `-wal`, `-shm`, and rollback-journal sidecars must live in a
+directory owned by the SO service UID with mode `0700` or stricter. The
+application enforces this before opening SQLite; it fails closed if the
+parent is not a real service-owned private directory. The DB and any existing
+sidecars are forced to `0600` or stricter on connect and again after Events
+transactions, because WAL/SHM files can be created after the initial open.
+This does not inspect or log database contents.
+
+The systemd `UMask=0077` remains defense in depth, not the sole control. Manual
+or alternate launches under a looser umask must still create private
+artifacts. Backups must be written inside a `0700` directory and tightened to
+`0600` immediately after SQLite's online backup operation; restore files must
+be checked the same way before startup. The deploy verifier checks directory,
+DB, and present sidecar modes read-only when a database is declared in its
+manifest. Run it after deployment and after a restore; a permission failure
+is a hard failure, not a warning.
+
+## 4. Database backup and migration accounting
 
 The production authority data is in:
 
@@ -733,6 +753,7 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
 install -d -o root -g root -m 0700 "$BACKUP_DIR"
 sqlite3 "$DB" ".backup '$BACKUP_DIR/work-items-$STAMP.sqlite3'"
+chmod 0600 "$BACKUP_DIR/work-items-$STAMP.sqlite3"
 test -s "$BACKUP_DIR/work-items-$STAMP.sqlite3"
 sqlite3 "$BACKUP_DIR/work-items-$STAMP.sqlite3" "PRAGMA integrity_check;"
 ```
@@ -957,6 +978,7 @@ for ROOT in /opt/so-mcp.stage /opt/so-mcp.ab; do
 
     # SQLite's .backup API produces a consistent database snapshot.
     sudo sqlite3 "$DB" ".backup '$OUT'"
+    sudo chmod 0600 "$OUT"
 
     # Require a real, non-empty backup before running integrity_check.
     sudo test -s "$OUT"

@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, Union
 
+from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 from src.session_ops.work_items import (
     ALLOWED_TRANSITIONS,
     CONVERSATION_ID_RE,
@@ -431,7 +432,10 @@ class SecureWorkItemStore:
         principal_directory: Optional[PrincipalDirectory] = None,
         completion_event_publisher: Optional[Callable[..., Any]] = None,
     ) -> None:
-        self.database_path = Path(database_path)
+        raw_path = str(database_path)
+        self.database_path = (
+            Path(":memory:") if raw_path == ":memory:" else Path(database_path).expanduser().resolve()
+        )
         self._store = store or WorkItemStore(self.database_path)
         self._principal_directory = principal_directory or DenyAllPrincipalDirectory()
         self._completion_event_publisher = completion_event_publisher
@@ -808,16 +812,21 @@ class SecureWorkItemStore:
             conn.close()
 
     def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_sqlite_path(self.database_path)
         conn = sqlite3.connect(
             str(self.database_path),
             isolation_level=None,
             timeout=DB_TIMEOUT_SECONDS,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 3000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 3000")
+            secure_sqlite_artifacts(self.database_path)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def audit_orphans(self) -> OrphanReport:
         """Report pre-existing WorkItems with no owner; never deletes or repairs."""

@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -69,8 +70,38 @@ def verify_database(
         "tables": {},
     }
 
+    try:
+        parent_metadata = db_path.parent.lstat()
+        if not stat.S_ISDIR(parent_metadata.st_mode):
+            add_issue(issues, "DB_DIRECTORY_TYPE", str(db_path.parent),
+                      "database parent must be a real directory")
+        elif stat.S_IMODE(parent_metadata.st_mode) & 0o077:
+            add_issue(issues, "DB_DIRECTORY_PERMISSIONS", str(db_path.parent),
+                      "database directory must be mode 0700 or stricter")
+    except OSError as exc:
+        add_issue(issues, "DB_DIRECTORY_ERROR", str(db_path.parent), str(exc))
+
+    for suffix, label in (("", "database"), ("-wal", "WAL sidecar"),
+                          ("-shm", "SHM sidecar"), ("-journal", "rollback journal")):
+        artifact = Path(str(db_path) + suffix)
+        try:
+            metadata = artifact.lstat()
+        except FileNotFoundError:
+            if suffix == "":
+                add_issue(issues, "DB_MISSING", str(db_path), "database file is missing")
+            continue
+        except OSError as exc:
+            add_issue(issues, "DB_ARTIFACT_ERROR", str(artifact), str(exc))
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            add_issue(issues, "DB_ARTIFACT_TYPE", str(artifact),
+                      "%s must be a regular non-symlink file" % label)
+        elif stat.S_IMODE(metadata.st_mode) & 0o077:
+            code = "DB_FILE_PERMISSIONS" if suffix == "" else "DB_SIDECAR_PERMISSIONS"
+            add_issue(issues, code, str(artifact),
+                      "%s must be mode 0600 or stricter" % label)
+
     if not db_path.is_file():
-        add_issue(issues, "DB_MISSING", str(db_path), "database file is missing")
         return result
 
     # URI read-only mode prevents verification from creating or modifying DB.

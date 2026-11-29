@@ -15,6 +15,7 @@ def test_deploy_manifest_contains_only_live_mcp_event_modules():
         "src/session_ops/mcp_events.py",
         "src/session_ops/chatgpt_direct_client.py",
         "src/session_ops/mcp_event_dispatcher.py",
+        "src/session_ops/sqlite_security.py",
     } <= paths
     assert "src/session_ops/mcp_event_collector.py" not in paths
     assert "src/session_ops/sender_gateway_client.py" not in paths
