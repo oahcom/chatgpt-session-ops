@@ -8182,6 +8182,137 @@ def _verify_work_item_mapping(
     return assistant_message_id
 
 
+def reconcile_work_item_submit(
+    api,
+    attempt_id,
+    work_item_id,
+    conv_id,
+    session_link_id,
+    prompt_file,
+    prompt_text,
+    user_message_id,
+    http_status=200,
+):
+    """Collect and verify an already accepted WorkItem POST without sending again."""
+    from src.session_ops.authority import validate_conversation_id, validate_work_item_id
+
+    try:
+        validate_work_item_id(work_item_id)
+        validate_conversation_id(conv_id)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "accepted WorkItem identity is invalid", True
+        ) from exc
+    if http_status != 200:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "reconciliation requires a durable HTTP 200 acceptance checkpoint", True
+        )
+    if not isinstance(attempt_id, str) or not re.fullmatch(
+        r"att_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        attempt_id,
+    ):
+        raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", "durable Attempt id is invalid", True)
+    if not isinstance(session_link_id, str) or not re.fullmatch(
+        r"sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        session_link_id,
+    ):
+        raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", "durable SessionLink id is invalid", True)
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", "durable Attempt prompt is missing", True)
+    try:
+        parsed_user_id = uuid.UUID(user_message_id)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "durable user message id is missing or invalid", True
+        ) from exc
+    if parsed_user_id.version != 4 or str(parsed_user_id) != user_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "durable user message id is not a canonical UUIDv4", True
+        )
+    account = getattr(api, "account", None)
+    if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "reconciliation requires the original pinned account", True
+        )
+    if getattr(api, "is_anon", False):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "anonymous accounts cannot reconcile trusted WorkItem evidence", True
+        )
+
+    api._require_secure_reply_archive = True
+    api.last_user_message_id = user_message_id
+    try:
+        get_status, mapping_body = api.req(
+            "GET", API_BASE + "/backend-api/conversation/" + conv_id,
+            timeout=_cap_timeout(120),
+        )
+        if get_status != 200:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "accepted conversation is not yet verifiable by GET (status=%s)" % get_status,
+                True,
+                status=get_status,
+            )
+        reply, mapping_complete = api.harvest_mapping_checked(mapping_body)
+        digest = reply_digest(mapping_body)
+        reply_sha256 = hashlib.sha256(reply.encode("utf-8")).hexdigest() if isinstance(reply, str) else None
+        if (
+            not mapping_complete or not isinstance(reply, str) or not reply
+            or not digest or digest.get("chars") != len(reply)
+            or digest.get("sha256") != reply_sha256
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "GET mapping does not prove a complete assistant reply", True
+            )
+        assistant_message_id = _verify_work_item_mapping(
+            mapping_body, user_message_id, prompt_text, digest, reply, conv_id
+        )
+        if getattr(api, "account", None) != account:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem reconciliation", True
+            )
+        prompt_label = os.path.basename(os.fspath(prompt_file))
+        archive_path = api.save_reply(conv_id, prompt_label, reply)
+        if not archive_path:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "verified reply could not be archived during reconciliation", True
+            )
+        archive = _read_work_item_reply_archive(
+            api, archive_path, conv_id, prompt_label, reply
+        )
+    except WorkItemSubmitEvidenceError:
+        raise
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "accepted WorkItem reconciliation failed: %s" % exc, True
+        ) from exc
+
+    api._last_reply_text = reply
+    return {
+        "evidence_version": 1,
+        "attempt_operation": "work_item.submit.v1",
+        "remote_operation": "session.send",
+        "attempt_id": attempt_id,
+        "work_item_id": work_item_id,
+        "target_conversation_id": conv_id,
+        "conversation_id": conv_id,
+        "session_link_id": session_link_id,
+        "account": account,
+        "http_status": 200,
+        "send_certainty": "SUBMITTED",
+        "user_message_id": user_message_id,
+        "assistant_message_id": assistant_message_id,
+        "reply_complete": True,
+        "reply_state": "captured",
+        "prompt_chars": len(prompt_text),
+        "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
+        "reply_chars": len(reply),
+        "reply_sha256": reply_sha256,
+        "mapping_sha256": hashlib.sha256(_as_text(mapping_body).encode("utf-8")).hexdigest(),
+        **archive,
+    }
+
+
 def execute_work_item_submit(
     api,
     attempt_id,
