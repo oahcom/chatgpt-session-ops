@@ -1782,7 +1782,11 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         def close(self):
             pass
 
-    api = type("FakeAPI", (), {"session": FakeSession()})()
+    api = type("FakeAPI", (), {
+        "session": FakeSession(),
+        "last_body": '{"retry_after":75}',
+        "_retry_after": lambda self, default, body=None: 75,
+    })()
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
 
     def fake_execute(*_args, before_post=None, **_kwargs):
@@ -1802,6 +1806,8 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
 
     rotation = client._cli.load_rotation()
     assert ("acct1" in rotation["unavailable"]) is expect_cooldown
+    if expect_cooldown:
+        assert rotation["unavailable"]["acct1"]["ttl"] == 75
     assert "acct2" not in rotation["unavailable"]
 
     assert exc.value.retryable is (expected_receipt == "NOT_SUBMITTED")
