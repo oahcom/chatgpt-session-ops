@@ -68,7 +68,10 @@ def write_credential(path, content, mode, gid, newline):
     nofollow = getattr(os, "O_NOFOLLOW", None)
     if nofollow is None:
         die("platform cannot safely open credential files without following symlinks")
-    flags = os.O_WRONLY | os.O_CREAT | nofollow
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nonblock is None or nonblock == 0:
+        die("platform cannot safely open credential files without O_NONBLOCK support")
+    flags = os.O_WRONLY | os.O_CREAT | nofollow | nonblock
     fd = -1
     truncated = False
     try:

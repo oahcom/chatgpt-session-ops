@@ -4,6 +4,8 @@ import os
 import stat
 import subprocess
 import sys
+import time
+from unittest import mock
 from pathlib import Path
 
 
@@ -119,3 +121,45 @@ def test_write_credential_rejects_hardlink_without_truncating_shared_inode(tmp_p
 
     assert alias.read_bytes() == original
     assert target.read_bytes() == original
+
+
+def test_write_credential_rejects_fifo_without_blocking(tmp_path):
+    if not hasattr(os, "mkfifo") or not hasattr(os, "O_NONBLOCK"):
+        import pytest
+        pytest.skip("FIFO nodes are unavailable on this platform")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("install_export", INSTALL_EXPORT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    fifo = tmp_path / "credential.fifo"
+    os.mkfifo(fifo, 0o600)
+    started = time.monotonic()
+    try:
+        module.write_credential(str(fifo), "must-not-write", 0o600, os.getegid(), "")
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("FIFO credential target was accepted")
+    assert time.monotonic() - started < 1.0
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+
+
+def test_write_credential_fails_closed_without_o_nonblock(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("install_export", INSTALL_EXPORT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = tmp_path / "credential.json"
+    with mock.patch.object(module.os, "O_NONBLOCK", None), mock.patch.object(
+        module.os, "open"
+    ) as open_file:
+        try:
+            module.write_credential(str(target), "secret", 0o600, os.getegid(), "")
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            raise AssertionError("credential write did not fail closed without O_NONBLOCK")
+    open_file.assert_not_called()
+    assert not target.exists()

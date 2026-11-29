@@ -38,6 +38,74 @@ class SessionOpsError(RuntimeError):
         super().__init__(detail or code)
 
 
+def _require_secure_runtime_directory_support() -> None:
+    """Fail closed unless descriptor-relative, no-follow directory I/O is available."""
+    if (
+        not getattr(os, "O_DIRECTORY", 0)
+        or not getattr(os, "O_NOFOLLOW", 0)
+        or not getattr(os, "O_NONBLOCK", 0)
+        or os.open not in getattr(os, "supports_dir_fd", set())
+        or os.mkdir not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_follow_symlinks", set())
+        or not hasattr(os, "fchmod")
+        or not hasattr(os, "geteuid")
+    ):
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "secure runtime directories require O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, dir_fd, lstat-at, fchmod, and effective-UID support",
+        )
+
+
+def _open_private_runtime_directory(parent_fd: int, name: str) -> int:
+    """Create/open one private child directory without following symlinks."""
+    _require_secure_runtime_directory_support()
+    try:
+        try:
+            metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        else:
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must not be a symlink and must be a real directory: " + name,
+                )
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except SessionOpsError:
+        raise
+    except OSError as exc:
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "cannot safely create or open runtime directory " + name,
+        ) from exc
+    try:
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must be owned by the service user: " + name,
+            )
+        os.fchmod(child_fd, 0o700)
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must have mode 0700: " + name,
+            )
+        return child_fd
+    except BaseException:
+        os.close(child_fd)
+        raise
+
+
 # scripts.chatgpt_send exposes process-global configuration. Exactly one
 # DirectClient may own that module in a process, regardless of DB/runtime path.
 _PROCESS_CLI_OWNER_LOCK = threading.Lock()
@@ -322,6 +390,7 @@ class ChatGPTDirectClient:
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
+        _require_secure_runtime_directory_support()
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             runtime_dir_fd = os.open(
@@ -351,10 +420,36 @@ class ChatGPTDirectClient:
                     "DEPENDENCY_UNAVAILABLE",
                     "runtime directory must be private (mode 0700)",
                 )
+            runtime_identity = (runtime_info.st_dev, runtime_info.st_ino)
         finally:
             os.close(runtime_dir_fd)
 
-        # Create children only after the pinned runtime root is private.
+        # Re-open and compare the root identity before any path-based prompt
+        # directory operation, then create logs relative to that pinned root.
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
+        try:
+            reopened_info = os.fstat(runtime_dir_fd)
+            if (
+                not stat.S_ISDIR(reopened_info.st_mode)
+                or (reopened_info.st_dev, reopened_info.st_ino) != runtime_identity
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed while preparing child directories",
+                )
+            logs_fd = _open_private_runtime_directory(runtime_dir_fd, "logs")
+            os.close(logs_fd)
+        finally:
+            os.close(runtime_dir_fd)
         self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
         prompt_stat = self.prompt_dir.lstat()
         if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
@@ -369,20 +464,44 @@ class ChatGPTDirectClient:
             os.fchmod(prompt_dir_fd, 0o700)
         finally:
             os.close(prompt_dir_fd)
-        (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
         self._sync_runtime_accounts()
 
     def _sync_runtime_accounts(self):
         """Mirror newly added read-only vault credentials into writable runtime dirs."""
+        _require_secure_runtime_directory_support()
         accounts_runtime = self.runtime_dir / "accounts"
-        if accounts_runtime.is_symlink():
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime accounts directory must not be a symlink")
-        accounts_runtime.mkdir(exist_ok=True, mode=0o700)
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            expected_identity = getattr(self, "_runtime_dir_identity", None)
+            if (
+                not stat.S_ISDIR(runtime_info.st_mode)
+                or runtime_info.st_uid != os.geteuid()
+                or runtime_info.st_mode & 0o077
+                or (expected_identity and (runtime_info.st_dev, runtime_info.st_ino) != expected_identity)
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must remain the verified private service directory",
+                )
+            accounts_runtime_fd = _open_private_runtime_directory(runtime_dir_fd, "accounts")
+        finally:
+            os.close(runtime_dir_fd)
         try:
             entries = list(self.accounts_dir.iterdir())
         except FileNotFoundError:
             entries = []
         except OSError as exc:
+            os.close(accounts_runtime_fd)
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "cannot enumerate the ChatGPT account vault") from exc
         sources = [
             (entry.name, entry) for entry in entries
@@ -395,39 +514,44 @@ class ChatGPTDirectClient:
             if (legacy_root / "cookies.json").is_file() and (legacy_root / "access_token.txt").is_file():
                 sources.append(("acct1", legacy_root))
         sources.sort(key=lambda item: int(item[0][4:]))
-        for account_name, source in sources:
-            if source.is_symlink() or not source.is_dir():
-                continue
-            target = accounts_runtime / account_name
-            if target.is_symlink():
-                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime account directory must not be a symlink")
-            target.mkdir(exist_ok=True, mode=0o700)
-            for filename in ("cookies.json", "access_token.txt"):
-                link, credential = target / filename, source / filename
-                if credential.is_symlink():
-                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
-                if not credential.is_file() or not os.access(credential, os.R_OK):
+        try:
+            for account_name, source in sources:
+                if source.is_symlink() or not source.is_dir():
                     continue
-                if link.is_symlink():
-                    try:
-                        current_target = link.resolve(strict=True)
-                    except FileNotFoundError:
-                        # The canonical acct1 directory may have been removed
-                        # when migrating back to the legacy root credential pair.
-                        link.unlink()
-                        link.symlink_to(credential)
-                    else:
-                        if current_target != credential.resolve(strict=True):
-                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
-                elif link.exists():
-                    if not link.is_file():
-                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
-                    # Atomic cookie refresh replaces the symlink itself with a
-                    # writable runtime overlay; preserve it across later syncs.
-                else:
-                    link.symlink_to(credential)
-            for dirname in ("replies", "conv-api", "timeouts"):
-                (target / dirname).mkdir(exist_ok=True, mode=0o700)
+                target = accounts_runtime / account_name
+                target_fd = _open_private_runtime_directory(accounts_runtime_fd, account_name)
+                try:
+                    for filename in ("cookies.json", "access_token.txt"):
+                        link, credential = target / filename, source / filename
+                        if credential.is_symlink():
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
+                        if not credential.is_file() or not os.access(credential, os.R_OK):
+                            continue
+                        if link.is_symlink():
+                            try:
+                                current_target = link.resolve(strict=True)
+                            except FileNotFoundError:
+                                # The canonical acct1 directory may have been removed
+                                # when migrating back to the legacy root credential pair.
+                                link.unlink()
+                                link.symlink_to(credential)
+                            else:
+                                if current_target != credential.resolve(strict=True):
+                                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
+                        elif link.exists():
+                            if not link.is_file():
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
+                            # Atomic cookie refresh replaces the symlink itself with a
+                            # writable runtime overlay; preserve it across later syncs.
+                        else:
+                            link.symlink_to(credential)
+                    for dirname in ("replies", "conv-api", "timeouts"):
+                        child_fd = _open_private_runtime_directory(target_fd, dirname)
+                        os.close(child_fd)
+                finally:
+                    os.close(target_fd)
+        finally:
+            os.close(accounts_runtime_fd)
 
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)

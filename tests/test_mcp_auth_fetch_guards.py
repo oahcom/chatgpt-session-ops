@@ -553,6 +553,82 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             connection.close()
             peer.close()
 
+    def test_real_openssl_handshake_is_interrupted_by_absolute_deadline(self):
+        """Use a real SSLContext/SSLSocket; the peer withholds its TLS flight."""
+        class SocketPairClientSocket(socket.socket):
+            def connect(self, address):
+                self.connected_to = address
+
+        left, peer = socket.socketpair()
+        client_socket = SocketPairClientSocket(
+            family=socket.AF_UNIX,
+            type=socket.SOCK_STREAM,
+            fileno=left.detach(),
+        )
+        context = ssl.create_default_context()
+        handshake_started = threading.Event()
+        handshake_sockets = []
+        original_handshake = ssl.SSLSocket.do_handshake
+        errors = []
+        deadline = time.monotonic() + 0.3
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=5.0,
+            deadline=deadline,
+            context=context,
+        )
+
+        def observed_handshake(sock, *args, **kwargs):
+            handshake_sockets.append(sock)
+            handshake_started.set()
+            return original_handshake(sock, *args, **kwargs)
+
+        def connect():
+            try:
+                connection.connect()
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=connect, name="real-openssl-deadline-test")
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=client_socket,
+            ), patch.object(
+                ssl.SSLSocket,
+                "do_handshake",
+                observed_handshake,
+            ):
+                worker.start()
+                self.assertTrue(
+                    handshake_started.wait(timeout=1.0),
+                    "the real OpenSSL handshake did not start",
+                )
+                worker.join(timeout=1.0)
+
+            self.assertFalse(worker.is_alive(), "real OpenSSL handshake remained blocked past deadline")
+            self.assertTrue(connection._deadline_expired, "deadline watchdog did not fire")
+            self.assertEqual(len(errors), 1)
+            self.assertNotIsInstance(errors[0], TimeoutError, "socket's own timeout caused the exit")
+            self.assertIsInstance(context, ssl.SSLContext)
+            self.assertEqual(len(handshake_sockets), 1)
+            self.assertIsInstance(handshake_sockets[0], ssl.SSLSocket)
+            self.assertIsNone(connection.sock)
+            self.assertEqual(client_socket.fileno(), -1, "deadline did not close the TLS socket")
+            peer.settimeout(0.5)
+            self.assertTrue(peer.recv(4096).startswith(b"\x16"), "OpenSSL did not emit a TLS ClientHello")
+            self.assertEqual(peer.recv(1), b"", "peer did not observe TLS socket closure")
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            client_socket.close()
+            peer.close()
+            if worker.is_alive():
+                worker.join(timeout=1.0)
+            self.assertFalse(worker.is_alive(), "TLS worker leaked after cleanup")
+
     def test_total_deadline_interrupts_tcp_connect(self):
         pinned_socket = _BlockingConnectSocket()
         connection = _PinnedHTTPSConnection(
@@ -817,6 +893,68 @@ class TestDefaultJsonFetcher(unittest.TestCase):
             str(ctx.exception),
             "identity endpoint response is too large",
         )
+
+    def test_production_fetcher_shares_one_deadline_and_cleans_watchdog(self):
+        class RecordingHandler:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel_deadlines(self):
+                self.cancelled = True
+
+        for outcome in ("success", "exception", "timeout"):
+            with self.subTest(outcome=outcome):
+                handler = RecordingHandler()
+                deadlines = []
+
+                def resolve(_url, _description, *, deadline=None):
+                    deadlines.append(deadline)
+                    return "93.184.216.34"
+
+                if outcome == "success":
+                    opener = _FakeOpener(
+                        response=_FakeResponse(
+                            "https://issuer.example.test/jwks",
+                            body=b'{"keys": []}',
+                        )
+                    )
+                elif outcome == "timeout":
+                    opener = _FakeOpener(exc=TimeoutError("absolute deadline elapsed"))
+                else:
+                    opener = _FakeOpener(exc=OSError("connection failed"))
+
+                with patch(
+                    "src.session_ops.mcp_auth._resolve_validated_address",
+                    side_effect=resolve,
+                ), patch(
+                    "src.session_ops.mcp_auth._PinnedHTTPSHandler",
+                    return_value=handler,
+                ) as handler_factory, patch(
+                    "src.session_ops.mcp_auth.urllib.request.build_opener",
+                    return_value=opener,
+                ):
+                    if outcome == "success":
+                        self.assertEqual(
+                            _default_json_fetcher(
+                                "https://issuer.example.test/jwks", 0.8, 1024
+                            ),
+                            {"keys": []},
+                        )
+                    else:
+                        with self.assertRaises(JWKSFetchError) as caught:
+                            _default_json_fetcher(
+                                "https://issuer.example.test/jwks", 0.8, 1024
+                            )
+                        if outcome == "timeout":
+                            self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+
+                self.assertEqual(len(deadlines), 2 if outcome == "success" else 1)
+                deadline = deadlines[0]
+                self.assertIsNotNone(deadline)
+                self.assertTrue(all(value == deadline for value in deadlines))
+                self.assertEqual(handler_factory.call_args.kwargs["deadline"], deadline)
+                self.assertEqual(handler_factory.call_args.args, ("93.184.216.34",))
+                self.assertTrue(handler.cancelled)
 
 
 class TestJWKSProviderInit(unittest.TestCase):

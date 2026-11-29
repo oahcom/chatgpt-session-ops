@@ -120,6 +120,10 @@ class TestEventsEncryptionKey(unittest.TestCase):
         return self.path
 
     def test_accepts_only_the_two_documented_owner_modes(self):
+        if not getattr(os, "O_NOFOLLOW", 0):
+            with self.assertRaisesRegex(RuntimeError, "lacks O_NOFOLLOW support"):
+                _load_events_encryption_key(str(self.write_key(0o400)))
+            return
         for mode in (0o400, 0o600):
             with self.subTest(mode=oct(mode)):
                 self.write_key(mode)
@@ -145,6 +149,15 @@ class TestEventsEncryptionKey(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):
             _load_events_encryption_key(str(link))
+
+    def test_missing_o_nofollow_fails_before_open(self):
+        self.write_key(0o400)
+        with mock.patch("scripts.run_mcp_server.os.O_NOFOLLOW", None), mock.patch(
+            "scripts.run_mcp_server.os.open"
+        ) as open_file:
+            with self.assertRaisesRegex(RuntimeError, "lacks O_NOFOLLOW support"):
+                _load_events_encryption_key(str(self.path))
+        open_file.assert_not_called()
 
     def test_rejects_directory(self):
         with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):
