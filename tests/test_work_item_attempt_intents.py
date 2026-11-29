@@ -49,6 +49,7 @@ def test_attempt_and_job_are_created_atomically_and_bound_to_owner(tmp_path):
     assert context["work_item_created_at"] == work_item.created_at
     assert context["idempotency_key"] == key
     assert context["account"] == "acct1"
+    assert context["_prompt_text"] == "hello"
     with client._connect() as conn:
         assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
         assert conn.execute("SELECT count(*) FROM chatgpt_work_item_attempts").fetchone()[0] == 1
@@ -127,6 +128,11 @@ def test_attempt_is_immutable_and_worker_fails_closed(tmp_path):
                 "UPDATE chatgpt_work_item_attempts SET work_item_id='wi_bad' WHERE attempt_id=?",
                 (result["attempt_id"],),
             )
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE chatgpt_work_item_attempts SET account='acct2' WHERE attempt_id=?",
+                (result["attempt_id"],),
+            )
     with pytest.raises(SessionOpsError) as exc:
         client._run_operation({"operation": "work_item.submit.v1"})
     assert exc.value.code == "WORK_ITEM_SUBMIT_DISABLED"
@@ -138,6 +144,64 @@ def test_attempt_context_rejects_job_binding_drift(tmp_path):
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     with client._connect() as conn:
         conn.execute("UPDATE chatgpt_jobs SET operation='session.send' WHERE job_id=?", (result["job_id"],))
+    with pytest.raises(SessionOpsError) as exc:
+        client.work_item_attempt_context(result["job_id"])
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+
+
+def test_attempt_context_rejects_account_drift_on_both_mutable_sides(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_session_owners SET account='acct2' WHERE conversation_id=?",
+            (conversation_id,),
+        )
+        conn.execute(
+            "UPDATE chatgpt_jobs SET requested_account='acct2' WHERE job_id=?",
+            (result["job_id"],),
+        )
+    with pytest.raises(SessionOpsError) as exc:
+        client.work_item_attempt_context(result["job_id"])
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+
+
+@pytest.mark.parametrize("mutation", ["replace", "delete", "symlink", "invalid_utf8"])
+def test_attempt_context_rejects_invalid_prompt_file(tmp_path, mutation):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        prompt_path = Path(conn.execute(
+            "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()[0])
+    if mutation == "replace":
+        prompt_path.write_text("tampered prompt", encoding="utf-8")
+    elif mutation == "delete":
+        prompt_path.unlink()
+    elif mutation == "symlink":
+        prompt_path.unlink()
+        target = prompt_path.with_suffix(".target")
+        target.write_text("hello", encoding="utf-8")
+        prompt_path.symlink_to(target)
+    else:
+        prompt_path.write_bytes(b"\\xff\\xfe")
+    with pytest.raises(SessionOpsError) as exc:
+        client.work_item_attempt_context(result["job_id"])
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+
+
+@pytest.mark.parametrize("status", ["completed", "cancelled", "paused"])
+def test_attempt_context_rejects_non_active_work_item(tmp_path, status):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE work_items SET status=? WHERE work_item_id=?",
+            (status, work_item.work_item_id),
+        )
     with pytest.raises(SessionOpsError) as exc:
         client.work_item_attempt_context(result["job_id"])
     assert exc.value.code == "CONFLICT"
@@ -157,6 +221,9 @@ def test_idempotent_replay_survives_work_item_completion_and_account_disable(tmp
     replay = submit(client, principal, work_item, conversation_id, key)
     assert replay["attempt_id"] == first["attempt_id"]
     assert replay["job_id"] == first["job_id"]
+    with pytest.raises(SessionOpsError) as exc:
+        client.work_item_attempt_context(first["job_id"])
+    assert exc.value.code == "CONFLICT"
     client.stop()
 
 

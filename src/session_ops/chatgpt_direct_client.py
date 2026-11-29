@@ -295,6 +295,7 @@ class ChatGPTDirectClient:
                     work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE RESTRICT,
                     tenant_id TEXT NOT NULL,
                     principal_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
                     work_item_created_at TEXT NOT NULL,
                     operation TEXT NOT NULL CHECK(operation = 'work_item.submit.v1'),
                     request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
@@ -325,6 +326,17 @@ class ChatGPTDirectClient:
             job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
             if "payload_hash" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN payload_hash TEXT")
+            attempt_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
+            }
+            if "account" not in attempt_columns:
+                # Old intents cannot prove the originally resolved account.
+                # Leave them invalid rather than inferring from mutable rows.
+                conn.execute(
+                    "ALTER TABLE chatgpt_work_item_attempts "
+                    "ADD COLUMN account TEXT NOT NULL DEFAULT ''"
+                )
             # Queued jobs are durable and safe to resume. A running operation
             # may already have reached ChatGPT, so its outcome is unknown and
             # it must never be replayed automatically.
@@ -619,7 +631,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -627,7 +639,7 @@ class ChatGPTDirectClient:
                 if existing_job["operation"] != operation or existing_job["payload_hash"] != request_digest:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
                 existing_attempt = conn.execute(
-                    "SELECT attempt_id, job_id, request_digest FROM chatgpt_work_item_attempts "
+                    "SELECT attempt_id, job_id, request_digest, account FROM chatgpt_work_item_attempts "
                     "WHERE job_id=? AND tenant_id=? AND principal_id=? AND idempotency_key=?",
                     (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
                 ).fetchone()
@@ -635,6 +647,8 @@ class ChatGPTDirectClient:
                     not existing_attempt
                     or existing_attempt["job_id"] != existing_job["job_id"]
                     or existing_attempt["request_digest"] != request_digest
+                    or existing_attempt["account"] != resolved_account
+                    or existing_job["requested_account"] != resolved_account
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
@@ -671,10 +685,10 @@ class ChatGPTDirectClient:
                  conversation_id, resolved_account, prompt_path, now, request_digest),
             )
             conn.execute(
-                "INSERT INTO chatgpt_work_item_attempts(attempt_id,job_id,work_item_id,tenant_id,principal_id,work_item_created_at,operation,request_digest,conversation_id,idempotency_key,created_at) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO chatgpt_work_item_attempts(attempt_id,job_id,work_item_id,tenant_id,principal_id,account,work_item_created_at,operation,request_digest,conversation_id,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (attempt_id, job_id, work_item_id, tenant_id, principal_id,
-                 item["created_at"], operation, request_digest, conversation_id,
+                 resolved_account, item["created_at"], operation, request_digest, conversation_id,
                  idempotency_key, now),
             )
             conn.execute("COMMIT")
@@ -700,7 +714,8 @@ class ChatGPTDirectClient:
                 "SELECT a.*, j.operation AS job_operation, j.tenant_id AS job_tenant_id, "
                 "j.principal_id AS job_principal_id, j.conversation_id AS job_conversation_id, "
                 "j.idempotency_key AS job_idempotency_key, j.payload_hash AS job_payload_hash, "
-                "w.created_at AS current_work_item_created_at, o.tenant_id AS current_tenant_id, "
+                "j.prompt_path AS job_prompt_path, w.created_at AS current_work_item_created_at, "
+                "w.status AS current_work_item_status, o.tenant_id AS current_tenant_id, "
                 "o.owner_principal_id AS current_owner_principal_id, j.requested_account AS job_account, "
                 "so.tenant_id AS current_conversation_tenant_id, so.principal_id AS current_conversation_principal_id, "
                 "so.account AS current_conversation_account "
@@ -721,21 +736,104 @@ class ChatGPTDirectClient:
             or row["job_conversation_id"] != row["conversation_id"]
             or row["job_idempotency_key"] != row["idempotency_key"]
             or row["job_payload_hash"] != row["request_digest"]
+            or not row["account"]
+            or row["job_account"] != row["account"]
             or row["current_work_item_created_at"] != row["work_item_created_at"]
+            or row["current_work_item_status"] != "active"
             or row["current_tenant_id"] != row["tenant_id"]
             or row["current_owner_principal_id"] != row["principal_id"]
             or row["current_conversation_tenant_id"] != row["tenant_id"]
             or row["current_conversation_principal_id"] != row["principal_id"]
-            or row["current_conversation_account"] != row["job_account"]
+            or row["current_conversation_account"] != row["account"]
         ):
             raise SessionOpsError("CONFLICT", "WorkItem Attempt and job binding mismatch")
+        prompt = self._read_attempt_prompt(row["job_prompt_path"])
+        canonical_request = {
+            "operation": row["operation"],
+            "work_item_id": row["work_item_id"],
+            "tenant_id": row["tenant_id"],
+            "principal_id": row["principal_id"],
+            "work_item_created_at": row["work_item_created_at"],
+            "conversation_id": row["conversation_id"],
+            "prompt": prompt,
+            "account": row["account"],
+        }
+        actual_digest = hashlib.sha256(json.dumps(
+            canonical_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
+        if actual_digest != row["request_digest"] or actual_digest != row["job_payload_hash"]:
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt prompt digest mismatch")
         context = {key: row[key] for key in (
             "attempt_id", "job_id", "work_item_id", "tenant_id", "principal_id",
             "work_item_created_at", "operation", "request_digest", "conversation_id",
             "idempotency_key", "created_at",
         )}
-        context["account"] = row["job_account"]
+        context["account"] = row["account"]
+        # The worker must send this exact verified text; reopening prompt_path
+        # after validation would reintroduce a time-of-check/time-of-use race.
+        context["_prompt_text"] = prompt
         return context
+
+    def _read_attempt_prompt(self, prompt_path):
+        """Read a bounded regular prompt file from the private prompt directory."""
+        directory_fd = None
+        prompt_fd = None
+        try:
+            if not isinstance(prompt_path, str):
+                raise ValueError("prompt path is not a string")
+            candidate = Path(prompt_path)
+            if (
+                not candidate.is_absolute()
+                or candidate.parent != self.prompt_dir
+                or not re.fullmatch(r"[0-9a-f]{32}\\.txt", candidate.name)
+            ):
+                raise ValueError("prompt path is outside the managed directory")
+            directory_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            directory_fd = os.open(self.prompt_dir, directory_flags)
+            directory_info = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(directory_info.st_mode)
+                or directory_info.st_uid != os.geteuid()
+                or stat.S_IMODE(directory_info.st_mode) != 0o700
+            ):
+                raise ValueError("prompt directory is not private")
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            prompt_fd = os.open(candidate.name, file_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = None
+            info = os.fstat(prompt_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size < 1
+                or info.st_size > 131072
+            ):
+                raise ValueError("prompt file is not a bounded private regular file")
+            raw = bytearray()
+            while len(raw) <= 131072:
+                chunk = os.read(prompt_fd, min(16384, 131073 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            if len(raw) > 131072:
+                raise ValueError("prompt file exceeds the byte limit")
+            prompt = bytes(raw).decode("utf-8", errors="strict")
+            if not prompt or len(prompt) > 32768:
+                raise ValueError("prompt file has an invalid character length")
+            return prompt
+        except (OSError, TypeError, ValueError, UnicodeError) as exc:
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt prompt file is missing or invalid") from exc
+        finally:
+            if prompt_fd is not None:
+                os.close(prompt_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
 
     def _claim_job(self, job_id):
         """Atomically transition one durable job from queued to running."""
