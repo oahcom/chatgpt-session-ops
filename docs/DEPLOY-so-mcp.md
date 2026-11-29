@@ -1059,12 +1059,34 @@ sudo python3 tools/gen_manifest.py \
   --allow-unmanaged 'bin/**' \
   --allow-unmanaged '*.pyc' \
   --allow-unmanaged '**/*.pyc' \
+  --allow-unmanaged '.deploy-revision' \
+  --allow-unmanaged 'scripts/.gitignore' \
+  --allow-unmanaged 'scripts/.kc-*' \
+  --allow-unmanaged 'scripts/accounts/**' \
+  --allow-unmanaged 'scripts/logs/**' \
+  --allow-unmanaged 'scripts/continue_full.py' \
+  --allow-unmanaged 'scripts/extract_auth.py' \
+  --allow-unmanaged 'scripts/install_export.py' \
+  --allow-unmanaged 'scripts/install_mcp.py' \
+  --allow-unmanaged 'scripts/mcp_connector.py' \
+  --allow-unmanaged 'scripts/migrate_legacy_session_state.py' \
+  --allow-unmanaged 'scripts/proxy.json' \
   --out /etc/so-mcp/manifest.json
 ```
 
 The command needs permission to read the environment file and the database and
 to write `/etc/so-mcp/manifest.json`. The manifest records hashes and metadata
 for the external objects; it does not copy the environment file's contents.
+
+The extra allowlist entries above preserve pre-existing legacy files in the
+current `/opt/so-mcp` tree. In particular, `scripts/accounts/**` contains
+legacy credential material, `scripts/logs/**` contains conversation logs, and
+`scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth artifacts.
+They are intentionally excluded from the new release artifact but must remain
+untouched in the existing tree. Do not replace these patterns with a broad
+`scripts/**` wildcard, and do not delete or move the matched files as part of
+this deployment. Before deployment, verify that the root-only rollback
+snapshot covers every matched file.
 
 The generator rejects a database path that is not absolute or does not name an
 existing file. That catches a mistyped path or an unmounted volume at
