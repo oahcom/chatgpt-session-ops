@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 from contextlib import contextmanager
 import os
 import sqlite3
@@ -1176,13 +1177,168 @@ def make_durable_evidence(client, result, work_item, conversation_id):
     }
 
 
-def prepare_durable_evidence(client, principal, work_item, conversation_id):
+def prepare_post_started_evidence(client, principal, work_item, conversation_id):
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(result["job_id"]) is not None
     client.mark_work_item_submit_post_started(result["job_id"], result["attempt_id"])
     api, evidence = make_durable_evidence(client, result, work_item, conversation_id)
+    return result, api, evidence
+
+
+def prepare_durable_evidence(client, principal, work_item, conversation_id):
+    result, api, evidence = prepare_post_started_evidence(
+        client, principal, work_item, conversation_id
+    )
     client.persist_work_item_submit_evidence(result["job_id"], result["attempt_id"], api, evidence)
     return result, api, evidence
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["symlink", "hardlink", "file_mode", "directory_mode", "directory_symlink", "content"],
+)
+def test_submit_evidence_rejects_unsafe_archive_metadata_and_replacement(
+    tmp_path, mutation
+):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result, api, evidence = prepare_post_started_evidence(
+        client, principal, work_item, conversation_id
+    )
+    archive = Path(evidence["archive_path"])
+    replies = archive.parent
+    if mutation == "symlink":
+        target = tmp_path / "outside-reply.md"
+        target.write_bytes(archive.read_bytes())
+        target.chmod(0o600)
+        archive.unlink()
+        archive.symlink_to(target)
+    elif mutation == "hardlink":
+        os.link(archive, replies / "second-name.md")
+    elif mutation == "file_mode":
+        archive.chmod(0o644)
+    elif mutation == "directory_mode":
+        replies.chmod(0o755)
+    elif mutation == "directory_symlink":
+        real_replies = replies.with_name("replies-real")
+        replies.rename(real_replies)
+        replies.symlink_to(real_replies, target_is_directory=True)
+    elif mutation == "content":
+        archive.write_bytes(b"tampered archive bytes")
+
+    with pytest.raises(SessionOpsError) as exc:
+        client.persist_work_item_submit_evidence(
+            result["job_id"], result["attempt_id"], api, evidence
+        )
+    assert exc.value.code == "CONFLICT"
+    with db_connection(client._connect()) as conn:
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (result["job_id"],),
+        ).fetchone()
+    assert receipt["state"] == "POST_STARTED"
+    client.stop()
+
+
+def test_submit_evidence_rejects_archive_owned_by_another_user(tmp_path):
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        pytest.skip("changing archive ownership requires root")
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result, api, evidence = prepare_post_started_evidence(
+        client, principal, work_item, conversation_id
+    )
+    os.chown(evidence["archive_path"], 65534, 65534)
+    with pytest.raises(SessionOpsError, match="archive metadata is unsafe"):
+        client.persist_work_item_submit_evidence(
+            result["job_id"], result["attempt_id"], api, evidence
+        )
+    client.stop()
+
+
+def test_durable_submit_receipt_evidence_cannot_be_rewritten_even_with_new_digest(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result, _api, evidence = prepare_durable_evidence(
+        client, principal, work_item, conversation_id
+    )
+    tampered = dict(evidence, reply_sha256=hashlib.sha256(b"forged reply").hexdigest())
+    encoded = json.dumps(tampered, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    with pytest.raises(sqlite3.IntegrityError, match="evidence is immutable"):
+        with db_connection(client._connect()) as conn:
+            conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET evidence_json=?,evidence_sha256=? "
+                "WHERE job_id=?",
+                (encoded, digest, result["job_id"]),
+            )
+    client.stop()
+
+
+def test_landing_attempt_uniqueness_migration_fails_closed_on_legacy_duplicates(tmp_path):
+    client, _principal, work_item, conversation_id = make_runtime(tmp_path)
+    attempt_id = "att_" + str(uuid.uuid4())
+    authority = SecureWorkItemStore(client.database_path)
+    with db_connection(authority._connect()) as conn:
+        conn.execute("DROP INDEX IF EXISTS ux_authority_landing_attempt_identity")
+        for suffix in ("one", "two"):
+            conn.execute(
+                "INSERT INTO authority_landing_events "
+                "(event_id,session_id,work_item_id,attempt_id,link_id,match,evidence_complete,created_at) "
+                "VALUES(?,?,?,?,NULL,'confirmed',1,?)",
+                ("legacy-" + suffix, conversation_id, work_item.work_item_id, attempt_id, suffix),
+            )
+    with pytest.raises(AuthorityError, match="manual reconciliation is required"):
+        SecureWorkItemStore(client.database_path).initialize()
+    client.stop()
+
+
+def test_submit_finalization_and_owner_finish_race_preserves_consistent_job_state(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result, _api, _evidence = prepare_durable_evidence(
+        client, principal, work_item, conversation_id
+    )
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def finalize():
+        barrier.wait(timeout=5)
+        try:
+            client._finalize_work_item_job(result["job_id"])
+        except Exception as exc:
+            errors.append(exc)
+
+    def finish():
+        barrier.wait(timeout=5)
+        try:
+            authority.finish_work_item(principal, work_item.work_item_id, "completed")
+        except InvalidTransition:
+            pass
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=finalize), threading.Thread(target=finish)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (result["job_id"],),
+        ).fetchone()
+        item = conn.execute(
+            "SELECT status FROM work_items WHERE work_item_id=?",
+            (work_item.work_item_id,),
+        ).fetchone()
+    assert job["status"] == "succeeded"
+    assert receipt["state"] == "FINALIZED"
+    assert item["status"] in ("active", "completed")
+    client.stop()
 
 
 def test_durable_evidence_finalizes_link_audit_and_job_atomically(tmp_path):
