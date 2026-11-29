@@ -412,6 +412,7 @@ class MCPEventsStoreTests(unittest.TestCase):
 
         snapshot = self.store.health_snapshot()
         self.assertEqual(snapshot["outbox"]["delivered"], 1)
+        self.assertEqual(snapshot["outbox"]["events_without_subscribers"], 0)
         self.assertEqual(snapshot["outbox"]["pending"], 0)
         self.assertEqual(snapshot["subscriptions"]["active"], 1)
         self.assertEqual(snapshot["callbacks"]["callback_count"], 2)
