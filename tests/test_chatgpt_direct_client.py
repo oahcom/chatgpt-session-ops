@@ -1080,7 +1080,9 @@ def test_create_429_cooldown_persistence_failure_quarantines_without_unknown(tmp
         "submitted": False,
         "status": 429,
         "cooldown_persisted": False,
+        "cooldown_seconds": 9,
     }
+    quarantine_started = time.time()
     with patch.object(client, "_validate_create_account", return_value=("acct1", "acct2")), \
             patch.object(client._cli, "load_rotation", return_value=previous) as load_rotation, \
             patch.object(client._cli, "create_chat_rotating", return_value=5), \
@@ -1101,6 +1103,7 @@ def test_create_429_cooldown_persistence_failure_quarantines_without_unknown(tmp
     assert client._account_health("acct2")[0] == "cooldown_persistence_failed"
     assert client._account_health("acct1")[0] == "active"
     assert client._account_health("acct2")[1].startswith("requirements HTTP 429")
+    assert quarantine_started + 8 <= client._emergency_quarantine_deadlines["acct2"] <= quarantine_started + 10
     load_rotation.assert_called_once()  # do not re-read the failed rotation file after exit 5
 
 

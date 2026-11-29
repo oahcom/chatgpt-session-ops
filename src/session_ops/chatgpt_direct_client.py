@@ -688,9 +688,16 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
-    def _quarantine_account(self, account: str, reason: str):
+    def _quarantine_account(
+        self, account: str, reason: str, *, cooldown_seconds: int | float | None = None
+    ):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
-        deadline = time.time() + float(self._cli.COOLDOWN_429)
+        try:
+            cooldown = int(self._cli.COOLDOWN_429 if cooldown_seconds is None else cooldown_seconds)
+        except (TypeError, ValueError, OverflowError):
+            cooldown = int(self._cli.COOLDOWN_429)
+        cooldown = max(5, min(cooldown, 3600))
+        deadline = time.time() + cooldown
         self._emergency_unavailable_accounts.add(account)
         self._emergency_quarantine_deadlines[account] = deadline
         marker_persisted = False
@@ -992,6 +999,7 @@ class ChatGPTDirectClient:
                     if exit_code == 5:
                         failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
                         failed_account = failure.get("account")
+                        cooldown_seconds = failure.get("cooldown_seconds")
                         quarantine_targets = (
                             (failed_account,) if failed_account in active else active
                         )
@@ -1000,6 +1008,7 @@ class ChatGPTDirectClient:
                                 target,
                                 "requirements HTTP 429 cooldown persistence failed; "
                                 "conversation POST was not submitted",
+                                cooldown_seconds=cooldown_seconds,
                             )
                         raise SessionOpsError(
                             "RESOURCE_EXHAUSTED",

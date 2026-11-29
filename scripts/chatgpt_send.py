@@ -8054,7 +8054,18 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
     elif status == 403:
         reason, ttl = "HTTP 403（PoW/风控，冷却后重试）", COOLDOWN_403
     elif status == 429:
-        reason, ttl = "HTTP 429 限速冷却", COOLDOWN_429
+        reason = "HTTP 429 限速冷却"
+        if failure_stage == "requirements":
+            # Preserve the server-declared cooldown without sleeping in the
+            # worker. _retry_after clamps upstream values to [5, 3600] seconds.
+            retry_after = getattr(api, "_retry_after", None)
+            try:
+                ttl = int(retry_after(60)) if callable(retry_after) else COOLDOWN_429
+            except (TypeError, ValueError, OverflowError):
+                ttl = COOLDOWN_429
+            ttl = max(5, min(ttl, 3600))
+        else:
+            ttl = COOLDOWN_429
     elif status == 0 and name == "nologin":
         reason, ttl = "匿名浏览器通道不可用（CDP/Turnstile）", 1800
     elif status == 0:
@@ -8086,6 +8097,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
                 "submitted": False,
                 "status": 429,
                 "cooldown_persisted": False,
+                "cooldown_seconds": ttl if isinstance(ttl, (int, float)) else COOLDOWN_429,
                 "detail": "%s: %s" % (type(exc).__name__, exc),
             }
             attempts[-1].update({
