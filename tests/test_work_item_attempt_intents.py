@@ -2,12 +2,19 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
+import threading
 import uuid
 from pathlib import Path
 
 import pytest
 
-from src.session_ops.authority import InvalidTransition, Principal, SecureWorkItemStore
+from src.session_ops.authority import (
+    AuthorityError,
+    InvalidTransition,
+    Principal,
+    SecureWorkItemStore,
+)
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
 
 
@@ -150,25 +157,30 @@ def test_attempt_context_rejects_job_binding_drift(tmp_path):
     client.stop()
 
 
-def test_attempt_context_rejects_account_drift_on_both_mutable_sides(tmp_path):
+@pytest.mark.parametrize("drift_side", ["owner", "job", "both"])
+def test_attempt_context_rejects_account_drift_on_each_mutable_side(tmp_path, drift_side):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     with client._connect() as conn:
-        conn.execute(
-            "UPDATE chatgpt_session_owners SET account='acct2' WHERE conversation_id=?",
-            (conversation_id,),
-        )
-        conn.execute(
-            "UPDATE chatgpt_jobs SET requested_account='acct2' WHERE job_id=?",
-            (result["job_id"],),
-        )
+        if drift_side in ("owner", "both"):
+            conn.execute(
+                "UPDATE chatgpt_session_owners SET account='acct2' WHERE conversation_id=?",
+                (conversation_id,),
+            )
+        if drift_side in ("job", "both"):
+            conn.execute(
+                "UPDATE chatgpt_jobs SET requested_account='acct2' WHERE job_id=?",
+                (result["job_id"],),
+            )
     with pytest.raises(SessionOpsError) as exc:
         client.work_item_attempt_context(result["job_id"])
     assert exc.value.code == "CONFLICT"
     client.stop()
 
 
-@pytest.mark.parametrize("mutation", ["replace", "delete", "symlink", "invalid_utf8"])
+@pytest.mark.parametrize(
+    "mutation", ["replace", "delete", "symlink", "invalid_utf8", "bad_filename"]
+)
 def test_attempt_context_rejects_invalid_prompt_file(tmp_path, mutation):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -185,6 +197,12 @@ def test_attempt_context_rejects_invalid_prompt_file(tmp_path, mutation):
         target = prompt_path.with_suffix(".target")
         target.write_text("hello", encoding="utf-8")
         prompt_path.symlink_to(target)
+    elif mutation == "bad_filename":
+        with client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET prompt_path=? WHERE job_id=?",
+                (str(client.prompt_dir / ("a" * 32 + "Xtxt")), result["job_id"]),
+            )
     else:
         prompt_path.write_bytes(b"\xff\xfe")
     with pytest.raises(SessionOpsError) as exc:
@@ -350,19 +368,25 @@ def test_prompt_close_failure_removes_partial_file(tmp_path, monkeypatch):
     client.stop()
 
 
-@pytest.mark.parametrize("job_status", ["queued", "running"])
+@pytest.mark.parametrize(
+    ("job_status", "outcome_unknown"),
+    [("queued", 0), ("running", 0), ("failed", 1)],
+)
 @pytest.mark.parametrize("terminal_status", ["completed", "cancelled"])
 def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(
-    tmp_path, job_status, terminal_status
+    tmp_path, job_status, outcome_unknown, terminal_status
 ):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
     with client._connect() as conn:
-        conn.execute("UPDATE chatgpt_jobs SET status=? WHERE job_id=?", (job_status, result["job_id"]))
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status=?,outcome_unknown=? WHERE job_id=?",
+            (job_status, outcome_unknown, result["job_id"]),
+        )
 
-    with pytest.raises(InvalidTransition, match="submit Job is queued or running"):
+    with pytest.raises(InvalidTransition, match="submit Job is unresolved"):
         authority.finish_work_item(principal, work_item.work_item_id, terminal_status)
 
     with client._connect() as conn:
@@ -375,20 +399,174 @@ def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(
     client.stop()
 
 
-@pytest.mark.parametrize("job_status", ["queued", "running"])
-def test_work_item_cannot_pause_while_submit_job_is_queued_or_running(tmp_path, job_status):
+@pytest.mark.parametrize(
+    ("job_status", "outcome_unknown"),
+    [("queued", 0), ("running", 0), ("failed", 1)],
+)
+def test_work_item_cannot_pause_while_submit_job_is_unresolved(
+    tmp_path, job_status, outcome_unknown
+):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     authority = SecureWorkItemStore(client.database_path)
     authority.initialize()
     with client._connect() as conn:
-        conn.execute("UPDATE chatgpt_jobs SET status=? WHERE job_id=?", (job_status, result["job_id"]))
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status=?,outcome_unknown=? WHERE job_id=?",
+            (job_status, outcome_unknown, result["job_id"]),
+        )
 
-    with pytest.raises(InvalidTransition, match="status cannot change while a submit Job"):
+    with pytest.raises(InvalidTransition, match="submit Job is unresolved"):
         authority.set_status(principal, work_item.work_item_id, "paused")
 
     with client._connect() as conn:
         assert conn.execute(
             "SELECT status FROM work_items WHERE work_item_id=?", (work_item.work_item_id,)
         ).fetchone()[0] == "active"
+    client.stop()
+
+
+def test_known_not_submitted_failure_does_not_block_work_item_status_change(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=0 WHERE job_id=?",
+            (result["job_id"],),
+        )
+
+    updated = authority.set_status(principal, work_item.work_item_id, "paused")
+    assert updated.status == "paused"
+    client.stop()
+
+
+def test_submit_admission_and_finish_serialize_across_sqlite_connections(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def admit():
+        barrier.wait(timeout=5)
+        try:
+            outcomes["submit"] = submit(
+                client, principal, work_item, conversation_id, str(uuid.uuid4())
+            )
+        except SessionOpsError as exc:
+            outcomes["submit_error"] = exc.code
+
+    def finish():
+        barrier.wait(timeout=5)
+        try:
+            outcomes["finish"] = authority.finish_work_item(
+                principal, work_item.work_item_id, "completed"
+            )
+        except InvalidTransition:
+            outcomes["finish_blocked"] = True
+
+    threads = [threading.Thread(target=admit), threading.Thread(target=finish)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "concurrent WorkItem mutation did not finish"
+
+    with client._connect() as conn:
+        item_status = conn.execute(
+            "SELECT status FROM work_items WHERE work_item_id=?", (work_item.work_item_id,)
+        ).fetchone()[0]
+        jobs = conn.execute(
+            "SELECT status FROM chatgpt_jobs WHERE operation='work_item.submit.v1'"
+        ).fetchall()
+
+    if "submit" in outcomes:
+        assert outcomes.get("finish_blocked") is True
+        assert item_status == "active"
+        assert [row["status"] for row in jobs] == ["queued"]
+    else:
+        assert outcomes.get("submit_error") == "CONFLICT"
+        assert "finish" in outcomes
+        assert item_status == "completed"
+        assert jobs == []
+    client.stop()
+
+
+@pytest.mark.parametrize("schema_kind", ["one_table", "missing_required_column"])
+def test_incomplete_chatgpt_queue_schema_fails_closed(tmp_path, schema_kind):
+    database_path = tmp_path / (schema_kind + ".sqlite3")
+    conn = sqlite3.connect(database_path, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        if schema_kind == "one_table":
+            conn.execute("CREATE TABLE chatgpt_jobs (job_id TEXT)")
+        else:
+            conn.execute("CREATE TABLE chatgpt_jobs (job_id TEXT, operation TEXT)")
+            conn.execute(
+                "CREATE TABLE chatgpt_work_item_attempts "
+                "(job_id TEXT, work_item_id TEXT, operation TEXT)"
+            )
+        conn.execute("BEGIN IMMEDIATE")
+        with pytest.raises(AuthorityError, match="queue schema is incomplete"):
+            SecureWorkItemStore._has_in_flight_work_item_submit(conn, "wi_00000000-0000-4000-8000-000000000000")
+        conn.execute("ROLLBACK")
+    finally:
+        conn.close()
+@pytest.mark.parametrize("drift_side", ["owner", "job"])
+def test_idempotent_replay_rejects_account_drift(tmp_path, drift_side):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    first = submit(client, principal, work_item, conversation_id, key)
+    with client._connect() as conn:
+        if drift_side == "owner":
+            conn.execute(
+                "UPDATE chatgpt_session_owners SET account='acct2' WHERE conversation_id=?",
+                (conversation_id,),
+            )
+        else:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET requested_account='acct2' WHERE job_id=?",
+                (first["job_id"],),
+            )
+    with pytest.raises(SessionOpsError) as exc:
+        submit(client, principal, work_item, conversation_id, key)
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+def test_job_claim_and_work_item_pause_serialize_across_sqlite_connections(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def claim():
+        barrier.wait(timeout=5)
+        outcomes["claimed"] = client._claim_job(result["job_id"])
+
+    def pause():
+        barrier.wait(timeout=5)
+        try:
+            authority.set_status(principal, work_item.work_item_id, "paused")
+        except InvalidTransition:
+            outcomes["pause_blocked"] = True
+
+    threads = [threading.Thread(target=claim), threading.Thread(target=pause)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+        assert not thread.is_alive(), "concurrent WorkItem mutation did not finish"
+
+    assert outcomes["claimed"] is not None
+    assert outcomes.get("pause_blocked") is True
+    with client._connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM work_items WHERE work_item_id=?", (work_item.work_item_id,)
+        ).fetchone()[0] == "active"
+        assert conn.execute(
+            "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()[0] == "running"
     client.stop()

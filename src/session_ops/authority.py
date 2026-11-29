@@ -1200,7 +1200,7 @@ class SecureWorkItemStore:
             if current != status:
                 if self._has_in_flight_work_item_submit(conn, work_item_id):
                     raise InvalidTransition(
-                        "WorkItem status cannot change while a submit Job is queued or running"
+                        "WorkItem status cannot change while a submit Job is unresolved"
                     )
                 if current in TERMINAL_STATUSES:
                     raise InvalidTransition(
@@ -1259,11 +1259,25 @@ class SecureWorkItemStore:
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
         if schema_count == 0:
             return False
+        required_job_columns = {"job_id", "operation", "status", "outcome_unknown"}
+        required_attempt_columns = {"job_id", "work_item_id", "operation"}
+        job_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+        }
+        attempt_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
+        }
+        if not required_job_columns.issubset(job_columns) or not required_attempt_columns.issubset(
+            attempt_columns
+        ):
+            raise AuthorityError("ChatGPT submit queue schema is incomplete")
         return conn.execute(
             "SELECT 1 FROM chatgpt_work_item_attempts AS a "
             "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "
             "WHERE a.work_item_id = ? AND a.operation = 'work_item.submit.v1' "
-            "AND j.status IN ('queued', 'running') LIMIT 1",
+            "AND (j.status IN ('queued', 'running') "
+            "OR (j.status = 'failed' AND j.outcome_unknown = 1)) LIMIT 1",
             (work_item_id,),
         ).fetchone() is not None
 
@@ -1315,7 +1329,7 @@ class SecureWorkItemStore:
             # which do not install the ChatGPT queue schema.
             if self._has_in_flight_work_item_submit(conn, work_item_id):
                 raise InvalidTransition(
-                    "WorkItem cannot finish while a submit Job is queued or running"
+                    "WorkItem cannot finish while a submit Job is unresolved"
                 )
             changed_at = _utc_now()
             conn.execute(
