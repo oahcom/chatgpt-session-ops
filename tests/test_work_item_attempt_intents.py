@@ -1795,3 +1795,146 @@ def test_account_health_writer_cannot_interleave_post_checkpoint_transaction(tmp
     assert receipt["state"] == "POST_STARTED"
     assert "acct1" in client._cli.load_rotation()["operator_disabled"]
     client.stop()
+
+
+# Trusted landing idempotency is per immutable Attempt, not per callback.
+def _attempt_authority(tmp_path):
+    authority = SecureWorkItemStore(tmp_path / "work-items.sqlite3")
+    authority.initialize()
+    return authority
+
+
+def _record_attempt_landing(authority, session_id, work_item_id, attempt_id):
+    return authority._record_trusted_landing(
+        session_id=session_id,
+        match="confirmed",
+        evidence_complete=True,
+        work_item_id=work_item_id,
+        attempt_id=attempt_id,
+    )
+
+
+def test_duplicate_landing_ingestion_before_link_returns_one_receipt(tmp_path):
+    client, principal, work_item, session_id = make_runtime(tmp_path)
+    authority = _attempt_authority(tmp_path)
+    authority.unlink_session(principal, session_id)
+    attempt_id = "att_" + str(uuid.uuid4())
+
+    first = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
+    second = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
+
+    assert second == first
+    with db_connection(authority._connect()) as conn:
+        rows = conn.execute(
+            "SELECT event_id FROM authority_landing_events WHERE work_item_id=? AND attempt_id=?",
+            (work_item.work_item_id, attempt_id),
+        ).fetchall()
+    assert [row["event_id"] for row in rows] == [first]
+    client.stop()
+
+
+def test_duplicate_landing_after_link_replays_receipt_and_link_identity(tmp_path):
+    client, principal, work_item, session_id = make_runtime(tmp_path)
+    authority = _attempt_authority(tmp_path)
+    authority.unlink_session(principal, session_id)
+    attempt_id = "att_" + str(uuid.uuid4())
+
+    receipt_id = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
+    first_link = authority.link_session(principal, session_id, work_item.work_item_id, attempt_id)
+    replayed_receipt_id = _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
+
+    assert replayed_receipt_id == receipt_id
+    with db_connection(authority._connect()) as conn:
+        receipt = conn.execute(
+            "SELECT event_id, link_id, consumed_at FROM authority_landing_events WHERE event_id=?",
+            (receipt_id,),
+        ).fetchone()
+    assert receipt["link_id"] == first_link.link_id
+    assert receipt["consumed_at"] == first_link.linked_at
+    client.stop()
+
+
+def test_retry_after_unlink_cannot_relink_same_attempt_but_new_attempt_can(tmp_path):
+    client, principal, work_item, session_id = make_runtime(tmp_path)
+    authority = _attempt_authority(tmp_path)
+    authority.unlink_session(principal, session_id)
+    old_attempt = "att_" + str(uuid.uuid4())
+    _record_attempt_landing(authority, session_id, work_item.work_item_id, old_attempt)
+    first_link = authority.link_session(principal, session_id, work_item.work_item_id, old_attempt)
+    authority.unlink_session(principal, session_id, expected_link_id=first_link.link_id)
+
+    with pytest.raises(AuthorityError):
+        authority.link_session(principal, session_id, work_item.work_item_id, old_attempt)
+
+    new_attempt = "att_" + str(uuid.uuid4())
+    _record_attempt_landing(authority, session_id, work_item.work_item_id, new_attempt)
+    second_link = authority.link_session(principal, session_id, work_item.work_item_id, new_attempt)
+    assert second_link.link_id != first_link.link_id
+    client.stop()
+
+
+def test_concurrent_duplicate_landing_ingestion_returns_same_receipt(tmp_path):
+    client, principal, work_item, session_id = make_runtime(tmp_path)
+    authority = _attempt_authority(tmp_path)
+    authority.unlink_session(principal, session_id)
+    attempt_id = "att_" + str(uuid.uuid4())
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def ingest():
+        try:
+            barrier.wait(timeout=5)
+            results.append(_record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id))
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=ingest) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert errors == []
+    assert len(results) == 2
+    assert results[0] == results[1]
+    client.stop()
+
+
+def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
+    client, principal, work_item, session_id = make_runtime(tmp_path)
+    authority = _attempt_authority(tmp_path)
+    authority.unlink_session(principal, session_id)
+    attempt_id = "att_" + str(uuid.uuid4())
+    _record_attempt_landing(authority, session_id, work_item.work_item_id, attempt_id)
+    barrier = threading.Barrier(2)
+    results = []
+    errors = []
+
+    def link():
+        try:
+            barrier.wait(timeout=5)
+            results.append(authority.link_session(principal, session_id, work_item.work_item_id, attempt_id))
+        except BaseException as exc:
+            errors.append(exc)
+
+    workers = [threading.Thread(target=link) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=10)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert len(results) == 1
+    assert len(errors) == 1
+    with db_connection(authority._connect()) as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM session_links WHERE session_id=? AND work_item_id=?",
+            (session_id, work_item.work_item_id),
+        ).fetchone()[0] == 2  # original provisioning link plus the one new link
+        assert conn.execute(
+            "SELECT count(*) FROM authority_landing_events WHERE work_item_id=? AND attempt_id=? AND link_id IS NOT NULL",
+            (work_item.work_item_id, attempt_id),
+        ).fetchone()[0] == 1
+    client.stop()
