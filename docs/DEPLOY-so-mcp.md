@@ -747,16 +747,26 @@ A second process fails startup before database recovery can mark a live
 active send set has drained during shutdown; the systemd stop timeout must
 therefore remain longer than the maximum supported send duration.
 
-The in-process thread-pool ceiling is configured by `SO_MCP_CHATGPT_WORKERS`
-(1–30). It is not the upstream request concurrency limit. Remote I/O is
-separately capped by `SO_MCP_CHATGPT_MAX_INFLIGHT` (1–4, default 4 when the
-thread-pool ceiling is at least 4). The current VM profile deliberately caps
-upstream SSE streams at four: production previously observed a single SSE
-response near 49.5 MB on a roughly 3.6 GiB VM, so 30 simultaneous streams would
-create an avoidable memory/OOM risk. `SO_MCP_CHATGPT_MAX_QUEUE` controls total
-queued plus running durable jobs (maximum 64); with 30 pool threads its default
-is 32. These settings do not authorize increasing upstream concurrency above
-four without a separate measured memory/latency review.
+The dispatcher thread-pool ceiling is configured by `SO_MCP_CHATGPT_WORKERS`
+(1–30). Dispatcher threads claim durable Jobs and hand them off; they do not
+wait for upstream generation or SSE EOF. A separate collector pool owns the
+long-lived ChatGPT HTTP/SSE operation and is capped by
+`SO_MCP_CHATGPT_MAX_INFLIGHT` (1–4, default 4 when the dispatcher ceiling is at
+least 4). The dispatcher and collector limits are independent: one dispatcher
+can feed four collectors, and a larger dispatcher pool does not raise the four
+stream memory ceiling. The account/conversation reservation remains held until
+collection and evidence finalization complete, so releasing a dispatcher
+thread does not permit a second send on the same account or conversation.
+
+The current VM profile deliberately caps active upstream SSE streams at four:
+production previously observed a single SSE response near 49.5 MB on a roughly
+3.6 GiB VM, so 30 simultaneous in-memory streams would create an avoidable
+memory/OOM risk. `SO_MCP_CHATGPT_MAX_QUEUE` controls total queued plus running
+durable jobs (maximum 64); with 30 dispatcher threads its default is 32. These
+settings do not authorize increasing collector concurrency above four without
+a separate measured memory/latency review. The collector continues reading the
+upstream response to EOF; it does not close a stream early merely to free a
+thread.
 
 For a pinned-account HTTP 429, use the upstream Retry-After/reset duration from
 the response body or header, bounded to 5–3600 seconds; use the configured
