@@ -114,7 +114,7 @@ def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_pa
         scheduled.append(job_id)
 
     monkeypatch.setattr(client._executor, "submit", capture_submit)
-    service = MCPToolService(authority, session_ops=client)
+    service = MCPToolService(authority, session_ops=client, work_item_submit_enabled=True)
     auth = AuthContext(
         principal=principal,
         scopes=("session_ops.work_item.write", "session_ops.chatgpt.session.write"),
