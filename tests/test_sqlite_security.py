@@ -60,17 +60,25 @@ class PrivateSQLiteTests(unittest.TestCase):
                     accounts_dir=accounts,
                     runtime_dir=root / "runtime",
                 )
-                with client._connect() as connection:
-                    connection.execute(
-                        "CREATE TABLE IF NOT EXISTS permission_probe (id INTEGER)"
-                    )
-                    connection.execute("INSERT INTO permission_probe VALUES (1)")
-                self.assertEqual(self._mode(database.parent), 0o700)
-                self.assertEqual(self._mode(database), 0o600)
-                for suffix in ("-wal", "-shm"):
-                    sidecar = Path(str(database) + suffix)
-                    self.assertTrue(sidecar.exists(), suffix)
-                    self.assertEqual(self._mode(sidecar), 0o600, suffix)
+                holder = client._connect()
+                try:
+                    # Keep a read transaction open while a second connection
+                    # writes so SQLite retains WAL/SHM files for mode checks.
+                    holder.execute("BEGIN")
+                    holder.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()
+                    with client._connect() as connection:
+                        connection.execute(
+                            "CREATE TABLE IF NOT EXISTS permission_probe (id INTEGER)"
+                        )
+                        connection.execute("INSERT INTO permission_probe VALUES (1)")
+                    self.assertEqual(self._mode(database.parent), 0o700)
+                    self.assertEqual(self._mode(database), 0o600)
+                    for suffix in ("-wal", "-shm"):
+                        sidecar = Path(str(database) + suffix)
+                        self.assertTrue(sidecar.exists(), suffix)
+                        self.assertEqual(self._mode(sidecar), 0o600, suffix)
+                finally:
+                    holder.close()
             finally:
                 if client is not None:
                     client.stop()
