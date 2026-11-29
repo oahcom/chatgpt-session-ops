@@ -4895,6 +4895,10 @@ class ThinkingModelUnavailable(RuntimeError):
 class RemoteSendOutcomeUnknown(RuntimeError):
     """The conversation POST may have been accepted; never rotate or replay."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def _cookie_domain_allowed(domain):
     """Cookie 持久化边界（DECISION-156）：只允许 OpenAI 自有域。
@@ -7567,7 +7571,8 @@ def _send_prompt_impl(
         if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
             raise RemoteSendOutcomeUnknown(
                 "ChatGPT conversation POST did not return an authoritative response "
-                "(status=%s); do not retry or rotate accounts" % st
+                "(status=%s); do not retry or rotate accounts" % st,
+                status=st,
             )
         # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
         # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
