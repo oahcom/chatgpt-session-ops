@@ -2297,3 +2297,31 @@ def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
             (work_item.work_item_id, attempt_id),
         ).fetchone()[0] == 1
     client.stop()
+
+
+def test_direct_client_connection_context_closes_handle_on_exit(tmp_path):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+    conn = client._connect()
+    try:
+        with conn:
+            conn.execute("SELECT 1").fetchone()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+    finally:
+        client.stop()
+
+
+def unlink_current_link(authority, principal, session_id):
+    link = authority.get_active_link(principal, session_id)
+    if link is not None:
+        authority.unlink_session(
+            principal, session_id, expected_link_id=link.link_id
+        )
+
+
+def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
+    return client.prepare_work_item_submit_intent(
+        tenant_id=principal.tenant_id, principal_id=principal.principal_id,
+        work_item_id=work_item.work_item_id, conversation_id=conversation_id,
+        prompt=prompt, idempotency_key=key, dispatch=False,
+    )

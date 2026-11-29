@@ -73,6 +73,21 @@ def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> 
             pass
 
 
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    """Close SQLite handles after context-managed commit/rollback.
+
+    sqlite3.Connection.__exit__ commits or rolls back but does not close.
+    DirectClient uses with self._connect() in its long-lived worker path;
+    returning this subclass prevents one leaked file descriptor per operation.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
 
@@ -320,7 +335,9 @@ class ChatGPTDirectClient:
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(str(self.database_path), timeout=10)
+        conn = sqlite3.connect(
+            str(self.database_path), timeout=10, factory=_ClosingSQLiteConnection
+        )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
