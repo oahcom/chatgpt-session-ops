@@ -1047,3 +1047,55 @@ def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp
             raise AssertionError("explicit-account 429 was not surfaced as a known rate-limit failure")
     assert create.call_args.kwargs["account"] == "acct2"
     assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-2"
+
+
+@pytest.mark.parametrize("reply_complete", [False, None])
+def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_again(
+    tmp_path, reply_complete
+):
+    client = make_client(tmp_path)
+    client._store_owner("c1", "t1", "p1", "acct1")
+    api = SimpleNamespace(_last_reply_text="partial reply")
+    conv = SimpleNamespace(send_truncated=False, reply_complete=reply_complete)
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 200, str(tmp_path / "reply.md"), conv
+
+    arguments = {
+        "conversation_id": "c1",
+        "prompt": "return a complete answer",
+        "account": "auto",
+    }
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.send",
+                arguments=arguments, idempotency_key="incomplete-reply-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="p1", tenant_id="t1", job_id=first["job_id"]
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is True
+            assert result["error"]["code"] == "OUTCOME_UNKNOWN"
+
+            replay = client.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.send",
+                arguments=arguments, idempotency_key="incomplete-reply-key",
+            )
+            assert replay["job_id"] == first["job_id"]
+            assert replay["status"] == "failed"
+            assert replay["outcome_unknown"] is True
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
