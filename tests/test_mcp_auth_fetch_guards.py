@@ -30,6 +30,7 @@ Run with:
     python -m unittest tests.test_mcp_auth_fetch_guards
 """
 
+import ipaddress
 import socket
 import ssl
 import time
@@ -1016,7 +1017,7 @@ class TestTransitionAddressDestinations(unittest.TestCase):
                 _resolve_validated_address(
                     "https://callback.example.test/events", "MCP Events callback"
                 ),
-                str(__import__("ipaddress").ip_address(ip)),
+                str(ipaddress.ip_address(ip)),
             )
 
     def test_public_and_private_6to4(self):
