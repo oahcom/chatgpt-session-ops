@@ -1039,6 +1039,14 @@ class TestTransitionAddressDestinations(unittest.TestCase):
         self.assert_resolver_accepts("::ffff:0808:0808")
         self.assert_resolver_rejects("::ffff:c0a8:0101")
 
+    def test_isatap_rejects_private_embedded_ipv4_in_both_u_bit_forms(self):
+        self.assert_resolver_rejects("2001:4860:4860::5efe:0a00:0001")
+        self.assert_resolver_rejects("2001:4860:4860::200:5efe:0a00:0001")
+
+    def test_isatap_accepts_public_embedded_ipv4(self):
+        self.assert_resolver_accepts("2001:4860:4860::5efe:0808:0808")
+        self.assert_resolver_accepts("2001:4860:4860::200:5efe:0808:0808")
+
     def test_public_ipv4_and_ipv6_controls(self):
         self.assert_resolver_accepts("93.184.216.34")
         self.assert_resolver_accepts("2606:4700:4700::1111")

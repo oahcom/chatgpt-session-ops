@@ -593,6 +593,12 @@ callback URLs. The endpoint never returns event IDs, WorkItem IDs, principal
 IDs, callback URLs, signing secrets, or payload contents. When Events are
 disabled, `/readyz` returns `events.enabled=false` and HTTP 200.
 
+Outbound callback URL validation checks every A/AAAA answer, inspects
+embedded IPv4 locators in 6to4, Teredo, ISATAP and IPv4-mapped IPv6 addresses,
+pins the validated destination while retaining TLS hostname verification,
+and refuses HTTP redirects. Do not weaken these checks or add an alternate
+callback transport without a separate SSRF review.
+
 Check readiness from the host:
 
 ```bash

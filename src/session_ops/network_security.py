@@ -15,8 +15,8 @@ IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 def is_public_destination(value: Union[str, IPAddress]) -> bool:
     """Return whether an IP destination is publicly routable.
 
-    For 6to4, Teredo, and IPv4-mapped IPv6, the embedded IPv4 endpoint(s)
-    determine reachability. This deliberately avoids relying on the
+    For 6to4, Teredo, ISATAP, and IPv4-mapped IPv6, the embedded IPv4
+    endpoint(s) determine reachability. This deliberately avoids relying on the
     runtime-specific is_global classification of the transition prefix.
     """
     try:
@@ -37,6 +37,17 @@ def is_public_destination(value: Union[str, IPAddress]) -> bool:
         if teredo is not None:
             server, client = teredo
             return is_public_destination(server) and is_public_destination(client)
+
+        # RFC 5214 ISATAP embeds the underlying IPv4 locator in the low 32
+        # bits of a Modified EUI-64 interface identifier. The u/g bits in
+        # the first octet vary; 0000:5efe and 0200:5efe are the usual forms.
+        interface_id_prefix = address.packed[8:12]
+        if (
+            interface_id_prefix[0] & 0xFC == 0
+            and interface_id_prefix[1:] == bytes.fromhex("005efe")
+        ):
+            embedded = ipaddress.IPv4Address(address.packed[12:16])
+            return is_public_destination(embedded)
 
     return (
         address.is_global
