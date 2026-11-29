@@ -686,7 +686,7 @@ class ChatGPTDirectClient:
                 "WHERE status='running' AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
-                (now, json.dumps({"code": "FINALIZATION_PENDING", "retryable": False})),
+                (now, json.dumps({"code": "FINALIZATION_PENDING", "retryable": True})),
             )
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
@@ -1217,7 +1217,7 @@ class ChatGPTDirectClient:
                     "WHERE job_id=? AND status IN ('running','failed') "
                     "AND EXISTS (SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                     "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
-                    (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False,
+                    (json.dumps({"code": "FINALIZATION_PENDING", "retryable": True,
                                  "detail": type(exc).__name__}), _now(), job_id),
                 )
             return None
@@ -1978,7 +1978,7 @@ class ChatGPTDirectClient:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET status='failed',error_json=?,"
                         "outcome_unknown=0,completed_at=? WHERE job_id=? AND status='queued'",
-                        (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False}), _now(), job_id),
+                        (json.dumps({"code": "FINALIZATION_PENDING", "retryable": True}), _now(), job_id),
                     )
                     conn.execute("COMMIT")
                     self._executor.submit(self._finalize_work_item_job, job_id)
@@ -2135,6 +2135,7 @@ class ChatGPTDirectClient:
                 return
             outcome_unknown = bool(unknown)
             final_code = code
+            final_retryable = bool(retryable)
             if job["operation"] == "work_item.submit.v1":
                 receipt = conn.execute(
                     "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
@@ -2144,6 +2145,9 @@ class ChatGPTDirectClient:
                 if state == "EVIDENCE_DURABLE":
                     final_code = "FINALIZATION_PENDING"
                     outcome_unknown = False
+                    # The remote side effect and its evidence are durable; only
+                    # local finalization remains and is safe to retry.
+                    final_retryable = True
                 elif state in ("PREPARED", "POST_STARTED"):
                     # The durable checkpoint is the side-effect boundary.
                     # Never trust a caller-provided `unknown=False` to downgrade
@@ -2158,6 +2162,7 @@ class ChatGPTDirectClient:
                     if next_state == "OUTCOME_UNKNOWN":
                         final_code = "OUTCOME_UNKNOWN"
                         outcome_unknown = True
+                        final_retryable = False
                     else:
                         if final_code == "OUTCOME_UNKNOWN":
                             final_code = "NOT_SUBMITTED"
@@ -2165,6 +2170,7 @@ class ChatGPTDirectClient:
                 elif state == "OUTCOME_UNKNOWN":
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
+                    final_retryable = False
                 elif state == "NOT_SUBMITTED":
                     if final_code == "OUTCOME_UNKNOWN":
                         final_code = "NOT_SUBMITTED"
@@ -2175,10 +2181,12 @@ class ChatGPTDirectClient:
                 else:
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
+                    final_retryable = False
+            final_retryable = bool(final_retryable and not outcome_unknown)
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? "
                 "WHERE job_id=? AND status='running'",
-                (json.dumps({"code": final_code, "retryable": bool(retryable) and not outcome_unknown}), int(outcome_unknown), _now(), job_id),
+                (json.dumps({"code": final_code, "retryable": final_retryable}), int(outcome_unknown), _now(), job_id),
             )
             conn.execute("COMMIT")
 
@@ -2252,6 +2260,7 @@ class ChatGPTDirectClient:
                 raise SessionOpsError(
                     "FINALIZATION_PENDING",
                     "verified WorkItem evidence is durable; only local finalization may be retried",
+                    retryable=True,
                 )
             return finalized
         finally:
