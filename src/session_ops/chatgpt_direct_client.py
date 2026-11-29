@@ -2281,8 +2281,31 @@ class ChatGPTDirectClient:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
             with self._connect() as conn:
-                row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row and row["prompt_path"] and self._cleanup_prompt_file(row["prompt_path"]):
+                row = conn.execute(
+                    "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
+                    "r.submitted_at,r.http_status,r.user_message_id "
+                    "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
+                    "ON r.job_id=j.job_id WHERE j.job_id=?",
+                    (job_id,),
+                ).fetchone()
+            accepted_recovery_pending = bool(
+                row
+                and row["operation"] == "work_item.submit.v1"
+                and row["receipt_state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+                and row["submitted_at"]
+                and row["http_status"] == 200
+                and row["user_message_id"]
+            )
+            # The exact prompt is part of the recovery proof. Keep its private
+            # file while an accepted remote POST is awaiting GET-only recovery;
+            # deleting it here would make the next startup unable to verify the
+            # original Attempt and would strand the receipt as OUTCOME_UNKNOWN.
+            if (
+                row
+                and row["prompt_path"]
+                and not accepted_recovery_pending
+                and self._cleanup_prompt_file(row["prompt_path"])
+            ):
                 with self._connect() as conn:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",

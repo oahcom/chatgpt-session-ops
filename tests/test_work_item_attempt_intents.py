@@ -1791,15 +1791,28 @@ def test_collector_error_after_http_acceptance_switches_to_get_reconciliation(tm
 def test_restart_retries_accepted_reconciliation_after_prior_unknown_failure(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
-    assert client._claim_job(intent["job_id"]) is not None
     user_message_id = str(uuid.uuid4())
-    client.mark_work_item_submit_post_started(
-        intent["job_id"], intent["attempt_id"], user_message_id
-    )
-    client.mark_work_item_submit_submitted(
-        intent["job_id"], intent["attempt_id"], user_message_id, 200
-    )
-    client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+
+    def fail_after_accepted_post(row):
+        client.mark_work_item_submit_post_started(
+            intent["job_id"], intent["attempt_id"], user_message_id
+        )
+        client.mark_work_item_submit_submitted(
+            intent["job_id"], intent["attempt_id"], user_message_id, 200
+        )
+        raise SessionOpsError("OUTCOME_UNKNOWN", "simulated accepted collector failure")
+
+    monkeypatch.setattr(client, "_run_work_item_submit", fail_after_accepted_post)
+    client._execute_job(intent["job_id"])
+    with db_connection(client._connect()) as conn:
+        failed_job = conn.execute(
+            "SELECT status,outcome_unknown,prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert failed_job["status"] == "failed"
+    assert failed_job["outcome_unknown"] == 1
+    assert failed_job["prompt_path"]
+    assert Path(failed_job["prompt_path"]).is_file(), "accepted recovery must retain its exact prompt file"
     db_path = client.database_path
     accounts_dir = client.accounts_dir
     runtime_dir = client.runtime_dir
