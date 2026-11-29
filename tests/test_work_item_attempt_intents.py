@@ -20,6 +20,8 @@ from src.session_ops.authority import (
     SecureWorkItemStore,
 )
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+from src.session_ops.mcp_auth import AuthContext
+from src.session_ops.mcp_server import MCPToolService
 
 
 @contextmanager
@@ -76,6 +78,60 @@ def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
         work_item_id=work_item.work_item_id, conversation_id=conversation_id,
         prompt=prompt, idempotency_key=key, dispatch=False,
     )
+
+
+def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    scheduled = []
+
+    def capture_submit(fn, job_id):
+        assert fn == client._execute_job
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        assert job["status"] == "queued"
+        assert job["operation"] == "work_item.submit.v1"
+        assert receipt["state"] == "PREPARED"
+        scheduled.append(job_id)
+
+    monkeypatch.setattr(client._executor, "submit", capture_submit)
+    service = MCPToolService(authority, session_ops=client)
+    auth = AuthContext(
+        principal=principal,
+        scopes=("session_ops.work_item.write", "session_ops.session.write"),
+        issuer="https://identity.example.test/realms/test",
+        subject=principal.principal_id,
+        realm_namespace="test",
+    )
+    try:
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": work_item.work_item_id,
+                "session_id": conversation_id,
+                "prompt": "execute the assigned task",
+                "idempotency_key": str(uuid.uuid4()),
+            },
+            auth,
+            request_id="work-item-submit-integration",
+        )
+        assert result["ok"] is True
+        assert result["data"]["operation"] == "work_item.submit.v1"
+        assert result["data"]["status"] == "queued"
+        assert result["data"]["scheduled"] is True
+        assert result["data"]["conversation_id"] == conversation_id
+        assert result["data"]["job_id"] == scheduled[0]
+        assert result["data"]["attempt_id"].startswith("att_")
+        assert "prompt" not in result["data"]
+    finally:
+        client.stop()
 
 
 def test_new_work_item_intent_is_scheduled_only_after_durable_commit(tmp_path):
