@@ -212,8 +212,10 @@ def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
                 ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
             )
         lock_path = tmp_path / "runtime" / ".chatgpt-direct-client.lock"
-        assert lock_path.exists()
+        database_lock_path = tmp_path / "mcp.sqlite3.lock"
+        assert lock_path.exists() and database_lock_path.exists()
         assert lock_path.stat().st_mode & 0o777 == 0o600
+        assert database_lock_path.stat().st_mode & 0o777 == 0o600
         alias = tmp_path / "queue-alias.sqlite3"
         alias.symlink_to(tmp_path / "mcp.sqlite3")
         child = """import sys
@@ -237,9 +239,10 @@ else:
     raise SystemExit(3)
 """
         repo_root = Path(__file__).resolve().parents[1]
-        for database_path, expected in (
-            (tmp_path / "other.sqlite3", "SERVICE_UNAVAILABLE"),
-            (alias, "PermissionError"),
+        for database_path, runtime_dir, expected in (
+            (tmp_path / "other.sqlite3", tmp_path / "runtime", "SERVICE_UNAVAILABLE"),
+            (tmp_path / "mcp.sqlite3", tmp_path / "other-runtime", "SERVICE_UNAVAILABLE"),
+            (alias, tmp_path / "runtime", "PermissionError"),
         ):
             result = subprocess.run(
                 [
@@ -249,7 +252,7 @@ else:
                     str(database_path),
                     str(repo_root),
                     str(tmp_path / "accounts"),
-                    str(tmp_path / "runtime"),
+                    str(runtime_dir),
                     expected,
                 ],
                 cwd=repo_root,
