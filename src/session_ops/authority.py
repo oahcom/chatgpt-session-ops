@@ -2371,13 +2371,15 @@ class SecureWorkItemStore:
             generation = generation_row["next_generation"]
             conn.execute(
                 "INSERT INTO work_item_assignment_reservations("
-                "reservation_id,assignment_id,work_item_id,tenant_id,principal_id,role,generation,"
+                "reservation_id,assignment_id,work_item_id,tenant_id,principal_id,"
+                "requested_by_principal_id,capability_grant_id,role,generation,"
                 "spec_version,worker_assignment_id,base_sha,target_head_sha,session_link_id,attempt_id,"
                 "job_id,idempotency_key,request_digest,prompt_template_version,prompt_policy_digest,"
                 "context_policy_digest,capability_profile_digest,state,created_at,updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?)",
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARED',?,?)",
                 (reservation_id, assignment_id, work_item_id, principal.tenant_id,
-                 target.principal_id, role, generation, spec_version, worker_assignment_id,
+                 target.principal_id, principal.principal_id, grant["grant_id"], role,
+                 generation, spec_version, worker_assignment_id,
                  base_sha, target_head_sha, session_link_id, attempt_id, job_id,
                  idempotency_key, request_digest, policy["prompt_template_version"],
                  policy["prompt_policy_digest"], policy["context_policy_digest"],
@@ -2393,6 +2395,8 @@ class SecureWorkItemStore:
                  request_id or idempotency_key,
                  json.dumps({"request_digest": request_digest, "spec_version": spec_version,
                              "target_principal_id": target.principal_id,
+                             "requested_by_principal_id": principal.principal_id,
+                             "capability_grant_id": grant["grant_id"],
                              "prompt_policy_digest": policy["prompt_policy_digest"],
                              "context_policy_digest": policy["context_policy_digest"],
                              "capability_profile_digest": policy["capability_profile_digest"]},
@@ -2412,6 +2416,8 @@ class SecureWorkItemStore:
                 "work_item_id": work_item_id,
                 "tenant_id": principal.tenant_id,
                 "principal_id": target.principal_id,
+                "requested_by_principal_id": principal.principal_id,
+                "capability_grant_id": grant["grant_id"],
                 "role": role,
                 "generation": generation,
                 "spec_version": spec_version,

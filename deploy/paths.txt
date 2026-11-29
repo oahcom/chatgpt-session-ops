@@ -24,3 +24,4 @@ requirements-mcp.txt
 
 # Deployment integrity verifier
 tools/verify_deploy.py
+src/session_ops/assignment_policy.py
