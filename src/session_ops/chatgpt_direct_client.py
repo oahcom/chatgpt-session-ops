@@ -43,6 +43,25 @@ _PROCESS_CLI_OWNER_LOCK = threading.Lock()
 _ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet()
 
 
+def _finalize_process_cli_owner(lock_file: Any, owner_lock: threading.Lock) -> None:
+    """Release the runtime flock before making the process-global CLI owner available."""
+    try:
+        try:
+            if not lock_file.closed:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except (AttributeError, OSError, ValueError):
+            pass
+        try:
+            lock_file.close()
+        except (AttributeError, OSError, ValueError):
+            pass
+    finally:
+        try:
+            owner_lock.release()
+        except RuntimeError:
+            pass
+
+
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
 
@@ -105,11 +124,14 @@ class ChatGPTDirectClient:
                 "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
             )
         self._process_cli_owner_acquired = True
-        self._process_cli_owner_finalizer = weakref.finalize(
-            self, _PROCESS_CLI_OWNER_LOCK.release
-        )
         try:
             self._process_lock_file = self._acquire_process_lock()
+            self._process_cli_owner_finalizer = weakref.finalize(
+                self,
+                _finalize_process_cli_owner,
+                self._process_lock_file,
+                _PROCESS_CLI_OWNER_LOCK,
+            )
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
