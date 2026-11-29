@@ -639,7 +639,7 @@ class DegradationTestCase(MemoryAdapterClientTestCase):
         from src.session_ops.work_items import WorkItemStore
 
         db_dir = Path(self.tmpdir) / "so-db"
-        db_dir.mkdir()
+        db_dir.mkdir(mode=0o700)
         store = WorkItemStore(db_dir / "work-items.sqlite3")
         store.initialize()
         item = store.create_work_item()
