@@ -105,7 +105,7 @@ class AuthContext:
 # The scope contract is intentionally explicit. Each tool receives only the
 # minimum read/write capabilities it needs. Grant/revoke require both write
 # authority and the dedicated access-management capability.
-INTERNAL_TOOL_REQUIRED_SCOPES = frozenset({"work_item.spec.update.v1"})
+INTERNAL_TOOL_REQUIRED_SCOPES = frozenset()
 
 TOOL_REQUIRED_SCOPES = {
     "work_item.create": ("session_ops.work_item.write",),
