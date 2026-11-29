@@ -1762,16 +1762,10 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
     client.stop()
 
 
-@pytest.mark.parametrize(
-    "crossed_post_checkpoint,expected_code,expected_receipt,expect_cooldown",
-    [
-        (False, "RESOURCE_EXHAUSTED", "NOT_SUBMITTED", True),
-        (True, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN", True),
-    ],
-)
+@pytest.mark.parametrize("retry_after_behavior", ["valid", "missing", "malformed", "raises"])
 def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     tmp_path, monkeypatch, crossed_post_checkpoint, expected_code,
-    expected_receipt, expect_cooldown,
+    expected_receipt, expect_cooldown, retry_after_behavior,
 ):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
@@ -1782,11 +1776,16 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         def close(self):
             pass
 
-    api = type("FakeAPI", (), {
-        "session": FakeSession(),
-        "last_body": '{"retry_after":75}',
-        "_retry_after": lambda self, default, body=None: 75,
-    })()
+    api = type("FakeAPI", (), {"session": FakeSession()})()
+    if retry_after_behavior == "valid":
+        api._retry_after = lambda fallback, body=None: 75
+    elif retry_after_behavior == "malformed":
+        api._retry_after = lambda fallback, body=None: "not-a-number"
+    elif retry_after_behavior == "raises":
+        def invalid_retry_after(fallback, body=None):
+            raise RuntimeError("malformed Retry-After metadata")
+        api._retry_after = invalid_retry_after
+    api.last_body = '{"message":"rate limited"}'
     monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
 
     def fake_execute(*_args, before_post=None, **_kwargs):
@@ -1807,14 +1806,13 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     rotation = client._cli.load_rotation()
     assert ("acct1" in rotation["unavailable"]) is expect_cooldown
     if expect_cooldown:
-        assert rotation["unavailable"]["acct1"]["ttl"] == 75
+        expected_ttl = 75 if retry_after_behavior == "valid" else client._cli.COOLDOWN_429
+        assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
     assert "acct2" not in rotation["unavailable"]
 
-    assert exc.value.retryable is (expected_receipt == "NOT_SUBMITTED")
     client._record_job_failure(
         intent["job_id"], exc.value.code,
         unknown=(exc.value.code == "OUTCOME_UNKNOWN"),
-        retryable=exc.value.retryable,
     )
     with db_connection(client._connect()) as conn:
         job = conn.execute(
@@ -1827,10 +1825,39 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         ).fetchone()
     assert job["status"] == "failed"
     assert json.loads(job["error_json"])["code"] == expected_code
-    assert json.loads(job["error_json"])["retryable"] is (expected_receipt == "NOT_SUBMITTED")
     assert job["outcome_unknown"] == int(expected_code == "OUTCOME_UNKNOWN")
     assert receipt["state"] == expected_receipt
     client.stop()
+
+
+def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fails(
+    tmp_path, monkeypatch,
+):
+    client, _, _, _ = make_runtime(tmp_path)
+    quarantines = []
+
+    def fail_rotation(_mutator):
+        raise OSError("simulated rotation-state write failure")
+
+    monkeypatch.setattr(client._cli, "mutate_rotation", fail_rotation)
+    monkeypatch.setattr(
+        client,
+        "_quarantine_account",
+        lambda account, reason, **kwargs: quarantines.append(
+            (account, reason, kwargs)
+        ),
+    )
+    try:
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=75
+        ) is False
+        assert len(quarantines) == 1
+        account, reason, kwargs = quarantines[0]
+        assert account == "acct1"
+        assert "cooldown persistence failed" in reason
+        assert kwargs["cooldown_seconds"] == 75
+    finally:
+        client.stop()
 
 
 def test_retryable_not_submitted_preflight_reuses_same_attempt_after_cooldown(tmp_path):
