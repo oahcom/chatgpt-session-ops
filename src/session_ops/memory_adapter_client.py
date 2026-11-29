@@ -304,6 +304,30 @@ def _run_bounded_process_posix(
         nonlocal group_identity_held, io_error
         if not group_identity_held:
             return
+        def terminate_direct_child_after_identity_error() -> None:
+            nonlocal group_identity_held, io_error
+            group_identity_held = False
+            io_error = True
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except ChildProcessError:
+                process.returncode = -signal.SIGCHLD
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=1.0)
+                except ChildProcessError:
+                    process.returncode = -signal.SIGCHLD
+
+        identity_deadline = min(deadline, time.monotonic() + 0.05)
+        interrupted = 0
         while True:
             try:
                 os.waitid(
@@ -312,6 +336,10 @@ def _run_bounded_process_posix(
                 )
                 break
             except InterruptedError:
+                interrupted += 1
+                if interrupted >= 16 or time.monotonic() >= identity_deadline:
+                    terminate_direct_child_after_identity_error()
+                    return
                 continue
             except ChildProcessError:
                 # If the leader is no longer waitable, the numeric PGID may have
@@ -324,25 +352,7 @@ def _run_bounded_process_posix(
                 # The identity check failed for a reason other than ECHILD.
                 # Do not signal the group; kill and reap only the still-waitable
                 # direct child, then surface the transport failure.
-                group_identity_held = False
-                io_error = True
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    process.wait(timeout=1.0)
-                except ChildProcessError:
-                    process.returncode = -signal.SIGCHLD
-                except subprocess.TimeoutExpired:
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
-                    try:
-                        process.wait(timeout=1.0)
-                    except ChildProcessError:
-                        process.returncode = -signal.SIGCHLD
+                terminate_direct_child_after_identity_error()
                 return
         try:
             os.killpg(process.pid, signal.SIGKILL)

@@ -36,7 +36,7 @@ reused process-group ID. The runner also requires the default SIGCHLD
 disposition and exclusive ownership of its child wait status. If an external
 reaper consumes that status first, the client fails closed without signaling
 the numeric process-group ID; applications must not run a competing
-`waitpid(-1)` reaper for adapter children. If the identity check fails for another OS error, the client kills/reaps only the direct child and reports a transport failure rather than signaling an unverified process group.
+`waitpid(-1)` reaper for adapter children. If the identity check fails for another OS error, the client kills/reaps only the direct child and reports a transport failure rather than signaling an unverified process group. Interrupted waitid calls are retried with a strict 16-attempt/50-ms ceiling before taking that direct-child fallback.
 
 On Windows, adapter subprocess execution currently fails closed with
 ADAPTER_UNAVAILABLE before process creation. Python's public subprocess.Popen
