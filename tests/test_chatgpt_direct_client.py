@@ -541,6 +541,8 @@ def test_deferred_send_remains_a_predecessor_of_later_create_barrier(tmp_path):
         assert "send-after-create" not in submitted
 
 
+
+
 def test_multiworker_scheduler_keeps_create_as_an_exclusive_fifo_barrier(tmp_path):
     client = make_client(tmp_path, max_workers=8, max_inflight=3)
     _insert_queued_send(client, "before-create", "conv-before", "acct1", "2026-11-29T00:00:01Z")

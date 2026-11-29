@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -351,6 +352,25 @@ TOOL_SCHEMAS = {
             "cursor": {"type": "string", "maxLength": 2048},
         },
     ),
+    "work_item.capability.grant.v1": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "target_principal_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "capability": {"type": "string", "enum": ["read_context", "worker", "reviewer", "coordinator", "assign", "accept", "cancel", "review"]},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "target_principal_id", "capability", "reason", "idempotency_key"),
+    ),
+    "work_item.capability.revoke.v1": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "grant_id": {"type": "string", "pattern": "^wcap_[0-9a-f-]{36}$"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "grant_id", "reason", "idempotency_key"),
+    ),
     "work_item.get": _object_schema(
         {"work_item_id": _WORK_ITEM_ID},
         ("work_item_id",),
@@ -474,7 +494,7 @@ TOOL_SCHEMAS = {
 
 
 _DB_MUTATION_TOOLS = frozenset({
-    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.update", "work_item.finish",
+    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.capability.grant.v1", "work_item.capability.revoke.v1", "work_item.update", "work_item.finish",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink", "work_item.submit",
 })
 
@@ -494,6 +514,8 @@ TOOL_DESCRIPTIONS = {
     "work_item.get.v1": "Read a versioned WorkItem and its current immutable Spec and dependencies.",
     "work_item.list.v1": "List v1 WorkItems owned by the authenticated principal; Worker/Reviewer reads use Assignment-scoped tools.",
     "work_item.spec.update.v1": "Append a new immutable WorkItemSpec version and atomically advance the current Spec pointer. Existing Spec and dependency versions remain historical.",
+    "work_item.capability.grant.v1": "Owner-only explicit delegation of a v1 WorkItem capability to another enabled principal in the same tenant.",
+    "work_item.capability.revoke.v1": "Owner-only revocation of a v1 WorkItem capability; active Assignments are fenced and unlinked transactionally.",
     "work_item.submit": (
         "Submit a prompt to the existing owner-bound conversation for a visible WorkItem. "
         "The authenticated principal and tenant are derived from the MCP token; "
@@ -1330,6 +1352,18 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     return "INTERNAL", {}
 
 
+def _read_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError("%s must be a boolean" % name)
+
+
 class MCPToolService:
     """Dispatch frozen MCP tools through the authorized service layer."""
 
@@ -1347,6 +1381,7 @@ class MCPToolService:
         *,
         memory_adapter: Optional[Sequence[str]] = None,
         session_ops: Any = None,
+        work_item_submit_enabled: Optional[bool] = None,
     ):
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
@@ -1371,10 +1406,26 @@ class MCPToolService:
 
             self.memory_adapter_command = command
 
+        if work_item_submit_enabled is None:
+            self.work_item_submit_enabled = _read_bool_env(
+                "SO_MCP_WORK_ITEM_SUBMIT_ENABLED", default=False
+            )
+        elif isinstance(work_item_submit_enabled, bool):
+            self.work_item_submit_enabled = work_item_submit_enabled
+        else:
+            raise ValueError("work_item_submit_enabled must be a boolean")
+
         self.session_ops = session_ops
 
         if self.session_ops is not None:
             self._validate_session_ops(self.session_ops)
+
+    def list_tool_names(self) -> Tuple[str, ...]:
+        """Return the externally visible tools for this service instance."""
+        return tuple(
+            name for name in TOOL_SCHEMAS
+            if name != "work_item.submit" or self.work_item_submit_enabled
+        )
 
     @staticmethod
     def _validate_session_ops(session_ops: Any) -> None:
@@ -1434,6 +1485,9 @@ class MCPToolService:
         try:
             if name not in TOOL_SCHEMAS:
                 raise ValueError("unknown tool")
+
+            if name == "work_item.submit" and not self.work_item_submit_enabled:
+                raise SessionOpsError("NOT_FOUND", "tool is not available")
 
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError(
@@ -1502,6 +1556,26 @@ class MCPToolService:
                     "items": list(page),
                     "next_cursor": page.next_cursor,
                 }
+
+            elif name == "work_item.capability.grant.v1":
+                data = self._run_db(
+                    lambda: self.store.grant_work_item_capability_v1(
+                        principal, args["work_item_id"], args["target_principal_id"],
+                        args["capability"], args["reason"], args["idempotency_key"],
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
+
+            elif name == "work_item.capability.revoke.v1":
+                data = self._run_db(
+                    lambda: self.store.revoke_work_item_capability_v1(
+                        principal, args["work_item_id"], args["grant_id"],
+                        args["reason"], args["idempotency_key"],
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
 
             elif name == "work_item.spec.update.v1":
                 data = self._run_db(
@@ -1939,7 +2013,7 @@ def build_mcp_server(
                 description=TOOL_DESCRIPTIONS[name],
                 input_schema=TOOL_SCHEMAS[name],
             )
-            for name in TOOL_SCHEMAS
+            for name in service.list_tool_names()
         ]
 
         return types.ListToolsResult(tools=tools)

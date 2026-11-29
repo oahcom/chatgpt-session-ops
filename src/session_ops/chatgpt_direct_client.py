@@ -73,6 +73,21 @@ def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> 
             pass
 
 
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    """Close SQLite handles after context-managed commit/rollback.
+
+    sqlite3.Connection.__exit__ commits or rolls back but does not close.
+    DirectClient uses with self._connect() in its long-lived worker path;
+    returning this subclass prevents one leaked file descriptor per operation.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
 
@@ -344,7 +359,9 @@ class ChatGPTDirectClient:
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(str(self.database_path), timeout=10)
+        conn = sqlite3.connect(
+            str(self.database_path), timeout=10, factory=_ClosingSQLiteConnection
+        )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys=ON")
@@ -1517,10 +1534,13 @@ class ChatGPTDirectClient:
     ):
         """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
 
-        This private v1 entrypoint persists the immutable Attempt/Job/receipt
-        contract and schedules the committed Job on the in-process executor.
-        It is not registered as a public MCP tool; callers must already hold
-        the verified WorkItem owner context.
+        This private v1 entrypoint backs the authenticated work_item.submit
+        MCP tool and persists the immutable Attempt/Job/receipt contract before
+        scheduling the committed Job on the in-process executor. The MCP
+        service requires session_ops.work_item.write and
+        session_ops.chatgpt.session.write and supplies tenant/principal from the
+        verified AuthContext. Never source those identities from tool arguments
+        or treat this as a generic enqueue API.
         """
         if self._closed:
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
@@ -2322,8 +2342,8 @@ class ChatGPTDirectClient:
             return
         try:
             if row["operation"] == "work_item.submit.v1":
-                # The private WorkItem worker path is now connected. Public MCP
-                # registration remains disabled pending ADR-001 authorization.
+                # Public MCP admission is registered in mcp_server and reaches
+                # this worker only after authenticated durable Attempt admission.
                 result = self._run_work_item_submit(row)
             else:
                 result = self._run_operation(row)
@@ -2435,8 +2455,8 @@ class ChatGPTDirectClient:
     def _run_work_item_submit(self, row):
         """Private Attempt-aware worker: CLI → durable receipt → atomic finalization.
 
-        It is reachable only through the internal WorkItem worker dispatch; no
-        public MCP submit tool is registered by this change.
+        It is reachable only through internal WorkItem worker dispatch after
+        the public MCP tool has authenticated and persisted the Attempt/Job.
         """
         context = row.get("_work_item_attempt") if isinstance(row, dict) else None
         if not isinstance(context, dict):

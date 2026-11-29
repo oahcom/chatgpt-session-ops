@@ -208,6 +208,186 @@ class WorkItemV2SpecTests(unittest.TestCase):
         with self.assertRaises(NotAuthorized):
             self.store.list_sessions(self.owner, work_item_id)
 
+    def test_capability_grant_revoke_is_owner_only_and_append_only(self):
+        created = self.create()
+        key = str(uuid.uuid4())
+        grant = self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "worker",
+            "assign worker role", key,
+        )
+        replay = self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "worker",
+            "assign worker role", key,
+        )
+        self.assertEqual(replay["grant_id"], grant["grant_id"])
+        with self.assertRaises(AuthorityError):
+            self.store.grant_work_item_capability_v1(
+                self.owner, created["work_item_id"], "owner", "reviewer",
+                "Owner cannot review own work", str(uuid.uuid4()),
+            )
+        reservation_id, _assignment_id, _link_id = self._insert_active_assignment_fixture(
+            created["work_item_id"], state="PREPARED"
+        )
+        revoked = self.store.revoke_work_item_capability_v1(
+            self.owner, created["work_item_id"], grant["grant_id"],
+            "worker assignment complete", str(uuid.uuid4()),
+        )
+        self.assertEqual(revoked["status"], "revoked")
+        conn = sqlite3.connect(self.db)
+        try:
+            events = conn.execute(
+                "SELECT event_type FROM work_item_capability_events WHERE grant_id=? ORDER BY created_at,event_id",
+                (grant["grant_id"],),
+            ).fetchall()
+            grant_row = conn.execute(
+                "SELECT revoked_at,revoked_by_principal_id FROM work_item_capability_grants WHERE grant_id=?",
+                (grant["grant_id"],),
+            ).fetchone()
+            reservation_event = conn.execute(
+                "SELECT event_type,from_state,to_state FROM work_item_assignment_events WHERE reservation_id=?",
+                (reservation_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual([row[0] for row in events], ["granted", "revoked"])
+        self.assertIsNotNone(grant_row[0])
+        self.assertEqual(grant_row[1], self.owner.principal_id)
+        self.assertEqual(tuple(reservation_event), ("reservation_revoked", "PREPARED", "REVOKED"))
+
+    def _insert_active_assignment_fixture(self, work_item_id, state="PROVISIONED"):
+        now = "2026-11-29T12:00:00.000000Z"
+        reservation_id = "asr_" + str(uuid.uuid4())
+        assignment_id = "asgn_" + str(uuid.uuid4())
+        existing_grant = sqlite3.connect(self.db)
+        try:
+            grant_row = existing_grant.execute(
+                "SELECT grant_id FROM work_item_capability_grants "
+                "WHERE work_item_id=? AND principal_id='other' AND capability='worker' AND revoked_at IS NULL",
+                (work_item_id,),
+            ).fetchone()
+        finally:
+            existing_grant.close()
+        if grant_row is None:
+            grant = self.store.grant_work_item_capability_v1(
+                self.owner, work_item_id, "other", "worker", "fixture worker capability",
+                str(uuid.uuid4()),
+            )
+            capability_grant_id = grant["grant_id"]
+        else:
+            capability_grant_id = grant_row[0]
+        link_id = "lnk_" + str(uuid.uuid4())
+        session_id = "session-" + str(uuid.uuid4())
+        attempt_id = "att_" + uuid.uuid4().hex
+        job_id = "job_" + uuid.uuid4().hex
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.execute(
+                "INSERT INTO work_item_assignment_reservations("
+                "reservation_id,assignment_id,work_item_id,tenant_id,principal_id,requested_by_principal_id,capability_grant_id,role,generation,"
+                "spec_version,worker_assignment_id,base_sha,target_head_sha,session_link_id,attempt_id,"
+                "job_id,idempotency_key,request_digest,prompt_template_version,prompt_policy_digest,"
+                "context_policy_digest,capability_profile_digest,state,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,'worker',1,1,NULL,NULL,NULL,?,?,?,?,?,1,?,?,?, ?,?,?)",
+                (reservation_id, assignment_id, work_item_id, "tenant-a", "other", "owner", capability_grant_id, link_id,
+                 attempt_id, job_id, str(uuid.uuid4()), "a" * 64, "b" * 64,
+                 "c" * 64, "d" * 64, state, now, now),
+            )
+            conn.execute(
+                "INSERT INTO session_links(link_id,session_id,work_item_id,linked_at) VALUES (?,?,?,?)",
+                (link_id, session_id, work_item_id, now),
+            )
+            if state == "PROVISIONED":
+                conn.execute(
+                    "INSERT INTO work_item_assignments("
+                    "assignment_id,reservation_id,work_item_id,tenant_id,principal_id,role,generation,"
+                    "spec_version,session_id,session_link_id,worker_assignment_id,base_sha,target_head_sha,"
+                    "prompt_template_version,prompt_policy_digest,context_policy_digest,capability_profile_digest,"
+                    "status,created_at,activated_at) "
+                    "VALUES (?,?,?,?,?,'worker',1,1,?,?,NULL,NULL,NULL,1,?,?,?,'active',?,?)",
+                    (assignment_id, reservation_id, work_item_id, "tenant-a", "other", session_id,
+                     link_id, "a" * 64, "b" * 64, "c" * 64, now, now),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+        return reservation_id, assignment_id, link_id
+
+    def test_spec_update_supersedes_active_assignment_and_unlinks_session(self):
+        created = self.create()
+        _reservation_id, assignment_id, link_id = self._insert_active_assignment_fixture(created["work_item_id"])
+        updated = self.store.update_work_item_spec_v1(
+            self.owner, created["work_item_id"],
+            **self.args(idempotency_key=str(uuid.uuid4()), objective="new spec after assignment"),
+        )
+        self.assertEqual(updated["spec_version"], 2)
+        conn = sqlite3.connect(self.db)
+        try:
+            assignment = conn.execute(
+                "SELECT status FROM work_item_assignments WHERE assignment_id=?", (assignment_id,)
+            ).fetchone()
+            link = conn.execute(
+                "SELECT unlinked_at FROM session_links WHERE link_id=?", (link_id,)
+            ).fetchone()
+            event = conn.execute(
+                "SELECT event_type FROM work_item_assignment_events WHERE assignment_id=?", (assignment_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(assignment[0], "superseded")
+        self.assertIsNotNone(link[0])
+        self.assertEqual(event[0], "superseded")
+
+    def test_capability_grant_replay_survives_target_disable(self):
+        created = self.create()
+        key = str(uuid.uuid4())
+        first = self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "read_context",
+            "grant context access", key,
+        )
+        self.store._principal_directory._records["other"] = PrincipalRecord(
+            "other", "tenant-a", enabled=False
+        )
+        replay = self.store.grant_work_item_capability_v1(
+            self.owner, created["work_item_id"], "other", "read_context",
+            "grant context access", key,
+        )
+        self.assertEqual(replay["grant_id"], first["grant_id"])
+        with self.assertRaises(AuthorityError):
+            self.store.grant_work_item_capability_v1(
+                self.owner, created["work_item_id"], "other", "worker",
+                "disabled principal cannot receive a new grant", str(uuid.uuid4()),
+            )
+
+    def test_assignment_and_reservation_identity_cannot_be_deleted(self):
+        created = self.create()
+        reservation_id, assignment_id, _link_id = self._insert_active_assignment_fixture(created["work_item_id"])
+        conn = sqlite3.connect(self.db)
+        try:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "Assignment identity is immutable"):
+                conn.execute("DELETE FROM work_item_assignments WHERE assignment_id=?", (assignment_id,))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "Assignment reservation history is immutable"):
+                conn.execute("DELETE FROM work_item_assignment_reservations WHERE reservation_id=?", (reservation_id,))
+        finally:
+            conn.close()
+
+    def test_primary_issue_identity_cannot_change_after_assignment(self):
+        created = self.create()
+        self._insert_active_assignment_fixture(created["work_item_id"])
+        with self.assertRaisesRegex(AuthorityError, "immutable"):
+            self.store.update_work_item_spec_v1(
+                self.owner, created["work_item_id"],
+                **self.args(idempotency_key=str(uuid.uuid4()), primary_issue_number=184),
+            )
+
+    def test_ambiguous_provision_reservation_blocks_spec_update(self):
+        created = self.create()
+        self._insert_active_assignment_fixture(created["work_item_id"], state="POST_STARTED")
+        with self.assertRaisesRegex(InvalidTransition, "reconcile"):
+            self.store.update_work_item_spec_v1(
+                self.owner, created["work_item_id"],
+                **self.args(idempotency_key=str(uuid.uuid4()), objective="must wait for reconciliation"),
+            )
+
     def test_legacy_work_item_is_not_synthesized_into_v2(self):
         legacy = self.store.create_work_item(self.owner)
         self.store.initialize()
