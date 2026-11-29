@@ -29,6 +29,9 @@ class SessionOpsError(RuntimeError):
         super().__init__(detail or code)
 
 
+_CLI_GLOBAL_STATE_LOCK = threading.RLock()
+
+
 _DEFAULT_ACCOUNT_HEALTH = (
     ("acct4", "auth_unavailable", "upstream HTTP 401; awaiting authorized reauthentication and read-only probe"),
     ("acct5", "operator_disabled", "operator disabled; do not reauthenticate"),
@@ -61,7 +64,7 @@ class ChatGPTDirectClient:
         self.max_workers = max_workers
         self.max_queue_size = max_queue_size
         self._db_lock = threading.RLock()
-        self._rotation_lock = threading.Lock()
+        self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
         self._prepare_runtime()
         self._initialize_database(legacy_database_path)
@@ -435,14 +438,31 @@ class ChatGPTDirectClient:
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
 
     @staticmethod
-    def _is_requirements_pre_submit(api, status):
+    def _is_known_not_submitted(api, status):
         certainty = getattr(api, "last_send_certainty", None)
-        stage = getattr(api, "last_send_stage", None)
-        if certainty == "NOT_SUBMITTED" and stage == "requirements":
+        if certainty == "NOT_SUBMITTED":
             return True
-        # Compatibility with older/fake adapters that predate explicit
-        # certainty tracking: these statuses are authoritative rejections.
-        return certainty is None and status in (0, 401, 403, 429)
+        # Compatibility with adapters predating certainty tracking.
+        return certainty is None and status in (0, 400, 401, 403, 404, 413, 422, 429)
+
+    @staticmethod
+    def _known_send_failure(api, status):
+        stage = getattr(api, "last_send_stage", None)
+        if stage == "requirements":
+            return ChatGPTDirectClient._requirements_failure(api)
+        if status == 413:
+            return SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the conversation POST with HTTP 413; no conversation was created")
+        if status == 429:
+            return SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rate-limited the conversation POST before accepting it", retryable=True)
+        if status == 401:
+            return SessionOpsError("UNAUTHENTICATED", "ChatGPT rejected the conversation POST authentication")
+        if status == 403:
+            return SessionOpsError("PERMISSION_DENIED", "ChatGPT rejected the conversation POST")
+        if status in (400, 422):
+            return SessionOpsError("INVALID_ARGUMENT", "ChatGPT rejected the conversation payload with HTTP %s" % status)
+        if status == 404:
+            return SessionOpsError("NOT_FOUND", "ChatGPT conversation endpoint returned HTTP 404")
+        return SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT request failed before submission at stage %s" % (stage or "unknown"), retryable=True)
 
     @staticmethod
     def _requirements_failure(api):
@@ -480,25 +500,35 @@ class ChatGPTDirectClient:
                     try:
                         status, path, conv = self._cli.send_prompt(api, None, prompt_path, new_chat=True)
                     except Exception as exc:
-                        if self._is_requirements_pre_submit(api, getattr(api, "last_status", 0)):
-                            raise self._requirements_failure(api) from exc
+                        if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
+                            raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
                         raise
                     conversation_id = str(getattr(conv, "id", None) or conv or "")
-                    if status != 200 or not re.fullmatch(r"[0-9a-f-]{36}", conversation_id) or getattr(conv, "send_truncated", False):
-                        if self._is_requirements_pre_submit(api, status):
-                            raise self._requirements_failure(api)
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but was not fully verified; do not retry")
+                    if status != 200 or not re.fullmatch(r"[0-9a-f-]{36}", conversation_id):
+                        if self._is_known_not_submitted(api, status):
+                            raise self._known_send_failure(api, status)
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but no valid conversation ID was confirmed; do not retry")
                     self._cli.record_conv(conversation_id, api.account, prompt_path)
                     account = api.account
                 else:
                     previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
-                    exit_code = self._cli.create_chat_rotating(prompt_path)
-                    state = self._cli.load_rotation()
-                    last = state.get("last") or {}
-                    conversation_id = last.get("conv_id")
-                    account = last.get("account")
+                    create_result = {}
+                    exit_code = self._cli.create_chat_rotating(prompt_path, result_out=create_result)
+                    conversation_id = create_result.get("conversation_id")
+                    account = create_result.get("account")
+                    terminal_cause = create_result.get("terminal_cause")
+                    if terminal_cause == "SUCCESS":
+                        if (
+                            not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
+                            or conversation_id == previous
+                            or account not in active
+                        ):
+                            raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
+                        # Conversation creation is confirmed even if the reply stream was truncated.
+                        # Preserve ownership and report the reply as unverified instead of losing the landing.
+                        self._store_owner(conversation_id, tenant_id, principal_id, account)
+                        return {"conversation_id": conversation_id, "account": account, "reply_state": "unverified", "receipt_durable": False}
                     if exit_code != 0:
-                        create_result = getattr(self._cli, "LAST_CREATE_RESULT", {})
                         terminal_cause = create_result.get("terminal_cause") if isinstance(create_result, dict) else None
                         if exit_code == 1 and terminal_cause == "HTTP_413":
                             raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
@@ -535,12 +565,12 @@ class ChatGPTDirectClient:
         try:
             status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         except Exception as exc:
-            if self._is_requirements_pre_submit(api, getattr(api, "last_status", 0)):
-                raise self._requirements_failure(api) from exc
+            if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
+                raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
             raise
         if status != 200 or getattr(conv, "send_truncated", False):
-            if self._is_requirements_pre_submit(api, status):
-                raise self._requirements_failure(api)
+            if self._is_known_not_submitted(api, status):
+                raise self._known_send_failure(api, status)
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)
         import hashlib

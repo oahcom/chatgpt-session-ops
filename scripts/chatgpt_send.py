@@ -435,7 +435,6 @@ def _send_exit_code(status, conv=None):
 ROTATION_ORDER = ("acct1", "acct2", "acct3", "acct4", "acct5", "acct6", "nologin")
 ROTATION_PRIMARY = ("acct1", "acct2", "acct3", "acct4", "acct5", "acct6")
 ROTATION_FALLBACK = ("nologin",)
-LAST_CREATE_RESULT = {}
 ROTATION_FILE = os.path.join(BASE, "account-rotation.json")
 CONV_MAP_FILE = os.path.join(BASE, "conv-accounts.json")
 ANON_SESSIONS_FILE = os.path.join(BASE, "anon-sessions.json")
@@ -7747,18 +7746,17 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         return status, None
 
     except Exception as e:
-        if (
-            getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED"
-            and getattr(api, "last_send_stage", None) == "requirements"
-        ):
+        if getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED":
+            stage = getattr(api, "last_send_stage", None) or "preflight"
             attempts.append({
                 "account": name,
                 "status": 0,
-                "detail": "requirements failed before conversation POST",
+                "stage": stage,
+                "detail": "failed before conversation POST; request was not submitted",
             })
             print(
-                "rotate: %s requirements 前置阶段失败，未发送 conversation POST；安全轮转（%s）"
-                % (name, type(e).__name__),
+                "rotate: %s 阶段 %s 失败，conversation POST 未提交；安全轮转（%s）"
+                % (name, stage, type(e).__name__),
                 flush=True,
             )
             return 0, None
@@ -7844,7 +7842,7 @@ def _mark_success(st, name, conv, prompt_file, attempts):
                       "attempts": attempts}, ensure_ascii=False), flush=True)
 
 
-def create_chat_rotating(prompt_file, thinking=None):
+def create_chat_rotating(prompt_file, thinking=None, result_out=None):
     """登录态优先建会话：acct1/acct2/acct3/acct4/acct5/acct6 均分轮转；
     仅当全部都 429 才用匿名兜底。
 
@@ -7865,13 +7863,25 @@ def create_chat_rotating(prompt_file, thinking=None):
         st = mutate_rotation(purge_expired)
 
     outcomes, attempts, skipped = {}, [], {}
-    global LAST_CREATE_RESULT
-    LAST_CREATE_RESULT = {
+    result = {
         "outcomes": outcomes,
         "attempts": attempts,
         "skipped": skipped,
         "terminal_cause": None,
+        "conversation_id": None,
+        "account": None,
+        "send_truncated": False,
     }
+
+    def finish(exit_code, terminal_cause=None, conv=None, account=None):
+        result["terminal_cause"] = terminal_cause
+        result["conversation_id"] = str(getattr(conv, "id", None) or conv or "") or None
+        result["account"] = account
+        result["send_truncated"] = bool(getattr(conv, "send_truncated", False))
+        if result_out is not None:
+            result_out.clear()
+            result_out.update(result)
+        return exit_code
 
     for name in ROTATION_PRIMARY:
         if is_unavailable(st, name):
@@ -7917,8 +7927,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
-            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
-            return 2
+            return finish(2, "OUTCOME_UNKNOWN", account=name)
 
         # Terminal failure: stop immediately.
         # Never attempt another account or anonymous fallback.
@@ -7937,13 +7946,11 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
-            LAST_CREATE_RESULT["terminal_cause"] = "HTTP_413"
-            return 1
+            return finish(1, "HTTP_413", account=name)
 
         if conv:
             _mark_success(st, name, conv, prompt_file, attempts)
-            LAST_CREATE_RESULT["terminal_cause"] = "SUCCESS"
-            return _send_exit_code(status, conv)
+            return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
 
         if status == 200:
             print(
@@ -7962,8 +7969,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
-            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
-            return 0
+            return finish(0, "OUTCOME_UNKNOWN", account=name)
 
     # 强制思考模式：四个登录态都不能提供 -t- 模型时，
     # 必须明确失败，不允许匿名兜底，也不允许 auto 降级。
@@ -7997,8 +8003,7 @@ def create_chat_rotating(prompt_file, thinking=None):
             ),
             flush=True,
         )
-        LAST_CREATE_RESULT["terminal_cause"] = "THINKING_MODEL_UNAVAILABLE"
-        return 1
+        return finish(1, "THINKING_MODEL_UNAVAILABLE")
 
     block = anon_fallback_block_reason(st, outcomes)
 
@@ -8020,8 +8025,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 "勿用于需留存的长任务",
                 flush=True,
             )
-            LAST_CREATE_RESULT["terminal_cause"] = "SUCCESS"
-            return _send_exit_code(status, conv)
+            return finish(_send_exit_code(status, conv), "SUCCESS", conv, "nologin")
 
         if status == 200:
             print(
@@ -8040,8 +8044,7 @@ def create_chat_rotating(prompt_file, thinking=None):
                 ),
                 flush=True,
             )
-            LAST_CREATE_RESULT["terminal_cause"] = "OUTCOME_UNKNOWN"
-            return 0
+            return finish(0, "OUTCOME_UNKNOWN", account="nologin")
 
         outcomes["nologin"] = status
 
@@ -8059,10 +8062,7 @@ def create_chat_rotating(prompt_file, thinking=None):
         ),
         flush=True,
     )
-    LAST_CREATE_RESULT["terminal_cause"] = (
-        "ANON_FALLBACK_BLOCKED" if block is not None else "ALL_ACCOUNTS_FAILED"
-    )
-    return 1
+    return finish(1, "ANON_FALLBACK_BLOCKED" if block is not None else "ALL_ACCOUNTS_FAILED")
 
 def rotation_summary():
     st = load_rotation()

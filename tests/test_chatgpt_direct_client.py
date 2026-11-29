@@ -424,14 +424,15 @@ def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcom
 
     class FakeCli:
         ROTATION_PRIMARY = ()
-        LAST_CREATE_RESULT = {"terminal_cause": terminal_cause, "outcomes": outcomes or {}}
 
         @staticmethod
         def load_rotation():
             return {"last": None}
 
         @staticmethod
-        def create_chat_rotating(prompt_path):
+        def create_chat_rotating(prompt_path, result_out=None):
+            if result_out is not None:
+                result_out.update({"terminal_cause": terminal_cause, "outcomes": outcomes or {}})
             return exit_code
 
     client._cli = FakeCli()
@@ -542,7 +543,6 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
             def submit(self, function, *args):
                 return None
 
-        client._executor.shutdown(wait=True)
         client._executor = DeferredExecutor()
 
         class FakeApi:
@@ -569,3 +569,107 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
         assert job["status"] == "failed"
         assert job["outcome_unknown"] is False
         assert job["error"] == {"code": "UNAUTHENTICATED", "retryable": False}
+
+
+def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path):
+    client = make_client(tmp_path)
+    conversation_id = "12345678-1234-4234-8234-123456789abc"
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None):
+            result_out.update({
+                "terminal_cause": "SUCCESS",
+                "conversation_id": conversation_id,
+                "account": "acct1",
+                "send_truncated": True,
+                "outcomes": {"acct1": 200},
+            })
+            return 3
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key="truncated-known-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "succeeded"
+    assert job["outcome_unknown"] is False
+    assert job["result"]["conversation_id"] == conversation_id
+    assert job["result"]["reply_state"] == "unverified"
+    assert client._owner(conversation_id, "t1", "p1")["account"] == "acct1"
+
+
+def test_direct_clients_share_process_wide_cli_state_lock(tmp_path):
+    first = make_client(tmp_path / "first")
+    second = make_client(tmp_path / "second")
+    try:
+        assert first._rotation_lock is second._rotation_lock
+    finally:
+        first._executor.shutdown(wait=True)
+        second._executor.shutdown(wait=True)
+
+
+def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tmp_path):
+    for operation, status, expected_code in (
+        ("session.create", 413, "RESOURCE_EXHAUSTED"),
+        ("session.create", 401, "UNAUTHENTICATED"),
+        ("session.create", 403, "PERMISSION_DENIED"),
+        ("session.create", 429, "RESOURCE_EXHAUSTED"),
+        ("session.send", 413, "RESOURCE_EXHAUSTED"),
+        ("session.send", 401, "UNAUTHENTICATED"),
+        ("session.send", 403, "PERMISSION_DENIED"),
+        ("session.send", 429, "RESOURCE_EXHAUSTED"),
+    ):
+        client = make_client(tmp_path / f"{operation}-{status}")
+
+        class DeferredExecutor:
+            def submit(self, function, *args):
+                return None
+
+        client._executor = DeferredExecutor()
+
+        class FakeApi:
+            account = "acct1"
+            last_send_certainty = "NOT_SUBMITTED"
+            last_send_stage = "conversation_post"
+            last_status = status
+
+        api = FakeApi()
+        class FakeCli:
+            ROTATION_PRIMARY = ("acct1",)
+            ChatGPTAPI = staticmethod(lambda account: api)
+            send_prompt = staticmethod(lambda *args, **kwargs: (status, None, None))
+            record_conv = staticmethod(lambda *args, **kwargs: None)
+
+        client._cli = FakeCli()
+        arguments = {"account": "acct1"}
+        if operation == "session.send":
+            client._store_owner("conv-1", "t1", "p1", "acct1")
+            arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+        queued = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation=operation,
+            arguments=arguments, idempotency_key=f"post-reject-{operation}-{status}",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            client._execute_job(queued["job_id"])
+        job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+        assert job["status"] == "failed", (operation, status, job)
+        assert job["outcome_unknown"] is False, (operation, status, job)
+        assert job["error"]["code"] == expected_code, (operation, status, job)
+        assert job["error"]["retryable"] is (status == 429), (operation, status, job)
