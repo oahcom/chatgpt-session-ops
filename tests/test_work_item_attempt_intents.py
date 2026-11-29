@@ -1714,6 +1714,92 @@ def test_restart_reconciles_accepted_work_item_without_reposting(tmp_path, monke
         restarted.stop()
 
 
+def test_restart_retries_accepted_reconciliation_after_prior_unknown_failure(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+    user_message_id = str(uuid.uuid4())
+    client.mark_work_item_submit_post_started(
+        intent["job_id"], intent["attempt_id"], user_message_id
+    )
+    client.mark_work_item_submit_submitted(
+        intent["job_id"], intent["attempt_id"], user_message_id, 200
+    )
+    client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+    db_path = client.database_path
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    client.stop()
+
+    monkeypatch.setattr(ChatGPTDirectClient, "_schedule_queued_jobs", lambda _self: ())
+    restarted = ChatGPTDirectClient(
+        db_path,
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        with db_connection(restarted._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state,user_message_id,submitted_at,http_status "
+                "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "queued"
+        assert job["outcome_unknown"] == 0
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert receipt["user_message_id"] == user_message_id
+        assert receipt["submitted_at"]
+        assert receipt["http_status"] == 200
+
+        row = restarted._claim_job(intent["job_id"])
+        assert row is not None
+        api, evidence = make_durable_evidence(
+            restarted, intent, work_item, conversation_id
+        )
+
+        class FakeSession:
+            def close(self):
+                pass
+
+        api.session = FakeSession()
+        api.account = "acct1"
+        calls = []
+
+        def reconcile(*args):
+            calls.append(("GET_RECONCILE", args[7], args[8]))
+            return evidence
+
+        def forbidden_post(*_args, **_kwargs):
+            calls.append(("POST",))
+            raise AssertionError("accepted Attempt must never issue another POST")
+
+        monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
+        monkeypatch.setattr(restarted._cli, "reconcile_work_item_submit", reconcile, raising=False)
+        monkeypatch.setattr(restarted._cli, "execute_work_item_submit", forbidden_post)
+        restarted._run_work_item_submit(row)
+
+        assert calls == [("GET_RECONCILE", user_message_id, 200)]
+        with db_connection(restarted._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "succeeded"
+        assert job["outcome_unknown"] == 0
+        assert receipt["state"] == "FINALIZED"
+    finally:
+        restarted.stop()
+
+
 def test_restart_recovers_evidence_durable_job_by_finalization_only(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result, _api, _evidence = prepare_durable_evidence(client, principal, work_item, conversation_id)
