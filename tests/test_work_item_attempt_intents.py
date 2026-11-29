@@ -92,6 +92,20 @@ def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
     )
 
 
+def test_directclient_closes_read_only_sqlite_connections(tmp_path):
+    if not Path("/proc/self/fd").is_dir():
+        pytest.skip("file-descriptor accounting requires procfs")
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+    try:
+        before = len(os.listdir("/proc/self/fd"))
+        for _ in range(100):
+            assert client._account_health("acct1") == ("active", "")
+        after = len(os.listdir("/proc/self/fd"))
+        assert after <= before + 1
+    finally:
+        client.stop()
+
+
 def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     authority = SecureWorkItemStore(client.database_path)
