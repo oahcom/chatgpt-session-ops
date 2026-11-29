@@ -541,7 +541,7 @@ jobs:
             exit 1
           fi
           RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
-          if [ -z "${RAN}" ] || [ "${RAN}" -lt 4 ]; then
+          if [ -z "${RAN}" ] || [ "${RAN}" -lt 5 ]; then
             echo "::error::e2e run executed ${RAN:-0} tests, expected at least 5"
             exit 1
           fi
