@@ -605,6 +605,7 @@ class ChatGPTDirectClient:
                 WHEN NOT (
                     OLD.state = NEW.state OR
                     (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR
+                    (OLD.state='NOT_SUBMITTED' AND NEW.state='PREPARED' AND OLD.post_started_at IS NULL) OR
                     (OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR
                     (OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))
                 )
@@ -639,6 +640,7 @@ class ChatGPTDirectClient:
                 "WHEN NOT ("
                 "OLD.state = NEW.state OR "
                 "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
+                "(OLD.state='NOT_SUBMITTED' AND NEW.state='PREPARED' AND OLD.post_started_at IS NULL) OR "
                 "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
                 "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
                 ") "
@@ -1637,7 +1639,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json, prompt_path "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -1670,6 +1672,54 @@ class ChatGPTDirectClient:
                     or not existing_receipt["session_link_id"]
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
+                if (
+                    existing_job["status"] == "failed"
+                    and existing_receipt["state"] == "NOT_SUBMITTED"
+                ):
+                    try:
+                        prior_error = json.loads(existing_job["error_json"] or "{}")
+                    except (TypeError, ValueError):
+                        prior_error = {}
+                    if prior_error.get("retryable") is True:
+                        # A NOT_SUBMITTED receipt proves the conversation POST
+                        # was never crossed. Reuse the same immutable Attempt
+                        # and idempotency key, but restore a fresh private prompt
+                        # file before making the durable Job claimable again.
+                        old_prompt_path = existing_job["prompt_path"]
+                        prompt_path = self._write_prompt(prompt)
+                        receipt_reset = conn.execute(
+                            "UPDATE chatgpt_work_item_submit_receipts SET state='PREPARED' "
+                            "WHERE attempt_id=? AND state='NOT_SUBMITTED' AND post_started_at IS NULL",
+                            (existing_attempt["attempt_id"],),
+                        )
+                        job_reset = conn.execute(
+                            "UPDATE chatgpt_jobs SET status='queued',prompt_path=?,started_at=NULL,"
+                            "completed_at=NULL,outcome_unknown=0,error_json=NULL "
+                            "WHERE job_id=? AND status='failed' AND outcome_unknown=0",
+                            (prompt_path, existing_job["job_id"]),
+                        )
+                        if receipt_reset.rowcount != 1 or job_reset.rowcount != 1:
+                            raise SessionOpsError(
+                                "CONFLICT", "retryable NOT_SUBMITTED Attempt could not be safely re-armed"
+                            )
+                        conn.execute("COMMIT")
+                        if old_prompt_path and old_prompt_path != prompt_path:
+                            self._cleanup_prompt_file(old_prompt_path)
+                        scheduled = (
+                            self._dispatch_queued_work_item_job(existing_job["job_id"])
+                            if dispatch else False
+                        )
+                        return {
+                            "attempt_id": existing_attempt["attempt_id"],
+                            "job_id": existing_job["job_id"],
+                            "operation": operation,
+                            "status": "queued",
+                            "created_at": existing_job["created_at"],
+                            "conversation_id": conversation_id,
+                            "request_digest": request_digest,
+                            "scheduled": scheduled,
+                        }
+
                 conn.execute("COMMIT")
                 scheduled = False
                 if dispatch and existing_job["status"] == "queued":
