@@ -1047,7 +1047,7 @@ def test_post_started_checkpoint_rejects_another_attempt_id(tmp_path):
     client._claim_job(intent["job_id"])
 
     with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(intent["job_id"], "att_" + str(uuid.uuid4()))
+        client.mark_work_item_submit_post_started(intent["job_id"], "att_" + str(uuid.uuid4()), str(uuid.uuid4()))
     assert exc.value.code == "NOT_FOUND"
     with db_connection(client._connect()) as conn:
         state = conn.execute(
@@ -1310,10 +1310,12 @@ def make_durable_evidence(client, result, work_item, conversation_id):
     archive.chmod(0o600)
     prompt = "hello"
     with db_connection(client._connect()) as conn:
-        session_link_id = conn.execute(
+        receipt = conn.execute(
             "SELECT session_link_id,user_message_id FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
             (result["job_id"],),
-        ).fetchone()["session_link_id"]
+        ).fetchone()
+    session_link_id = receipt["session_link_id"]
+    user_message_id = receipt["user_message_id"] or str(uuid.uuid4())
     return type("FakeAPI", (), {"base_dir": str(account_dir)})(), {
         "evidence_version": 1,
         "attempt_operation": "work_item.submit.v1",
@@ -1326,12 +1328,7 @@ def make_durable_evidence(client, result, work_item, conversation_id):
         "account": "acct1",
         "http_status": 200,
         "send_certainty": "SUBMITTED",
-        "user_message_id": session_link_id and (
-            conn.execute(
-                "SELECT user_message_id FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
-                (result["job_id"],),
-            ).fetchone()["user_message_id"] or str(uuid.uuid4())
-        ),
+        "user_message_id": user_message_id,
         "assistant_message_id": str(uuid.uuid4()),
         "reply_complete": True,
         "reply_state": "captured",
