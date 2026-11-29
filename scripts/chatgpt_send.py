@@ -7522,6 +7522,12 @@ def _send_prompt_impl(
     api.last_failure_submitted = None
     api.last_failure_status = None
 
+    # Clear per-operation state when an API instance is reused. Requirements
+    # failures are pre-POST and therefore definitely NOT_SUBMITTED.
+    api.last_failure_stage = None
+    api.last_failure_submitted = None
+    api.last_failure_status = None
+
     if api.is_anon:
         # 匿名态 POST 恒 403（Turnstile），必须走浏览器通道
         return send_anon(api, conv_id, prompt_file, text)

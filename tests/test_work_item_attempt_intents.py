@@ -259,6 +259,40 @@ def test_new_idempotency_key_cannot_bypass_unresolved_attempt(tmp_path, receipt_
         client.stop()
 
 
+def test_v0_submit_entrypoint_rejects_v1_work_item_until_assignment_path_exists(tmp_path):
+    client, principal, _legacy_work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        store = SecureWorkItemStore(client.database_path)
+        store.initialize()
+        v1 = store.create_work_item_v1(
+            principal,
+            kind="operational",
+            objective="v1 assignment-only submit",
+            in_scope=["Require active Assignment"],
+            non_goals=[],
+            acceptance_criteria=["Legacy owner submit is rejected"],
+            priority=1,
+            knowledge_commit="a" * 40,
+            knowledge_digest="b" * 64,
+            knowledge_claims=["claim:assignment-bound-submit"],
+            idempotency_key=str(uuid.uuid4()),
+        )
+        with pytest.raises(SessionOpsError) as exc:
+            client._prepare_work_item_submit_intent_locked(
+                tenant_id=principal.tenant_id,
+                principal_id=principal.principal_id,
+                work_item_id=v1["work_item_id"],
+                conversation_id=conversation_id,
+                prompt="must not dispatch without Assignment",
+                idempotency_key=str(uuid.uuid4()),
+                account="auto",
+                dispatch=False,
+            )
+        assert exc.value.code == "CONFLICT"
+    finally:
+        client.stop()
+
+
 def test_same_key_replays_same_attempt_and_job(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     key = str(uuid.uuid4())
@@ -1915,7 +1949,9 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
         row = client._claim_job(intent["job_id"])
         assert row is not None
         client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
-        client._record_job_failure(intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False)
+        client._record_job_failure(
+            intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False, retryable=True
+        )
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
@@ -1928,6 +1964,7 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
         assert job["outcome_unknown"] == 1
         assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
         assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert json.loads(job["error_json"])["retryable"] is False
     finally:
         client.stop()
 
@@ -1937,7 +1974,9 @@ def test_prepared_receipt_overrides_caller_unknown_hint(tmp_path):
     try:
         intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
         assert client._claim_job(intent["job_id"]) is not None
-        client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+        client._record_job_failure(
+            intent["job_id"], "OUTCOME_UNKNOWN", unknown=True, retryable=True
+        )
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
@@ -1950,6 +1989,7 @@ def test_prepared_receipt_overrides_caller_unknown_hint(tmp_path):
         assert job["outcome_unknown"] == 0
         assert json.loads(job["error_json"])["code"] == "NOT_SUBMITTED"
         assert receipt["state"] == "NOT_SUBMITTED"
+        assert json.loads(job["error_json"])["retryable"] is True
     finally:
         client.stop()
 
