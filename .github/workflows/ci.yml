@@ -240,10 +240,10 @@ jobs:
 
           lines = [line.strip() for line in Path("full-pytest.log").read_text().splitlines() if line.strip()]
           summary = lines[-1] if lines else ""
-          passed = re.search(r"\\b(\\d+) passed\\b", summary)
+          passed = re.search(r"\b(\d+) passed\b", summary)
           if not passed or int(passed.group(1)) == 0:
               sys.exit("full pytest suite did not report executed passing tests")
-          if re.search(r"\\b\\d+ (?:failed|error|xfailed|xpassed)\\b", summary):
+          if re.search(r"\b\d+ (?:failed|error|xfailed|xpassed)\b", summary):
               sys.exit("full pytest suite reported a failure, error, or unexpected xfail/xpass")
           print("PASS: full pytest suite ran %d tests under RLIMIT_NOFILE=1024" % int(passed.group(1)))
           PY
