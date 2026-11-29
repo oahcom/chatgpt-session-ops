@@ -1762,6 +1762,13 @@ def test_directclient_work_item_path_runs_cli_checkpoint_receipt_and_atomic_fina
     client.stop()
 
 
+@pytest.mark.parametrize(
+    "crossed_post_checkpoint,expected_code,expected_receipt,expect_cooldown",
+    [
+        (False, "RESOURCE_EXHAUSTED", "NOT_SUBMITTED", True),
+        (True, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN", True),
+    ],
+)
 @pytest.mark.parametrize("retry_after_behavior", ["valid", "missing", "malformed", "raises"])
 def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     tmp_path, monkeypatch, crossed_post_checkpoint, expected_code,
