@@ -5520,6 +5520,9 @@ class ChatGPTAPI:
         ):
             self.last_requirements_failure = {"status": 502, "kind": "invalid_pow_challenge"}
             return None, None
+        # The solver compares hexadecimal prefixes lexicographically; normalize
+        # accepted uppercase hex so equivalent challenges have identical semantics.
+        difficulty = difficulty.lower()
         proof = solve(seed, difficulty)
         if not isinstance(proof, str) or not proof.strip():
             self.last_requirements_failure = {"status": 502, "kind": "pow_solver_failed"}
