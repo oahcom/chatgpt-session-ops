@@ -630,7 +630,9 @@ def test_incomplete_chatgpt_queue_schema_fails_closed(tmp_path, schema_kind):
             )
         conn.execute("BEGIN IMMEDIATE")
         with pytest.raises(AuthorityError, match="queue schema is incomplete"):
-            SecureWorkItemStore._has_in_flight_work_item_submit(conn, "wi_00000000-0000-4000-8000-000000000000")
+            SecureWorkItemStore._has_in_flight_work_item_submit(
+                conn, "wi_00000000-0000-4000-8000-000000000000", "tenant_test", "principal_test"
+            )
         conn.execute("ROLLBACK")
     finally:
         conn.close()
