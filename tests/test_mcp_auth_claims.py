@@ -73,6 +73,24 @@ class TestRequiredScopesForTool(unittest.TestCase):
                 self.assertEqual(required_scopes_for_tool(name), expected)
         self.assertIsInstance(required_scopes_for_tool("work_item.get"), tuple)
 
+    def test_chatgpt_tools_have_explicit_least_privilege_scopes(self):
+        self.assertEqual(
+            required_scopes_for_tool("chatgpt.session.create"),
+            ("session_ops.chatgpt.session.write",),
+        )
+        self.assertEqual(
+            required_scopes_for_tool("chatgpt.session.send"),
+            ("session_ops.chatgpt.session.write",),
+        )
+        self.assertEqual(
+            required_scopes_for_tool("chatgpt.session.list"),
+            ("session_ops.chatgpt.session.read",),
+        )
+        self.assertEqual(
+            required_scopes_for_tool("chatgpt.session.read"),
+            ("session_ops.chatgpt.session.read",),
+        )
+
     def test_unknown_tool_raises(self):
         for name in ("work_item.delete", "", "WORK_ITEM.GET"):
             with self.subTest(tool=name):
