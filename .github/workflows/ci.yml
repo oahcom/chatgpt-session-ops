@@ -462,5 +462,7 @@ jobs:
       - name: Verify Windows fails closed before spawning an adapter
         run: |
           $output = python -m pytest tests/test_memory_adapter_client.py::WindowsPlatformPolicyTestCase -q
-          Write-Output $output
-          if ($LASTEXITCODE -ne 0 -or $output -notmatch "1 passed") { exit 1 }
+          $testExitCode = $LASTEXITCODE
+          $outputText = [string]::Join([Environment]::NewLine, $output)
+          Write-Output $outputText
+          if ($testExitCode -ne 0 -or $outputText -notmatch '1 passed') { exit 1 }
