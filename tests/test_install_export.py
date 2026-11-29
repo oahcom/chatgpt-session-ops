@@ -30,9 +30,11 @@ def _export_file(path: Path, token_suffix: str = "first") -> str:
     return token
 
 
-def _run_install(export_path: Path, account: str, auth_dir: Path):
+def _run_install(export_path: Path, account: str, accounts_dir: Path):
     env = os.environ.copy()
-    env["CHATGPT_AUTH_DIR"] = str(auth_dir)
+    # CHATGPT_AUTH_DIR is the credential root; account slots live under
+    # CHATGPT_AUTH_DIR/accounts/acctN. Pass the parent of accounts_dir.
+    env["CHATGPT_AUTH_DIR"] = str(accounts_dir.parent)
     env["CHATGPT_AUTH_GID"] = str(os.getegid())
     return subprocess.run(
         [sys.executable, str(INSTALL_EXPORT), str(export_path), account],
