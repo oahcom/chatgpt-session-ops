@@ -1,8 +1,9 @@
 """In-process MCP adapter backed by a bounded, durable SQLite job queue.
 
 There is no HTTP sidecar, mTLS client, Gateway service, or external worker.
-The upstream CLI module remains the sole ChatGPT protocol implementation;
-queued jobs are executed by a bounded in-process executor.
+The upstream CLI module remains the sole ChatGPT protocol implementation.
+A dispatcher executor owns durable claims and hands remote work to a separate,
+bounded collector executor so SSE harvesting never occupies dispatcher threads.
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import threading
 import weakref
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -171,7 +172,13 @@ class ChatGPTDirectClient:
                 self._process_lock_files,
                 _PROCESS_CLI_OWNER_LOCK,
             )
-            self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
+            # Dispatcher threads perform durable claim/handoff only. The
+            # collector pool owns long-lived upstream SSE reads and is capped
+            # independently by max_inflight (currently <=4 for VM memory safety).
+            self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-dispatch")
+            self._collector_executor = ThreadPoolExecutor(
+                max_workers=max_inflight, thread_name_prefix="chatgpt-collector"
+            )
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
             self._cli = self._load_cli()
@@ -182,8 +189,13 @@ class ChatGPTDirectClient:
         except BaseException:
             try:
                 executor = getattr(self, "_executor", None)
-                if executor is not None:
-                    executor.shutdown(wait=True, cancel_futures=True)
+                try:
+                    if executor is not None:
+                        executor.shutdown(wait=True, cancel_futures=True)
+                finally:
+                    collector = getattr(self, "_collector_executor", None)
+                    if collector is not None:
+                        collector.shutdown(wait=True, cancel_futures=True)
             finally:
                 try:
                     self._release_process_lock()
@@ -221,7 +233,7 @@ class ChatGPTDirectClient:
                 raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
 
     def stop(self) -> None:
-        """Drain the active send and cancel queued futures for restart recovery."""
+        """Drain dispatchers, then active collectors; leave unstarted Jobs for recovery."""
         with self._lifecycle_lock:
             if self._closed:
                 return
@@ -230,7 +242,15 @@ class ChatGPTDirectClient:
         # the next process start. The bounded active set drains; queued futures
         # are cancelled and remain durable for restart recovery.
         try:
-            self._executor.shutdown(wait=True, cancel_futures=True)
+            # Drain dispatchers first so none can enqueue new collectors after
+            # the collector pool starts shutting down. Then drain the bounded
+            # active SSE/remote-operation set before releasing process locks.
+            try:
+                self._executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                collector = getattr(self, "_collector_executor", None)
+                if collector is not None:
+                    collector.shutdown(wait=True, cancel_futures=True)
         finally:
             try:
                 self._release_process_lock()
@@ -1214,7 +1234,7 @@ class ChatGPTDirectClient:
                         break
                     self._scheduled_jobs[row["job_id"]] = meta
                     try:
-                        self._executor.submit(self._execute_job, row["job_id"])
+                        self._executor.submit(self._dispatch_job, row["job_id"])
                     except RuntimeError:
                         self._scheduled_jobs.pop(row["job_id"], None)
                         break
@@ -1241,7 +1261,7 @@ class ChatGPTDirectClient:
                 # ThreadPoolExecutor.submit returns to this thread.
                 self._scheduled_jobs[row["job_id"]] = meta
                 try:
-                    self._executor.submit(self._execute_job, row["job_id"])
+                    self._executor.submit(self._dispatch_job, row["job_id"])
                 except RuntimeError:
                     self._scheduled_jobs.pop(row["job_id"], None)
                     break
@@ -2302,13 +2322,23 @@ class ChatGPTDirectClient:
             if directory_fd is not None:
                 os.close(directory_fd)
         return True
-    def _execute_job(self, job_id, claim_retry=0):
+    def _dispatch_job(self, job_id, claim_retry=0):
+        """Short-lived dispatcher entrypoint; remote I/O belongs to collectors."""
+        return self._execute_job(job_id, claim_retry=claim_retry, wait_for_completion=False)
+
+    def _execute_job(self, job_id, claim_retry=0, *, wait_for_completion=True):
+        """Claim durably, hand remote work to a collector, and release this worker.
+
+        Direct unit-test callers default to waiting for deterministic assertions.
+        The production scheduler uses _dispatch_job, which returns as soon as
+        the collector owns the claimed row. The account/conversation reservation
+        remains held until the collector completion callback commits the result.
+        """
         try:
             row = self._claim_job(job_id)
         except sqlite3.OperationalError as exc:
             # Claim acquisition is pre-POST. Busy/locked errors leave the Job
-            # queued and are safe to retry with bounded backoff. Other SQLite
-            # failures remain visible to the executor caller/diagnostics.
+            # queued and are safe to retry with bounded backoff.
             message = str(exc).lower()
             if "locked" not in message and "busy" not in message:
                 raise
@@ -2316,9 +2346,7 @@ class ChatGPTDirectClient:
             if claim_retry < len(retry_delays):
                 time.sleep(retry_delays[claim_retry])
                 try:
-                    self._executor.submit(
-                        self._execute_job, job_id, claim_retry + 1
-                    )
+                    self._executor.submit(self._dispatch_job, job_id, claim_retry + 1)
                 except RuntimeError:
                     if self._release_dispatch_reservation(job_id):
                         self._schedule_queued_jobs()
@@ -2333,40 +2361,105 @@ class ChatGPTDirectClient:
             if self._release_dispatch_reservation(job_id):
                 self._schedule_queued_jobs()
             return
-        try:
-            if row["operation"] == "work_item.submit.v1":
-                # Public MCP admission is registered in mcp_server and reaches
-                # this worker only after authenticated durable Attempt admission.
-                result = self._run_work_item_submit(row)
-            else:
-                result = self._run_operation(row)
-            if row["operation"] == "work_item.submit.v1":
-                # The WorkItem finalizer owns the only success commit. The
-                # generic worker must never publish a second, non-atomic one.
-                with self._connect() as conn:
-                    state = conn.execute(
-                        "SELECT status FROM chatgpt_jobs WHERE job_id=?",
-                        (job_id,),
-                    ).fetchone()
-                if state is None or state["status"] not in ("succeeded", "failed"):
-                    raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
-            else:
+
+        collector = getattr(self, "_collector_executor", None)
+        if collector is None:
+            # Compatibility for deliberately __new__-constructed test clients
+            # and controlled embedders: execute synchronously when no collector
+            # pool was initialized. Production always has the bounded pool.
+            future = Future()
+            try:
+                future.set_result(self._run_claimed_job(row))
+            except BaseException as exc:
+                future.set_exception(exc)
+        else:
+            try:
+                future = collector.submit(self._run_claimed_job, row)
+            except RuntimeError:
+                # Collector admission failed before any remote I/O. Restore the
+                # durable claim so restart recovery can safely dispatch the same Job.
                 with self._db_lock, self._connect() as conn:
-                    conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
-        except SessionOpsError as exc:
-            self._record_job_failure(job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN"))
-        except Exception:
-            self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL "
+                        "WHERE job_id=? AND status='running'",
+                        (job_id,),
+                    )
+                if self._release_dispatch_reservation(job_id):
+                    self._schedule_queued_jobs()
+                return
+        completion_committed = threading.Event()
+
+        def finish_collector(completed):
+            try:
+                self._complete_collected_job(job_id, row, completed)
+            finally:
+                completion_committed.set()
+
+        future.add_done_callback(finish_collector)
+        if wait_for_completion:
+            # Future.result() may wake before callbacks finish. Wait for the
+            # durable completion callback as well so direct callers/tests see
+            # the committed Job state, not an intermediate running row.
+            try:
+                future.result()
+            except Exception:
+                pass
+            completion_committed.wait()
+
+    def _run_claimed_job(self, row):
+        if row["operation"] == "work_item.submit.v1":
+            return self._run_work_item_submit(row)
+        return self._run_operation(row)
+
+    def _complete_collected_job(self, job_id, row, future):
+        """Finalize a collector result and release its account/conversation slot."""
+        try:
+            try:
+                result = future.result()
+                if row["operation"] == "work_item.submit.v1":
+                    # The WorkItem finalizer owns the only success commit. The
+                    # generic worker must never publish a second, non-atomic one.
+                    with self._connect() as conn:
+                        state = conn.execute(
+                            "SELECT status FROM chatgpt_jobs WHERE job_id=?",
+                            (job_id,),
+                        ).fetchone()
+                    if state is None or state["status"] not in ("succeeded", "failed"):
+                        raise SessionOpsError(
+                            "FINALIZATION_PENDING",
+                            "WorkItem finalizer did not commit a terminal Job",
+                        )
+                else:
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET status='succeeded',"
+                            "conversation_id=COALESCE(?,conversation_id),resolved_account=?,"
+                            "result_json=?,completed_at=? WHERE job_id=? AND status='running'",
+                            (
+                                result.get("conversation_id"), result.get("account"),
+                                json.dumps(result), _now(), job_id,
+                            ),
+                        )
+            except SessionOpsError as exc:
+                self._record_job_failure(
+                    job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN")
+                )
+            except Exception:
+                self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
             try:
                 with self._connect() as conn:
                     prompt_row = conn.execute(
                         "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)
                     ).fetchone()
-                if prompt_row and prompt_row["prompt_path"] and self._cleanup_prompt_file(prompt_row["prompt_path"]):
+                if (
+                    prompt_row and prompt_row["prompt_path"]
+                    and self._cleanup_prompt_file(prompt_row["prompt_path"])
+                ):
                     with self._connect() as conn:
                         conn.execute(
-                            "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
+                            "UPDATE chatgpt_jobs SET prompt_path=NULL "
+                            "WHERE job_id=? AND prompt_path=?",
                             (job_id, prompt_row["prompt_path"]),
                         )
             finally:
