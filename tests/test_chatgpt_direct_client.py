@@ -426,6 +426,43 @@ def _insert_queued_create(client, job_id, created_at):
         )
 
 
+def test_dispatcher_worker_is_free_while_collector_holds_sse_operation(tmp_path):
+    client = make_client(tmp_path, max_workers=1, max_inflight=1)
+    _insert_queued_send(client, "collector-held", "collector-conv", "acct1", "2026-11-29T00:00:01Z")
+    collector_started = threading.Event()
+    release_collector = threading.Event()
+    worker_probe = threading.Event()
+
+    def slow_remote_operation(_row):
+        collector_started.set()
+        assert release_collector.wait(4)
+        return {"conversation_id": "collector-conv", "account": "acct1", "receipt_durable": True}
+
+    client._run_operation = slow_remote_operation
+    client._schedule_queued_jobs()
+    try:
+        assert collector_started.wait(2), "collector did not start the remote operation"
+        # The one dispatcher worker must have returned after handing off the
+        # claimed row, even though the collector remains blocked on the stream.
+        probe = client._executor.submit(worker_probe.set)
+        assert worker_probe.wait(1), "dispatcher worker remained blocked by upstream generation"
+        probe.result(timeout=1)
+        with client._connect() as conn:
+            status = conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id='collector-held'"
+            ).fetchone()["status"]
+        assert status == "running"
+    finally:
+        release_collector.set()
+    deadline = time.time() + 3
+    while time.time() < deadline:
+        result = client.get_job(principal_id="p1", tenant_id="t1", job_id="collector-held")
+        if result["status"] == "succeeded":
+            break
+        time.sleep(0.01)
+    assert result["status"] == "succeeded"
+
+
 def test_multiworker_scheduler_runs_distinct_accounts_and_serializes_each_account(tmp_path):
     client = make_client(
         tmp_path, max_workers=30, max_inflight=3, max_queue_size=32,
@@ -682,7 +719,9 @@ def test_four_distinct_account_sends_execute_concurrently_without_live_network(t
         time.sleep(0.02)
     assert started == set(job_ids)
     assert states == {job_id: "succeeded" for job_id in job_ids}
-    assert client.max_workers == 30 and client.max_inflight == 4
+    assert client._executor._max_workers == 30
+    assert client._collector_executor._max_workers == 4
+    assert client.max_inflight == 4
 
 
 def test_direct_send_queue_rejects_non_integer_capacity_and_worker_values(tmp_path):
@@ -994,7 +1033,7 @@ def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
         job_id = next(iter(job_ids))
         assert all(result["status"] == "queued" for result in results)
         # The scheduler deduplicates wake-ups for the same durable Job.
-        assert executor.submissions == [(client._execute_job, (job_id,))]
+        assert executor.submissions == [(client._dispatch_job, (job_id,))]
     finally:
         client.stop()
 
@@ -1029,7 +1068,7 @@ def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
     client._execute_job(job_id)
     assert len(executor.submissions) == 1
     function, args = executor.submissions.pop()
-    assert function == client._execute_job
+    assert function == client._dispatch_job
     assert args == (job_id, 1)
     # Exhaustion leaves the durable row queued rather than marking a remote
     # operation failed or unknown; a later idempotent replay can recover it.
@@ -1045,7 +1084,7 @@ def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
         idempotency_key="busy-claim-retry",
     )
     assert replay["job_id"] == job_id
-    assert executor.submissions == [(client._execute_job, (job_id,))]
+    assert executor.submissions == [(client._dispatch_job, (job_id,))]
 
 
 def test_idempotency_key_rejects_different_payload_or_operation(tmp_path):
