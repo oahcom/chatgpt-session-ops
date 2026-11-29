@@ -5700,7 +5700,7 @@ class ChatGPTAPI:
         rows, complete = _scan_mapping(raw_body)
         return [(role, text) for _, role, text in rows], complete
 
-    def save_reply(self, conv_id, pfile, text):
+    def save_reply(self, conv_id, pfile, text, *, require_secure=False):
         """落盘回复全文。默认不截断（旧版静默只留末尾 2 万字，等于丢结论）。
 
         需要控制体积时设 CHATGPT_REPLY_MAX_CHARS（>0 才生效，保留开头并在头部注明）。
@@ -5709,9 +5709,20 @@ class ChatGPTAPI:
         if not text:
             return None
         replies_dir = os.path.join(self.base_dir, "replies")
+        secure_dir_fd_supported = (
+            hasattr(os, "O_NOFOLLOW")
+            and hasattr(os, "O_DIRECTORY")
+            and hasattr(os, "O_NONBLOCK")
+            and hasattr(os, "fchmod")
+            and os.open in getattr(os, "supports_dir_fd", set())
+        )
+        if require_secure and not secure_dir_fd_supported:
+            raise OSError(
+                "secure reply archive requires no-follow directory-handle support"
+            )
         os.makedirs(replies_dir, mode=0o700, exist_ok=True)
         directory_fd = None
-        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod") and os.open in getattr(os, "supports_dir_fd", set()):
+        if secure_dir_fd_supported:
             directory_fd = os.open(
                 replies_dir,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
@@ -5765,7 +5776,7 @@ class ChatGPTAPI:
                         raise OSError("reply archive directory changed during creation")
                     archive_fd = os.open(
                         filename,
-                        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
                         dir_fd=directory_fd,
                     )
                     archive_stat = os.fstat(archive_fd)
@@ -7634,7 +7645,17 @@ def _send_prompt_impl(
     # F-23：不完整的回复照归档（保住唯一副本），但归档文本自带醒目声明——
     # 下游看到这个标记就知道「这不是定稿」，不会把它当完整回复继续操作。
     archived = (completeness_note + reply) if completeness_note else reply
-    path = api.save_reply(real_conv, pfile, archived)
+    require_secure_archive = (
+        _landing_store is not None
+        or _landing_work_item_id is not None
+        or _landing_attempt_id is not None
+    )
+    if require_secure_archive:
+        path = api.save_reply(
+            real_conv, pfile, archived, require_secure=True
+        )
+    else:
+        path = api.save_reply(real_conv, pfile, archived)
 
 
     # D7: only the real successful send path may create consumable evidence.
