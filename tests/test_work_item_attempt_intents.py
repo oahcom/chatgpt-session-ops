@@ -2139,18 +2139,40 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
             "submit",
             lambda fn, *args, **kwargs: fn(*args, **kwargs),
         )
-        replay = client.prepare_work_item_submit_intent(
-            tenant_id=principal.tenant_id,
-            principal_id=principal.principal_id,
-            work_item_id=work_item.work_item_id,
-            conversation_id=conversation_id,
-            prompt="hello",
-            idempotency_key=idempotency_key,
-            dispatch=True,
-        )
-        assert replay["attempt_id"] == intent["attempt_id"]
-        assert replay["job_id"] == intent["job_id"]
-        assert replay["scheduled"] is True
+        barrier = threading.Barrier(3)
+        replays = []
+        replay_errors = []
+
+        def replay_same_key():
+            try:
+                barrier.wait()
+                replays.append(client.prepare_work_item_submit_intent(
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    work_item_id=work_item.work_item_id,
+                    conversation_id=conversation_id,
+                    prompt="hello",
+                    idempotency_key=idempotency_key,
+                    dispatch=True,
+                ))
+            except Exception as exc:
+                replay_errors.append(exc)
+
+        replay_threads = [
+            threading.Thread(target=replay_same_key, daemon=True)
+            for _ in range(2)
+        ]
+        for thread in replay_threads:
+            thread.start()
+        barrier.wait()
+        for thread in replay_threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+        assert replay_errors == []
+        assert len(replays) == 2
+        assert all(replay["attempt_id"] == intent["attempt_id"] for replay in replays)
+        assert all(replay["job_id"] == intent["job_id"] for replay in replays)
+        assert any(replay["scheduled"] for replay in replays)
 
         with db_connection(client._connect()) as conn:
             job = conn.execute(
