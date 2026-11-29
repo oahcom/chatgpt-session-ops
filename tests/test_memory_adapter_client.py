@@ -29,7 +29,7 @@ from src.session_ops.memory_adapter_client import (  # noqa: E402
 )
 
 FAKE_ADAPTER = r'''
-import json, os, sys, time
+import json, os, subprocess, sys, time
 
 scenario = os.environ.get("FAKE_SCENARIO", "store_ok")
 record = os.environ.get("FAKE_RECORD")
@@ -73,6 +73,78 @@ elif scenario == "store_no_memory_id":
     emit(ok({}))
 elif scenario == "retrieve_empty":
     emit(ok({"entries": [], "entries_included": 0, "entries_omitted": 0}))
+elif scenario == "retrieve_oversized_content":
+    emit(ok({"entries": [{
+        "memory_id": "mem-large",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-001",
+        "content": "x" * 8193,
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
+elif scenario == "retrieve_over_requested_limit":
+    entries = []
+    for index in range(2):
+        entries.append({
+            "memory_id": "mem-" + str(index),
+            "work_item_id": payload.get("work_item_id"),
+            "session_id": "session-001",
+            "content": "small content",
+            "provenance": {},
+            "created_at": "2026-11-21T10:00:00Z",
+            "score": 0.9,
+        })
+    emit(ok({"entries": entries}))
+elif scenario == "stdout_flood":
+    sys.stdout.write("x" * 70000)
+    sys.stdout.flush()
+    time.sleep(1)
+elif scenario == "stdout_exact":
+    result = {"memory_id": "mem-exact", "padding": ""}
+    response = ok(result)
+    while True:
+        raw = json.dumps(response) + "\n"
+        remaining = 65536 - len(raw.encode("utf-8"))
+        if remaining == 0:
+            break
+        result["padding"] += "x" * remaining
+        if remaining < 0:
+            raise RuntimeError("could not construct exact stdout frame")
+    sys.stdout.write(raw)
+    sys.stdout.flush()
+elif scenario == "stdout_over":
+    result = {"memory_id": "mem-over", "padding": ""}
+    response = ok(result)
+    while True:
+        raw = json.dumps(response) + "\n"
+        remaining = 65537 - len(raw.encode("utf-8"))
+        if remaining == 0:
+            break
+        result["padding"] += "x" * remaining
+        if remaining < 0:
+            raise RuntimeError("could not construct one-byte-over stdout frame")
+    sys.stdout.write(raw)
+    sys.stdout.flush()
+elif scenario == "stderr_exact":
+    sys.stderr.write("e" * 4096)
+    sys.stderr.flush()
+    emit(ok({"memory_id": "mem-stderr-exact"}))
+elif scenario == "stderr_over":
+    sys.stderr.write("e" * 4097)
+    sys.stderr.flush()
+    emit(ok({"memory_id": "mem-stderr-over"}))
+elif scenario == "stderr_flood":
+    sys.stderr.write("e" * 70000)
+    sys.stderr.flush()
+    time.sleep(1)
+elif scenario == "child_stdout_flood":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    with open(os.environ["FAKE_CHILD_PID_FILE"], "w", encoding="utf-8") as f:
+        f.write(str(child.pid))
+    sys.stdout.write("x" * 70000)
+    sys.stdout.flush()
+    time.sleep(30)
 elif scenario == "retrieve_one":
     emit(ok({"entries": [{
         "memory_id": "mem-1",
@@ -158,6 +230,7 @@ class MemoryAdapterClientTestCase(unittest.TestCase):
         self._saved = {
             "FAKE_SCENARIO": os.environ.get("FAKE_SCENARIO"),
             "FAKE_RECORD": os.environ.get("FAKE_RECORD"),
+            "FAKE_CHILD_PID_FILE": os.environ.get("FAKE_CHILD_PID_FILE"),
         }
         os.environ["FAKE_RECORD"] = str(self.record)
         self.addCleanup(self._restore_env)
@@ -452,30 +525,13 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
         client = self.client("timeout", timeout_seconds=0.3)
         record = self.record
 
-        def timeout_without_waiting(command, **kwargs):
-            with open(record, "a", encoding="utf-8") as f:
-                f.write(
-                    json.dumps(
-                        {
-                            "argv": list(command)[1:],
-                            "raw": kwargs.get("input", ""),
-                        }
-                    )
-                    + "\n"
-                )
-            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
-
-        with mock.patch(
-            "src.session_ops.memory_adapter_client.subprocess.run",
-            timeout_without_waiting,
-        ):
-            with self.assertRaises(MemoryAdapterError) as ctx:
-                client.store(
-                    work_item_id=self.work_item_id,
-                    session_id="session-001",
-                    content="c",
-                    provenance=self.provenance(),
-                )
+        with self.assertRaises(MemoryAdapterError) as ctx:
+            client.store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="c",
+                provenance=self.provenance(),
+            )
         self.assertEqual(ctx.exception.code, "ADAPTER_TIMEOUT")
         self.assertEqual(len(self.invocations()), 1)
 
@@ -577,6 +633,182 @@ class DegradationTestCase(MemoryAdapterClientTestCase):
             [link.session_id for link in store.list_sessions(item.work_item_id)],
             ["6f1c2a3e-0d4b-4c8a-9f11-2b3c4d5e6f70"],
         )
+
+
+class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
+    def test_request_frame_exact_limit_is_accepted_and_one_byte_over_is_rejected(self) -> None:
+        client = self.client("store_ok")
+        payload = {"padding": ""}
+        request = {
+            "contract_version": "0.1",
+            "request_id": "request-exact",
+            "operation": "store",
+            "payload": payload,
+        }
+        empty_size = len(json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")) + 1
+        payload["padding"] = "x" * (65_536 - empty_size)
+        self.assertEqual(len(json.dumps(request, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")) + 1, 65_536)
+        client._invoke("store", payload, "request-exact")
+        calls_before = len(self.invocations())
+        payload["padding"] += "x"
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client._invoke("store", payload, "request-exact")
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(len(self.invocations()), calls_before)
+
+    def test_request_id_exact_limit_is_accepted_and_one_byte_over_is_rejected(self) -> None:
+        client = self.client("store_ok")
+        client._invoke("store", {}, "x" * 128)
+        calls_before = len(self.invocations())
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client._invoke("store", {}, "x" * 129)
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(len(self.invocations()), calls_before)
+
+    def test_query_is_bounded_by_utf8_bytes(self) -> None:
+        client = self.client("retrieve_empty")
+        self.assertEqual(len(client.retrieve(work_item_id=self.work_item_id, query="q" * 8192).entries), 0)
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client.retrieve(work_item_id=self.work_item_id, query="q" * 8193)
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+
+    def test_store_content_is_bounded_by_utf8_bytes(self) -> None:
+        client = self.client("store_ok")
+        client.store(
+            work_item_id=self.work_item_id,
+            session_id="session-001",
+            content="中" * 2730 + "a" * 2,
+            provenance=self.provenance(),
+        )
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client.store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="中" * 2731,
+                provenance=self.provenance(),
+            )
+        self.assertEqual(caught.exception.code, "INVALID_CONTENT")
+
+    def test_metadata_property_count_is_bounded(self) -> None:
+        client = self.client("store_ok")
+        accepted = client.store(
+            work_item_id=self.work_item_id,
+            session_id="session-001",
+            content="ok",
+            provenance=self.provenance(),
+            metadata={f"k{i}": i for i in range(128)},
+        )
+        self.assertTrue(accepted.memory_id)
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client.store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="ok",
+                provenance=self.provenance(),
+                metadata={f"k{i}": i for i in range(129)},
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+
+    def test_metadata_property_names_must_be_strings(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="ok",
+                provenance=self.provenance(),
+                metadata={1: "not a JSON object key"},
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+
+    def test_metadata_envelope_exact_byte_limit_is_accepted_and_one_over_rejected(self) -> None:
+        client = self.client("store_ok")
+        provenance = self.provenance()
+        metadata = {"owner": ""}
+        envelope = {
+            "provenance": {
+                "source_type": provenance.source_type,
+                "source_id": provenance.source_id,
+                "captured_at": provenance.captured_at,
+            },
+            "metadata": metadata,
+        }
+        base_size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+        metadata["owner"] = "x" * (8192 - base_size)
+        exact_size = len(json.dumps(envelope, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+        self.assertEqual(exact_size, 8192)
+        client.store(
+            work_item_id=self.work_item_id,
+            session_id="session-001",
+            content="ok",
+            provenance=provenance,
+            metadata=metadata,
+        )
+        metadata["owner"] += "x"
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client.store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="ok",
+                provenance=provenance,
+                metadata=metadata,
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+
+    def test_retrieved_content_is_bounded_by_utf8_bytes(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("retrieve_oversized_content").retrieve(
+                work_item_id=self.work_item_id, query="q"
+            )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_retrieve_rejects_raw_count_above_requested_limit_before_materializing(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("retrieve_over_requested_limit").retrieve(
+                work_item_id=self.work_item_id, query="q", limit=1
+            )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_subprocess_stdout_is_hard_bounded(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("stdout_flood", timeout_seconds=3).store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="ok",
+                provenance=self.provenance(),
+            )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_stdout_exact_limit_is_accepted(self) -> None:
+        result = self.client("stdout_exact")._invoke("store", {}, "request-exact")
+        self.assertEqual(result["memory_id"], "mem-exact")
+
+    def test_stdout_one_byte_over_limit_is_rejected(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("stdout_over", timeout_seconds=3)._invoke("store", {}, "request-stdout-over")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_stderr_exact_limit_is_accepted(self) -> None:
+        result = self.client("stderr_exact")._invoke("store", {}, "request-stderr")
+        self.assertEqual(result["memory_id"], "mem-stderr-exact")
+
+    def test_subprocess_stderr_overflow_is_hard_bounded(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("stderr_flood", timeout_seconds=3)._invoke("store", {}, "request-stderr-over")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_stderr_one_byte_over_limit_is_rejected(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("stderr_over", timeout_seconds=3)._invoke("store", {}, "request-stderr-over")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_output_overflow_kills_child_process_group(self) -> None:
+        pid_file = Path(self.tmpdir) / "child.pid"
+        os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
+        with self.assertRaises(MemoryAdapterError):
+            self.client("child_stdout_flood", timeout_seconds=3)._invoke("store", {}, "request-child")
+        child_pid = int(pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(child_pid, 0)
 
 
 if __name__ == "__main__":
