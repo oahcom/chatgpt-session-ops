@@ -175,6 +175,31 @@ def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
     assert api.last_send_certainty == "UNKNOWN"
 
 
+def test_execute_work_item_submit_preserves_ambiguous_post_429_status(
+    tmp_path, monkeypatch
+):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+    checkpoints = []
+
+    def ambiguous_post(*_args, **kwargs):
+        kwargs["_before_post_callback"]()
+        raise sender.RemoteSendOutcomeUnknown(
+            "conversation POST returned ambiguous HTTP 429", status=429
+        )
+
+    monkeypatch.setattr(sender, "_send_prompt_impl", ambiguous_post)
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(
+            *args,
+            before_post=lambda: checkpoints.append("POST_STARTED"),
+        )
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+    assert exc.value.status == 429
+    assert checkpoints == ["POST_STARTED"]
+
+
 def test_execute_work_item_submit_preserves_definitive_429_status_before_post(
     tmp_path, monkeypatch
 ):

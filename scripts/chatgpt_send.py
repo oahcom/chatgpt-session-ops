@@ -8176,7 +8176,9 @@ def execute_work_item_submit(
         except Exception:
             pass
         if isinstance(exc, RemoteSendOutcomeUnknown):
-            raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", str(exc), True) from exc
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", str(exc), True, status=exc.status
+            ) from exc
         certainty = getattr(api, "last_send_certainty", "NOT_SUBMITTED")
         unknown = certainty in ("UNKNOWN", "SUBMITTED")
         raise WorkItemSubmitEvidenceError(
