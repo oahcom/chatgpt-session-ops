@@ -14,7 +14,7 @@ env:
   # this revision; this SHA locks the exact MA baseline validated by the SO E2E suite.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
   # SHA in the same PR that depends on it.
-  MA_PINNED_SHA: d07c032665a8e252ecc1d04fe234243342966cf2
+  MA_PINNED_SHA: 2ed8b9f1b90434fd15be77a54ff05f6ab879e96f
 
 jobs:
   unit:
