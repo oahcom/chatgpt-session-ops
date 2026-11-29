@@ -12,6 +12,8 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Compact provenance + metadata envelope | 8,192 UTF-8 bytes |
 | Top-level metadata properties | 128 |
 | Retrieved entries | 50 |
+| Session context entries | 6 |
+| Session context aggregate content | 49,152 UTF-8 bytes |
 | Request ID | 128 UTF-8 bytes |
 
 The client bounds serialization before spawning, drains child stdout/stderr with

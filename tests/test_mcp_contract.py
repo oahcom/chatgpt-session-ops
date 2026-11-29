@@ -458,6 +458,84 @@ class MCPContractTests(unittest.TestCase):
 
         self.assert_error(result, "RESOURCE_EXHAUSTED")
 
+    def test_session_context_aggregate_utf8_budget_exact_and_one_over(self):
+        adapter_module = importlib.import_module(
+            "src.session_ops.memory_adapter_client"
+        )
+        mcp_module = importlib.import_module("src.session_ops.mcp_server")
+
+        class SixEntryMemoryAdapterClient(FakeMemoryAdapterClient):
+            def retrieve(self, *, work_item_id, session_id, query, limit):
+                return SimpleNamespace(
+                    entries=[
+                        SimpleNamespace(
+                            memory_id=f"memory-{index}",
+                            session_id=session_id,
+                            content="😀" * 2048,
+                            provenance={"source": "test"},
+                            created_at="2026-01-01T00:00:00Z",
+                            score=0.9,
+                        )
+                        for index in range(6)
+                    ]
+                )
+
+        with patch.object(adapter_module, "MemoryAdapterClient", SixEntryMemoryAdapterClient):
+            configured = MCPToolService(self.store, memory_adapter=["python", "-m", "memory_adapter"])
+            exact = self.dispatch(
+                "session.context",
+                {"session_id": SESSION_ID, "query": "aggregate boundary", "limit": 6},
+                service=configured,
+            )
+        self.assert_success(exact)
+        self.assertEqual(len(exact["data"]["entries"]), 6)
+        self.assertEqual(
+            sum(len(entry["content"].encode("utf-8")) for entry in exact["data"]["entries"]),
+            49_152,
+        )
+
+        with (
+            patch.object(adapter_module, "MemoryAdapterClient", SixEntryMemoryAdapterClient),
+            patch.object(mcp_module, "MAX_CONTEXT_TOTAL_CONTENT_BYTES", 49_151),
+        ):
+            configured = MCPToolService(self.store, memory_adapter=["python", "-m", "memory_adapter"])
+            over = self.dispatch(
+                "session.context",
+                {"session_id": SESSION_ID, "query": "aggregate one over", "limit": 6},
+                service=configured,
+            )
+        self.assert_error(over, "RESOURCE_EXHAUSTED")
+
+    def test_session_context_rejects_raw_entry_count_over_six(self):
+        adapter_module = importlib.import_module(
+            "src.session_ops.memory_adapter_client"
+        )
+
+        class SevenEntryMemoryAdapterClient(FakeMemoryAdapterClient):
+            def retrieve(self, *, work_item_id, session_id, query, limit):
+                return SimpleNamespace(
+                    entries=[
+                        SimpleNamespace(
+                            memory_id=f"memory-{index}",
+                            session_id=session_id,
+                            content="small entry",
+                            provenance={"source": "test"},
+                            created_at="2026-01-01T00:00:00Z",
+                            score=0.9,
+                        )
+                        for index in range(7)
+                    ]
+                )
+
+        with patch.object(adapter_module, "MemoryAdapterClient", SevenEntryMemoryAdapterClient):
+            configured = MCPToolService(self.store, memory_adapter=["python", "-m", "memory_adapter"])
+            result = self.dispatch(
+                "session.context",
+                {"session_id": SESSION_ID, "query": "entry count over", "limit": 6},
+                service=configured,
+            )
+        self.assert_error(result, "RESOURCE_EXHAUSTED")
+
     # --------------------------------------------------------------
     # Authentication and identity isolation
     # --------------------------------------------------------------
