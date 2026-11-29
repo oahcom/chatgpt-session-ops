@@ -751,6 +751,14 @@ class ChatGPTDirectClient:
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='PREPARED')"
             )
             conn.execute(
+                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                "outcome_unknown=0,error_json=NULL WHERE status='running' "
+                "AND operation='work_item.submit.v1' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='POST_STARTED' "
+                "AND r.submitted_at IS NOT NULL AND r.http_status=200 AND r.user_message_id IS NOT NULL)"
+            )
+            conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
                 "WHERE status='running' AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
@@ -2309,7 +2317,8 @@ class ChatGPTDirectClient:
             attempt_context = None
             if queued["operation"] == "work_item.submit.v1":
                 receipt_state = conn.execute(
-                    "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                    "SELECT state,submitted_at,http_status,user_message_id "
+                    "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
                     (job_id,),
                 ).fetchone()
                 if receipt_state and receipt_state["state"] == "EVIDENCE_DURABLE":
@@ -2327,7 +2336,16 @@ class ChatGPTDirectClient:
                     # This checks Attempt ↔ Job ↔ WorkItem ↔ owner ↔ session,
                     # plus the exact prompt bytes and digest, while the same
                     # IMMEDIATE transaction excludes finish/pause/admission.
-                    attempt_context = self._work_item_attempt_context(conn, job_id)
+                    allow_accepted_reconcile = bool(
+                        receipt_state
+                        and receipt_state["state"] == "POST_STARTED"
+                        and receipt_state["submitted_at"]
+                        and receipt_state["http_status"] == 200
+                        and receipt_state["user_message_id"]
+                    )
+                    attempt_context = self._work_item_attempt_context(
+                        conn, job_id, allow_post_started=allow_accepted_reconcile
+                    )
                 except SessionOpsError as exc:
                     # Receipt state distinguishes pre-POST validation failure
                     # from an already-started remote side effect. Preserve the
@@ -2624,22 +2642,48 @@ class ChatGPTDirectClient:
         api = self._cli.ChatGPTAPI(account=context["account"])
         try:
             try:
-                evidence = self._cli.execute_work_item_submit(
-                    api,
-                    context["attempt_id"],
-                    context["work_item_id"],
-                    context["conversation_id"],
-                    context["session_link_id"],
-                    row["prompt_path"],
-                    context["_prompt_text"],
-                    before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
-                        row["job_id"], context["attempt_id"], user_message_id
-                    ),
-                    on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
-                        row["job_id"], context["attempt_id"], user_message_id, status
-                    ),
-                )
+                if context["submitted_at"] is not None:
+                    if (
+                        context["http_status"] != 200
+                        or not context["user_message_id"]
+                    ):
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "accepted WorkItem checkpoint is incomplete; refusing another POST",
+                        )
+                    evidence = self._cli.reconcile_work_item_submit(
+                        api,
+                        context["attempt_id"],
+                        context["work_item_id"],
+                        context["conversation_id"],
+                        context["session_link_id"],
+                        row["prompt_path"],
+                        context["_prompt_text"],
+                        context["user_message_id"],
+                        context["http_status"],
+                    )
+                else:
+                    evidence = self._cli.execute_work_item_submit(
+                        api,
+                        context["attempt_id"],
+                        context["work_item_id"],
+                        context["conversation_id"],
+                        context["session_link_id"],
+                        row["prompt_path"],
+                        context["_prompt_text"],
+                        before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
+                            row["job_id"], context["attempt_id"], user_message_id
+                        ),
+                        on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
+                            row["job_id"], context["attempt_id"], user_message_id, status
+                        ),
+                    )
             except Exception as exc:
+                if context["submitted_at"] is not None:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "ChatGPT accepted this WorkItem POST, but read-only reconciliation did not complete; no resend was attempted",
+                    ) from exc
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
                     cooldown_persisted = self._cooldown_bound_account_after_429(
