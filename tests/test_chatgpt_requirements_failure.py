@@ -119,6 +119,7 @@ def test_attempt_create_cools_account_for_requirements_429():
     assert conv is None
     assert state["failures"]["acct1"] == 1
     assert "429" in state["unavailable"]["acct1"]["reason"]
+    assert state["unavailable"]["acct1"]["ttl"] == 5
     assert attempts[0]["stage"] == "requirements"
     assert attempts[0]["submitted"] is False
 
@@ -241,6 +242,7 @@ def test_attempt_create_stops_when_429_cooldown_persistence_fails():
     assert sender.LAST_CREATE_FAILURE["account"] == "acct1"
     assert sender.LAST_CREATE_FAILURE["status"] == 429
     assert sender.LAST_CREATE_FAILURE["submitted"] is False
+    assert sender.LAST_CREATE_FAILURE["cooldown_seconds"] == 5
 
 
 def test_create_rotation_stops_on_429_cooldown_persistence_failure():
