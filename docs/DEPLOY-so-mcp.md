@@ -1706,3 +1706,32 @@ to issue the required scopes and verified claims. Source-level mapping tests
 do not prove that the external issuer grants them.
 
 Do not set this flag in production until the ADR #209 release gates have independently passed: real ChatGPT Work OAuth scope issuance, subscription/handshake, same-conversation idle-to-terminal-event processing and auto-resume, observability, release provenance, and rehearsed rollback. A successful CI run or local staging smoke test is not authorization to enable the public tool. Invalid flag values fail startup rather than implicitly enabling the feature.
+
+## WorkItem submit acceptance checkpoint and restart recovery
+
+The private v1 `work_item.submit` worker persists a canonical UUIDv4
+`user_message_id` with the one-time `POST_STARTED` checkpoint before issuing
+the conversation POST. When HTTP 200 response headers arrive, the response
+callback durably records `submitted_at` and `http_status=200` before reading
+the potentially long SSE body. This acceptance checkpoint is independent of
+SSE completion.
+
+On restart, a `POST_STARTED` receipt without a durable HTTP-200 acceptance
+checkpoint is conservatively reconciled as `OUTCOME_UNKNOWN` and is never
+POSTed again. A receipt with the complete HTTP-200 checkpoint may be requeued
+for read-only reconciliation against the same pinned account and conversation.
+That path performs a conversation GET only; it verifies the exact user
+message, a direct child assistant message in a terminal successful state, and
+the complete reply mapping before archiving evidence. It must never call the
+conversation POST path. Before each GET it revalidates the pinned account's
+operator-disable, health and cooldown state. A GET-side HTTP 429 persists the
+bounded `Retry-After` cooldown for that same account; reconciliation waits for
+the account to become eligible and never rotates the accepted conversation.
+
+If the conversation GET cannot yet prove a complete reply, the receipt remains
+`OUTCOME_UNKNOWN` with its acceptance checkpoint intact. A later process
+recovery may repeat only the GET reconciliation. This preserves the no-resend
+boundary while allowing a response lost during SSE collection to be recovered.
+The existing single-consumer worker and one-active-plus-eight-waiting queue
+contract remain unchanged; this recovery does not authorize dispatcher or
+collector concurrency expansion.

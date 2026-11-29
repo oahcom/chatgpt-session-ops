@@ -2375,6 +2375,10 @@ class ChatGPTDirectClient:
                             "OUTCOME_UNKNOWN",
                             "accepted WorkItem checkpoint is incomplete; refusing another POST",
                         )
+                    # Reconciliation is GET-only, but it must still respect
+                    # the pinned account's operator-disable and 429 cooldown.
+                    # Never rotate an accepted conversation to another account.
+                    self._validate_create_account(context["account"])
                     evidence = self._cli.reconcile_work_item_submit(
                         api,
                         context["attempt_id"],
@@ -2434,6 +2438,25 @@ class ChatGPTDirectClient:
                         )
             except Exception as exc:
                 if context["submitted_at"] is not None:
+                    if getattr(exc, "status", None) == 429:
+                        retry_after = getattr(api, "_retry_after", None)
+                        try:
+                            cooldown_seconds = (
+                                retry_after(60, getattr(api, "last_body", None))
+                                if callable(retry_after) else self._cli.COOLDOWN_429
+                            )
+                        except Exception:
+                            cooldown_seconds = self._cli.COOLDOWN_429
+                        try:
+                            cooldown_seconds = float(cooldown_seconds)
+                        except (TypeError, ValueError, OverflowError):
+                            cooldown_seconds = float(self._cli.COOLDOWN_429)
+                        cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
+                        # This only cools the pinned account; accepted recovery
+                        # remains GET-only and never falls back to a new POST.
+                        self._cooldown_bound_account_after_429(
+                            context["account"], cooldown_seconds=cooldown_seconds
+                        )
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         "ChatGPT accepted this WorkItem POST, but read-only reconciliation did not complete; no resend was attempted",
