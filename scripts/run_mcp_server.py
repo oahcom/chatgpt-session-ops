@@ -31,21 +31,11 @@ from src.session_ops.authority import (
 )
 from src.session_ops.mcp_auth import JWTVerifier
 from src.session_ops.mcp_server import MCPToolService, build_mcp_server
+from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.mcp_events import MCPEventsStore
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
 
-
-SUPPORTED_SCOPES = [
-    "session_ops.work_item.read",
-    "session_ops.work_item.write",
-    "session_ops.session.read",
-    "session_ops.session.write",
-    "session_ops.context.read",
-    "session_ops.access.manage",
-    "session_ops.chatgpt.session.read",
-    "session_ops.chatgpt.session.write",
-]
 
 MEMORY_STDIO_ENV = "SO_MCP_MEMORY_STDIO"
 PRINCIPAL_DIRECTORY_ENV = "SO_MCP_PRINCIPAL_DIRECTORY"

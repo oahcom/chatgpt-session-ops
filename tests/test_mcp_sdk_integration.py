@@ -22,6 +22,7 @@ from src.session_ops.mcp_server import (
     build_mcp_server,
 )
 from src.session_ops.mcp_auth import JWTVerifier
+from src.session_ops.scopes import EVENTS_READ_SCOPE, EVENTS_WRITE_SCOPE
 
 
 @unittest.skipIf(mcp is None, "MCP SDK is not installed")
@@ -229,7 +230,7 @@ class MCPSDKIntegrationTests(unittest.TestCase):
 
             auth = AuthContext(
                 Principal(tenant_id="tenant-a", principal_id="session_ops:user-a"),
-                ["session_ops.chatgpt.session.read", "session_ops.chatgpt.session.write"],
+                [EVENTS_READ_SCOPE, EVENTS_WRITE_SCOPE],
                 "https://issuer.example.test/realm",
                 "user-a",
                 "session_ops",
@@ -273,7 +274,7 @@ class MCPSDKIntegrationTests(unittest.TestCase):
 
             delegate_auth = AuthContext(
                 Principal(tenant_id="tenant-a", principal_id="session_ops:delegate"),
-                ["session_ops.chatgpt.session.read", "session_ops.chatgpt.session.write"],
+                [EVENTS_READ_SCOPE, EVENTS_WRITE_SCOPE],
                 "https://issuer.example.test/realm",
                 "delegate",
                 "session_ops",
@@ -321,7 +322,7 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                     raise AssertionError("unexpected token")
                 return AuthContext(
                     Principal("tenant-a", "session_ops:user-a"),
-                    ["session_ops.chatgpt.session.read", "session_ops.chatgpt.session.write"],
+                    [EVENTS_READ_SCOPE, EVENTS_WRITE_SCOPE],
                     "https://issuer.example.test/realm",
                     "user-a",
                     "session_ops",

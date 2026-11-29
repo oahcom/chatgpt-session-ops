@@ -75,7 +75,31 @@ from scripts.run_mcp_server import (  # noqa: E402
     load_memory_adapter_command,
     main,
     required_env,
+    SUPPORTED_SCOPES as DEPLOYMENT_SUPPORTED_SCOPES,
 )
+
+from src.session_ops.scopes import (
+    EVENTS_READ_SCOPE,
+    EVENTS_WRITE_SCOPE,
+    MCP_BEARER_CHALLENGE_SCOPE,
+    SUPPORTED_SCOPES,
+)
+
+
+class TestOAuthScopeContract(unittest.TestCase):
+    def test_event_scopes_are_shared_by_bearer_challenge_and_metadata(self):
+        self.assertIn(EVENTS_READ_SCOPE, SUPPORTED_SCOPES)
+        self.assertIn(EVENTS_WRITE_SCOPE, SUPPORTED_SCOPES)
+        self.assertEqual(tuple(DEPLOYMENT_SUPPORTED_SCOPES), SUPPORTED_SCOPES)
+        self.assertEqual(MCP_BEARER_CHALLENGE_SCOPE, " ".join(SUPPORTED_SCOPES))
+
+        app = DeploymentASGI(
+            object(),
+            issuer="https://issuer.example.test/realm",
+            audience="https://resource.example.test/mcp",
+        )
+        metadata = json.loads(app._metadata_body)
+        self.assertEqual(tuple(metadata["scopes_supported"]), SUPPORTED_SCOPES)
 
 
 class TestEventsEncryptionKey(unittest.TestCase):

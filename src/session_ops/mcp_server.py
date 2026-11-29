@@ -42,6 +42,11 @@ from src.session_ops.mcp_auth import (
     required_scopes_for_tool,
 )
 from src.session_ops.chatgpt_direct_client import SessionOpsError
+from src.session_ops.scopes import (
+    EVENTS_READ_SCOPE,
+    EVENTS_WRITE_SCOPE,
+    MCP_BEARER_CHALLENGE_SCOPE,
+)
 
 
 DEFAULT_PAGE_SIZE = 25
@@ -1728,18 +1733,7 @@ def build_mcp_server(
 
     resource_origin = resource.scheme + "://" + resource.netloc
 
-    all_scopes = (
-        "session_ops.work_item.read",
-        "session_ops.work_item.write",
-        "session_ops.session.read",
-        "session_ops.session.write",
-        "session_ops.context.read",
-        "session_ops.access.manage",
-        "session_ops.chatgpt.session.read",
-        "session_ops.chatgpt.session.write",
-    )
-
-    challenge_scope = " ".join(all_scopes)
+    challenge_scope = MCP_BEARER_CHALLENGE_SCOPE
 
     async def on_list_tools(ctx: Any, params: Any) -> Any:
         tools = [
@@ -1873,7 +1867,7 @@ def build_mcp_server(
             auth = _event_auth(ctx)
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError("verified authentication context required")
-            auth.require("session_ops.chatgpt.session.read")
+            auth.require(EVENTS_READ_SCOPE)
             events_store._identity(auth)
             return {"events": events_store.event_catalog()}
 
@@ -1881,7 +1875,7 @@ def build_mcp_server(
             auth = _event_auth(ctx)
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError("verified authentication context required")
-            auth.require("session_ops.chatgpt.session.write")
+            auth.require(EVENTS_WRITE_SCOPE)
 
             def create_subscription() -> Any:
                 payload = params.model_dump(by_alias=True, exclude_unset=True)
@@ -1919,7 +1913,7 @@ def build_mcp_server(
             auth = _event_auth(ctx)
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError("verified authentication context required")
-            auth.require("session_ops.chatgpt.session.write")
+            auth.require(EVENTS_WRITE_SCOPE)
             return await asyncio.to_thread(
                 events_store.unsubscribe,
                 auth,
