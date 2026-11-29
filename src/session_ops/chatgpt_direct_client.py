@@ -84,6 +84,7 @@ class ChatGPTDirectClient:
         self._rotation_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._emergency_unavailable_accounts = set()
         self._process_lock_file = self._acquire_process_lock()
         try:
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -545,19 +546,52 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _quarantine_account(self, account: str, reason: str):
+        """Fail closed if the primary rotation cooldown could not be persisted."""
+        self._emergency_unavailable_accounts.add(account)
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'cooldown_persistence_failed', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=excluded.state, reason=excluded.reason,
+                           updated_at=excluded.updated_at""",
+                    (account, reason, _now()),
+                )
+        except Exception:
+            # The in-process quarantine remains active even if the fallback
+            # SQLite write also fails. Restart recovery then requires operator
+            # inspection of the rotation-state persistence failure.
+            pass
+
+    def _load_rotation_state(self):
+        """Read account rotation state before any send; failures are pre-submit."""
+        try:
+            return self._cli.load_rotation()
+        except Exception as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account rotation state cannot be read; send was not attempted",
+            ) from exc
+
     def _active_accounts(self):
         # The vault is intentionally read-only. Validate cookie/token structure
         # from the runtime mirror; writable state remains under runtime_dir.
         self._sync_runtime_accounts()
         accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
-        rotation = self._cli.load_rotation()
+        rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
+        emergency_unavailable = getattr(
+            self, "_emergency_unavailable_accounts", set()
+        )
         return tuple(
             account for account in accounts
             if health.get(account, "active") == "active"
             and account not in operator_disabled
+            and account not in emergency_unavailable
         )
 
     def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
@@ -571,7 +605,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError("INVALID_ARGUMENT", "invalid account")
         if requested_account not in active:
             state, reason = self._account_health(requested_account)
-            operator_disabled = set(self._cli.load_rotation().get("operator_disabled", []))
+            operator_disabled = set(self._load_rotation_state().get("operator_disabled", []))
             if requested_account in operator_disabled:
                 detail = f"account {requested_account} is operator-disabled"
             elif requested_account not in self._available_credential_accounts():
@@ -1746,8 +1780,53 @@ class ChatGPTDirectClient:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
+        rotation = self._load_rotation_state()
+        if self._cli.is_unavailable(rotation, account):
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "recorded session account is rate limited and cooling down; "
+                "conversation ownership prevents account rotation",
+            )
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
+        send_certainty = getattr(api, "last_send_certainty", None)
+        if status == 429 and send_certainty == "NOT_SUBMITTED":
+            # A definitive 429 means the upstream rejected this POST. Preserve
+            # that known outcome, cool down only the session's bound account,
+            # and never rotate an existing conversation to another account.
+            reason = "HTTP 429 限速冷却"
+
+            def record_rate_limit(state):
+                failures = state.setdefault("failures", {})
+                failures[account] = int(failures.get(account, 0) or 0) + 1
+                self._cli.mark_unavailable(
+                    state, account, reason, self._cli.COOLDOWN_429
+                )
+
+            cooldown_persisted = False
+            try:
+                rotation = self._cli.mutate_rotation(record_rate_limit)
+                cooldown = rotation.get("unavailable", {}).get(account)
+                cooldown_persisted = bool(
+                    cooldown and cooldown.get("reason") == reason
+                )
+            except Exception:
+                # The upstream 429 is already authoritative. A local state-file
+                # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
+                cooldown_persisted = False
+            if not cooldown_persisted:
+                self._quarantine_account(
+                    account,
+                    "HTTP 429 received but rotation cooldown persistence failed; "
+                    "manual account recovery required",
+                )
+            detail = (
+                "upstream rejected send with HTTP 429; account cooldown recorded"
+                if cooldown_persisted
+                else "upstream rejected send with HTTP 429; account quarantined "
+                     "because cooldown persistence failed"
+            )
+            raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
         if (
             status != 200
             or getattr(conv, "send_truncated", False)

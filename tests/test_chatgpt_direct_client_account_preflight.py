@@ -60,6 +60,9 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
         self.client.repository_root = Path(__file__).resolve().parents[1]
         self.client.prompt_dir = self.prompts
         self.client._db_lock = threading.RLock()
+        # __new__ bypasses the production constructor; mirror its in-memory
+        # emergency quarantine state for account-preflight unit tests.
+        self.client._emergency_unavailable_accounts = set()
         self.client._executor = _Executor()
         self.client.max_queue_size = 1
         self.client._cli = self.client._load_cli()

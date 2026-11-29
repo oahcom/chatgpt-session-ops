@@ -227,6 +227,17 @@ jobs:
           import os, re, sys
 
           text = open("unit.log", encoding="utf-8", errors="replace").read()
+          unittest_hidden_failure = (
+              r"\b(?:expected failures|unexpected successes)=\s*[1-9]\d*\b"
+          )
+          for sample in (
+              "OK (expected failures=1)",
+              "FAILED (unexpected successes=1)",
+          ):
+              if not re.search(unittest_hidden_failure, sample):
+                  sys.exit("unit unittest hidden-failure guard self-check failed")
+          if re.search(unittest_hidden_failure, "OK (skipped=1)"):
+              sys.exit("unit unittest hidden-failure guard rejected a legitimate skip")
 
           ran = re.search(r"^Ran (\d+) tests?", text, re.M)
           if not ran or int(ran.group(1)) == 0:
@@ -239,6 +250,8 @@ jobs:
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("unit run did not report OK; see unit.log")
+          if re.search(unittest_hidden_failure, text):
+              sys.exit("unit run reported expected failures or unexpected successes")
 
           # Expected skips are derived from the tree, not from a magic number.
           # On a base without the E2E suite the only legitimate skip is the
@@ -341,6 +354,17 @@ jobs:
           import glob, re, sys
 
           text = open("tools-tests.log", encoding="utf-8", errors="replace").read()
+          unittest_hidden_failure = (
+              r"\b(?:expected failures|unexpected successes)=\s*[1-9]\d*\b"
+          )
+          for sample in (
+              "OK (expected failures=1)",
+              "FAILED (unexpected successes=1)",
+          ):
+              if not re.search(unittest_hidden_failure, sample):
+                  sys.exit("tools unittest hidden-failure guard self-check failed")
+          if re.search(unittest_hidden_failure, "OK"):
+              sys.exit("tools unittest hidden-failure guard rejected a clean run")
 
           ran = re.search(r"^Ran (\d+) tests?", text, re.M)
           if not ran:
@@ -353,6 +377,8 @@ jobs:
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("tools run did not report OK; see tools-tests.log")
+          if re.search(unittest_hidden_failure, text):
+              sys.exit("tools run reported expected failures or unexpected successes")
 
           expected = 0
           for path in sorted(glob.glob("tools/tests/test_*.py")):
@@ -430,20 +456,32 @@ jobs:
               match = re.search(r"(\d+)\s+" + label, summary)
               return int(match.group(1)) if match else 0
 
+          for sample, expected in (
+              ("6 passed, 1 xfailed", 1),
+              ("6 passed, 1 xpassed", 1),
+              ("6 passed", 0),
+          ):
+              match = re.search(r"(\d+)\s+(?:xfailed|xpassed)", sample)
+              observed = int(match.group(1)) if match else 0
+              if observed != expected:
+                  sys.exit("SDK pytest xfail/xpass guard self-check failed")
+
           passed = count("passed")
           skipped = count("skipped")
           failed = count("failed")
           errors = count("error")
-          print("sdk integration: passed=%d skipped=%d failed=%d errors=%d"
-                % (passed, skipped, failed, errors))
+          xfailed = count("xfailed")
+          xpassed = count("xpassed")
+          print("sdk integration: passed=%d skipped=%d failed=%d errors=%d xfailed=%d xpassed=%d"
+                % (passed, skipped, failed, errors, xfailed, xpassed))
 
           if skipped:
               sys.exit(
                   "SDK is installed but the integration tests were skipped; "
                   "dependency install or import path is broken"
               )
-          if failed or errors:
-              sys.exit("SDK integration tests failed; see sdk.log")
+          if failed or errors or xfailed or xpassed:
+              sys.exit("SDK integration tests failed or were xfailed/xpassed; see sdk.log")
           if passed < 6:
               sys.exit(
                   "expected at least 6 SDK integration cases, %d ran" % passed
@@ -531,6 +569,12 @@ jobs:
           set -o pipefail
           python -m unittest discover -s tests -p 'test_memory_adapter_e2e.py' -v 2>&1 | tee e2e.log
 
+          if ! printf '%s\n' 'OK (expected failures=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' || \
+             ! printf '%s\n' 'FAILED (unexpected successes=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*'; then
+            echo "::error::e2e hidden-failure guard self-check failed"
+            exit 1
+          fi
+
           # Fail closed: a skip here means the real binary never ran.
           if grep -q "skipped=" e2e.log; then
             echo "::error::e2e job reported skips; the gate must fail instead"
@@ -538,6 +582,10 @@ jobs:
           fi
           if ! grep -q "^OK" e2e.log; then
             echo "::error::e2e run did not report OK; see e2e.log"
+            exit 1
+          fi
+          if grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' e2e.log; then
+            echo "::error::e2e run reported expected failures or unexpected successes"
             exit 1
           fi
           RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
