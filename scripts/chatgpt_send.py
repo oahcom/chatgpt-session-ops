@@ -134,6 +134,8 @@ import hashlib
 import http.client
 import inspect
 import ipaddress
+import math
+import stat
 import json
 import os
 import re
@@ -1421,7 +1423,7 @@ def reply_digest(raw_body):
 
 
 def _load_json(path, default, *, fail_closed=False):
-    """读状态 json。文件损坏时隔离为 .corrupt-<ts> 并告警，而不是静默返回空。
+    """读状态 json。安全状态可要求严格路径/文件类型校验。
 
     静默返回空最危险的地方在于：下一次 _save_json 会把原来的内容永久覆盖掉
     （conv-accounts 最多 500 条归属记录会一次性清空）。
@@ -1429,6 +1431,30 @@ def _load_json(path, default, *, fail_closed=False):
     JSON 但不是预期形状，如手改成 `[]`/`"x"`）。两者同等隔离重建——否则
     同一份不可信输入两种待遇：conv_owner 对非 dict 有守卫，record_conv 没有。
     """
+    if fail_closed:
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError as e:
+            # lexists distinguishes a genuinely absent first-run path from a
+            # dangling symlink, whose target also raises FileNotFoundError.
+            if os.path.lexists(path):
+                raise RuntimeError(
+                    "security-sensitive state path is a dangling link: %s" % path
+                ) from e
+            return copy.deepcopy(default)
+        except OSError as e:
+            raise RuntimeError(
+                "security-sensitive state path cannot be inspected: %s" % path
+            ) from e
+        expected_uid = getattr(os, "geteuid", lambda: info.st_uid)()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != expected_uid
+            or info.st_mode & 0o077
+        ):
+            raise RuntimeError(
+                "security-sensitive state file has unsafe type/owner/mode: %s" % path
+            )
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -1436,7 +1462,11 @@ def _load_json(path, default, *, fail_closed=False):
             raise ValueError("顶层类型不符：期望 %s，实际 %s"
                              % (type(default).__name__, type(data).__name__))
         return data
-    except FileNotFoundError:
+    except FileNotFoundError as e:
+        if fail_closed and os.path.lexists(path):
+            raise RuntimeError(
+                "security-sensitive state path disappeared during read: %s" % path
+            ) from e
         return copy.deepcopy(default)
     except (OSError, ValueError) as e:   # JSONDecodeError 是 ValueError 子类
         if fail_closed:
@@ -2910,11 +2940,46 @@ def _normalize_rotation(st):
     return st
 
 
+def _validate_rotation_admission_state(st):
+    """Reject malformed fields that control account eligibility before normalization."""
+    if not isinstance(st, dict):
+        raise ValueError("rotation state root must be an object")
+    disabled = st.get("operator_disabled", [])
+    if not isinstance(disabled, list):
+        raise ValueError("rotation operator_disabled must be a list")
+    for account in disabled:
+        if account != "nologin" and not _is_account_identity(account):
+            raise ValueError("rotation operator_disabled contains an invalid account")
+    unavailable = st.get("unavailable", {})
+    if not isinstance(unavailable, dict):
+        raise ValueError("rotation unavailable must be an object")
+    for account, item in unavailable.items():
+        if account != "nologin" and not _is_account_identity(account):
+            raise ValueError("rotation unavailable contains an invalid account")
+        if not isinstance(item, dict):
+            raise ValueError("rotation unavailable entry must be an object")
+        for field in ("reason", "at"):
+            if field in item and not isinstance(item[field], str):
+                raise ValueError("rotation unavailable %s must be text" % field)
+        for field, default in (("epoch", 0.0), ("ttl", UNAVAILABLE_TTL)):
+            value = item.get(field, default)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError("rotation unavailable %s must be finite numeric" % field)
+        if float(item.get("ttl", UNAVAILABLE_TTL)) <= 0:
+            raise ValueError("rotation unavailable ttl must be positive")
+
+
 def load_rotation():
     # A genuinely absent first-run file may use defaults. An existing but
-    # unreadable/corrupt file must fail closed: losing disabled/cooldown entries
-    # would silently make previously unavailable accounts eligible again.
-    return _normalize_rotation(_load_json(ROTATION_FILE, {}, fail_closed=True))
+    # unreadable/corrupt file or malformed admission field must fail closed:
+    # losing disabled/cooldown entries could re-enable an unavailable account.
+    state = _load_json(ROTATION_FILE, {}, fail_closed=True)
+    _validate_rotation_admission_state(state)
+    return _normalize_rotation(state)
 
 
 def mutate_rotation(fn):
