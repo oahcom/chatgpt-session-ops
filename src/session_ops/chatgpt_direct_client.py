@@ -541,6 +541,9 @@ class ChatGPTDirectClient:
                     account TEXT NOT NULL,
                     conversation_id TEXT NOT NULL,
                     session_link_id TEXT NOT NULL REFERENCES session_links(link_id) ON DELETE RESTRICT,
+                    user_message_id TEXT,
+                    submitted_at TEXT,
+                    http_status INTEGER,
                     state TEXT NOT NULL CHECK(state IN (
                         'PREPARED','POST_STARTED','EVIDENCE_DURABLE',
                         'FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED','REJECTED'
@@ -606,8 +609,9 @@ class ChatGPTDirectClient:
                 );
             """)
             # CREATE TRIGGER IF NOT EXISTS leaves an older definition in place.
-            # Replace it on every initialization so existing DBs cannot downgrade
-            # POST_STARTED to NOT_SUBMITTED after a remote POST may have begun.
+            # Reinstall the legacy-column-safe transition guard here; the
+            # accepted-checkpoint extension is installed after its additive
+            # columns have been migrated below.
             conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
             conn.execute(
                 "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
@@ -657,6 +661,36 @@ class ChatGPTDirectClient:
                     "WHERE (SELECT COUNT(*) FROM session_links s WHERE s.session_id=r.conversation_id "
                     "AND s.work_item_id=r.work_item_id)=1"
                 )
+            receipt_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_work_item_submit_receipts)")
+            }
+            for column, declaration in (
+                ("user_message_id", "TEXT"),
+                ("submitted_at", "TEXT"),
+                ("http_status", "INTEGER"),
+            ):
+                if column not in receipt_columns:
+                    conn.execute(
+                        "ALTER TABLE chatgpt_work_item_submit_receipts ADD COLUMN %s %s"
+                        % (column, declaration)
+                    )
+            # The accepted-checkpoint transition can only be installed
+            # after legacy databases have the three additive columns.
+            conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
+            conn.execute(
+                "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
+                "BEFORE UPDATE OF state ON chatgpt_work_item_submit_receipts "
+                "WHEN NOT ("
+                "OLD.state = NEW.state OR "
+                "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
+                "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
+                "(OLD.state='OUTCOME_UNKNOWN' AND NEW.state='EVIDENCE_DURABLE' "
+                "AND OLD.submitted_at IS NOT NULL AND OLD.http_status=200 AND OLD.user_message_id IS NOT NULL) OR "
+                "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
+                ") "
+                "BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END"
+            )
             # Recreate after the additive migration so the trigger always
             # protects the session-link identity on old and new databases.
             conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_identity_immutable")
@@ -670,6 +704,15 @@ class ChatGPTDirectClient:
                 "OR OLD.session_link_id IS NOT NEW.session_link_id OR OLD.created_at != NEW.created_at "
                 "BEGIN SELECT RAISE(ABORT, 'WorkItem submit receipt identity is immutable'); END"
             )
+            conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_submission_immutable")
+            conn.execute(
+                "CREATE TRIGGER trg_work_item_submit_receipt_submission_immutable "
+                "BEFORE UPDATE ON chatgpt_work_item_submit_receipts "
+                "WHEN (OLD.user_message_id IS NOT NULL AND OLD.user_message_id IS NOT NEW.user_message_id) "
+                "OR (OLD.submitted_at IS NOT NULL AND OLD.submitted_at IS NOT NEW.submitted_at) "
+                "OR (OLD.http_status IS NOT NULL AND OLD.http_status IS NOT NEW.http_status) "
+                "BEGIN SELECT RAISE(ABORT, 'WorkItem submit acceptance checkpoint is immutable'); END"
+            )
             # The durable POST marker divides safe pre-send recovery from an
             # ambiguous remote side effect. PREPARED has not crossed the POST
             # boundary and may be re-queued; POST_STARTED must never replay.
@@ -680,6 +723,16 @@ class ChatGPTDirectClient:
                 "AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='PREPARED')"
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                "outcome_unknown=0,error_json=NULL WHERE status IN ('running','failed') "
+                "AND operation='work_item.submit.v1' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id "
+                "AND ((chatgpt_jobs.status='running' AND r.state='POST_STARTED') OR "
+                "(chatgpt_jobs.status='failed' AND chatgpt_jobs.outcome_unknown=1 AND r.state='OUTCOME_UNKNOWN')) "
+                "AND r.submitted_at IS NOT NULL AND r.http_status=200 AND r.user_message_id IS NOT NULL)"
             )
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
@@ -1642,7 +1695,8 @@ class ChatGPTDirectClient:
         if row is None:
             raise SessionOpsError("NOT_FOUND", "WorkItem Attempt not found")
         receipt = conn.execute(
-            "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
+            "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, "
+            "session_link_id, state, user_message_id, submitted_at, http_status "
             "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
             (row["attempt_id"],),
         ).fetchone()
@@ -1657,16 +1711,28 @@ class ChatGPTDirectClient:
             or not receipt["session_link_id"]
         ):
             raise SessionOpsError("CONFLICT", "WorkItem submit receipt is missing or inconsistent")
-        if receipt["state"] == "OUTCOME_UNKNOWN" or (
-            receipt["state"] == "POST_STARTED" and not allow_post_started
+        accepted_checkpoint = bool(
+            receipt["submitted_at"]
+            and receipt["http_status"] == 200
+            and receipt["user_message_id"]
+        )
+        if receipt["state"] == "OUTCOME_UNKNOWN" and not (
+            allow_post_started and accepted_checkpoint
+        ):
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "remote POST may have started; this Attempt must not be claimed or replayed",
+            )
+        if receipt["state"] == "POST_STARTED" and not (
+            allow_post_started and accepted_checkpoint
         ):
             raise SessionOpsError(
                 "OUTCOME_UNKNOWN",
                 "remote POST may have started; this Attempt must not be claimed or replayed",
             )
         allowed_receipt_states = {"PREPARED", "EVIDENCE_DURABLE"}
-        if allow_post_started:
-            allowed_receipt_states.add("POST_STARTED")
+        if allow_post_started and accepted_checkpoint:
+            allowed_receipt_states.update(("POST_STARTED", "OUTCOME_UNKNOWN"))
         if receipt["state"] not in allowed_receipt_states:
             raise SessionOpsError("CONFLICT", "WorkItem submit receipt is terminal and cannot be claimed")
         if (
@@ -1722,13 +1788,22 @@ class ChatGPTDirectClient:
         context["account"] = row["account"]
         context["session_link_id"] = receipt["session_link_id"]
         context["receipt_state"] = receipt["state"]
+        context["user_message_id"] = receipt["user_message_id"]
+        context["submitted_at"] = receipt["submitted_at"]
+        context["http_status"] = receipt["http_status"]
         # The worker must send this exact verified text; reopening prompt_path
         # after validation would reintroduce a time-of-check/time-of-use race.
         context["_prompt_text"] = prompt
         return context
 
-    def mark_work_item_submit_post_started(self, job_id, attempt_id):
-        """Durably cross the no-automatic-resend boundary before the remote POST."""
+    def mark_work_item_submit_post_started(self, job_id, attempt_id, user_message_id):
+        """Durably persist message correlation and cross the no-resend boundary."""
+        try:
+            parsed_user_message_id = uuid.UUID(user_message_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("NOT_SUBMITTED", "user message id must be a canonical UUIDv4") from exc
+        if parsed_user_message_id.version != 4 or str(parsed_user_message_id) != user_message_id:
+            raise SessionOpsError("NOT_SUBMITTED", "user message id must be a canonical UUIDv4")
         try:
             # Rotation mutations (including operator-disable) use this same
             # file lock. Hold it through account revalidation and the SQLite
@@ -1780,9 +1855,9 @@ class ChatGPTDirectClient:
                     now = _now()
                     changed = conn.execute(
                         "UPDATE chatgpt_work_item_submit_receipts "
-                        "SET state='POST_STARTED',post_started_at=? "
+                        "SET state='POST_STARTED',post_started_at=?,user_message_id=? "
                         "WHERE attempt_id=? AND job_id=? AND state='PREPARED'",
-                        (now, attempt_id, job_id),
+                        (now, user_message_id, attempt_id, job_id),
                     )
                     if changed.rowcount != 1:
                         raise SessionOpsError("CONFLICT", "WorkItem submit POST authorization was already consumed")
@@ -1794,6 +1869,49 @@ class ChatGPTDirectClient:
                 "NOT_SUBMITTED",
                 "account rotation state lock unavailable before POST",
             ) from exc
+
+    def mark_work_item_submit_submitted(
+        self, job_id, attempt_id, user_message_id, http_status
+    ):
+        """Durably record HTTP acceptance immediately after response headers arrive."""
+        if http_status != 200:
+            raise SessionOpsError("CONFLICT", "only HTTP 200 proves WorkItem submission acceptance")
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            receipt = conn.execute(
+                "SELECT r.state,r.user_message_id,r.submitted_at,r.http_status,j.status,j.operation "
+                "FROM chatgpt_work_item_submit_receipts r "
+                "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                "WHERE r.job_id=? AND r.attempt_id=?",
+                (job_id, attempt_id),
+            ).fetchone()
+            if not receipt or receipt["operation"] != "work_item.submit.v1":
+                raise SessionOpsError("NOT_FOUND", "WorkItem submit receipt not found")
+            if receipt["status"] != "running" or receipt["state"] != "POST_STARTED":
+                raise SessionOpsError("CONFLICT", "WorkItem submission is not awaiting HTTP acceptance")
+            if receipt["user_message_id"] != user_message_id:
+                raise SessionOpsError("CONFLICT", "accepted message id does not match the POST checkpoint")
+            if receipt["submitted_at"] is not None:
+                if receipt["http_status"] != http_status:
+                    raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint changed")
+                conn.execute("COMMIT")
+                return {
+                    "attempt_id": attempt_id, "job_id": job_id,
+                    "state": "SUBMITTED", "submitted_at": receipt["submitted_at"],
+                }
+            submitted_at = _now()
+            changed = conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET submitted_at=?,http_status=? "
+                "WHERE job_id=? AND attempt_id=? AND state='POST_STARTED' AND submitted_at IS NULL",
+                (submitted_at, http_status, job_id, attempt_id),
+            )
+            if changed.rowcount != 1:
+                raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint was concurrently consumed")
+            conn.execute("COMMIT")
+            return {
+                "attempt_id": attempt_id, "job_id": job_id,
+                "state": "SUBMITTED", "submitted_at": submitted_at,
+            }
 
     def persist_work_item_submit_evidence(self, job_id, attempt_id, api, evidence):
         """Persist verified CLI evidence before any local finalization attempt."""
@@ -1819,8 +1937,15 @@ class ChatGPTDirectClient:
                     raise SessionOpsError("CONFLICT", "a different evidence payload is already durable")
                 conn.execute("COMMIT")
                 return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
-            if receipt["state"] != "POST_STARTED":
-                raise SessionOpsError("CONFLICT", "WorkItem evidence requires POST_STARTED state")
+            if receipt["state"] not in ("POST_STARTED", "OUTCOME_UNKNOWN"):
+                raise SessionOpsError("CONFLICT", "WorkItem evidence requires an accepted POST checkpoint")
+            if receipt["user_message_id"] != evidence.get("user_message_id"):
+                raise SessionOpsError("CONFLICT", "WorkItem evidence user message id differs from durable POST identity")
+            if receipt["submitted_at"] is None or receipt["http_status"] != 200:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "WorkItem evidence requires a durable HTTP 200 acceptance checkpoint",
+                )
 
             required = {
                 "evidence_version": 1,
@@ -1914,7 +2039,8 @@ class ChatGPTDirectClient:
             changed = conn.execute(
                 "UPDATE chatgpt_work_item_submit_receipts SET state='EVIDENCE_DURABLE',"
                 "evidence_json=?,evidence_sha256=?,archive_path=?,archive_sha256=?,"
-                "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? AND state='POST_STARTED'",
+                "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? "
+                "AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
                 (encoded, evidence_digest, archive_path, evidence["archive_sha256"],
                  archive_size, _now(), job_id, attempt_id),
             ).rowcount
@@ -2000,7 +2126,8 @@ class ChatGPTDirectClient:
             attempt_context = None
             if queued["operation"] == "work_item.submit.v1":
                 receipt_state = conn.execute(
-                    "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                    "SELECT state,submitted_at,http_status,user_message_id "
+                    "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
                     (job_id,),
                 ).fetchone()
                 if receipt_state and receipt_state["state"] == "EVIDENCE_DURABLE":
@@ -2018,7 +2145,16 @@ class ChatGPTDirectClient:
                     # This checks Attempt ↔ Job ↔ WorkItem ↔ owner ↔ session,
                     # plus the exact prompt bytes and digest, while the same
                     # IMMEDIATE transaction excludes finish/pause/admission.
-                    attempt_context = self._work_item_attempt_context(conn, job_id)
+                    allow_accepted_reconcile = bool(
+                        receipt_state
+                        and receipt_state["state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+                        and receipt_state["submitted_at"]
+                        and receipt_state["http_status"] == 200
+                        and receipt_state["user_message_id"]
+                    )
+                    attempt_context = self._work_item_attempt_context(
+                        conn, job_id, allow_post_started=allow_accepted_reconcile
+                    )
                 except SessionOpsError as exc:
                     # Receipt state distinguishes pre-POST validation failure
                     # from an already-started remote side effect. Preserve the
@@ -2233,19 +2369,75 @@ class ChatGPTDirectClient:
         api = self._cli.ChatGPTAPI(account=context["account"])
         try:
             try:
-                evidence = self._cli.execute_work_item_submit(
-                    api,
-                    context["attempt_id"],
-                    context["work_item_id"],
-                    context["conversation_id"],
-                    context["session_link_id"],
-                    row["prompt_path"],
-                    context["_prompt_text"],
-                    before_post=lambda: self.mark_work_item_submit_post_started(
-                        row["job_id"], context["attempt_id"]
-                    ),
-                )
+                if context["submitted_at"] is not None:
+                    if context["http_status"] != 200 or not context["user_message_id"]:
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "accepted WorkItem checkpoint is incomplete; refusing another POST",
+                        )
+                    evidence = self._cli.reconcile_work_item_submit(
+                        api,
+                        context["attempt_id"],
+                        context["work_item_id"],
+                        context["conversation_id"],
+                        context["session_link_id"],
+                        row["prompt_path"],
+                        context["_prompt_text"],
+                        context["user_message_id"],
+                        context["http_status"],
+                    )
+                else:
+                    try:
+                        evidence = self._cli.execute_work_item_submit(
+                            api,
+                            context["attempt_id"],
+                            context["work_item_id"],
+                            context["conversation_id"],
+                            context["session_link_id"],
+                            row["prompt_path"],
+                            context["_prompt_text"],
+                            before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
+                                row["job_id"], context["attempt_id"], user_message_id
+                            ),
+                            on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
+                                row["job_id"], context["attempt_id"], user_message_id, status
+                            ),
+                        )
+                    except Exception:
+                        # A transport/SSE failure after the HTTP 200 callback is
+                        # not a reason to abandon collection or ever POST again.
+                        # Re-read the durable checkpoint and switch to GET-only
+                        # reconciliation in this same collector if acceptance
+                        # was committed before the failure.
+                        with self._connect() as conn:
+                            accepted = conn.execute(
+                                "SELECT user_message_id,submitted_at,http_status "
+                                "FROM chatgpt_work_item_submit_receipts "
+                                "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
+                                (row["job_id"], context["attempt_id"]),
+                            ).fetchone()
+                        if not accepted or not accepted["submitted_at"]:
+                            raise
+                        context["user_message_id"] = accepted["user_message_id"]
+                        context["submitted_at"] = accepted["submitted_at"]
+                        context["http_status"] = accepted["http_status"]
+                        evidence = self._cli.reconcile_work_item_submit(
+                            api,
+                            context["attempt_id"],
+                            context["work_item_id"],
+                            context["conversation_id"],
+                            context["session_link_id"],
+                            row["prompt_path"],
+                            context["_prompt_text"],
+                            context["user_message_id"],
+                            context["http_status"],
+                        )
             except Exception as exc:
+                if context["submitted_at"] is not None:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "ChatGPT accepted this WorkItem POST, but read-only reconciliation did not complete; no resend was attempted",
+                    ) from exc
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
                     retry_after = getattr(api, "_retry_after", None)
