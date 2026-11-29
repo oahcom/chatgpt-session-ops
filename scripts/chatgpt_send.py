@@ -7966,6 +7966,8 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         reason, ttl = "HTTP 403（PoW/风控，冷却后重试）", COOLDOWN_403
     elif status == 429:
         reason, ttl = "HTTP 429 限速冷却", COOLDOWN_429
+    elif status == 0 and name == "nologin":
+        reason, ttl = "匿名浏览器通道不可用（CDP/Turnstile）", 1800
     elif status == 0:
         last_status = getattr(api, "last_status", 0)
         if last_status == 200:
@@ -7978,8 +7980,6 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
             "HTTP %s requirements unavailable before conversation POST" % status,
             60,
         )
-    elif status == 0 and name == "nologin":
-        reason, ttl = "匿名浏览器通道不可用（CDP/Turnstile）", 1800
 
     def failed(s):
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
