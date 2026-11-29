@@ -2057,8 +2057,11 @@ class ChatGPTDirectClient:
                 raise SessionOpsError("CONFLICT", "WorkItem evidence requires POST_STARTED state")
             if receipt["user_message_id"] != evidence.get("user_message_id"):
                 raise SessionOpsError("CONFLICT", "WorkItem evidence user message id differs from durable POST identity")
-            if receipt["submitted_at"] is not None and receipt["http_status"] != 200:
-                raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint is not HTTP 200")
+            if receipt["submitted_at"] is None or receipt["http_status"] != 200:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "WorkItem evidence requires a durable HTTP 200 acceptance checkpoint",
+                )
 
             required = {
                 "evidence_version": 1,
