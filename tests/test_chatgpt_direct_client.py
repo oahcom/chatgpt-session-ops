@@ -24,7 +24,15 @@ from src.session_ops.chatgpt_direct_client import (
 def _stop_direct_clients_after_each_test():
     yield
     for client in list(_ACTIVE_DIRECT_CLIENTS):
-        client.stop()
+        if hasattr(getattr(client, "_executor", None), "shutdown"):
+            client.stop()
+        else:
+            # Some claim-race tests replace the already-shutdown executor with
+            # a lightweight recorder; release only the lifecycle locks there.
+            client._closed = True
+            client._release_process_lock()
+            client._release_process_cli_owner()
+            _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
 def make_client(tmp_path):
@@ -820,6 +828,7 @@ def test_read_session_preserves_upstream_failure_categories(tmp_path):
                     conversation_id="conv-1", limit=10,
                 )
         assert caught.value.code == expected_code
+        client.stop()
 
 
 def test_live_tail_once_uses_one_request_and_total_timeout(tmp_path, monkeypatch):
