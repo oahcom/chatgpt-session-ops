@@ -1197,3 +1197,93 @@ class MCPEventsStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDefaultPinnedTransportLifecycle(unittest.TestCase):
+    """Verification and delivery both use the guarded, pinned HTTPS transport."""
+
+    def test_callback_verification_and_event_delivery_use_pinned_transport(self):
+        tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(tmp.cleanup)
+        database = str(Path(tmp.name) / "events.sqlite3")
+        auth = SimpleNamespace(
+            principal=SimpleNamespace(tenant_id="tenant-a", principal_id="issuer:user-a")
+        )
+        delivery = {
+            "mode": "webhook",
+            "url": "https://events.example.test/callback/abc",
+            "secret": "whsec_" + base64.b64encode(b"s" * 32).decode(),
+        }
+        resolved = []
+        pinned = []
+        requests = []
+
+        class Response:
+            status = 204
+
+            def __init__(self, url, body):
+                self.url = url
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self.url
+
+            def read(self, limit):
+                return self.body[:limit]
+
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                payload = json.loads(request.data.decode("utf-8"))
+                if payload.get("type") == "verification":
+                    body = json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                else:
+                    body = b""
+                return Response(request.full_url, body)
+
+        class PinnedHandler:
+            def __init__(self, pinned_ip, *, deadline=None, total_timeout=None):
+                pinned.append((pinned_ip, deadline))
+            def cancel_deadlines(self):
+                pass
+
+        store = MCPEventsStore(database, encryption_key=b"k" * 32)
+        with (
+            patch(
+                "src.session_ops.mcp_events._resolve_validated_address",
+                side_effect=lambda url, description, deadline=None: (
+                    resolved.append((url, description, deadline)) or "93.184.216.34"
+                ),
+            ),
+            patch("src.session_ops.mcp_events._PinnedHTTPSHandler", PinnedHandler),
+            patch(
+                "src.session_ops.mcp_events.urllib.request.build_opener",
+                return_value=Opener(),
+            ),
+        ):
+            store.subscribe(auth, {
+                "name": "chatgpt.job.completed",
+                "arguments": {},
+                "delivery": delivery,
+            })
+            store.publish_job_completed(
+                "tenant-a", "issuer:user-a", "job-pinned-transport", "Finished",
+                event_id="evt_pinned_transport",
+            )
+            self.assertEqual(store.deliver_pending(limit=1), 1)
+
+        self.assertEqual(len(requests), 2, "one verification POST and one event POST expected")
+        self.assertEqual(len(resolved), 2, "both POST paths must resolve and validate")
+        self.assertEqual(len(pinned), 2, "both POST paths must install a pinned HTTPS handler")
+        self.assertTrue(all(ip == "93.184.216.34" for ip, _ in pinned))
+        self.assertEqual(
+            [json.loads(request.data.decode("utf-8")).get("type") for request in requests],
+            ["verification", None],
+        )
+
