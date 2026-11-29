@@ -23,6 +23,24 @@ def _service_uid() -> int:
     return getter() if getter is not None else os.getuid()
 
 
+def _absolute_lexical_path(database: str | os.PathLike[str]) -> Path:
+    """Make a path absolute without resolving away symlink components."""
+    return Path(os.path.abspath(os.path.expanduser(os.fspath(database))))
+
+
+def _reject_symlink_components(path: Path) -> None:
+    """Reject symlinks anywhere in the DB path, including its parent chain."""
+    current = Path(path.anchor)
+    for component in path.parts[1:]:
+        current = current / component
+        try:
+            metadata = current.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(metadata.st_mode):
+            raise PermissionError("SQLite path must not contain symlinks: %s" % current)
+
+
 def _secure_regular_file(
     path: Path, *, allow_missing: bool = True, allow_disappear: bool = False
 ) -> None:
@@ -65,9 +83,13 @@ def prepare_private_sqlite_path(database: str | os.PathLike[str]) -> Path | None
     """
     if os.fspath(database) == ":memory:":
         return None
-    path = Path(database).expanduser()
+    path = _absolute_lexical_path(database)
+    _reject_symlink_components(path)
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True, mode=_PRIVATE_DIRECTORY_MODE)
+    # Re-check after mkdir so a symlinked ancestor is never accepted as the
+    # private directory boundary.
+    _reject_symlink_components(path)
     parent_metadata = parent.lstat()
     if not stat.S_ISDIR(parent_metadata.st_mode):
         raise PermissionError("SQLite parent must be a real directory: %s" % parent)
@@ -83,7 +105,8 @@ def secure_sqlite_artifacts(database: str | os.PathLike[str]) -> None:
     """Force the DB and any live SQLite sidecars to service-private mode."""
     if os.fspath(database) == ":memory:":
         return
-    path = Path(database).expanduser()
+    path = _absolute_lexical_path(database)
+    _reject_symlink_components(path)
     _secure_regular_file(path, allow_missing=False)
     for suffix in _SQLITE_SUFFIXES[1:]:
         _secure_regular_file(

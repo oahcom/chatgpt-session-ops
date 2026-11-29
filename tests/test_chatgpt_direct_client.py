@@ -19,6 +19,8 @@ from src.session_ops.chatgpt_direct_client import (
 
 
 def make_client(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp_path, 0o700)
     accounts = tmp_path / "accounts"
     for account in ("acct1", "acct2", "acct4"):
         root = accounts / account
@@ -208,15 +210,19 @@ try:
     )
 except Exception as exc:
     code = getattr(exc, "code", None)
-    print(code or type(exc).__name__)
-    raise SystemExit(0 if code == "SERVICE_UNAVAILABLE" else 2)
+    observed = code or type(exc).__name__
+    print(observed)
+    raise SystemExit(0 if observed == sys.argv[5] else 2)
 else:
     client.stop()
     print("UNEXPECTED_LOCK_ACQUIRED")
     raise SystemExit(3)
 """
         repo_root = Path(__file__).resolve().parents[1]
-        for database_path in (tmp_path / "mcp.sqlite3", alias):
+        for database_path, expected in (
+            (tmp_path / "mcp.sqlite3", "SERVICE_UNAVAILABLE"),
+            (alias, "PermissionError"),
+        ):
             result = subprocess.run(
                 [
                     sys.executable,
@@ -226,6 +232,7 @@ else:
                     str(repo_root),
                     str(tmp_path / "accounts"),
                     str(tmp_path / "runtime"),
+                    expected,
                 ],
                 cwd=repo_root,
                 capture_output=True,
@@ -234,17 +241,23 @@ else:
                 check=False,
             )
             assert result.returncode == 0, result.stderr or result.stdout
-            assert result.stdout.strip() == "SERVICE_UNAVAILABLE"
+            assert result.stdout.strip() == expected
 
-        for database_path in (tmp_path / "mcp.sqlite3", alias):
-            with pytest.raises(SessionOpsError) as exc:
-                ChatGPTDirectClient(
-                    database_path,
-                    repository_root=Path(__file__).resolve().parents[1],
-                    accounts_dir=tmp_path / "accounts",
-                    runtime_dir=tmp_path / "runtime",
-                )
-            assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                tmp_path / "mcp.sqlite3",
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(PermissionError, match="must not contain symlinks"):
+            ChatGPTDirectClient(
+                alias,
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+            )
         with client._connect() as conn:
             row = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id='cgj_live-lock'").fetchone()
         assert row["status"] == "running"

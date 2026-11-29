@@ -22,6 +22,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from src.session_ops.sqlite_security import (
+    prepare_private_sqlite_path,
+    secure_sqlite_artifacts,
+)
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = ""):
@@ -52,7 +57,13 @@ class ChatGPTDirectClient:
         # durable queued jobs. Keep this aligned with the MCP admission bound.
         max_queue_size: int = 9,
     ):
-        self.database_path = Path(database_path)
+        raw_database_path = os.fspath(database_path)
+        if raw_database_path == ":memory:":
+            raise ValueError("the durable ChatGPT job queue requires a file-backed SQLite database")
+        self.database_path = Path(
+            os.path.abspath(os.path.expanduser(raw_database_path))
+        )
+        prepare_private_sqlite_path(self.database_path)
         self.repository_root = Path(repository_root).resolve()
         self.accounts_dir = Path(accounts_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
@@ -124,7 +135,7 @@ class ChatGPTDirectClient:
     def _acquire_process_lock(self) -> Any:
         """Enforce one process per durable queue database."""
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = Path(str(self.database_path.resolve(strict=False)) + ".lock")
+        lock_path = Path(str(self.database_path) + ".lock")
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(lock_path, flags, 0o600)
         try:
@@ -158,10 +169,16 @@ class ChatGPTDirectClient:
             lock_file.close()
 
     def _connect(self):
+        prepare_private_sqlite_path(self.database_path)
         conn = sqlite3.connect(str(self.database_path), timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000")
+            secure_sqlite_artifacts(self.database_path)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
@@ -231,6 +248,8 @@ class ChatGPTDirectClient:
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._db_lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            secure_sqlite_artifacts(self.database_path)
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS chatgpt_session_owners (
                     conversation_id TEXT PRIMARY KEY,

@@ -7,6 +7,7 @@ uses only the Python standard library and a local SQLite database.
 from __future__ import annotations
 
 import re
+import os
 import sqlite3
 import uuid
 from dataclasses import dataclass
@@ -206,7 +207,9 @@ class WorkItemStore:
     def __init__(self, database_path: Path) -> None:
         raw_path = str(database_path)
         self.database_path = (
-            Path(":memory:") if raw_path == ":memory:" else Path(database_path).expanduser().resolve()
+            Path(":memory:")
+            if raw_path == ":memory:"
+            else Path(os.path.abspath(os.path.expanduser(raw_path)))
         )
 
     def _connect(self) -> sqlite3.Connection:

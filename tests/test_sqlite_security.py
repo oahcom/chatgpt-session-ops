@@ -14,6 +14,7 @@ from src.session_ops.sqlite_security import (
 )
 from src.session_ops.work_items import WorkItemStore
 from src.session_ops.mcp_events import MCPEventsStore
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
 
 class PrivateSQLiteTests(unittest.TestCase):
@@ -41,6 +42,38 @@ class PrivateSQLiteTests(unittest.TestCase):
                 finally:
                     connection.close()
             finally:
+                os.umask(previous_umask)
+
+    def test_direct_client_wal_sidecars_are_private_under_umask_0022(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            accounts = root / "accounts"
+            accounts.mkdir(mode=0o700)
+            database = root / "direct" / "jobs.sqlite3"
+            previous_umask = os.umask(0o022)
+            client = None
+            try:
+                client = ChatGPTDirectClient(
+                    database,
+                    repository_root=Path(__file__).resolve().parents[1],
+                    accounts_dir=accounts,
+                    runtime_dir=root / "runtime",
+                )
+                with client._connect() as connection:
+                    connection.execute(
+                        "CREATE TABLE IF NOT EXISTS permission_probe (id INTEGER)"
+                    )
+                    connection.execute("INSERT INTO permission_probe VALUES (1)")
+                self.assertEqual(self._mode(database.parent), 0o700)
+                self.assertEqual(self._mode(database), 0o600)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(database) + suffix)
+                    self.assertTrue(sidecar.exists(), suffix)
+                    self.assertEqual(self._mode(sidecar), 0o600, suffix)
+            finally:
+                if client is not None:
+                    client.stop()
                 os.umask(previous_umask)
 
     def test_events_wal_sidecars_are_private_after_commit_under_umask_0022(self):
@@ -83,9 +116,44 @@ class PrivateSQLiteTests(unittest.TestCase):
             target.write_bytes(b"unchanged")
             link = root / "linked.sqlite3"
             link.symlink_to(target)
-            with self.assertRaisesRegex(PermissionError, "regular non-symlink"):
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
                 prepare_private_sqlite_path(link)
             self.assertEqual(target.read_bytes(), b"unchanged")
+
+    def test_store_entry_points_reject_database_symlinks_before_open(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            target = root / "target.sqlite3"
+            target.write_bytes(b"untouched")
+            os.chmod(target, 0o600)
+            alias = root / "alias.sqlite3"
+            alias.symlink_to(target)
+
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                WorkItemStore(alias).initialize()
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                MCPEventsStore(str(alias), encryption_key=b"k" * 32)
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                ChatGPTDirectClient(
+                    alias,
+                    repository_root=root,
+                    accounts_dir=root / "accounts",
+                    runtime_dir=root / "runtime",
+                )
+            self.assertEqual(target.read_bytes(), b"untouched")
+
+    def test_symlinked_parent_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chmod(root, 0o700)
+            real_parent = root / "private"
+            real_parent.mkdir(mode=0o700)
+            alias_parent = root / "alias"
+            alias_parent.symlink_to(real_parent, target_is_directory=True)
+            with self.assertRaisesRegex(PermissionError, "must not contain symlinks"):
+                prepare_private_sqlite_path(alias_parent / "authority.sqlite3")
+            self.assertFalse((real_parent / "authority.sqlite3").exists())
 
     def test_group_or_world_accessible_database_directory_fails_closed(self):
         with tempfile.TemporaryDirectory() as directory:

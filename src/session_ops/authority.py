@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -434,7 +435,9 @@ class SecureWorkItemStore:
     ) -> None:
         raw_path = str(database_path)
         self.database_path = (
-            Path(":memory:") if raw_path == ":memory:" else Path(database_path).expanduser().resolve()
+            Path(":memory:")
+            if raw_path == ":memory:"
+            else Path(os.path.abspath(os.path.expanduser(raw_path)))
         )
         self._store = store or WorkItemStore(self.database_path)
         self._principal_directory = principal_directory or DenyAllPrincipalDirectory()

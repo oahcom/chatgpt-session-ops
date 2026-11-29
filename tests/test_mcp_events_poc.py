@@ -232,9 +232,9 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertNotIn("required", definition["inputSchema"])
         self.assertIn("Work chat that created the subscription", definition["description"])
 
-    def test_store_instances_share_lifecycle_lock_for_realpath_aliases(self):
-        alias = self.db + ".alias"
-        os.symlink(self.db, alias)
+    def test_store_instances_share_lifecycle_lock_for_normalized_path_aliases(self):
+        database_path = Path(self.db)
+        alias = str(database_path.parent / "unused" / ".." / database_path.name)
         second_store = MCPEventsStore(
             alias,
             post_json=lambda _url, _body, _headers: (204, b""),

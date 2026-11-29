@@ -165,7 +165,9 @@ class MCPEventsStore:
         if database == ":memory:":
             raise ValueError("MCP Events requires a file-backed SQLite database")
         self.database = (
-            database if database == ":memory:" else str(Path(database).expanduser().resolve())
+            database
+            if database == ":memory:"
+            else os.path.abspath(os.path.expanduser(database))
         )
         # All store instances using this DB share the unsubscribe/delivery
         # barrier. This guarantee is process-local; multi-process MCP is not
