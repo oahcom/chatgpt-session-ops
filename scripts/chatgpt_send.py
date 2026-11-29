@@ -1431,40 +1431,55 @@ def _load_json(path, default, *, fail_closed=False):
     JSON 但不是预期形状，如手改成 `[]`/`"x"`）。两者同等隔离重建——否则
     同一份不可信输入两种待遇：conv_owner 对非 dict 有守卫，record_conv 没有。
     """
+    state_fd = None
     if fail_closed:
+        if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+            raise RuntimeError("security-sensitive state requires POSIX O_NOFOLLOW and permission semantics")
         try:
-            info = os.lstat(path)
+            state_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError as e:
-            # lexists distinguishes a genuinely absent first-run path from a
-            # dangling symlink, whose target also raises FileNotFoundError.
             if os.path.lexists(path):
-                raise RuntimeError(
-                    "security-sensitive state path is a dangling link: %s" % path
-                ) from e
+                raise RuntimeError("security-sensitive state path is a dangling or replaced link: %s" % path) from e
             return copy.deepcopy(default)
         except OSError as e:
-            raise RuntimeError(
-                "security-sensitive state path cannot be inspected: %s" % path
-            ) from e
-        expected_uid = getattr(os, "geteuid", lambda: info.st_uid)()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid:
-            raise RuntimeError(
-                "security-sensitive state file has unsafe type/owner/mode: %s" % path
-            )
+            raise RuntimeError("security-sensitive state path cannot be opened safely: %s" % path) from e
+        try:
+            info = os.fstat(state_fd)
+        except OSError as e:
+            os.close(state_fd)
+            state_fd = None
+            raise RuntimeError("security-sensitive state file cannot be inspected: %s" % path) from e
+        expected_uid = os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            os.close(state_fd)
+            state_fd = None
+            raise RuntimeError("security-sensitive state file has unsafe type/owner/mode: %s" % path)
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        if state_fd is not None:
+            with os.fdopen(state_fd, "r", encoding="utf-8") as f:
+                state_fd = None
+                data = json.load(f)
+        else:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
         if type(data) is not type(default):
             raise ValueError("顶层类型不符：期望 %s，实际 %s"
                              % (type(default).__name__, type(data).__name__))
         return data
     except FileNotFoundError as e:
+        if state_fd is not None:
+            os.close(state_fd)
+            state_fd = None
         if fail_closed and os.path.lexists(path):
             raise RuntimeError(
                 "security-sensitive state path disappeared during read: %s" % path
             ) from e
         return copy.deepcopy(default)
     except (OSError, ValueError) as e:   # JSONDecodeError 是 ValueError 子类
+        if state_fd is not None:
+            os.close(state_fd)
+            state_fd = None
         if fail_closed:
             # Security-sensitive state (account rotation/disable/cooldown) must
             # never degrade to an empty healthy state. Keep the original file
@@ -3771,27 +3786,77 @@ def _account_credentials_dir(account, root=None):
     if account in ("default", "acct1"):
         # The unified vault stores acct1 with the other accounts. Keep the
         # historical root-level layout only as a local compatibility fallback.
-        return acct1_dir if os.path.isdir(acct1_dir) else root
+        return acct1_dir if os.path.lexists(acct1_dir) else root
     return os.path.join(root, "accounts", account)
 
 
 def _account_credentials_valid(account, root=None):
     if not _is_account_identity(account):
         return False
-    directory = _account_credentials_dir(account, root)
+    required = ("O_NOFOLLOW", "O_DIRECTORY")
+    if (os.name != "posix" or any(not hasattr(os, name) for name in required)
+            or os.open not in os.supports_dir_fd
+            or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks):
+        return False
+
+    root_fd = accounts_fd = account_fd = None
+    directory_fd = None
     try:
-        with open(os.path.join(directory, "cookies.json"), encoding="utf-8") as handle:
-            cookies = json.load(handle)
-        with open(os.path.join(directory, "access_token.txt"), encoding="utf-8") as handle:
-            token = handle.read().strip()
+        root = _auth_root(root)
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        account_name = "acct1" if account == "default" else account
+
+        try:
+            accounts_info = os.stat("accounts", dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if account_name != "acct1":
+                return False
+            directory_fd = root_fd  # legacy root-level acct1 layout
+        else:
+            if not stat.S_ISDIR(accounts_info.st_mode):
+                return False
+            accounts_fd = os.open("accounts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                account_info = os.stat(account_name, dir_fd=accounts_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if account_name != "acct1":
+                    return False
+                directory_fd = root_fd  # legacy root-level acct1 layout
+            else:
+                if not stat.S_ISDIR(account_info.st_mode):
+                    return False
+                account_fd = os.open(account_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=accounts_fd)
+                directory_fd = account_fd
+
+        values = {}
+        for filename in ("cookies.json", "access_token.txt"):
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    fd = -1
+                    values[filename] = json.load(handle) if filename == "cookies.json" else handle.read().strip()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        cookies = values["cookies.json"]
+        token = values["access_token.txt"]
     except FileNotFoundError:
         return False
     except PermissionError as exc:
-        raise PermissionError(
-            "cannot read account credentials for %s" % account
-        ) from exc
+        raise PermissionError("cannot read account credentials for %s" % account) from exc
     except (OSError, ValueError, TypeError):
         return False
+    finally:
+        if account_fd is not None:
+            os.close(account_fd)
+        if accounts_fd is not None:
+            os.close(accounts_fd)
+        if root_fd is not None:
+            os.close(root_fd)
     if not isinstance(cookies, list) or not token:
         return False
     return any(

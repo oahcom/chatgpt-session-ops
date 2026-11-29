@@ -90,6 +90,10 @@ class _FakeTLSContext:
         return sock
 
 
+class _DeadlineInterruptedHandshake(Exception):
+    """Raised only when the production deadline closes the blocked socket."""
+
+
 class _BlockingTLSWrappedSocket:
     """A controllable SSLSocket stand-in whose handshake blocks until closed."""
 
@@ -101,8 +105,9 @@ class _BlockingTLSWrappedSocket:
         self.sock.settimeout(timeout)
 
     def do_handshake(self):
-        if not self.closed.wait(1):
-            raise TimeoutError("test handshake was not interrupted")
+        if self.closed.wait(1):
+            raise _DeadlineInterruptedHandshake("deadline closed TLS socket")
+        raise TimeoutError("test fixture's own handshake wait expired")
 
     def shutdown(self, how):
         try:
@@ -116,9 +121,14 @@ class _BlockingTLSWrappedSocket:
 
 
 class _BlockingHandshakeTLSContext(_FakeTLSContext):
+    def __init__(self):
+        super().__init__()
+        self.wrapped_socket = None
+
     def wrap_socket(self, sock, *, server_hostname, do_handshake_on_connect=True):
         self.server_hostnames.append(server_hostname)
-        return _BlockingTLSWrappedSocket(sock)
+        self.wrapped_socket = _BlockingTLSWrappedSocket(sock)
+        return self.wrapped_socket
 
 
 class _SocketPairAdapter:
@@ -515,21 +525,27 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
     def test_total_deadline_interrupts_tls_handshake(self):
         local, peer = socket.socketpair()
         pinned_socket = _SocketPairAdapter(local)
+        tls_context = _BlockingHandshakeTLSContext()
         connection = _PinnedHTTPSConnection(
             "issuer.example.test",
             pinned_ip="93.184.216.34",
             port=443,
             timeout=1.0,
             total_timeout=0.1,
-            context=_BlockingHandshakeTLSContext(),
+            context=tls_context,
         )
+        started = time.monotonic()
         try:
             with patch(
                 "src.session_ops.mcp_auth.socket.socket",
                 return_value=pinned_socket,
             ):
-                with self.assertRaises(TimeoutError):
+                with self.assertRaises(_DeadlineInterruptedHandshake):
                     connection.connect()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.8, "fixture's own 1s timeout fired instead of the deadline")
+            self.assertIsNotNone(tls_context.wrapped_socket)
+            self.assertTrue(tls_context.wrapped_socket.closed.is_set(), "deadline did not close the blocked TLS socket")
             self.assertTrue(connection._deadline_expired)
             self.assertIsNone(connection.sock)
         finally:

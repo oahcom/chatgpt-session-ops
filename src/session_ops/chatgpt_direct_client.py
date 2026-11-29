@@ -748,7 +748,10 @@ class ChatGPTDirectClient:
         # The vault is intentionally read-only. Validate cookie/token structure
         # from the runtime mirror; writable state remains under runtime_dir.
         self._sync_runtime_accounts()
-        accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
+        # Validate the canonical vault paths, not the runtime mirror: runtime
+        # credential links intentionally point back to the vault, while the
+        # vault itself must contain real directories and regular files.
+        accounts = self._cli.discover_configured_accounts(str(self.accounts_dir.parent))
         rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
@@ -795,7 +798,7 @@ class ChatGPTDirectClient:
 
     def _available_credential_accounts(self):
         self._sync_runtime_accounts()
-        return tuple(self._cli.discover_configured_accounts(str(self.runtime_dir)))
+        return tuple(self._cli.discover_configured_accounts(str(self.accounts_dir.parent)))
 
     def _write_prompt(self, prompt: str):
         if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:

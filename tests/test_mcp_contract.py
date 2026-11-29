@@ -25,6 +25,7 @@ from src.session_ops.authority import (
 )
 from src.session_ops.mcp_auth import (
     AuthContext,
+    TOOL_REQUIRED_SCOPES,
     principal_from_claims,
 )
 from src.session_ops.mcp_server import (
@@ -81,6 +82,18 @@ def make_auth(
         subject=principal_id,
         realm_namespace="test",
     )
+
+
+class ToolScopeContractTests(unittest.TestCase):
+    def test_every_tool_schema_has_exactly_one_required_scope_mapping(self):
+        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+
+    def test_chatgpt_tools_keep_their_dedicated_scope_contract(self):
+        from src.session_ops.scopes import CHATGPT_SESSION_READ_SCOPE, CHATGPT_SESSION_WRITE_SCOPE
+        self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.create"], (CHATGPT_SESSION_WRITE_SCOPE,))
+        self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.send"], (CHATGPT_SESSION_WRITE_SCOPE,))
+        for name in ("chatgpt.session.list", "chatgpt.session.read", "chatgpt.job.get"):
+            self.assertEqual(TOOL_REQUIRED_SCOPES[name], (CHATGPT_SESSION_READ_SCOPE,))
 
 
 class FakeStore:

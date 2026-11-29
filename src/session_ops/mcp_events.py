@@ -838,7 +838,9 @@ class MCPEventsStore:
             parsed_completed_at = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
             if parsed_completed_at.tzinfo is None:
                 raise ValueError("completed_at must include a timezone")
-            event_created_at = parsed_completed_at.timestamp()
+            # Validate business completion time independently from the
+            # outbox ingestion timestamp used by retention/recovery windows.
+            parsed_completed_at.timestamp()
         except ValueError as exc:
             raise ValueError("completed_at must be a valid timezone-aware ISO timestamp") from exc
         data = {
@@ -864,9 +866,10 @@ class MCPEventsStore:
             ):
                 raise ValueError("event_id was reused with a different event")
             return event_id
+        outbox_created_at = float(self.clock())
         db.execute(
             "INSERT INTO event_outbox VALUES (?, ?, ?, ?, ?, ?)",
-            (event_id, tenant_id, principal_id, "chatgpt.job.completed", canonical_data, event_created_at),
+            (event_id, tenant_id, principal_id, "chatgpt.job.completed", canonical_data, outbox_created_at),
         )
         # The callback URL is the ChatGPT-supplied destination bound to the
         # subscribed Work chat. Subscriptions are owner-scoped; job_id is the

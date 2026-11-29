@@ -469,6 +469,7 @@ class OperationReceiptTests(Base):
         self.assertEqual(actions.count("work_item.revoke"), 1)
 
     def test_process_restart_after_commit_before_response_replays_receipt(self):
+        import signal
         operation_key = "stable-crash-recovery-1"
         marker = Path(self._tmp.name) / "mutation-committed.marker"
         child_code = r"""
@@ -486,7 +487,7 @@ def create_then_lose_response(*args, **kwargs):
     result = original_create(*args, **kwargs)
     # The SQLite transaction and receipt are committed; the caller never gets
     # the result because the parent kills this process before it returns.
-    Path(marker_path).write_text("committed", encoding="ascii")
+    Path(marker_path).write_text("COMMITTED_WAITING_FOR_TERMINATION", encoding="ascii")
     time.sleep(60)
     return result
 
@@ -515,9 +516,11 @@ store.create_work_item(
                     self.fail(f"child exited before commit marker: {stdout} {stderr}")
                 time.sleep(0.01)
             self.assertTrue(marker.exists(), "child did not commit the mutation")
+            self.assertEqual(marker.read_text(encoding="ascii"), "COMMITTED_WAITING_FOR_TERMINATION")
             process.terminate()
             stdout, stderr = process.communicate(timeout=10)
-            self.assertNotEqual(process.returncode, 0, "child was not terminated")
+            expected_returncode = -signal.SIGTERM if os.name == "posix" else 1
+            self.assertEqual(process.returncode, expected_returncode, f"unexpected termination: {stdout} {stderr}")
         finally:
             if process.poll() is None:
                 process.kill()
@@ -675,6 +678,7 @@ store.create_work_item(
             conn.close()
 
     def test_process_restart_during_indeterminate_transaction_rolls_back_and_replays(self):
+        import signal
         import subprocess
         import time
 
@@ -693,7 +697,17 @@ store = SecureWorkItemStore(database)
 store.initialize()
 
 def hold_before_receipt_commit(conn, principal, tool_name, receipt_key, result):
-    Path(ready).write_text("open", encoding="utf-8")
+    if not conn.in_transaction:
+        raise RuntimeError("crash marker reached outside the uncommitted transaction")
+    if conn.execute("SELECT count(*) FROM work_items").fetchone()[0] != 1:
+        raise RuntimeError("expected work item mutation is not present in the open transaction")
+    receipt = conn.execute(
+        "SELECT state, result_json, completed_at FROM authority_operation_receipts WHERE request_id=?",
+        (receipt_key,),
+    ).fetchone()
+    if receipt is None or receipt["state"] != "in_progress" or receipt["result_json"] is not None or receipt["completed_at"] is not None:
+        raise RuntimeError("expected an uncommitted in_progress receipt before completion")
+    Path(ready).write_text("WAITING_FOR_TERMINATION", encoding="utf-8")
     while True:
         time.sleep(1)
 
@@ -724,15 +738,27 @@ store.create_work_item(
                     ready.exists(),
                     "child did not reach the uncommitted mutation/receipt transaction",
                 )
+                self.assertEqual(ready.read_text(encoding="utf-8"), "WAITING_FOR_TERMINATION")
+                self.assertIsNone(process.poll(), "child exited before termination was requested")
+                process.kill()
+                _stdout, stderr = process.communicate(timeout=5)
+                expected_returncode = -signal.SIGKILL if os.name == "posix" else 1
+                self.assertEqual(process.returncode, expected_returncode, stderr)
             finally:
                 if process.poll() is None:
                     process.kill()
-                _stdout, stderr = process.communicate(timeout=5)
+                    process.communicate(timeout=5)
 
             reopened = SecureWorkItemStore(
                 database, principal_directory=self.directory
             )
             reopened.initialize()
+            conn = reopened._connect()
+            try:
+                self.assertEqual(conn.execute("SELECT count(*) FROM work_items").fetchone()[0], 0)
+                self.assertEqual(conn.execute("SELECT count(*) FROM authority_operation_receipts").fetchone()[0], 0)
+            finally:
+                conn.close()
             replay = reopened.create_work_item(
                 self.alice,
                 request_id="rpc-after-process-restart",

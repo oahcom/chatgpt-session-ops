@@ -96,3 +96,26 @@ def test_service_vault_provisioning_refuses_symlink_credential_target(tmp_path):
     assert result.returncode == 2
     assert "single-link regular file" in result.stdout
     assert external.read_text(encoding="utf-8") == "must-not-change"
+
+
+def test_write_credential_rejects_hardlink_without_truncating_shared_inode(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("install_export", INSTALL_EXPORT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    target = tmp_path / "credential.txt"
+    alias = tmp_path / "credential-alias.txt"
+    original = b"original-secret-bytes\x00with-binary-tail"
+    target.write_bytes(original)
+    os.link(target, alias)
+
+    try:
+        module.write_credential(str(target), "replacement", 0o600, os.getegid(), "")
+    except SystemExit as exc:
+        assert exc.code == 2
+    else:
+        raise AssertionError("hard-linked credential target was accepted")
+
+    assert alias.read_bytes() == original
+    assert target.read_bytes() == original
