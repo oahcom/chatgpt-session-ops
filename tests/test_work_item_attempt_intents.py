@@ -2230,6 +2230,49 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
         client.stop()
 
 
+def test_work_item_429_quarantine_preserves_retry_after_on_real_rotation_lock_timeout(
+    tmp_path, monkeypatch,
+):
+    client, _, _, _ = make_runtime(tmp_path)
+    quarantines = []
+    cli = client._cli
+    original_file_lock = cli._file_lock
+    lock_attempts = []
+
+    @contextmanager
+    def fail_rotation_file_lock(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(cli.ROTATION_FILE):
+            lock_attempts.append(os.fspath(path))
+            raise cli.LockTimeout("injected rotation-file lock timeout")
+        with original_file_lock(path, *args, **kwargs):
+            yield
+
+    # Keep mutate_rotation and _update_json real. Fail only the underlying
+    # rotation-file lock so mutate_rotation exercises its swallowed-timeout
+    # path and returns an empty normalized mapping.
+    monkeypatch.setattr(cli, "_file_lock", fail_rotation_file_lock)
+    monkeypatch.setattr(
+        client,
+        "_quarantine_account",
+        lambda account, reason, **kwargs: quarantines.append(
+            (account, reason, kwargs)
+        ),
+    )
+    try:
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=3600
+        ) is False
+        assert len(lock_attempts) == 3
+        assert len(quarantines) == 1
+        account, reason, kwargs = quarantines[0]
+        assert account == "acct1"
+        assert "cooldown persistence failed" in reason
+        assert kwargs["cooldown_seconds"] == 3600
+    finally:
+        client.stop()
+
+
+
 def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     try:
