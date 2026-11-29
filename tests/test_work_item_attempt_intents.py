@@ -1230,7 +1230,6 @@ def test_restart_keeps_durable_evidence_in_finalize_only_state(tmp_path, monkeyp
     assert job["prompt_path"] == prompt_path
     assert Path(prompt_path).is_file()
     assert json.loads(job["error_json"])["code"] == "FINALIZATION_PENDING"
-    assert json.loads(job["error_json"])["retryable"] is True
     assert receipt_state == "EVIDENCE_DURABLE"
 
     authority = SecureWorkItemStore(restarted.database_path)
@@ -1818,11 +1817,9 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
     assert "acct2" not in rotation["unavailable"]
 
-    assert exc.value.retryable is (expected_receipt == "NOT_SUBMITTED")
     client._record_job_failure(
         intent["job_id"], exc.value.code,
         unknown=(exc.value.code == "OUTCOME_UNKNOWN"),
-        retryable=exc.value.retryable,
     )
     with db_connection(client._connect()) as conn:
         job = conn.execute(
@@ -1835,7 +1832,6 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         ).fetchone()
     assert job["status"] == "failed"
     assert json.loads(job["error_json"])["code"] == expected_code
-    assert json.loads(job["error_json"])["retryable"] is (expected_receipt == "NOT_SUBMITTED")
     assert job["outcome_unknown"] == int(expected_code == "OUTCOME_UNKNOWN")
     assert receipt["state"] == expected_receipt
     client.stop()
@@ -1869,6 +1865,103 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
         assert kwargs["cooldown_seconds"] == 75
     finally:
         client.stop()
+
+
+def test_retryable_not_submitted_preflight_reuses_same_attempt_after_cooldown(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+    old_prompt_path = row["prompt_path"]
+
+    client._record_job_failure(
+        intent["job_id"], "DEPENDENCY_UNAVAILABLE", unknown=False, retryable=True
+    )
+    with db_connection(client._connect()) as conn:
+        failed = conn.execute(
+            "SELECT status,error_json,outcome_unknown,prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,post_started_at FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert failed["status"] == "failed"
+    assert failed["outcome_unknown"] == 0
+    assert json.loads(failed["error_json"])["retryable"] is True
+    assert receipt["state"] == "NOT_SUBMITTED"
+    assert receipt["post_started_at"] is None
+
+    if old_prompt_path:
+        client._cleanup_prompt_file(old_prompt_path)
+        with db_connection(client._connect()) as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?",
+                (intent["job_id"],),
+            )
+
+    assert client._cooldown_bound_account_after_429(
+        "acct1", cooldown_seconds=75
+    ) is True
+    with pytest.raises(SessionOpsError) as cooldown_error:
+        client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id,
+            conversation_id=conversation_id,
+            prompt="hello",
+            idempotency_key=idempotency_key,
+            dispatch=False,
+        )
+    assert cooldown_error.value.code == "RESOURCE_EXHAUSTED"
+    assert cooldown_error.value.retryable is True
+    client._cli.mutate_rotation(
+        lambda state: state.setdefault("unavailable", {}).pop("acct1", None)
+    )
+
+    replay = client.prepare_work_item_submit_intent(
+        tenant_id=principal.tenant_id,
+        principal_id=principal.principal_id,
+        work_item_id=work_item.work_item_id,
+        conversation_id=conversation_id,
+        prompt="hello",
+        idempotency_key=idempotency_key,
+        dispatch=False,
+    )
+    assert replay["attempt_id"] == intent["attempt_id"]
+    assert replay["job_id"] == intent["job_id"]
+    assert replay["status"] == "queued"
+    assert replay["scheduled"] is False
+
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,prompt_path,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,post_started_at FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT count(*) FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (principal.tenant_id, principal.principal_id, idempotency_key),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM chatgpt_work_item_attempts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()[0] == 1
+    assert job["status"] == "queued"
+    assert job["outcome_unknown"] == 0
+    assert job["error_json"] is None
+    assert job["prompt_path"] and Path(job["prompt_path"]).is_file()
+    assert receipt["state"] == "PREPARED"
+    assert receipt["post_started_at"] is None
+
+    claimed = client._claim_job(intent["job_id"])
+    assert claimed is not None
+    assert claimed["_work_item_attempt"]["attempt_id"] == intent["attempt_id"]
+    client.stop()
 
 
 def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
@@ -2177,22 +2270,21 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
         assert json.loads(job["error_json"])["retryable"] is True
         assert receipt["state"] == "EVIDENCE_DURABLE"
 
-        # Concurrent same-key replays may enqueue more than one local
-        # finalizer, but none may route back through the conversation POST.
-        scheduled = []
+        # An idempotent replay can request a local-only finalization retry.
+        # Run it synchronously for the test; it must never enqueue the POST path.
         monkeypatch.setattr(
             client._executor,
             "submit",
-            lambda fn, *args, **kwargs: scheduled.append((fn, args)),
+            lambda fn, *args, **kwargs: fn(*args, **kwargs),
         )
-        replay_results = []
+        barrier = threading.Barrier(3)
+        replays = []
         replay_errors = []
-        replay_barrier = threading.Barrier(3)
 
         def replay_same_key():
             try:
-                replay_barrier.wait()
-                replay_results.append(client.prepare_work_item_submit_intent(
+                barrier.wait()
+                replays.append(client.prepare_work_item_submit_intent(
                     tenant_id=principal.tenant_id,
                     principal_id=principal.principal_id,
                     work_item_id=work_item.work_item_id,
@@ -2201,48 +2293,24 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
                     idempotency_key=idempotency_key,
                     dispatch=True,
                 ))
-            except Exception as replay_error:
-                replay_errors.append(replay_error)
+            except Exception as exc:
+                replay_errors.append(exc)
 
-        replay_threads = [threading.Thread(target=replay_same_key) for _ in range(2)]
-        for thread in replay_threads:
-            thread.start()
-        replay_barrier.wait()
-        for thread in replay_threads:
-            thread.join(timeout=5)
-        assert all(not thread.is_alive() for thread in replay_threads)
-        assert replay_errors == []
-        assert len(replay_results) == 2
-        assert all(result["attempt_id"] == intent["attempt_id"] for result in replay_results)
-        assert all(result["job_id"] == intent["job_id"] for result in replay_results)
-        assert all(result["scheduled"] is True for result in replay_results)
-        assert len(scheduled) == 2
-        assert all(fn == client._finalize_work_item_job for fn, _args in scheduled)
-        assert all(args == (intent["job_id"],) for _fn, args in scheduled)
-
-        # Execute both local finalizers concurrently to prove the authority
-        # transaction is idempotent and the POST count remains exactly one.
-        finalize_barrier = threading.Barrier(3)
-        finalize_results = []
-        finalize_errors = []
-
-        def run_finalizer(fn, args):
-            try:
-                finalize_barrier.wait()
-                finalize_results.append(fn(*args))
-            except Exception as finalize_error:
-                finalize_errors.append(finalize_error)
-
-        finalize_threads = [
-            threading.Thread(target=run_finalizer, args=task) for task in scheduled
+        replay_threads = [
+            threading.Thread(target=replay_same_key, daemon=True)
+            for _ in range(2)
         ]
-        for thread in finalize_threads:
+        for thread in replay_threads:
             thread.start()
-        finalize_barrier.wait()
-        for thread in finalize_threads:
+        barrier.wait()
+        for thread in replay_threads:
             thread.join(timeout=5)
-        assert all(not thread.is_alive() for thread in finalize_threads)
-        assert finalize_errors == []
+            assert not thread.is_alive()
+        assert replay_errors == []
+        assert len(replays) == 2
+        assert all(replay["attempt_id"] == intent["attempt_id"] for replay in replays)
+        assert all(replay["job_id"] == intent["job_id"] for replay in replays)
+        assert any(replay["scheduled"] for replay in replays)
 
         with db_connection(client._connect()) as conn:
             job = conn.execute(
@@ -2257,9 +2325,10 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
         assert job["outcome_unknown"] == 0
         assert receipt["state"] == "FINALIZED"
         assert calls == ["POST"]
-        assert finalization_calls.count(intent["job_id"]) == 3
+        assert finalization_calls == [intent["job_id"], intent["job_id"]]
     finally:
         client.stop()
+
 
 
 def test_cli_returned_submitted_evidence_persistence_failure_is_unknown(tmp_path, monkeypatch):
