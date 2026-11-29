@@ -611,6 +611,36 @@ def _atomic_create_exclusive(path, text):
     _harden_perms(path)
 
 
+def _atomic_create_exclusive_at(directory_fd, name, text):
+    """Create an archive relative to an already validated directory handle.
+
+    O_EXCL makes name allocation atomic across threads/processes; dir_fd keeps
+    the write anchored to the directory that was validated by the caller even
+    if its pathname is concurrently renamed or replaced.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(name, flags, 0o600, dir_fd=directory_fd)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            fd = -1  # fd ownership transferred to the file object
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.fsync(directory_fd)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+        raise
+
+
 def _atomic_write_bytes(path, data):
     """二进制原子写。用于交付正文字节级落盘——不能经过文本层，否则 CRLF 会被改写。"""
     parent = os.path.dirname(path)
@@ -5680,7 +5710,8 @@ class ChatGPTAPI:
             return None
         replies_dir = os.path.join(self.base_dir, "replies")
         os.makedirs(replies_dir, mode=0o700, exist_ok=True)
-        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod"):
+        directory_fd = None
+        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod") and os.open in getattr(os, "supports_dir_fd", set()):
             directory_fd = os.open(
                 replies_dir,
                 os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
@@ -5692,8 +5723,9 @@ class ChatGPTAPI:
                     raise OSError("reply archive directory has unexpected type or owner")
                 os.fchmod(directory_fd, 0o700)
                 os.fsync(directory_fd)
-            finally:
+            except BaseException:
                 os.close(directory_fd)
+                raise
         short = id8(conv_id)
         body, note = text, ""
         try:
@@ -5703,40 +5735,55 @@ class ChatGPTAPI:
         if limit > 0 and len(text) > limit:
             body = text[:limit]
             note = "\n> 已按 CHATGPT_REPLY_MAX_CHARS=%d 截断，原文 %d 字符\n" % (limit, len(text))
-        rel = "replies/reply-%s-%s.md" % (short, datetime.now().strftime("%H%M%S"))
-        path = os.path.join(self.base_dir, rel)
-        seq = 1
-        while os.path.exists(path):  # 同一秒重复收割，别互相覆盖
-            rel = "replies/reply-%s-%s-%d.md" % (short, datetime.now().strftime("%H%M%S"), seq)
-            path = os.path.join(self.base_dir, rel)
-            seq += 1
-        _atomic_write(path, "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body))
-        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod"):
-            directory_fd = os.open(
-                replies_dir,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-            )
-            archive_fd = None
-            try:
-                archive_fd = os.open(
-                    os.path.basename(path),
-                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
-                    dir_fd=directory_fd,
-                )
-                archive_stat = os.fstat(archive_fd)
-                expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
-                if (
-                    not stat.S_ISREG(archive_stat.st_mode)
-                    or archive_stat.st_uid != expected_uid
-                    or archive_stat.st_nlink != 1
-                ):
-                    raise OSError("reply archive has unexpected type, owner, or link count")
-                os.fchmod(archive_fd, 0o600)
-                os.fsync(archive_fd)
-                os.fsync(directory_fd)
-            finally:
-                if archive_fd is not None:
-                    os.close(archive_fd)
+        archive_text = "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body)
+        timestamp = datetime.now().strftime("%H%M%S")
+        seq = 0
+        try:
+            while True:
+                suffix = "" if seq == 0 else "-%d" % seq
+                filename = "reply-%s-%s%s.md" % (short, timestamp, suffix)
+                rel = "replies/" + filename
+                path = os.path.join(replies_dir, filename)
+                try:
+                    if directory_fd is not None:
+                        _atomic_create_exclusive_at(directory_fd, filename, archive_text)
+                    else:
+                        _atomic_create_exclusive(path, archive_text)
+                    break
+                except FileExistsError:
+                    seq += 1
+            if directory_fd is not None:
+                archive_fd = None
+                try:
+                    current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                    opened_directory_stat = os.fstat(directory_fd)
+                    if (
+                        not stat.S_ISDIR(current_directory_stat.st_mode)
+                        or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                        != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                    ):
+                        raise OSError("reply archive directory changed during creation")
+                    archive_fd = os.open(
+                        filename,
+                        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                        dir_fd=directory_fd,
+                    )
+                    archive_stat = os.fstat(archive_fd)
+                    expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                    if (
+                        not stat.S_ISREG(archive_stat.st_mode)
+                        or archive_stat.st_uid != expected_uid
+                        or archive_stat.st_nlink != 1
+                    ):
+                        raise OSError("reply archive has unexpected type, owner, or link count")
+                    os.fchmod(archive_fd, 0o600)
+                    os.fsync(archive_fd)
+                    os.fsync(directory_fd)
+                finally:
+                    if archive_fd is not None:
+                        os.close(archive_fd)
+        finally:
+            if directory_fd is not None:
                 os.close(directory_fd)
         print("saved reply -> %s (%d chars)" % (rel, len(text)), flush=True)
         return path

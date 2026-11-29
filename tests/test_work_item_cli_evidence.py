@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import stat
+import threading
 import uuid
+from datetime import datetime as RealDateTime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -283,6 +286,60 @@ def test_save_reply_creates_owner_only_archive_and_directory(tmp_path, capsys):
         "# reply for %s (prompt prompt.txt)\n\ncomplete reply\n" % sender.id8(conv_id)
     )
     assert "saved reply" in capsys.readouterr().out
+
+
+def test_save_reply_concurrent_writers_never_overwrite_evidence(tmp_path, monkeypatch):
+    class FixedDateTime(RealDateTime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 11, 29, 12, 34, 56, tzinfo=tz)
+
+    monkeypatch.setattr(sender, "datetime", FixedDateTime)
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    conv_id = str(uuid.uuid4())
+    count = 16
+    barrier = threading.Barrier(count)
+
+    def save(index):
+        barrier.wait(timeout=5)
+        return api.save_reply(conv_id, "prompt.txt", "unique reply %d" % index)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+        paths = list(pool.map(save, range(count)))
+
+    assert len(set(paths)) == count
+    contents = {Path(path).read_text(encoding="utf-8") for path in paths}
+    assert contents == {
+        "# reply for %s (prompt prompt.txt)\n\nunique reply %d\n" % (sender.id8(conv_id), index)
+        for index in range(count)
+    }
+    assert all(stat.S_IMODE(Path(path).stat().st_mode) == 0o600 for path in paths)
+
+
+def test_save_reply_directory_replacement_cannot_redirect_archive_write(tmp_path, monkeypatch):
+    replies_dir = tmp_path / "replies"
+    replies_dir.mkdir(mode=0o700)
+    moved_dir = tmp_path / "replies-original"
+    attacker_dir = tmp_path / "attacker"
+    attacker_dir.mkdir(mode=0o700)
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    original_create = sender._atomic_create_exclusive_at
+
+    def replace_path_after_open(directory_fd, filename, content):
+        replies_dir.rename(moved_dir)
+        replies_dir.symlink_to(attacker_dir, target_is_directory=True)
+        return original_create(directory_fd, filename, content)
+
+    monkeypatch.setattr(sender, "_atomic_create_exclusive_at", replace_path_after_open)
+    with pytest.raises(OSError, match="directory changed during creation"):
+        api.save_reply(str(uuid.uuid4()), "prompt.txt", "must stay in original directory")
+
+    archived = list(moved_dir.glob("reply-*.md"))
+    assert len(archived) == 1
+    assert archived[0].read_text(encoding="utf-8").endswith("must stay in original directory\n")
+    assert list(attacker_dir.iterdir()) == []
 
 
 def test_legacy_direct_work_item_cli_is_disabled_before_any_send(tmp_path, monkeypatch, capsys):
