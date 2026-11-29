@@ -57,6 +57,7 @@ MAX_CURSOR_CHARS = 2048
 MAX_CONTEXT_ENTRIES = 6
 MAX_CONTEXT_CONTENT_CHARS = 2048
 MAX_CONTEXT_CONTENT_BYTES = 8192
+MAX_CONTEXT_TOTAL_CONTENT_BYTES = MAX_CONTEXT_ENTRIES * MAX_CONTEXT_CONTENT_BYTES
 MAX_QUERY_CHARS = 2048
 MAX_QUERY_BYTES = 8192
 
@@ -1653,9 +1654,15 @@ class MCPToolService:
             limit=min(limit, MAX_CONTEXT_ENTRIES),
         )
 
-        entries = []
+        if len(retrieved.entries) > MAX_CONTEXT_ENTRIES:
+            raise _ResourceExhausted(
+                "memory adapter returned more entries than the context limit"
+            )
 
-        for entry in retrieved.entries[:MAX_CONTEXT_ENTRIES]:
+        entries = []
+        total_content_bytes = 0
+
+        for entry in retrieved.entries:
             if (
                 entry.work_item_id != link.work_item_id
                 or entry.session_id != session_id
@@ -1667,14 +1674,25 @@ class MCPToolService:
                     "WorkItem/Session scope",
                 )
             content = entry.content
+            try:
+                content_bytes = len(content.encode("utf-8"))
+            except UnicodeEncodeError as exc:
+                raise _ResourceExhausted(
+                    "memory adapter returned content that is not valid UTF-8"
+                ) from exc
 
             if (
                 len(content) > MAX_CONTEXT_CONTENT_CHARS
-                or len(content.encode("utf-8"))
-                > MAX_CONTEXT_CONTENT_BYTES
+                or content_bytes > MAX_CONTEXT_CONTENT_BYTES
             ):
                 raise _ResourceExhausted(
                     "memory adapter returned oversized content"
+                )
+
+            total_content_bytes += content_bytes
+            if total_content_bytes > MAX_CONTEXT_TOTAL_CONTENT_BYTES:
+                raise _ResourceExhausted(
+                    "memory adapter returned context exceeding the aggregate UTF-8 byte budget"
                 )
 
             entries.append({

@@ -128,10 +128,10 @@ class ProtocolGuardTestCase(unittest.TestCase):
         )
 
     def test_oserror_on_spawn_maps_to_adapter_unavailable(self) -> None:
-        # Guard: except OSError around subprocess.run
+        # Guard: spawn failures are mapped to ADAPTER_UNAVAILABLE.
         client = self.client("no_result")
         with mock.patch(
-            "src.session_ops.memory_adapter_client.subprocess.run",
+            "src.session_ops.memory_adapter_client.subprocess.Popen",
             side_effect=OSError("boom"),
         ):
             with self.assertRaises(MemoryAdapterError) as caught:

@@ -10,7 +10,11 @@ No shell, no retry, no network, no MCP, no third-party dependency.
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
+import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -39,6 +43,14 @@ KNOWN_ERROR_CODES: frozenset[str] = frozenset(
 )
 
 _STDERR_LIMIT = 500
+MAX_REQUEST_BYTES = 65_536
+MAX_CONTENT_BYTES = 8_192
+MAX_QUERY_BYTES = 8_192
+MAX_METADATA_PROPERTIES = 128
+MAX_RESULTS = 50
+MAX_STDOUT_BYTES = 65_536
+MAX_STDERR_BYTES = 4_096
+MAX_REQUEST_ID_BYTES = 128
 
 
 @dataclass(frozen=True)
@@ -93,6 +105,136 @@ def _bounded(text: str | None) -> str:
     return text[-_STDERR_LIMIT:]
 
 
+def _run_bounded_process(
+    command: Sequence[str], request: bytes, timeout_seconds: float
+) -> tuple[int, bytes, bytes, bool, bool]:
+    """Run one adapter call under a single deadline and bound both output pipes."""
+    deadline = time.monotonic() + timeout_seconds
+    process = subprocess.Popen(
+        list(command),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        start_new_session=(os.name == "posix"),
+        bufsize=0,
+    )
+    overflow = threading.Event()
+    output: dict[str, bytes] = {"stdout": b"", "stderr": b""}
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    def stop_group() -> None:
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except (OSError, ProcessLookupError):
+            pass
+
+    def drain(name: str, pipe, limit: int) -> None:
+        chunks = bytearray()
+        try:
+            while len(chunks) <= limit:
+                chunk = pipe.read(min(8192, limit + 1 - len(chunks)))
+                if not chunk:
+                    break
+                chunks.extend(chunk)
+                if len(chunks) > limit:
+                    overflow.set()
+                    stop_group()
+                    break
+        finally:
+            output[name] = bytes(chunks)
+            pipe.close()
+
+    stdout_thread = threading.Thread(
+        target=drain,
+        args=("stdout", process.stdout, MAX_STDOUT_BYTES),
+        name="memory-adapter-stdout-drain",
+        daemon=True,
+    )
+    stderr_thread = threading.Thread(
+        target=drain,
+        args=("stderr", process.stderr, MAX_STDERR_BYTES),
+        name="memory-adapter-stderr-drain",
+        daemon=True,
+    )
+    stdout_thread.start()
+    stderr_thread.start()
+
+    def write_request() -> None:
+        try:
+            process.stdin.write(request)
+            process.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            process.stdin.close()
+
+    writer = threading.Thread(
+        target=write_request,
+        name="memory-adapter-request-writer",
+        daemon=True,
+    )
+    writer.start()
+
+    timed_out = False
+    try:
+        process.wait(timeout=remaining())
+    except subprocess.TimeoutExpired:
+        timed_out = True
+
+    if overflow.is_set():
+        stop_group()
+
+    # The writer, direct-child wait, and both pipe drains share the same
+    # absolute deadline. A direct child may exit while a descendant keeps the
+    # inherited stdout/stderr descriptors open, so process.wait() alone is not
+    # sufficient to establish completion.
+    for thread in (writer, stdout_thread, stderr_thread):
+        thread.join(timeout=remaining())
+
+    if time.monotonic() >= deadline:
+        timed_out = True
+
+    if any(thread.is_alive() for thread in (writer, stdout_thread, stderr_thread)):
+        if time.monotonic() >= deadline:
+            timed_out = True
+        stop_group()
+
+    if timed_out or overflow.is_set():
+        stop_group()
+
+    # Reap the direct child and finish thread cleanup with a separate, finite
+    # cleanup budget. Never perform an unbounded wait/join after the deadline.
+    cleanup_seconds = 0.25
+    try:
+        process.wait(timeout=cleanup_seconds)
+    except subprocess.TimeoutExpired:
+        stop_group()
+        process.kill()
+        try:
+            process.wait(timeout=cleanup_seconds)
+        except subprocess.TimeoutExpired:
+            # The process was killed; preserve bounded return even if the OS
+            # has not made the exit observable within the cleanup allowance.
+            pass
+
+    cleanup_deadline = time.monotonic() + cleanup_seconds
+    for thread in (writer, stdout_thread, stderr_thread):
+        thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
+
+    return (
+        process.returncode if process.returncode is not None else -signal.SIGKILL,
+        output["stdout"],
+        output["stderr"],
+        timed_out,
+        overflow.is_set(),
+    )
+
 class MemoryAdapterClient:
     def __init__(
         self,
@@ -111,24 +253,33 @@ class MemoryAdapterClient:
         payload: dict[str, Any],
         request_id: str,
     ) -> dict[str, Any]:
+        try:
+            request_id_bytes = len(request_id.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise MemoryAdapterError("INVALID_REQUEST", request_id, str(exc))
+        if request_id_bytes > MAX_REQUEST_ID_BYTES:
+            raise MemoryAdapterError("INVALID_REQUEST", request_id, "request_id exceeds the 128-byte limit")
         request = {
             "contract_version": CONTRACT_VERSION,
             "request_id": request_id,
             "operation": operation,
             "payload": payload,
         }
-        request_json = json.dumps(request, ensure_ascii=False)
+        try:
+            request_bytes = (
+                json.dumps(
+                    request, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+                ).encode("utf-8")
+                + b"\n"
+            )
+        except (TypeError, ValueError, UnicodeError) as exc:
+            raise MemoryAdapterError("INVALID_REQUEST", request_id, str(exc))
+        if len(request_bytes) > MAX_REQUEST_BYTES:
+            raise MemoryAdapterError("INVALID_REQUEST", request_id, "request exceeds the 65536-byte frame limit")
 
         try:
-            completed = subprocess.run(
-                list(self.command),
-                input=request_json + "\n",
-                text=True,
-                encoding="utf-8",
-                capture_output=True,
-                timeout=self.timeout_seconds,
-                check=False,
-                shell=False,
+            returncode, stdout, stderr, timed_out, overflow = _run_bounded_process(
+                self.command, request_bytes, self.timeout_seconds
             )
         except FileNotFoundError as exc:
             raise MemoryAdapterError(
@@ -136,7 +287,7 @@ class MemoryAdapterClient:
                 request_id,
                 "memory adapter executable not found: %s" % exc,
             )
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             raise MemoryAdapterError(
                 "ADAPTER_TIMEOUT",
                 request_id,
@@ -150,16 +301,30 @@ class MemoryAdapterClient:
                 "memory adapter could not be started: %s" % exc,
             )
 
-        if completed.returncode != 0:
+        if timed_out:
+            raise MemoryAdapterError(
+                "ADAPTER_TIMEOUT", request_id,
+                "memory adapter exceeded %ss timeout" % self.timeout_seconds,
+            )
+        if overflow:
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR", request_id,
+                "memory adapter output exceeded the protocol byte limit",
+            )
+        if returncode != 0:
             raise MemoryAdapterError(
                 "ADAPTER_CRASHED",
                 request_id,
                 "memory adapter exited with code %d: %s"
-                % (completed.returncode, _bounded(completed.stderr)),
+                % (returncode, _bounded(stderr.decode("utf-8", errors="replace"))),
             )
 
+        try:
+            stdout_text = stdout.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, str(exc))
         lines = [
-            line for line in (completed.stdout or "").splitlines() if line.strip()
+            line for line in stdout_text.splitlines() if line.strip()
         ]
         if not lines:
             raise MemoryAdapterError(
@@ -251,6 +416,19 @@ class MemoryAdapterClient:
         provenance: MemoryProvenance,
         metadata: dict[str, Any] | None = None,
     ) -> StoredMemory:
+        if not isinstance(content, str) or not content.strip():
+            raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
+        try:
+            content_bytes = len(content.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise MemoryAdapterError("INVALID_CONTENT", None, str(exc))
+        if content_bytes > MAX_CONTENT_BYTES:
+            raise MemoryAdapterError("INVALID_CONTENT", None, "content exceeds the 8192-byte UTF-8 limit")
+        metadata_value = {} if metadata is None else metadata
+        if not isinstance(metadata_value, dict) or len(metadata_value) > MAX_METADATA_PROPERTIES:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
+        if any(not isinstance(key, str) for key in metadata_value):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
@@ -261,7 +439,7 @@ class MemoryAdapterClient:
                 "source_id": provenance.source_id,
                 "captured_at": provenance.captured_at,
             },
-            "metadata": {} if metadata is None else metadata,
+            "metadata": metadata_value,
         }
         result = self._invoke("store", payload, request_id)
         memory_id = result.get("memory_id")
@@ -286,6 +464,16 @@ class MemoryAdapterClient:
         limit: int = 10,
         threshold: float = 0.34,
     ) -> RetrieveResult:
+        if not isinstance(query, str) or not query.strip():
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
+        try:
+            query_bytes = len(query.encode("utf-8"))
+        except UnicodeEncodeError as exc:
+            raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
+        if query_bytes > MAX_QUERY_BYTES:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query exceeds the 8192-byte UTF-8 limit")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RESULTS:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "limit must be between 1 and 50")
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
@@ -302,6 +490,8 @@ class MemoryAdapterClient:
                 request_id,
                 "memory adapter retrieve response has no entries list",
             )
+        if len(raw_entries) > limit:
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned more entries than requested")
 
         entries: list[RetrievedMemory] = []
         for raw in raw_entries:
@@ -338,13 +528,28 @@ class MemoryAdapterClient:
                     "memory adapter returned an entry outside the requested "
                     "session scope",
                 )
+            raw_content = raw.get("content")
+            try:
+                raw_content_bytes = (
+                    len(raw_content.encode("utf-8"))
+                    if isinstance(raw_content, str)
+                    else MAX_CONTENT_BYTES + 1
+                )
+            except UnicodeEncodeError:
+                raw_content_bytes = MAX_CONTENT_BYTES + 1
+            if raw_content_bytes > MAX_CONTENT_BYTES:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "memory adapter returned content exceeding the 8192-byte UTF-8 limit",
+                )
             try:
                 entries.append(
                     RetrievedMemory(
                         memory_id=str(raw["memory_id"]),
                         work_item_id=entry_work_item_id,
                         session_id=entry_session_id,
-                        content=str(raw["content"]),
+                        content=raw_content,
                         provenance=dict(raw.get("provenance") or {}),
                         created_at=str(raw["created_at"]),
                         score=float(raw["score"]),
