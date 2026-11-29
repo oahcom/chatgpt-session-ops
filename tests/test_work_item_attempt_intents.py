@@ -231,3 +231,53 @@ def test_work_item_attempt_key_conflicts_with_existing_enqueue_operation(tmp_pat
         )
     assert exc.value.code == "CONFLICT"
     client.stop()
+
+
+def test_fdopen_failure_closes_descriptor_and_removes_file(tmp_path, monkeypatch):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+    opened_fds = []
+
+    def fail_fdopen(fd, *_args, **_kwargs):
+        opened_fds.append(fd)
+        raise OSError("injected fdopen failure")
+
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    with pytest.raises(OSError, match="injected fdopen failure"):
+        client._write_prompt("sensitive prompt")
+
+    assert list(client.prompt_dir.iterdir()) == []
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(opened_fds[0])
+    client.stop()
+
+
+def test_prompt_close_failure_removes_partial_file(tmp_path, monkeypatch):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+
+    class CloseFailingWriter:
+        def __init__(self, fd):
+            self.fd = fd
+            self.closed = False
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            self.close()
+
+        def write(self, prompt):
+            os.write(self.fd, prompt.encode("utf-8"))
+
+        def close(self):
+            if not self.closed:
+                os.close(self.fd)
+                self.closed = True
+            raise OSError("injected close failure")
+
+    monkeypatch.setattr(os, "fdopen", lambda fd, *_args, **_kwargs: CloseFailingWriter(fd))
+    with pytest.raises(OSError, match="injected close failure"):
+        client._write_prompt("partially persisted sensitive prompt")
+
+    assert list(client.prompt_dir.iterdir()) == []
+    client.stop()
