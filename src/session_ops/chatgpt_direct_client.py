@@ -605,6 +605,7 @@ class ChatGPTDirectClient:
                 WHEN NOT (
                     OLD.state = NEW.state OR
                     (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR
+                    (OLD.state='NOT_SUBMITTED' AND NEW.state='PREPARED' AND OLD.post_started_at IS NULL) OR
                     (OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR
                     (OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))
                 )
@@ -639,6 +640,7 @@ class ChatGPTDirectClient:
                 "WHEN NOT ("
                 "OLD.state = NEW.state OR "
                 "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
+                "(OLD.state='NOT_SUBMITTED' AND NEW.state='PREPARED' AND OLD.post_started_at IS NULL) OR "
                 "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
                 "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
                 ") "
@@ -1638,7 +1640,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json, prompt_path "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -1671,6 +1673,96 @@ class ChatGPTDirectClient:
                     or not existing_receipt["session_link_id"]
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
+                if (
+                    existing_job["status"] == "failed"
+                    and existing_receipt["state"] == "NOT_SUBMITTED"
+                ):
+                    try:
+                        prior_error = json.loads(existing_job["error_json"] or "{}")
+                    except (TypeError, ValueError):
+                        prior_error = {}
+                    if prior_error.get("retryable") is True:
+                        if item["status"] != "active":
+                            raise SessionOpsError(
+                                "CONFLICT", "WorkItem is no longer active for a retry"
+                            )
+                        retry_link = conn.execute(
+                            "SELECT link_id FROM session_links WHERE session_id=? AND work_item_id=? "
+                            "AND unlinked_at IS NULL",
+                            (conversation_id, work_item_id),
+                        ).fetchone()
+                        if (
+                            retry_link is None
+                            or retry_link["link_id"] != existing_receipt["session_link_id"]
+                        ):
+                            raise SessionOpsError(
+                                "CONFLICT", "retryable Attempt no longer owns the active SessionLink"
+                            )
+                        # A NOT_SUBMITTED receipt proves the conversation POST
+                        # was never crossed. Reuse the same immutable Attempt
+                        # and idempotency key, but respect the pinned account's
+                        # Retry-After cooldown and restore a private prompt file.
+                        rotation = self._load_rotation_state()
+                        if self._cli.is_unavailable(rotation, resolved_account):
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "pinned conversation account remains in Retry-After cooldown",
+                                retryable=True,
+                            )
+                        health = conn.execute(
+                            "SELECT state FROM chatgpt_account_health WHERE account=?",
+                            (resolved_account,),
+                        ).fetchone()
+                        if health and health["state"] != "active":
+                            raise SessionOpsError(
+                                "DEPENDENCY_UNAVAILABLE",
+                                "pinned conversation account requires operator recovery",
+                            )
+                        outstanding = conn.execute(
+                            "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+                        ).fetchone()[0]
+                        if outstanding >= self.max_queue_size:
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "ChatGPT job queue is full; retry after capacity is available",
+                                retryable=True,
+                            )
+                        old_prompt_path = existing_job["prompt_path"]
+                        prompt_path = self._write_prompt(prompt)
+                        receipt_reset = conn.execute(
+                            "UPDATE chatgpt_work_item_submit_receipts SET state='PREPARED' "
+                            "WHERE attempt_id=? AND state='NOT_SUBMITTED' AND post_started_at IS NULL",
+                            (existing_attempt["attempt_id"],),
+                        )
+                        job_reset = conn.execute(
+                            "UPDATE chatgpt_jobs SET status='queued',prompt_path=?,started_at=NULL,"
+                            "completed_at=NULL,outcome_unknown=0,error_json=NULL "
+                            "WHERE job_id=? AND status='failed' AND outcome_unknown=0",
+                            (prompt_path, existing_job["job_id"]),
+                        )
+                        if receipt_reset.rowcount != 1 or job_reset.rowcount != 1:
+                            raise SessionOpsError(
+                                "CONFLICT", "retryable NOT_SUBMITTED Attempt could not be safely re-armed"
+                            )
+                        conn.execute("COMMIT")
+                        prompt_path = None
+                        if old_prompt_path and old_prompt_path != prompt_path:
+                            self._cleanup_prompt_file(old_prompt_path)
+                        scheduled = (
+                            self._dispatch_queued_work_item_job(existing_job["job_id"])
+                            if dispatch else False
+                        )
+                        return {
+                            "attempt_id": existing_attempt["attempt_id"],
+                            "job_id": existing_job["job_id"],
+                            "operation": operation,
+                            "status": "queued",
+                            "created_at": existing_job["created_at"],
+                            "conversation_id": conversation_id,
+                            "request_digest": request_digest,
+                            "scheduled": scheduled,
+                        }
+
                 conn.execute("COMMIT")
                 scheduled = False
                 if dispatch and existing_job["status"] == "queued":
@@ -1685,9 +1777,9 @@ class ChatGPTDirectClient:
                     except (TypeError, ValueError):
                         prior_error = {}
                     if prior_error.get("code") == "FINALIZATION_PENDING":
-                        # Same-key replay may retry only the local finalizer.
-                        # The durable receipt is the source of truth; never
-                        # route this Job back through the conversation POST.
+                        # Same-key replay retries only the local finalizer.
+                        # The durable receipt is authoritative; never route
+                        # this Job back through the conversation POST.
                         scheduled = self._dispatch_finalization_job(existing_job["job_id"])
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
@@ -1772,6 +1864,7 @@ class ChatGPTDirectClient:
                  resolved_account, conversation_id, session_link_id, now),
             )
             conn.execute("COMMIT")
+            prompt_path = None
             scheduled = self._dispatch_queued_work_item_job(job_id) if dispatch else False
             return {
                 "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
@@ -2389,7 +2482,11 @@ class ChatGPTDirectClient:
                         (job_id,),
                     ).fetchone()
                 if state is None or state["status"] not in ("succeeded", "failed"):
-                    raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
+                    raise SessionOpsError(
+                        "FINALIZATION_PENDING",
+                        "WorkItem finalizer did not commit a terminal Job",
+                        retryable=True,
+                    )
             else:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
