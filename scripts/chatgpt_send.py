@@ -5183,7 +5183,7 @@ class ChatGPTAPI:
 
     def req(
         self, method, url, body=None, extra_headers=None, timeout=120,
-        total_timeout=None,
+        total_timeout=None, on_response_headers=None,
     ):
         if self.is_anon:
             if not self.cookie:
@@ -5227,13 +5227,17 @@ class ChatGPTAPI:
         self.last_partial_bytes = 0
         try:
             with self._opener.open(rq, timeout=timeout) as resp:
-                self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
-                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
+                # Persist acceptance evidence at the HTTP response-header
+                # boundary, before any potentially long SSE body read.
                 self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
                 self.quota = self._quota_from_headers(self.last_headers)
+                self.last_status = resp.status
+                if callable(on_response_headers):
+                    on_response_headers(resp.status, self.last_headers)
+                self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
+                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
                 text = data.decode("utf-8", "replace")
                 self.last_body = text
-                self.last_status = resp.status
                 return resp.status, text
         except urllib.error.HTTPError as e:
             if total_deadline is not None:
@@ -5522,8 +5526,17 @@ class ChatGPTAPI:
         return d.get("token"), solve(p.get("seed", ""), p.get("difficulty", "0"))
 
     # ---------- send ----------
-    def send(self, conv_id, text, parent_message_id, req_token, proof, timeout=420, model=None):
-        user_message_id = str(uuid.uuid4())
+    def send(
+        self, conv_id, text, parent_message_id, req_token, proof,
+        timeout=420, model=None, user_message_id=None, on_submitted=None,
+    ):
+        user_message_id = user_message_id or str(uuid.uuid4())
+        try:
+            parsed_user_message_id = uuid.UUID(user_message_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("user_message_id must be a canonical UUIDv4") from exc
+        if parsed_user_message_id.version != 4 or str(parsed_user_message_id) != user_message_id:
+            raise ValueError("user_message_id must be a canonical UUIDv4")
         self.last_user_message_id = user_message_id
         body = {
             "action": "next",
@@ -5547,10 +5560,21 @@ class ChatGPTAPI:
         # Default to UNKNOWN before touching the network. A socket exception
         # after the request write cannot prove that ChatGPT did not accept it.
         self.last_send_certainty = "UNKNOWN"
-        status, response = self.req("POST", API_BASE + "/backend-api/conversation", body, {
-            "OpenAI-Sentinel-Chat-Requirements-Token": req_token,
-            "OpenAI-Sentinel-Proof-Token": proof,
-        }, timeout=timeout)
+        def accepted_at_headers(status, headers):
+            if 200 <= status < 300:
+                self.last_send_certainty = "SUBMITTED"
+                if callable(on_submitted):
+                    on_submitted(user_message_id, status, headers)
+
+        request_kwargs = {"timeout": timeout}
+        if callable(on_submitted):
+            request_kwargs["on_response_headers"] = accepted_at_headers
+        status, response = self.req(
+            "POST", API_BASE + "/backend-api/conversation", body, {
+                "OpenAI-Sentinel-Chat-Requirements-Token": req_token,
+                "OpenAI-Sentinel-Proof-Token": proof,
+            }, **request_kwargs
+        )
         if 200 <= status < 300:
             self.last_send_certainty = "SUBMITTED"
         elif status in (400, 401, 403, 404, 413, 422):
@@ -7443,6 +7467,8 @@ def _send_prompt_impl(
     _landing_attempt_id=None,
     _before_post_callback=None,
     _allow_403_retry=True,
+    _user_message_id=None,
+    _on_submitted_callback=None,
 ):
     """完整投递流程：tail → requirements+PoW → POST → 收割 → 落盘。
 
@@ -7583,9 +7609,16 @@ def _send_prompt_impl(
             print("timeout: %ss (source=%s)"
                   % (send_timeout, SEND_TIMEOUT_SOURCE or "env"), flush=True)
         if _before_post_callback is not None:
-            _before_post_callback()
-        st, resp = api.send(conv_id, text, tail, req_token, proof, model=model,
-                            timeout=send_timeout)
+            if _user_message_id is None:
+                _before_post_callback()
+            else:
+                _before_post_callback(_user_message_id)
+        send_kwargs = {"model": model, "timeout": send_timeout}
+        if _user_message_id is not None:
+            send_kwargs["user_message_id"] = _user_message_id
+        if _on_submitted_callback is not None:
+            send_kwargs["on_submitted"] = _on_submitted_callback
+        st, resp = api.send(conv_id, text, tail, req_token, proof, **send_kwargs)
         send_certainty = getattr(api, "last_send_certainty", None)
         if send_certainty is None:
             send_certainty = (
@@ -8096,6 +8129,7 @@ def execute_work_item_submit(
     thinking=None,
     operation="session.send",
     before_post=None,
+    on_submitted=None,
 ):
     """Execute one preallocated create/send Attempt and return evidence only."""
     from src.session_ops.authority import (
@@ -8177,7 +8211,18 @@ def execute_work_item_submit(
             "NOT_SUBMITTED", "prompt turn could not be durably recorded: %s" % exc, False
         ) from exc
     api._last_reply_text = None
-    api.last_user_message_id = None
+    user_message_id = getattr(api, "last_user_message_id", None)
+    try:
+        parsed_user_message_id = uuid.UUID(user_message_id)
+    except (ValueError, TypeError, AttributeError):
+        user_message_id = None
+    if (
+        user_message_id is None
+        or parsed_user_message_id.version != 4
+        or str(parsed_user_message_id) != user_message_id
+    ):
+        user_message_id = str(uuid.uuid4())
+    api.last_user_message_id = user_message_id
     api.last_send_certainty = "NOT_SUBMITTED"
     try:
         result = _send_prompt_impl(
@@ -8191,6 +8236,8 @@ def execute_work_item_submit(
             _landing_attempt_id=attempt_id,
             _before_post_callback=before_post,
             _allow_403_retry=False,
+            _user_message_id=user_message_id,
+            _on_submitted_callback=on_submitted,
         )
     except Exception as exc:
         try:
