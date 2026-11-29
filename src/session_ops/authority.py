@@ -215,6 +215,8 @@ CREATE TABLE IF NOT EXISTS work_item_assignment_reservations (
     work_item_id TEXT NOT NULL,
     tenant_id TEXT NOT NULL,
     principal_id TEXT NOT NULL,
+    requested_by_principal_id TEXT NOT NULL,
+    capability_grant_id TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('worker','reviewer')),
     generation INTEGER NOT NULL CHECK (generation >= 1),
     spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
@@ -239,6 +241,8 @@ CREATE TABLE IF NOT EXISTS work_item_assignment_reservations (
     post_started_at TEXT,
     FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
         ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (capability_grant_id) REFERENCES work_item_capability_grants(grant_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
     FOREIGN KEY (worker_assignment_id) REFERENCES work_item_assignments(assignment_id)
         ON UPDATE RESTRICT ON DELETE RESTRICT
 );
@@ -246,9 +250,82 @@ CREATE TABLE IF NOT EXISTS work_item_assignment_reservations (
 CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_assignment_generation
 ON work_item_assignment_reservations(work_item_id,role,generation);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_assignment_idempotency
-ON work_item_assignment_reservations(tenant_id,principal_id,idempotency_key);
+ON work_item_assignment_reservations(tenant_id,requested_by_principal_id,idempotency_key);
 CREATE INDEX IF NOT EXISTS ix_work_item_assignment_reservations_state
 ON work_item_assignment_reservations(work_item_id,state,created_at);
+
+
+CREATE TABLE IF NOT EXISTS work_item_provision_receipts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    job_id TEXT NOT NULL UNIQUE,
+    reservation_id TEXT NOT NULL UNIQUE,
+    work_item_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    requested_by_principal_id TEXT NOT NULL,
+    account TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('PREPARED','POST_STARTED','EVIDENCE_DURABLE','PROVISIONED','NOT_SUBMITTED','OUTCOME_UNKNOWN','REJECTED')),
+    prompt_digest TEXT NOT NULL,
+    evidence_json TEXT,
+    evidence_digest TEXT,
+    conversation_id TEXT,
+    user_message_id TEXT,
+    assistant_message_id TEXT,
+    reply_sha256 TEXT,
+    archive_path TEXT,
+    archive_sha256 TEXT,
+    archive_size INTEGER,
+    created_at TEXT NOT NULL,
+    post_started_at TEXT,
+    evidence_durable_at TEXT,
+    finalized_at TEXT,
+    FOREIGN KEY (attempt_id) REFERENCES chatgpt_work_item_attempts(attempt_id) ON DELETE RESTRICT,
+    FOREIGN KEY (job_id) REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+    FOREIGN KEY (reservation_id) REFERENCES work_item_assignment_reservations(reservation_id) ON DELETE RESTRICT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id) ON DELETE RESTRICT,
+    CHECK (state NOT IN ('POST_STARTED','EVIDENCE_DURABLE','PROVISIONED','OUTCOME_UNKNOWN') OR post_started_at IS NOT NULL),
+    CHECK (state NOT IN ('EVIDENCE_DURABLE','PROVISIONED') OR (
+        evidence_json IS NOT NULL AND evidence_digest IS NOT NULL
+        AND conversation_id IS NOT NULL AND user_message_id IS NOT NULL
+        AND assistant_message_id IS NOT NULL AND reply_sha256 IS NOT NULL
+        AND archive_path IS NOT NULL AND archive_sha256 IS NOT NULL
+        AND archive_size IS NOT NULL AND archive_size > 0
+        AND evidence_durable_at IS NOT NULL
+    )),
+    CHECK (state != 'PROVISIONED' OR finalized_at IS NOT NULL)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_provision_receipt_identity_immutable
+BEFORE UPDATE OF attempt_id,job_id,reservation_id,work_item_id,tenant_id,requested_by_principal_id,account,prompt_digest,created_at
+ON work_item_provision_receipts
+BEGIN SELECT RAISE(ABORT,'provision receipt identity is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_provision_receipt_state_transition
+BEFORE UPDATE OF state ON work_item_provision_receipts
+WHEN NOT ((OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED','REJECTED'))
+ OR (OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN'))
+ OR (OLD.state='EVIDENCE_DURABLE' AND NEW.state='PROVISIONED')
+ OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='REJECTED'))
+BEGIN SELECT RAISE(ABORT,'invalid WorkItem provision receipt transition'); END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_provision_receipt_evidence_immutable
+BEFORE UPDATE ON work_item_provision_receipts
+WHEN OLD.state IN ('EVIDENCE_DURABLE','PROVISIONED','REJECTED')
+ AND (OLD.evidence_json IS NOT NEW.evidence_json
+   OR OLD.evidence_digest IS NOT NEW.evidence_digest
+   OR OLD.conversation_id IS NOT NEW.conversation_id
+   OR OLD.user_message_id IS NOT NEW.user_message_id
+   OR OLD.assistant_message_id IS NOT NEW.assistant_message_id
+   OR OLD.reply_sha256 IS NOT NEW.reply_sha256
+   OR OLD.archive_path IS NOT NEW.archive_path
+   OR OLD.archive_sha256 IS NOT NEW.archive_sha256
+   OR OLD.archive_size IS NOT NEW.archive_size
+   OR OLD.evidence_durable_at IS NOT NEW.evidence_durable_at)
+BEGIN SELECT RAISE(ABORT,'WorkItem provision evidence is immutable'); END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_provision_receipt_no_delete
+BEFORE DELETE ON work_item_provision_receipts
+BEGIN SELECT RAISE(ABORT,'provision receipts are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_provision_receipt_no_update_after_terminal
+BEFORE UPDATE ON work_item_provision_receipts
+WHEN OLD.state IN ('PROVISIONED','NOT_SUBMITTED','REJECTED')
+BEGIN SELECT RAISE(ABORT,'terminal WorkItem provision receipts are immutable'); END;
 
 CREATE TABLE IF NOT EXISTS work_item_assignments (
     assignment_id TEXT PRIMARY KEY NOT NULL,
@@ -403,7 +480,8 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_reservation_identity_immutable
-BEFORE UPDATE OF reservation_id,assignment_id,work_item_id,tenant_id,principal_id,role,generation,
+BEFORE UPDATE OF reservation_id,assignment_id,work_item_id,tenant_id,principal_id,
+    requested_by_principal_id,capability_grant_id,role,generation,
     spec_version,worker_assignment_id,base_sha,target_head_sha,session_link_id,attempt_id,job_id,
     idempotency_key,request_digest,prompt_template_version,prompt_policy_digest,
     context_policy_digest,capability_profile_digest,created_at
@@ -420,6 +498,32 @@ BEFORE UPDATE OF assignment_id,reservation_id,work_item_id,tenant_id,principal_i
 ON work_item_assignments
 BEGIN
     SELECT RAISE(ABORT, 'Assignment identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_reservations_no_delete
+BEFORE DELETE ON work_item_assignment_reservations
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment reservation history is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_reservations_no_update_after_terminal
+BEFORE UPDATE ON work_item_assignment_reservations
+WHEN OLD.state IN ('PROVISIONED','NOT_SUBMITTED','REVOKED','REJECTED')
+BEGIN
+    SELECT RAISE(ABORT, 'terminal Assignment reservations are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignments_no_delete
+BEFORE DELETE ON work_item_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignments_no_update_after_terminal
+BEFORE UPDATE ON work_item_assignments
+WHEN OLD.status IN ('superseded','revoked','completed')
+BEGIN
+    SELECT RAISE(ABORT, 'terminal Assignment records are immutable');
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_state_transition
@@ -2662,6 +2766,15 @@ class SecureWorkItemStore:
                             "WHERE job_id=? AND status='queued'",
                             (json.dumps({"code": "ASSIGNMENT_REVOKED", "retryable": False}), now, reservation["job_id"]),
                         )
+                    conn.execute(
+                        "INSERT INTO work_item_assignment_events("
+                        "event_id,reservation_id,work_item_id,event_type,from_state,to_state,"
+                        "actor_principal_id,reason,request_id,metadata_json,created_at) "
+                        "VALUES (?,?,?,'reservation_revoked','PREPARED','REVOKED',?,?,?,?,?)",
+                        ("waev_" + str(uuid.uuid4()), reservation["reservation_id"], work_item_id,
+                         principal.principal_id, reason, request_id or idempotency_key,
+                         "{}", now),
+                    )
                 assignments = conn.execute(
                     "SELECT assignment_id,session_link_id FROM work_item_assignments "
                     "WHERE work_item_id=? AND principal_id=? AND role=? AND status='active'",
