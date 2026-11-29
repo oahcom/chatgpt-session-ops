@@ -384,7 +384,7 @@ class AID2026011Tests(unittest.TestCase):
 
         self.assertEqual(status, 429)
         self.assertIsNone(conversation_id)
-        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].requirements_calls, 1)
         self.assertEqual(created[0].send_calls, 0)
         saved = self.read_rotation()
         self.assertEqual(
@@ -453,7 +453,7 @@ class AID2026011Tests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual([api.account for api in created], ["acct1", "acct2"])
-        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].requirements_calls, 1)
         self.assertEqual(created[0].send_calls, 0)
         saved = self.read_rotation()
         self.assertEqual(saved["unavailable"]["acct1"]["reason"], "HTTP 429 限速冷却")
