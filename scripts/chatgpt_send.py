@@ -1609,26 +1609,48 @@ def _proc_start_time(pid):
                 return (c.dwHighDateTime << 32) | c.dwLowDateTime
             finally:
                 k32.CloseHandle(h)
+        if not sys.platform.startswith("linux"):
+            return None  # Other POSIX platforms have no defined Linux procfs identity.
         stat_path = "/proc/%d/stat" % pid
         boot_id_path = "/proc/sys/kernel/random/boot_id"
         with open(stat_path, "r", encoding="ascii") as f:
             raw_stat = f.read()
-        ticks = _parse_linux_proc_stat_start_ticks(raw_stat)
-        if ticks is None:
-            return None
         with open(boot_id_path, "r", encoding="ascii") as f:
-            boot_id = str(uuid.UUID(f.read().strip()))
-        return "linux-proc-stat-v1:%s:%d" % (boot_id, ticks)
+            boot_id = f.read().strip()
+        return _linux_proc_start_identity(pid, raw_stat, boot_id)
     except Exception:
         return None
 
 
-def _parse_linux_proc_stat_start_ticks(raw):
-    """Extract /proc/<pid>/stat field 22 despite spaces or ')' inside comm."""
+def _linux_proc_start_identity(pid, raw_stat, boot_id):
+    """Build a versioned Linux process identity; unreadable components mean UNKNOWN."""
+    pid = _parse_pid(pid)
+    if pid is None:
+        return None
+    ticks = _parse_linux_proc_stat_start_ticks(raw_stat, expected_pid=pid)
+    if ticks is None or not isinstance(boot_id, str):
+        return None
+    try:
+        normalized_boot_id = str(uuid.UUID(boot_id.strip()))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return "linux-proc-stat-v1:%s:%d" % (normalized_boot_id, ticks)
+
+
+def _parse_linux_proc_stat_start_ticks(raw, expected_pid=None):
+    """Extract stat field 22 despite spaces or ')' inside comm; optionally verify PID."""
     if not isinstance(raw, str):
         return None
+    pid_text, separator, _ = raw.partition(" ")
+    if not separator or not pid_text.isdecimal():
+        return None
+    if expected_pid is not None and pid_text != str(expected_pid):
+        return None
+    open_paren = len(pid_text) + 1
+    if raw[open_paren:open_paren + 1] != "(":
+        return None
     close = raw.rfind(")")
-    if close < 0:
+    if close < open_paren:
         return None
     fields = raw[close + 1:].split()  # field 3 (state) is index 0
     if len(fields) <= 19 or not fields[19].isdecimal():
@@ -1673,14 +1695,16 @@ def _parse_start_time(value):
     return True, value
 
 
-def _start_time_comparable(stored, current):
-    """Legacy numeric Linux directory mtimes are not comparable to proc-stat IDs."""
+def _compare_process_start_times(stored, current):
+    """Return True (same), False (different), or None (unreadable/incompatible)."""
+    if stored is None or current is None:
+        return None
     if isinstance(stored, str) and isinstance(current, str):
-        return True
+        return stored == current
     if (isinstance(stored, (int, float)) and not isinstance(stored, bool)
             and isinstance(current, (int, float)) and not isinstance(current, bool)):
-        return True
-    return False
+        return stored == current
+    return None
 
 
 def _write_all(fd, data):
@@ -1790,9 +1814,7 @@ def _lock_holder_stale(lock):
     stored_ok, stored = _parse_start_time(info.get("process_start_time"))
     if not stored_ok:
         return False
-    if stored is None or not _start_time_comparable(stored, cur):
-        return False
-    return stored != cur
+    return _compare_process_start_times(stored, cur) is False
 
 
 class LockTimeout(RuntimeError):
@@ -2048,10 +2070,12 @@ def _lease_reclaimable(info, now=None, expect_run_id=None):
     stored_ok, stored = _parse_start_time(info.get("process_start_time"))
     if not stored_ok:
         return False, "identity_unreadable"
-    if stored is not None and not _start_time_comparable(stored, cur):
-        return False, "identity_unreadable"
-    if stored is not None and stored != cur:
-        return True, "pid_reused"
+    if stored is not None:
+        comparison = _compare_process_start_times(stored, cur)
+        if comparison is None:
+            return False, "identity_unreadable"
+        if comparison is False:
+            return True, "pid_reused"
     return False, "alive"
 
 
