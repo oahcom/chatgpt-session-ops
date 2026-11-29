@@ -1277,6 +1277,12 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
             self.requirements_calls = 0
             self.send_calls = 0
 
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
+
         def requirements(self):
             self.requirements_calls += 1
             self.last_status = 429
@@ -1350,6 +1356,12 @@ def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp
         def __init__(self):
             self.requirements_calls = 0
             self.send_calls = 0
+
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
 
         def requirements(self):
             self.requirements_calls += 1
