@@ -1867,6 +1867,25 @@ def test_retryable_not_submitted_preflight_reuses_same_attempt_after_cooldown(tm
                 (intent["job_id"],),
             )
 
+    assert client._cooldown_bound_account_after_429(
+        "acct1", cooldown_seconds=75
+    ) is True
+    with pytest.raises(SessionOpsError) as cooldown_error:
+        client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id,
+            conversation_id=conversation_id,
+            prompt="hello",
+            idempotency_key=idempotency_key,
+            dispatch=False,
+        )
+    assert cooldown_error.value.code == "RESOURCE_EXHAUSTED"
+    assert cooldown_error.value.retryable is True
+    client._cli.mutate_rotation(
+        lambda state: state.setdefault("unavailable", {}).pop("acct1", None)
+    )
+
     replay = client.prepare_work_item_submit_intent(
         tenant_id=principal.tenant_id,
         principal_id=principal.principal_id,
