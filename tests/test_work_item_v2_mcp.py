@@ -3,7 +3,7 @@ import uuid
 import unittest
 from pathlib import Path
 
-from src.session_ops.authority import Principal, SecureWorkItemStore
+from src.session_ops.authority import Principal, PrincipalRecord, SecureWorkItemStore, StaticPrincipalDirectory
 from src.session_ops.mcp_auth import AuthContext
 from src.session_ops.mcp_server import MCPToolService, TOOL_SCHEMAS, _validate_arguments
 
@@ -12,12 +12,18 @@ class WorkItemV2MCPTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.store = SecureWorkItemStore(Path(self.tmp.name) / "authority.sqlite3")
+        self.store = SecureWorkItemStore(
+            Path(self.tmp.name) / "authority.sqlite3",
+            principal_directory=StaticPrincipalDirectory([
+                PrincipalRecord("owner-a", "tenant-a"),
+                PrincipalRecord("worker-a", "tenant-a"),
+            ]),
+        )
         self.store.initialize()
         self.principal = Principal("tenant-a", "owner-a")
         self.auth = AuthContext(
             principal=self.principal,
-            scopes=["session_ops.work_item.write", "session_ops.work_item.read"],
+            scopes=["session_ops.work_item.write", "session_ops.work_item.read", "session_ops.work_item.delegate"],
             issuer="https://issuer.example.test",
             subject="owner-a",
             realm_namespace="test",
@@ -52,6 +58,8 @@ class WorkItemV2MCPTests(unittest.TestCase):
         self.assertIn("work_item.create.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.get.v1", TOOL_SCHEMAS)
         self.assertIn("work_item.list.v1", TOOL_SCHEMAS)
+        self.assertIn("work_item.capability.grant.v1", TOOL_SCHEMAS)
+        self.assertIn("work_item.capability.revoke.v1", TOOL_SCHEMAS)
         _validate_arguments("work_item.create.v1", self.args())
 
     def test_create_and_get_v1_round_trip_through_mcp_service(self):
@@ -82,6 +90,26 @@ class WorkItemV2MCPTests(unittest.TestCase):
         listed = self.service.dispatch("work_item.list.v1", {}, self.auth)
         self.assertTrue(listed["ok"], listed)
         self.assertEqual([x["work_item_id"] for x in listed["data"]["items"]], [created["data"]["work_item_id"]])
+
+    def test_capability_delegation_tools_round_trip(self):
+        created = self.service.dispatch("work_item.create.v1", self.args(), self.auth)
+        self.assertTrue(created["ok"], created)
+        work_item_id = created["data"]["work_item_id"]
+        grant = self.service.dispatch("work_item.capability.grant.v1", {
+            "work_item_id": work_item_id,
+            "target_principal_id": "worker-a",
+            "capability": "worker",
+            "reason": "context access",
+            "idempotency_key": str(uuid.uuid4()),
+        }, self.auth)
+        self.assertTrue(grant["ok"], grant)
+        revoke = self.service.dispatch("work_item.capability.revoke.v1", {
+            "work_item_id": work_item_id,
+            "grant_id": grant["data"]["grant_id"],
+            "reason": "remove context access",
+            "idempotency_key": str(uuid.uuid4()),
+        }, self.auth)
+        self.assertTrue(revoke["ok"], revoke)
 
     def test_v1_creation_requires_write_scope(self):
         read_only = AuthContext(

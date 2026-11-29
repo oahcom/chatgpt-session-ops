@@ -171,6 +171,326 @@ BEGIN
     SELECT RAISE(ABORT, 'WorkItem dependency edges are immutable');
 END;
 
+
+CREATE TABLE IF NOT EXISTS work_item_capability_grants (
+    grant_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    capability TEXT NOT NULL CHECK (capability IN (
+        'read_context','worker','reviewer','coordinator','assign','accept','cancel','review'
+    )),
+    granted_by_principal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    revoked_by_principal_id TEXT,
+    revoke_reason TEXT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CHECK ((revoked_at IS NULL AND revoked_by_principal_id IS NULL AND revoke_reason IS NULL)
+        OR (revoked_at IS NOT NULL AND revoked_by_principal_id IS NOT NULL AND revoke_reason IS NOT NULL))
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_capability_active
+ON work_item_capability_grants(work_item_id,principal_id,capability)
+WHERE revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS work_item_capability_events (
+    event_id TEXT PRIMARY KEY NOT NULL,
+    grant_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    event_type TEXT NOT NULL CHECK (event_type IN ('granted','revoked')),
+    actor_principal_id TEXT NOT NULL,
+    reason TEXT,
+    request_id TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (grant_id) REFERENCES work_item_capability_grants(grant_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS work_item_assignment_reservations (
+    reservation_id TEXT PRIMARY KEY NOT NULL,
+    assignment_id TEXT NOT NULL UNIQUE,
+    work_item_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('worker','reviewer')),
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
+    worker_assignment_id TEXT,
+    base_sha TEXT,
+    target_head_sha TEXT,
+    session_link_id TEXT NOT NULL UNIQUE,
+    attempt_id TEXT NOT NULL UNIQUE,
+    job_id TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL,
+    request_digest TEXT NOT NULL,
+    prompt_template_version INTEGER NOT NULL,
+    prompt_policy_digest TEXT NOT NULL,
+    context_policy_digest TEXT NOT NULL,
+    capability_profile_digest TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN (
+        'PREPARED','POST_STARTED','EVIDENCE_DURABLE','PROVISIONED',
+        'NOT_SUBMITTED','OUTCOME_UNKNOWN','REVOKED','REJECTED'
+    )),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    post_started_at TEXT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (worker_assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_assignment_generation
+ON work_item_assignment_reservations(work_item_id,role,generation);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_assignment_idempotency
+ON work_item_assignment_reservations(tenant_id,principal_id,idempotency_key);
+CREATE INDEX IF NOT EXISTS ix_work_item_assignment_reservations_state
+ON work_item_assignment_reservations(work_item_id,state,created_at);
+
+CREATE TABLE IF NOT EXISTS work_item_assignments (
+    assignment_id TEXT PRIMARY KEY NOT NULL,
+    reservation_id TEXT NOT NULL UNIQUE,
+    work_item_id TEXT NOT NULL,
+    tenant_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('worker','reviewer')),
+    generation INTEGER NOT NULL CHECK (generation >= 1),
+    spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
+    session_id TEXT NOT NULL UNIQUE,
+    session_link_id TEXT NOT NULL UNIQUE,
+    worker_assignment_id TEXT,
+    base_sha TEXT,
+    target_head_sha TEXT,
+    prompt_template_version INTEGER NOT NULL,
+    prompt_policy_digest TEXT NOT NULL,
+    context_policy_digest TEXT NOT NULL,
+    capability_profile_digest TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active','superseded','revoked','completed')),
+    created_at TEXT NOT NULL,
+    activated_at TEXT NOT NULL,
+    ended_at TEXT,
+    FOREIGN KEY (reservation_id) REFERENCES work_item_assignment_reservations(reservation_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (session_link_id) REFERENCES session_links(link_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (worker_assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_active_worker
+ON work_item_assignments(work_item_id) WHERE role='worker' AND status='active';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_active_reviewer
+ON work_item_assignments(work_item_id,worker_assignment_id,target_head_sha)
+WHERE role='reviewer' AND status='active';
+
+CREATE TABLE IF NOT EXISTS work_item_assignment_events (
+    event_id TEXT PRIMARY KEY NOT NULL,
+    assignment_id TEXT,
+    reservation_id TEXT,
+    work_item_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    from_state TEXT,
+    to_state TEXT,
+    actor_principal_id TEXT NOT NULL,
+    reason TEXT,
+    request_id TEXT,
+    metadata_json TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (reservation_id) REFERENCES work_item_assignment_reservations(reservation_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS work_item_evidence (
+    evidence_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    spec_version INTEGER NOT NULL,
+    assignment_id TEXT,
+    attempt_id TEXT NOT NULL,
+    evidence_type TEXT NOT NULL,
+    head_sha TEXT,
+    payload_json TEXT NOT NULL,
+    payload_digest TEXT NOT NULL,
+    verification_state TEXT NOT NULL CHECK (verification_state IN ('verified','rejected','pending')),
+    created_by_principal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE TABLE IF NOT EXISTS work_item_acceptances (
+    acceptance_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    spec_version INTEGER NOT NULL,
+    worker_assignment_id TEXT NOT NULL,
+    reviewer_assignment_id TEXT NOT NULL,
+    head_sha TEXT NOT NULL,
+    evidence_digest TEXT NOT NULL,
+    accepted_by_principal_id TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (worker_assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (reviewer_assignment_id) REFERENCES work_item_assignments(assignment_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    UNIQUE (work_item_id,revision,spec_version)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_cancellations (
+    cancellation_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    spec_version INTEGER NOT NULL,
+    cancelled_by_principal_id TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL,
+    cancelled_at TEXT NOT NULL,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    UNIQUE (work_item_id,revision,spec_version)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_capability_grant_identity_immutable
+BEFORE UPDATE OF grant_id,work_item_id,principal_id,capability,granted_by_principal_id,created_at
+ON work_item_capability_grants
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem capability grant identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_capability_grant_no_delete
+BEFORE DELETE ON work_item_capability_grants
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem capability grant history is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_capability_events_no_update
+BEFORE UPDATE ON work_item_capability_events
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem capability event history is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_capability_events_no_delete
+BEFORE DELETE ON work_item_capability_events
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem capability event history is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_capability_grant_revoke_only
+BEFORE UPDATE ON work_item_capability_grants
+WHEN NOT (
+    OLD.revoked_at IS NULL AND NEW.revoked_at IS NOT NULL
+    AND NEW.grant_id=OLD.grant_id AND NEW.work_item_id=OLD.work_item_id
+    AND NEW.principal_id=OLD.principal_id AND NEW.capability=OLD.capability
+    AND NEW.granted_by_principal_id=OLD.granted_by_principal_id
+    AND NEW.created_at=OLD.created_at
+    AND NEW.revoked_by_principal_id IS NOT NULL AND NEW.revoke_reason IS NOT NULL
+)
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem capability grants may only be revoked once');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_reservation_identity_immutable
+BEFORE UPDATE OF reservation_id,assignment_id,work_item_id,tenant_id,principal_id,role,generation,
+    spec_version,worker_assignment_id,base_sha,target_head_sha,session_link_id,attempt_id,job_id,
+    idempotency_key,request_digest,prompt_template_version,prompt_policy_digest,
+    context_policy_digest,capability_profile_digest,created_at
+ON work_item_assignment_reservations
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment reservation identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_identity_immutable
+BEFORE UPDATE OF assignment_id,reservation_id,work_item_id,tenant_id,principal_id,role,generation,
+    spec_version,session_id,session_link_id,worker_assignment_id,base_sha,target_head_sha,
+    prompt_template_version,prompt_policy_digest,context_policy_digest,capability_profile_digest,
+    created_at,activated_at
+ON work_item_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_state_transition
+BEFORE UPDATE OF status ON work_item_assignments
+WHEN NOT (
+    OLD.status='active' AND NEW.status IN ('superseded','revoked','completed')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid Assignment state transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_reservation_state_transition
+BEFORE UPDATE OF state ON work_item_assignment_reservations
+WHEN NOT (
+    (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED','REVOKED','REJECTED'))
+    OR (OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN'))
+    OR (OLD.state='EVIDENCE_DURABLE' AND NEW.state='PROVISIONED')
+    OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='REJECTED')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid Assignment reservation state transition');
+END;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_evidence_attempt_type
+ON work_item_evidence(attempt_id,evidence_type);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_acceptance_idempotency
+ON work_item_acceptances(work_item_id,idempotency_key);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_work_item_cancellation_idempotency
+ON work_item_cancellations(work_item_id,idempotency_key);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_events_no_update
+BEFORE UPDATE ON work_item_assignment_events
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment event history is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_assignment_events_no_delete
+BEFORE DELETE ON work_item_assignment_events
+BEGIN
+    SELECT RAISE(ABORT, 'Assignment event history is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_evidence_no_update
+BEFORE UPDATE ON work_item_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem evidence is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_evidence_no_delete
+BEFORE DELETE ON work_item_evidence
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem evidence is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_acceptances_no_update
+BEFORE UPDATE ON work_item_acceptances
+BEGIN
+    SELECT RAISE(ABORT, 'Owner Acceptance is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_acceptances_no_delete
+BEFORE DELETE ON work_item_acceptances
+BEGIN
+    SELECT RAISE(ABORT, 'Owner Acceptance is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_cancellations_no_update
+BEFORE UPDATE ON work_item_cancellations
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem cancellation is append-only');
+END;
+CREATE TRIGGER IF NOT EXISTS trg_work_item_cancellations_no_delete
+BEFORE DELETE ON work_item_cancellations
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem cancellation is append-only');
+END;
+
 CREATE TABLE IF NOT EXISTS authority_landing_events (
     event_id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL,
@@ -1628,6 +1948,17 @@ class SecureWorkItemStore:
                     raise NotAuthorized()
             self._validate_dependency_dag(conn, work_item_id, dependency_ids)
 
+            # A material Spec revision invalidates all prior active Assignments.
+            # If provisioning crossed POST_STARTED, first reconcile the remote
+            # side effect; never rewrite the spec under an ambiguous session.create.
+            ambiguous_reservation = conn.execute(
+                "SELECT reservation_id FROM work_item_assignment_reservations "
+                "WHERE work_item_id=? AND state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN') LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if ambiguous_reservation:
+                raise InvalidTransition("reconcile the in-flight Assignment provisioning Attempt before re-specifying")
+
             attempts_exist = False
             table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_work_item_attempts'"
@@ -1637,11 +1968,72 @@ class SecureWorkItemStore:
                     "SELECT 1 FROM chatgpt_work_item_attempts WHERE work_item_id=? LIMIT 1",
                     (work_item_id,),
                 ).fetchone() is not None
-            if attempts_exist and (
+            assignments_exist = conn.execute(
+                "SELECT 1 FROM work_item_assignments WHERE work_item_id=? LIMIT 1",
+                (work_item_id,),
+            ).fetchone() is not None
+            identity_activated = attempts_exist or assignments_exist
+            if identity_activated and (
                 spec["primary_issue_repo"] != item["primary_issue_repo"]
                 or spec["primary_issue_number"] != item["primary_issue_number"]
+                or spec["kind"] != item["kind"]
             ):
-                raise AuthorityError("primary Issue binding is immutable after the first Attempt")
+                raise AuthorityError("WorkItem kind and primary Issue binding are immutable after the first Assignment or Attempt")
+
+            # PREPARED reservations have not crossed the remote side-effect
+            # boundary and can be safely revoked as part of this Spec change.
+            prepared_reservations = conn.execute(
+                "SELECT reservation_id,assignment_id,job_id FROM work_item_assignment_reservations "
+                "WHERE work_item_id=? AND state='PREPARED'",
+                (work_item_id,),
+            ).fetchall()
+            jobs_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'"
+            ).fetchone()
+            for reservation in prepared_reservations:
+                conn.execute(
+                    "UPDATE work_item_assignment_reservations SET state='REVOKED',updated_at=? WHERE reservation_id=?",
+                    (now, reservation["reservation_id"]),
+                )
+                if jobs_table is not None:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',error_json=?,completed_at=? "
+                        "WHERE job_id=? AND status='queued'",
+                        (json.dumps({"code": "SPEC_SUPERSEDED", "retryable": False}), now, reservation["job_id"]),
+                    )
+                conn.execute(
+                    "INSERT INTO work_item_assignment_events("
+                    "event_id,reservation_id,work_item_id,event_type,from_state,to_state,"
+                    "actor_principal_id,reason,request_id,metadata_json,created_at) "
+                    "VALUES (?,?,?,'reservation_revoked','PREPARED','REVOKED',?,?,?,?,?)",
+                    ("waev_" + str(uuid.uuid4()), reservation["reservation_id"], work_item_id,
+                     principal.principal_id, "Spec superseded", request_id or idempotency_key,
+                     "{}", now),
+                )
+
+            active_assignments = conn.execute(
+                "SELECT assignment_id,session_link_id FROM work_item_assignments "
+                "WHERE work_item_id=? AND status='active'",
+                (work_item_id,),
+            ).fetchall()
+            for assignment in active_assignments:
+                conn.execute(
+                    "UPDATE work_item_assignments SET status='superseded',ended_at=? WHERE assignment_id=?",
+                    (now, assignment["assignment_id"]),
+                )
+                conn.execute(
+                    "UPDATE session_links SET unlinked_at=? WHERE link_id=? AND unlinked_at IS NULL",
+                    (now, assignment["session_link_id"]),
+                )
+                conn.execute(
+                    "INSERT INTO work_item_assignment_events("
+                    "event_id,assignment_id,work_item_id,event_type,from_state,to_state,"
+                    "actor_principal_id,reason,request_id,metadata_json,created_at) "
+                    "VALUES (?,?,?,'superseded','active','superseded',?,?,?,?,?)",
+                    ("waev_" + str(uuid.uuid4()), assignment["assignment_id"], work_item_id,
+                     principal.principal_id, "Spec superseded", request_id or idempotency_key,
+                     "{}", now),
+                )
 
             version = item["current_spec_version"] + 1
             conn.execute(
@@ -2112,6 +2504,217 @@ class SecureWorkItemStore:
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
             return _row_to_work_item(stored)
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    # -- V1 capability delegation ------------------------------------------
+
+    def grant_work_item_capability_v1(
+        self, principal: Principal, work_item_id: str, target_principal_id: str,
+        capability: str, reason: str, idempotency_key: str,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        validate_work_item_id(work_item_id)
+        _validate_idempotency_uuid4(idempotency_key)
+        allowed = {"read_context", "worker", "reviewer", "coordinator", "assign", "accept", "cancel", "review"}
+        if capability not in allowed:
+            raise AuthorityError("unsupported WorkItem capability")
+        _validate_principal_id(target_principal_id, "target_principal_id")
+        reason = _spec_text(reason, "reason", max_chars=1000)
+        args = {
+            "work_item_id": work_item_id, "target_principal_id": target_principal_id,
+            "capability": capability, "reason": reason,
+        }
+        grant_id = "wcap_" + str(uuid.uuid4())
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            item = conn.execute(
+                "SELECT workflow_version FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None or item["workflow_version"] != 1:
+                raise InvalidTransition("v1 capability delegation requires a v1 WorkItem")
+            replay = self._operation_begin(
+                conn, principal, "work_item.capability.grant.v1", idempotency_key, args
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+            # Resolve only after idempotency replay: a previously committed
+            # grant remains replayable even if its target is later disabled.
+            # New grants re-check enabled/same-tenant membership before insert.
+            target = self._resolve_grant_target(principal, target_principal_id)
+            if target.principal_id == principal.principal_id and capability in ("worker", "reviewer"):
+                raise AuthorityError("Owner cannot be assigned Worker or Reviewer role")
+            existing = conn.execute(
+                "SELECT grant_id FROM work_item_capability_grants "
+                "WHERE work_item_id=? AND principal_id=? AND capability=? AND revoked_at IS NULL",
+                (work_item_id, target.principal_id, capability),
+            ).fetchone()
+            if existing:
+                raise AuthorityError("an active grant for this capability already exists")
+            conn.execute(
+                "INSERT INTO work_item_capability_grants("
+                "grant_id,work_item_id,principal_id,capability,granted_by_principal_id,created_at) "
+                "VALUES (?,?,?,?,?,?)",
+                (grant_id, work_item_id, target.principal_id, capability, principal.principal_id, now),
+            )
+            conn.execute(
+                "INSERT INTO work_item_capability_events("
+                "event_id,grant_id,work_item_id,principal_id,capability,event_type,"
+                "actor_principal_id,reason,request_id,created_at) "
+                "VALUES (?,?,?,?,?,'granted',?,?,?,?)",
+                ("wcev_" + str(uuid.uuid4()), grant_id, work_item_id,
+                 target.principal_id, capability, principal.principal_id, reason,
+                 request_id or idempotency_key, now),
+            )
+            self._audit(conn, principal, "work_item.capability.grant.v1", work_item_id=work_item_id,
+                        request_id=request_id or idempotency_key)
+            result = {"grant_id": grant_id, "work_item_id": work_item_id,
+                      "principal_id": target.principal_id, "capability": capability,
+                      "status": "active", "created_at": now}
+            self._operation_complete(conn, principal, "work_item.capability.grant.v1", idempotency_key, result)
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def revoke_work_item_capability_v1(
+        self, principal: Principal, work_item_id: str, grant_id: str,
+        reason: str, idempotency_key: str, request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        validate_work_item_id(work_item_id)
+        _validate_idempotency_uuid4(idempotency_key)
+        reason = _spec_text(reason, "reason", max_chars=1000)
+        args = {"work_item_id": work_item_id, "grant_id": grant_id, "reason": reason}
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            item = conn.execute(
+                "SELECT workflow_version FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None or item["workflow_version"] != 1:
+                raise InvalidTransition("v1 capability delegation requires a v1 WorkItem")
+            replay = self._operation_begin(
+                conn, principal, "work_item.capability.revoke.v1", idempotency_key, args
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+            grant = conn.execute(
+                "SELECT * FROM work_item_capability_grants WHERE grant_id=? AND work_item_id=?",
+                (grant_id, work_item_id),
+            ).fetchone()
+            if grant is None or grant["revoked_at"] is not None:
+                raise NotAuthorized()
+            if grant["capability"] in ("worker", "reviewer"):
+                ambiguous = conn.execute(
+                    "SELECT 1 FROM work_item_assignment_reservations "
+                    "WHERE work_item_id=? AND principal_id=? AND role=? "
+                    "AND state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN') LIMIT 1",
+                    (work_item_id, grant["principal_id"], grant["capability"]),
+                ).fetchone()
+                if ambiguous:
+                    raise InvalidTransition("reconcile the in-flight provisioning Attempt before revoking capability")
+                submit_receipts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_work_item_submit_receipts'"
+                ).fetchone()
+                if submit_receipts is not None:
+                    in_flight_submit = conn.execute(
+                        "SELECT 1 FROM chatgpt_work_item_attempts a "
+                        "JOIN chatgpt_work_item_submit_receipts r ON r.attempt_id=a.attempt_id "
+                        "WHERE a.work_item_id=? AND a.principal_id=? "
+                        "AND r.state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN') LIMIT 1",
+                        (work_item_id, grant["principal_id"]),
+                    ).fetchone()
+                    if in_flight_submit:
+                        raise InvalidTransition("reconcile the in-flight Worker/Reviewer submit Attempt before revoking capability")
+                reservations = conn.execute(
+                    "SELECT reservation_id,job_id FROM work_item_assignment_reservations "
+                    "WHERE work_item_id=? AND principal_id=? AND role=? AND state='PREPARED'",
+                    (work_item_id, grant["principal_id"], grant["capability"]),
+                ).fetchall()
+                jobs_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'"
+                ).fetchone()
+                for reservation in reservations:
+                    conn.execute(
+                        "UPDATE work_item_assignment_reservations SET state='REVOKED',updated_at=? WHERE reservation_id=?",
+                        (now, reservation["reservation_id"]),
+                    )
+                    if jobs_table is not None:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET status='failed',error_json=?,completed_at=? "
+                            "WHERE job_id=? AND status='queued'",
+                            (json.dumps({"code": "ASSIGNMENT_REVOKED", "retryable": False}), now, reservation["job_id"]),
+                        )
+                assignments = conn.execute(
+                    "SELECT assignment_id,session_link_id FROM work_item_assignments "
+                    "WHERE work_item_id=? AND principal_id=? AND role=? AND status='active'",
+                    (work_item_id, grant["principal_id"], grant["capability"]),
+                ).fetchall()
+                for assignment in assignments:
+                    revoke_ids = [(assignment["assignment_id"], assignment["session_link_id"])]
+                    if grant["capability"] == "worker":
+                        reviewers = conn.execute(
+                            "SELECT assignment_id,session_link_id FROM work_item_assignments "
+                            "WHERE worker_assignment_id=? AND role='reviewer' AND status='active'",
+                            (assignment["assignment_id"],),
+                        ).fetchall()
+                        revoke_ids.extend((item["assignment_id"], item["session_link_id"]) for item in reviewers)
+                    for revoke_id, link_id in revoke_ids:
+                        conn.execute(
+                            "UPDATE work_item_assignments SET status='revoked',ended_at=? WHERE assignment_id=?",
+                            (now, revoke_id),
+                        )
+                        conn.execute(
+                            "UPDATE session_links SET unlinked_at=? WHERE link_id=? AND unlinked_at IS NULL",
+                            (now, link_id),
+                        )
+                        conn.execute(
+                            "INSERT INTO work_item_assignment_events("
+                            "event_id,assignment_id,work_item_id,event_type,from_state,to_state,"
+                            "actor_principal_id,reason,request_id,metadata_json,created_at) "
+                            "VALUES (?,?,?,'revoked','active','revoked',?,?,?,?,?)",
+                            ("waev_" + str(uuid.uuid4()), revoke_id, work_item_id,
+                             principal.principal_id, reason, request_id or idempotency_key,
+                             "{}", now),
+                        )
+            conn.execute(
+                "UPDATE work_item_capability_grants SET revoked_at=?,revoked_by_principal_id=?,revoke_reason=? WHERE grant_id=?",
+                (now, principal.principal_id, reason, grant_id),
+            )
+            conn.execute(
+                "INSERT INTO work_item_capability_events("
+                "event_id,grant_id,work_item_id,principal_id,capability,event_type,"
+                "actor_principal_id,reason,request_id,created_at) "
+                "VALUES (?,?,?,?,?,'revoked',?,?,?,?)",
+                ("wcev_" + str(uuid.uuid4()), grant_id, work_item_id,
+                 grant["principal_id"], grant["capability"], principal.principal_id,
+                 reason, request_id or idempotency_key, now),
+            )
+            self._audit(conn, principal, "work_item.capability.revoke.v1", work_item_id=work_item_id,
+                        request_id=request_id or idempotency_key)
+            result = {"grant_id": grant_id, "work_item_id": work_item_id,
+                      "principal_id": grant["principal_id"], "capability": grant["capability"],
+                      "status": "revoked", "revoked_at": now}
+            self._operation_complete(conn, principal, "work_item.capability.revoke.v1", idempotency_key, result)
+            conn.execute("COMMIT")
+            return result
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")

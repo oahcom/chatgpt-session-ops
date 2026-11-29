@@ -351,6 +351,25 @@ TOOL_SCHEMAS = {
             "cursor": {"type": "string", "maxLength": 2048},
         },
     ),
+    "work_item.capability.grant.v1": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "target_principal_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "capability": {"type": "string", "enum": ["read_context", "worker", "reviewer", "coordinator", "assign", "accept", "cancel", "review"]},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "target_principal_id", "capability", "reason", "idempotency_key"),
+    ),
+    "work_item.capability.revoke.v1": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "grant_id": {"type": "string", "pattern": "^wcap_[0-9a-f-]{36}$"},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("work_item_id", "grant_id", "reason", "idempotency_key"),
+    ),
     "work_item.get": _object_schema(
         {"work_item_id": _WORK_ITEM_ID},
         ("work_item_id",),
@@ -474,7 +493,7 @@ TOOL_SCHEMAS = {
 
 
 _DB_MUTATION_TOOLS = frozenset({
-    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.update", "work_item.finish",
+    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.capability.grant.v1", "work_item.capability.revoke.v1", "work_item.update", "work_item.finish",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink", "work_item.submit",
 })
 
@@ -494,6 +513,8 @@ TOOL_DESCRIPTIONS = {
     "work_item.get.v1": "Read a versioned WorkItem and its current immutable Spec and dependencies.",
     "work_item.list.v1": "List v1 WorkItems owned by the authenticated principal; Worker/Reviewer reads use Assignment-scoped tools.",
     "work_item.spec.update.v1": "Append a new immutable WorkItemSpec version and atomically advance the current Spec pointer. Existing Spec and dependency versions remain historical.",
+    "work_item.capability.grant.v1": "Owner-only explicit delegation of a v1 WorkItem capability to another enabled principal in the same tenant.",
+    "work_item.capability.revoke.v1": "Owner-only revocation of a v1 WorkItem capability; active Assignments are fenced and unlinked transactionally.",
     "work_item.submit": (
         "Submit a prompt to the existing owner-bound conversation for a visible WorkItem. "
         "The authenticated principal and tenant are derived from the MCP token; "
@@ -1502,6 +1523,26 @@ class MCPToolService:
                     "items": list(page),
                     "next_cursor": page.next_cursor,
                 }
+
+            elif name == "work_item.capability.grant.v1":
+                data = self._run_db(
+                    lambda: self.store.grant_work_item_capability_v1(
+                        principal, args["work_item_id"], args["target_principal_id"],
+                        args["capability"], args["reason"], args["idempotency_key"],
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
+
+            elif name == "work_item.capability.revoke.v1":
+                data = self._run_db(
+                    lambda: self.store.revoke_work_item_capability_v1(
+                        principal, args["work_item_id"], args["grant_id"],
+                        args["reason"], args["idempotency_key"],
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
 
             elif name == "work_item.spec.update.v1":
                 data = self._run_db(
