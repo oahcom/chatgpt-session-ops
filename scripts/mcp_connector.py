@@ -46,6 +46,12 @@ from dataclasses import dataclass, field, asdict
 from urllib.parse import urlparse
 
 SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SKILL_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.session_ops.network_security import is_public_destination
+
 ACCOUNTS_DIR = os.path.join(SKILL_DIR, 'accounts')
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36')
@@ -93,9 +99,7 @@ def assert_safe_url(url: str) -> None:
         raise CheckError('UNSAFE_ENDPOINT', f'dns resolution failed: {e}') from e
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if (ip in CGNAT_NETWORK or not ip.is_global or ip.is_private
-                or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+        if ip in CGNAT_NETWORK or not is_public_destination(ip):
             raise CheckError('UNSAFE_ENDPOINT', f'{p.hostname} resolves to {ip}')
 
 
