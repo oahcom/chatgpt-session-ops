@@ -1,7 +1,11 @@
 """Canonical OAuth scopes shared by the MCP challenge and deployment metadata."""
 
-EVENTS_READ_SCOPE = "session_ops.chatgpt.session.read"
-EVENTS_WRITE_SCOPE = "session_ops.chatgpt.session.write"
+CHATGPT_SESSION_READ_SCOPE = "session_ops.chatgpt.session.read"
+CHATGPT_SESSION_WRITE_SCOPE = "session_ops.chatgpt.session.write"
+
+# MCP Events use the same authenticated ChatGPT-session capability contract.
+EVENTS_READ_SCOPE = CHATGPT_SESSION_READ_SCOPE
+EVENTS_WRITE_SCOPE = CHATGPT_SESSION_WRITE_SCOPE
 
 SUPPORTED_SCOPES = (
     "session_ops.work_item.read",

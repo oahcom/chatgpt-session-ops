@@ -13,6 +13,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import sqlite3
 import threading
@@ -1351,6 +1352,18 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     return "INTERNAL", {}
 
 
+def _read_bool_env(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off", ""):
+        return False
+    raise ValueError("%s must be a boolean" % name)
+
+
 class MCPToolService:
     """Dispatch frozen MCP tools through the authorized service layer."""
 
@@ -1368,6 +1381,7 @@ class MCPToolService:
         *,
         memory_adapter: Optional[Sequence[str]] = None,
         session_ops: Any = None,
+        work_item_submit_enabled: Optional[bool] = None,
     ):
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
@@ -1392,10 +1406,26 @@ class MCPToolService:
 
             self.memory_adapter_command = command
 
+        if work_item_submit_enabled is None:
+            self.work_item_submit_enabled = _read_bool_env(
+                "SO_MCP_WORK_ITEM_SUBMIT_ENABLED", default=False
+            )
+        elif isinstance(work_item_submit_enabled, bool):
+            self.work_item_submit_enabled = work_item_submit_enabled
+        else:
+            raise ValueError("work_item_submit_enabled must be a boolean")
+
         self.session_ops = session_ops
 
         if self.session_ops is not None:
             self._validate_session_ops(self.session_ops)
+
+    def list_tool_names(self) -> Tuple[str, ...]:
+        """Return the externally visible tools for this service instance."""
+        return tuple(
+            name for name in TOOL_SCHEMAS
+            if name != "work_item.submit" or self.work_item_submit_enabled
+        )
 
     @staticmethod
     def _validate_session_ops(session_ops: Any) -> None:
@@ -1455,6 +1485,9 @@ class MCPToolService:
         try:
             if name not in TOOL_SCHEMAS:
                 raise ValueError("unknown tool")
+
+            if name == "work_item.submit" and not self.work_item_submit_enabled:
+                raise SessionOpsError("NOT_FOUND", "tool is not available")
 
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError(
@@ -1980,7 +2013,7 @@ def build_mcp_server(
                 description=TOOL_DESCRIPTIONS[name],
                 input_schema=TOOL_SCHEMAS[name],
             )
-            for name in TOOL_SCHEMAS
+            for name in service.list_tool_names()
         ]
 
         return types.ListToolsResult(tools=tools)
