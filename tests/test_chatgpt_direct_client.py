@@ -1295,12 +1295,14 @@ def test_rotation_state_corruption_fails_closed_before_account_admission(tmp_pat
     client = make_client(tmp_path)
     try:
         Path(client._cli.ROTATION_FILE).write_text("{broken", encoding="utf-8")
-        try:
-            client._active_accounts()
-        except SessionOpsError as exc:
-            assert exc.code == "DEPENDENCY_UNAVAILABLE"
-        else:
-            raise AssertionError("corrupt rotation state must not become an empty healthy state")
+        with patch.object(client._cli, "send_prompt") as send_prompt:
+            try:
+                client._active_accounts()
+            except SessionOpsError as exc:
+                assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            else:
+                raise AssertionError("corrupt rotation state must not become an empty healthy state")
+            send_prompt.assert_not_called()
     finally:
         client.stop()
 
@@ -1341,7 +1343,10 @@ def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
         raise AssertionError("startup must remain interlocked after unpersistable quarantine")
 
 
-@pytest.mark.parametrize("deadline", ["NaN", "Infinity", "-Infinity", "\"NaN\""])
+@pytest.mark.parametrize(
+    "deadline",
+    ["NaN", "Infinity", "-Infinity", "\"NaN\"", "1" + "0" * 400],
+)
 def test_emergency_quarantine_rejects_non_finite_or_non_numeric_deadlines(tmp_path, deadline):
     client = make_client(tmp_path)
     runtime_dir = client.runtime_dir
