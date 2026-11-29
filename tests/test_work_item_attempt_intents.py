@@ -233,6 +233,30 @@ def test_claim_rejects_invalid_prompt_as_known_not_submitted(tmp_path):
     client.stop()
 
 
+def test_invalid_attempt_path_never_deletes_file_outside_private_prompt_dir(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    outside_file = tmp_path / "preserve-this-file.txt"
+    outside_file.write_text("user data must survive", encoding="utf-8")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET prompt_path=? WHERE job_id=?",
+            (str(outside_file), result["job_id"]),
+        )
+
+    assert client._claim_job(result["job_id"]) is None
+    assert outside_file.read_text(encoding="utf-8") == "user data must survive"
+    with client._connect() as conn:
+        job = conn.execute(
+            "SELECT status, outcome_unknown, prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (result["job_id"],),
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] == 0
+    assert job["prompt_path"] is None
+    client.stop()
+
+
 @pytest.mark.parametrize("status", ["completed", "cancelled", "paused"])
 def test_attempt_context_rejects_non_active_work_item(tmp_path, status):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
@@ -518,7 +542,9 @@ def test_submit_admission_and_finish_serialize_across_sqlite_connections(tmp_pat
     client.stop()
 
 
-@pytest.mark.parametrize("schema_kind", ["one_table", "missing_required_column"])
+@pytest.mark.parametrize(
+    "schema_kind", ["one_table", "missing_required_column", "missing_attempt_column"]
+)
 def test_incomplete_chatgpt_queue_schema_fails_closed(tmp_path, schema_kind):
     database_path = tmp_path / (schema_kind + ".sqlite3")
     conn = sqlite3.connect(database_path, isolation_level=None)
@@ -526,11 +552,19 @@ def test_incomplete_chatgpt_queue_schema_fails_closed(tmp_path, schema_kind):
     try:
         if schema_kind == "one_table":
             conn.execute("CREATE TABLE chatgpt_jobs (job_id TEXT)")
-        else:
+        elif schema_kind == "missing_required_column":
             conn.execute("CREATE TABLE chatgpt_jobs (job_id TEXT, operation TEXT)")
             conn.execute(
                 "CREATE TABLE chatgpt_work_item_attempts "
                 "(job_id TEXT, work_item_id TEXT, operation TEXT)"
+            )
+        else:
+            conn.execute(
+                "CREATE TABLE chatgpt_jobs "
+                "(job_id TEXT, operation TEXT, status TEXT, outcome_unknown INTEGER)"
+            )
+            conn.execute(
+                "CREATE TABLE chatgpt_work_item_attempts (job_id TEXT, work_item_id TEXT)"
             )
         conn.execute("BEGIN IMMEDIATE")
         with pytest.raises(AuthorityError, match="queue schema is incomplete"):

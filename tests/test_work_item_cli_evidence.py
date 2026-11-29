@@ -1,0 +1,222 @@
+"""No-network tests for the preallocated WorkItem CLI evidence boundary."""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from scripts import chatgpt_send as sender
+
+
+def _mapping(user_id, assistant_id, prompt, reply):
+    return json.dumps(
+        {
+            "mapping": {
+                "user-node": {
+                    "parent": None,
+                    "message": {
+                        "id": user_id,
+                        "author": {"role": "user"},
+                        "content": {"content_type": "text", "parts": [prompt]},
+                        "create_time": 1.0,
+                    }
+                },
+                "assistant-node": {
+                    "parent": user_id,
+                    "message": {
+                        "id": assistant_id,
+                        "author": {"role": "assistant"},
+                        "content": {"content_type": "text", "parts": [reply]},
+                        "create_time": 2.0,
+                    }
+                },
+            }
+        }
+    )
+
+
+def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get_status=200):
+    attempt_id = "att_" + str(uuid.uuid4())
+    work_item_id = "wi_" + str(uuid.uuid4())
+    conv_id = str(uuid.uuid4())
+    user_id = str(uuid.uuid4())
+    assistant_id = str(uuid.uuid4())
+    prompt = "the exact immutable prompt"
+    reply = "the complete assistant reply"
+    prompt_file = str(tmp_path / "prompt.txt")
+    replies_dir = tmp_path / "replies"
+    replies_dir.mkdir(mode=0o700)
+    archive_path = replies_dir / ("reply-%s-120000.md" % sender.id8(conv_id))
+    exact_archive = (
+        "# reply for %s (prompt %s)\n\n%s\n"
+        % (sender.id8(conv_id), os.path.basename(prompt_file), reply)
+    )
+    archive_path.write_text(
+        exact_archive if archive_text is None else archive_text,
+        encoding="utf-8",
+    )
+    archive_path.chmod(0o600)
+
+    body = mapping_text or _mapping(user_id, assistant_id, prompt, reply)
+    api = SimpleNamespace(
+        is_anon=False,
+        account="acct1",
+        base_dir=str(tmp_path),
+        last_send_certainty="SUBMITTED",
+        last_user_message_id=user_id,
+        _last_reply_text=None,
+        req=lambda _method, _url, **_kwargs: (get_status, body),
+        harvest_mapping_checked=sender.ChatGPTAPI.harvest_mapping_checked,
+    )
+    observed = {}
+
+    def fake_send(
+        _api, _conv, _prompt_file, _new_chat, _thinking, **kwargs
+    ):
+        observed.update(kwargs)
+        observed["new_chat"] = _new_chat
+        observed["certainty_before_post"] = _api.last_send_certainty
+        _api._last_reply_text = reply
+        _api.last_user_message_id = user_id
+        _api.last_send_certainty = "SUBMITTED"
+        return 200, str(archive_path), sender.ConvRef(
+            _conv or conv_id, reply_complete=True, send_truncated=False
+        )
+
+    monkeypatch.setattr(sender, "_send_prompt_impl", fake_send)
+    monkeypatch.setattr(sender, "log_begin", lambda *_args, **_kwargs: ("turn-1", None))
+    def fake_log_end(*args, **_kwargs):
+        observed["log_end_target"] = args[3]
+
+    monkeypatch.setattr(sender, "log_end", fake_log_end)
+    args = (api, attempt_id, work_item_id, conv_id, prompt_file, prompt)
+    return args, observed, {
+        "attempt_id": attempt_id,
+        "work_item_id": work_item_id,
+        "conversation_id": conv_id,
+        "user_message_id": user_id,
+        "assistant_message_id": assistant_id,
+        "prompt": prompt,
+        "reply": reply,
+        "archive_path": archive_path,
+    }
+
+
+def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_attempt(
+    tmp_path, monkeypatch
+):
+    args, observed, expected = _runtime(tmp_path, monkeypatch)
+
+    evidence = sender.execute_work_item_submit(*args)
+
+    assert observed["_landing_attempt_id"] == expected["attempt_id"]
+    assert observed["_landing_work_item_id"] == expected["work_item_id"]
+    assert "_landing_store" not in observed
+    assert observed["new_chat"] is False
+    assert observed["certainty_before_post"] == "NOT_SUBMITTED"
+    assert observed["log_end_target"] == expected["conversation_id"]
+    assert evidence["evidence_version"] == 1
+    assert evidence["operation"] == "session.send"
+    assert evidence["attempt_id"] == expected["attempt_id"]
+    assert evidence["work_item_id"] == expected["work_item_id"]
+    assert evidence["conversation_id"] == expected["conversation_id"]
+    assert evidence["account"] == "acct1"
+    assert evidence["user_message_id"] == expected["user_message_id"]
+    assert evidence["assistant_message_id"] == expected["assistant_message_id"]
+    assert evidence["reply_complete"] is True
+    assert evidence["reply_sha256"] == sender.hashlib.sha256(
+        expected["reply"].encode("utf-8")
+    ).hexdigest()
+    assert evidence["archive_sha256"] == sender.hashlib.sha256(
+        expected["archive_path"].read_bytes()
+    ).hexdigest()
+    assert evidence["archive_size"] == expected["archive_path"].stat().st_size
+
+
+def test_execute_work_item_create_uses_new_chat_and_returns_actual_session_id(
+    tmp_path, monkeypatch
+):
+    args, observed, expected = _runtime(tmp_path, monkeypatch)
+    args = (args[0], args[1], args[2], None, *args[4:])
+
+    evidence = sender.execute_work_item_submit(*args, operation="session.create")
+
+    assert observed["new_chat"] is True
+    assert observed["certainty_before_post"] == "NOT_SUBMITTED"
+    assert str(observed["log_end_target"]) == expected["conversation_id"]
+    assert evidence["operation"] == "session.create"
+    assert evidence["conversation_id"] == expected["conversation_id"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"archive_text": "truncated archive"},
+        {"get_status": 503},
+        {"mapping_text": "not-json"},
+    ],
+)
+def test_execute_work_item_submit_fails_closed_without_complete_evidence(
+    tmp_path, monkeypatch, kwargs
+):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch, **kwargs)
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_execute_work_item_submit_requires_assistant_to_follow_its_exact_user_message(
+    tmp_path, monkeypatch
+):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    body = json.loads(_mapping(
+        expected["user_message_id"],
+        expected["assistant_message_id"],
+        expected["prompt"],
+        expected["reply"],
+    ))
+    body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
+    args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_execute_work_item_submit_rejects_invalid_attempt_before_send(tmp_path, monkeypatch):
+    args, observed, _expected = _runtime(tmp_path, monkeypatch)
+    args = (args[0], "att_not-a-uuid", *args[2:])
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert observed == {}
+
+
+def test_chatgpt_api_send_exposes_the_exact_user_message_id():
+    api = object.__new__(sender.ChatGPTAPI)
+    captured = {}
+
+    def fake_req(method, url, body, headers, timeout=None):
+        captured.update(body)
+        return 200, "SSE"
+
+    api.req = fake_req
+    status, _response = api.send(
+        str(uuid.uuid4()), "prompt", None, "requirements-token", "proof-token"
+    )
+
+    assert status == 200
+    assert api.last_user_message_id == captured["messages"][0]["id"]
+    assert str(uuid.UUID(api.last_user_message_id)) == api.last_user_message_id

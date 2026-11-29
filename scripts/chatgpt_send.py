@@ -139,6 +139,7 @@ import os
 import re
 import shlex
 import socket
+import stat
 import ssl
 import struct
 import subprocess
@@ -5411,9 +5412,11 @@ class ChatGPTAPI:
 
     # ---------- send ----------
     def send(self, conv_id, text, parent_message_id, req_token, proof, timeout=420, model=None):
+        user_message_id = str(uuid.uuid4())
+        self.last_user_message_id = user_message_id
         body = {
             "action": "next",
-            "messages": [{"id": str(uuid.uuid4()), "author": {"role": "user"},
+            "messages": [{"id": user_message_id, "author": {"role": "user"},
                           "content": {"content_type": "text", "parts": [text]},
                           "metadata": {}}],
             "model": model or "auto",
@@ -5675,6 +5678,22 @@ class ChatGPTAPI:
         self._last_reply_text = text or ""   # ""=明确空回复；None=从未捕获（R373-05）
         if not text:
             return None
+        replies_dir = os.path.join(self.base_dir, "replies")
+        os.makedirs(replies_dir, mode=0o700, exist_ok=True)
+        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod"):
+            directory_fd = os.open(
+                replies_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            )
+            try:
+                directory_stat = os.fstat(directory_fd)
+                expected_uid = os.geteuid() if hasattr(os, "geteuid") else directory_stat.st_uid
+                if not stat.S_ISDIR(directory_stat.st_mode) or directory_stat.st_uid != expected_uid:
+                    raise OSError("reply archive directory has unexpected type or owner")
+                os.fchmod(directory_fd, 0o700)
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
         short = id8(conv_id)
         body, note = text, ""
         try:
@@ -5692,6 +5711,33 @@ class ChatGPTAPI:
             path = os.path.join(self.base_dir, rel)
             seq += 1
         _atomic_write(path, "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body))
+        if hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "fchmod"):
+            directory_fd = os.open(
+                replies_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            )
+            archive_fd = None
+            try:
+                archive_fd = os.open(
+                    os.path.basename(path),
+                    os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+                    dir_fd=directory_fd,
+                )
+                archive_stat = os.fstat(archive_fd)
+                expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                if (
+                    not stat.S_ISREG(archive_stat.st_mode)
+                    or archive_stat.st_uid != expected_uid
+                    or archive_stat.st_nlink != 1
+                ):
+                    raise OSError("reply archive has unexpected type, owner, or link count")
+                os.fchmod(archive_fd, 0o600)
+                os.fsync(archive_fd)
+                os.fsync(directory_fd)
+            finally:
+                if archive_fd is not None:
+                    os.close(archive_fd)
+                os.close(directory_fd)
         print("saved reply -> %s (%d chars)" % (rel, len(text)), flush=True)
         return path
 
@@ -7611,6 +7657,394 @@ def _reply_state_of(status, reply, conv):
         return "quarantined"
     return "unavailable"              # 413/非 200 且无正文：本来就没有回复
 
+
+
+class WorkItemSubmitEvidenceError(RuntimeError):
+    """A WorkItem send failed before evidence could be safely handed to SO."""
+
+    def __init__(self, code, detail, outcome_unknown):
+        super().__init__(detail)
+        self.code = code
+        self.outcome_unknown = bool(outcome_unknown)
+
+
+def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply):
+    """Read back the exact full reply archive without following path symlinks."""
+    base_dir = os.path.abspath(os.fspath(api.base_dir))
+    replies_dir = os.path.join(base_dir, "replies")
+    archive_path = os.path.abspath(os.fspath(archive_path))
+    if os.path.dirname(archive_path) != replies_dir:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "reply archive is outside the trusted replies directory", True
+        )
+    if not re.fullmatch(
+        r"reply-[0-9a-f]{8}-[0-9]{6}(?:-[0-9]+)?\.md",
+        os.path.basename(archive_path),
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "reply archive filename is not canonical", True
+        )
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_DIRECTORY"):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "platform cannot securely open the reply archive", True
+        )
+
+    directory_fd = None
+    archive_fd = None
+    try:
+        directory_fd = os.open(
+            replies_dir,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+        )
+        directory_stat = os.fstat(directory_fd)
+        expected_uid = os.geteuid() if hasattr(os, "geteuid") else directory_stat.st_uid
+        if (
+            not stat.S_ISDIR(directory_stat.st_mode)
+            or directory_stat.st_uid != expected_uid
+            or stat.S_IMODE(directory_stat.st_mode) != 0o700
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "reply archive directory ownership or mode is unsafe", True
+            )
+        archive_fd = os.open(
+            os.path.basename(archive_path),
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=directory_fd,
+        )
+        file_stat = os.fstat(archive_fd)
+        if (
+            not stat.S_ISREG(file_stat.st_mode)
+            or file_stat.st_uid != expected_uid
+            or file_stat.st_nlink != 1
+            or stat.S_IMODE(file_stat.st_mode) != 0o600
+            or file_stat.st_size <= 0
+            or file_stat.st_size > 32 * 1024 * 1024
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "reply archive file metadata is unsafe", True
+            )
+        chunks = []
+        total = 0
+        while True:
+            chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 32 * 1024 * 1024:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "reply archive exceeds the evidence size limit", True
+                )
+        raw = b"".join(chunks)
+        expected = (
+            "# reply for %s (prompt %s)\n\n%s\n"
+            % (id8(conv_id), os.path.basename(prompt_file), reply)
+        ).encode("utf-8")
+        if total != file_stat.st_size or raw != expected:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "reply archive is truncated or does not exactly match the verified reply",
+                True,
+            )
+        return {
+            "archive_path": archive_path,
+            "archive_sha256": hashlib.sha256(raw).hexdigest(),
+            "archive_size": len(raw),
+        }
+    except WorkItemSubmitEvidenceError:
+        raise
+    except (OSError, TypeError, ValueError) as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "reply archive could not be verified: %s" % exc, True
+        ) from exc
+    finally:
+        if archive_fd is not None:
+            os.close(archive_fd)
+        if directory_fd is not None:
+            os.close(directory_fd)
+
+
+def _verify_work_item_mapping(raw_body, user_message_id, prompt_text, assistant_digest, reply):
+    """Prove that this prompt and this complete reply belong to the same mapping."""
+    try:
+        data = json.loads(raw_body)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation mapping is not valid JSON", True
+        ) from exc
+    mapping = data.get("mapping") if isinstance(data, dict) else None
+    if not isinstance(mapping, dict):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation mapping is missing", True
+        )
+    assistant_message_id = assistant_digest.get("message_id")
+    if not assistant_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "complete assistant message id is missing", True
+        )
+
+    user_matches = []
+    assistant_matches = []
+    assistant_parent_id = None
+    for order, node in enumerate(mapping.values()):
+        if not isinstance(node, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation mapping contains a malformed node", True
+            )
+        message = node.get("message")
+        if message is None:
+            continue
+        if not isinstance(message, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation mapping contains a malformed message", True
+            )
+        message_id = message.get("id")
+        if message_id not in (user_message_id, assistant_message_id):
+            continue
+        if not isinstance(message.get("author"), dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "target conversation message has no valid author", True
+            )
+        role = message["author"].get("role")
+        expected_role = "user" if message_id == user_message_id else "assistant"
+        if role != expected_role:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "target conversation message has the wrong role", True
+            )
+        content = message.get("content")
+        if content is None:
+            parts = []
+        elif isinstance(content, dict):
+            parts = content.get("parts")
+            if parts is None:
+                content_type = content.get("content_type")
+                content_text = content.get("text")
+                parts = [content_text] if content_type in ("code", "text") and isinstance(content_text, str) else []
+            elif not isinstance(parts, list):
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "conversation message parts are malformed", True
+                )
+        else:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation message content is malformed", True
+            )
+        texts, structured, malformed = _split_parts(parts)
+        if structured or malformed:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation contains non-text or malformed evidence", True
+            )
+        text = "".join(texts)
+        ok, created = _as_ctime(message.get("create_time"))
+        if not ok:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation message timestamp is unavailable", True
+            )
+        if message_id == user_message_id:
+            if text != prompt_text:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "submitted user message does not match the Attempt prompt", True
+                )
+            user_matches.append((created, order))
+        else:
+            if _assistant_text(texts) != reply:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "assistant message does not match the archived reply", True
+                )
+            assistant_matches.append((created, order))
+            assistant_parent_id = node.get("parent")
+
+    if len(user_matches) != 1 or len(assistant_matches) != 1:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation mapping does not uniquely bind both message ids", True
+        )
+    if assistant_matches[0] <= user_matches[0]:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "assistant reply does not follow the submitted user message", True
+        )
+    if assistant_parent_id != user_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "assistant reply is not a direct child of the submitted user message", True
+        )
+    return assistant_message_id
+
+
+def execute_work_item_submit(
+    api,
+    attempt_id,
+    work_item_id,
+    conv_id,
+    prompt_file,
+    prompt_text,
+    thinking=None,
+    operation="session.send",
+):
+    """Execute one preallocated create/send Attempt and return evidence only."""
+    from src.session_ops.authority import (
+        validate_conversation_id,
+        validate_work_item_id,
+    )
+
+    validate_work_item_id(work_item_id)
+    if operation not in ("session.create", "session.send"):
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "unsupported WorkItem operation", False)
+    if operation == "session.create":
+        if conv_id is not None:
+            raise WorkItemSubmitEvidenceError(
+                "NOT_SUBMITTED", "session.create must not carry a pre-existing conversation id", False
+            )
+        new_chat = True
+    else:
+        validate_conversation_id(conv_id)
+        new_chat = False
+    if not isinstance(attempt_id, str) or len(attempt_id) != 40 or not attempt_id.startswith("att_"):
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False)
+    try:
+        parsed_attempt = uuid.UUID(attempt_id[4:])
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False) from exc
+    if parsed_attempt.version != 4 or str(parsed_attempt) != attempt_id[4:]:
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False)
+    if getattr(api, "is_anon", False):
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "anonymous sends cannot establish trusted evidence", False)
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "verified Attempt prompt is empty or invalid", False)
+    prompt_label = os.path.basename(os.fspath(prompt_file))
+    if not prompt_label or prompt_label in (".", ".."):
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "verified prompt label is invalid", False)
+    account = getattr(api, "account", None)
+    if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
+        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "WorkItem submit requires one pinned login account", False)
+
+    try:
+        turn_id, begin_path = log_begin(api, conv_id, prompt_label, prompt_text)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "prompt turn could not be durably recorded: %s" % exc, False
+        ) from exc
+    api._last_reply_text = None
+    api.last_user_message_id = None
+    api.last_send_certainty = "NOT_SUBMITTED"
+    try:
+        result = _send_prompt_impl(
+            api,
+            conv_id,
+            prompt_label,
+            new_chat,
+            thinking,
+            text=prompt_text,
+            _landing_work_item_id=work_item_id,
+            _landing_attempt_id=attempt_id,
+        )
+    except Exception as exc:
+        try:
+            log_end(
+                api, turn_id, begin_path, conv_id, None, None, None, "unavailable",
+                error="%s: %s" % (type(exc).__name__, exc),
+            )
+        except Exception:
+            pass
+        if isinstance(exc, RemoteSendOutcomeUnknown):
+            raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", str(exc), True) from exc
+        certainty = getattr(api, "last_send_certainty", "NOT_SUBMITTED")
+        unknown = certainty in ("UNKNOWN", "SUBMITTED")
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN" if unknown else "NOT_SUBMITTED", str(exc), unknown
+        ) from exc
+
+    status, archive_path, conv = (tuple(result) + (None, None, None))[:3]
+    reply = getattr(api, "_last_reply_text", None)
+    certainty = getattr(api, "last_send_certainty", None)
+    reply_state = _reply_state_of(status, reply, conv)
+    try:
+        log_end(
+            api, turn_id, begin_path, conv if conv_id is None else conv_id,
+            conv, status, archive_path, reply_state,
+        )
+    except Exception:
+        pass
+
+    if status != 200:
+        unknown = certainty in ("UNKNOWN", "SUBMITTED")
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN" if unknown else "NOT_SUBMITTED",
+            "ChatGPT send did not return a verified 200 response (status=%s)" % status,
+            unknown,
+        )
+    if (
+        certainty != "SUBMITTED"
+        or not isinstance(conv, ConvRef)
+        or conv.mismatch
+        or (operation == "session.send" and str(conv) != conv_id)
+        or conv.reply_complete is not True
+        or conv.send_truncated
+        or not isinstance(reply, str)
+        or not reply
+        or not archive_path
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "send, landing, reply completeness, or archive evidence is ambiguous", True
+        )
+
+    user_message_id = getattr(api, "last_user_message_id", None)
+    try:
+        parsed_user_id = uuid.UUID(user_message_id)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "submitted user message id is missing or invalid", True
+        ) from exc
+    if parsed_user_id.version != 4 or str(parsed_user_id) != user_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "submitted user message id is not a canonical UUIDv4", True
+        )
+
+    actual_conv_id = str(conv)
+    try:
+        validate_conversation_id(actual_conv_id)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "actual conversation id is not canonical", True
+        ) from exc
+    get_status, mapping_body = api.req(
+        "GET", API_BASE + "/backend-api/conversation/" + actual_conv_id,
+        timeout=_cap_timeout(120),
+    )
+    if get_status != 200:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation mapping could not be verified after send", True
+        )
+    full_reply, mapping_complete = api.harvest_mapping_checked(mapping_body)
+    digest = reply_digest(mapping_body)
+    reply_sha256 = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+    if (
+        not mapping_complete
+        or not digest
+        or full_reply != reply
+        or digest.get("chars") != len(reply)
+        or digest.get("sha256") != reply_sha256
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation mapping does not prove the complete reply", True
+        )
+    assistant_message_id = _verify_work_item_mapping(
+        mapping_body, user_message_id, prompt_text, digest, reply
+    )
+    archive = _read_work_item_reply_archive(
+        api, archive_path, actual_conv_id, prompt_file, reply
+    )
+    return {
+        "evidence_version": 1,
+        "operation": operation,
+        "attempt_id": attempt_id,
+        "work_item_id": work_item_id,
+        "conversation_id": actual_conv_id,
+        "account": account,
+        "user_message_id": user_message_id,
+        "assistant_message_id": assistant_message_id,
+        "reply_complete": True,
+        "reply_chars": len(reply),
+        "reply_sha256": reply_sha256,
+        **archive,
+    }
 
 
 def send_prompt_for_work_item(

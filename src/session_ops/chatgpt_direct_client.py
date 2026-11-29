@@ -895,11 +895,20 @@ class ChatGPTDirectClient:
                     return claimed_row
                 return row
         if prompt_to_cleanup:
-            try:
-                Path(prompt_to_cleanup).unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._cleanup_prompt_file(prompt_to_cleanup)
         return None
+
+    def _cleanup_prompt_file(self, prompt_path):
+        """Remove only canonical prompt files owned by this client's private directory."""
+        if not isinstance(prompt_path, str) or not prompt_path:
+            return
+        candidate = Path(prompt_path)
+        if candidate.parent != self.prompt_dir or not re.fullmatch(r"[0-9a-f]{32}\.txt", candidate.name):
+            return
+        try:
+            candidate.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def _execute_job(self, job_id):
         row = self._claim_job(job_id)
@@ -919,7 +928,7 @@ class ChatGPTDirectClient:
             with self._connect() as conn:
                 row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
             if row and row["prompt_path"]:
-                Path(row["prompt_path"]).unlink(missing_ok=True)
+                self._cleanup_prompt_file(row["prompt_path"])
             with self._connect() as conn:
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
 
