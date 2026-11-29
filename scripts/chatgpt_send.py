@@ -632,6 +632,7 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
             f.flush()
             os.fsync(f.fileno())
         os.fsync(directory_fd)
+        return (info.st_dev, info.st_ino)
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -5758,9 +5759,12 @@ class ChatGPTAPI:
                 path = os.path.join(replies_dir, filename)
                 try:
                     if directory_fd is not None:
-                        _atomic_create_exclusive_at(directory_fd, filename, archive_text)
+                        created_identity = _atomic_create_exclusive_at(
+                            directory_fd, filename, archive_text
+                        )
                     else:
                         _atomic_create_exclusive(path, archive_text)
+                        created_identity = None
                     break
                 except FileExistsError:
                     seq += 1
@@ -5786,8 +5790,11 @@ class ChatGPTAPI:
                         not stat.S_ISREG(archive_stat.st_mode)
                         or archive_stat.st_uid != expected_uid
                         or archive_stat.st_nlink != 1
+                        or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
                     ):
-                        raise OSError("reply archive has unexpected type, owner, or link count")
+                        raise OSError(
+                            "reply archive has unexpected type, owner, link count, or identity"
+                        )
                     os.fchmod(archive_fd, 0o600)
                     os.fsync(archive_fd)
                     os.fsync(directory_fd)

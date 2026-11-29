@@ -495,10 +495,11 @@ def test_reply_archive_reopen_uses_nonblocking_and_rejects_fifo(tmp_path, monkey
     archive_names = set()
 
     def replace_with_fifo(directory_fd, filename, text):
-        original_create(directory_fd, filename, text)
+        identity = original_create(directory_fd, filename, text)
         archive_names.add(filename)
         os.unlink(filename, dir_fd=directory_fd)
         os.mkfifo(filename, dir_fd=directory_fd)
+        return identity
 
     def assert_nonblocking_open(path, flags, *args, **kwargs):
         if path in archive_names and kwargs.get("dir_fd") is not None:
@@ -512,6 +513,29 @@ def test_reply_archive_reopen_uses_nonblocking_and_rejects_fifo(tmp_path, monkey
     )
     with pytest.raises(OSError, match="unexpected type"):
         api.save_reply(str(uuid.uuid4()), "prompt.txt", "reply")
+
+
+def test_reply_archive_regular_file_replacement_is_rejected_by_inode(tmp_path, monkeypatch):
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    original_create = sender._atomic_create_exclusive_at
+
+    def replace_with_regular_file(directory_fd, filename, text):
+        identity = original_create(directory_fd, filename, text)
+        os.unlink(filename, dir_fd=directory_fd)
+        replacement_fd = os.open(
+            filename,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(replacement_fd, "w", encoding="utf-8") as replacement:
+            replacement.write("attacker-controlled replacement")
+        return identity
+
+    monkeypatch.setattr(sender, "_atomic_create_exclusive_at", replace_with_regular_file)
+    with pytest.raises(OSError, match="identity"):
+        api.save_reply(str(uuid.uuid4()), "prompt.txt", "trusted reply")
 
 
 def test_exclusive_archive_fstat_failure_closes_fd_without_unlinking_replacement(tmp_path, monkeypatch):
