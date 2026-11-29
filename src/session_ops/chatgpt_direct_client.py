@@ -985,31 +985,32 @@ class ChatGPTDirectClient:
             )
 
     def _cooldown_bound_account_after_429(
-        self, account: str, *, cooldown_seconds: int | float | None = None
+        self, account: str, *, cooldown_seconds=None
     ) -> bool:
-        """Persist the upstream Retry-After cooldown for a pinned conversation account."""
+        """Persist a definitive, bounded 429 cooldown for a pinned account."""
+        reason = "HTTP 429 限速冷却"
         try:
-            cooldown = int(
-                self._cli.COOLDOWN_429 if cooldown_seconds is None else cooldown_seconds
+            cooldown = float(
+                self._cli.COOLDOWN_429
+                if cooldown_seconds is None else cooldown_seconds
             )
         except (TypeError, ValueError, OverflowError):
-            cooldown = int(self._cli.COOLDOWN_429)
-        cooldown = max(5, min(cooldown, 3600))
-        reason = "HTTP 429 限速冷却"
+            cooldown = float(self._cli.COOLDOWN_429)
+        cooldown = max(5.0, min(cooldown, 3600.0))
 
         def record_rate_limit(state):
             failures = state.setdefault("failures", {})
             failures[account] = int(failures.get(account, 0) or 0) + 1
-            self._cli.mark_unavailable(state, account, reason, cooldown)
+            self._cli.mark_unavailable(
+                state, account, reason, int(cooldown)
+            )
 
         cooldown_persisted = False
         try:
             rotation = self._cli.mutate_rotation(record_rate_limit)
-            marker = rotation.get("unavailable", {}).get(account)
+            cooldown = rotation.get("unavailable", {}).get(account)
             cooldown_persisted = bool(
-                marker
-                and marker.get("reason") == reason
-                and int(marker.get("ttl", 0)) == cooldown
+                cooldown and cooldown.get("reason") == reason
             )
         except Exception:
             # The upstream 429 is authoritative even if local state persistence fails.
@@ -2613,18 +2614,23 @@ class ChatGPTDirectClient:
             except Exception as exc:
                 code = getattr(exc, "code", None)
                 if getattr(exc, "status", None) == 429:
+                    retry_after = getattr(api, "_retry_after", None)
                     try:
-                        retry_after = api._retry_after(
-                            60, getattr(api, "last_body", None)
+                        cooldown_seconds = (
+                            retry_after(60, getattr(api, "last_body", None))
+                            if callable(retry_after) else self._cli.COOLDOWN_429
                         )
                     except Exception:
-                        retry_after = self._cli.COOLDOWN_429
+                        # A malformed/missing Retry-After must never prevent
+                        # the authoritative 429 from cooling the pinned account.
+                        cooldown_seconds = self._cli.COOLDOWN_429
                     try:
-                        retry_after = int(max(5, min(float(retry_after), 3600)))
+                        cooldown_seconds = float(cooldown_seconds)
                     except (TypeError, ValueError, OverflowError):
-                        retry_after = int(self._cli.COOLDOWN_429)
+                        cooldown_seconds = float(self._cli.COOLDOWN_429)
+                    cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                     cooldown_persisted = self._cooldown_bound_account_after_429(
-                        context["account"], cooldown_seconds=retry_after
+                        context["account"], cooldown_seconds=cooldown_seconds
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
