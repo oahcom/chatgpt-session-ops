@@ -2141,9 +2141,9 @@ class ChatGPTDirectClient:
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
         if status == 429 and send_certainty == "NOT_SUBMITTED":
-            # A definitive 429 means the upstream rejected this POST. Preserve
-            # that known outcome, cool down only the session's bound account,
-            # and never rotate an existing conversation to another account.
+            # A definitive 429 from requirements preflight or the conversation
+            # POST is known not-submitted. Preserve that outcome, cool down only
+            # the bound account, and never rotate an existing conversation.
             reason = "HTTP 429 限速冷却"
 
             def record_rate_limit(state):
