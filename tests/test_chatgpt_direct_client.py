@@ -305,3 +305,43 @@ def test_read_session_after_message_id_and_response_contract(tmp_path):
     }]
     assert result["complete"] is True
     assert result["next_after_message_id"] is None
+
+def test_create_rotation_definitive_failure_is_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = "11111111-1111-4111-8111-111111111111"
+    client._cli.load_rotation = lambda: {"last": {"conv_id": previous}}
+    client._cli.create_chat_rotating = lambda _prompt: 1
+
+    row = {
+        "tenant_id": "tenant-a",
+        "principal_id": "principal-a",
+        "requested_account": "auto",
+        "prompt_path": "/tmp/prompt.txt",
+    }
+    try:
+        client._run_operation(row)
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "without a verified session create" in str(exc)
+    else:
+        raise AssertionError("definitive create failure was accepted as success")
+
+
+def test_create_rotation_ambiguous_exit_remains_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = "11111111-1111-4111-8111-111111111111"
+    client._cli.load_rotation = lambda: {"last": {"conv_id": previous}}
+    client._cli.create_chat_rotating = lambda _prompt: 2
+
+    row = {
+        "tenant_id": "tenant-a",
+        "principal_id": "principal-a",
+        "requested_account": "auto",
+        "prompt_path": "/tmp/prompt.txt",
+    }
+    try:
+        client._run_operation(row)
+    except SessionOpsError as exc:
+        assert exc.code == "OUTCOME_UNKNOWN"
+    else:
+        raise AssertionError("ambiguous create result was not quarantined")
