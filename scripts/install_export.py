@@ -21,6 +21,7 @@ import base64
 import json
 import os
 import shutil
+import stat
 import sys
 import time
 
@@ -46,6 +47,44 @@ def decode_sub(token):
 def domain_allowed(d):
     d = (d or "").strip().lower().lstrip(".")
     return any(d == b or d.endswith("." + b) for b in ALLOWED_DOMAINS)
+
+
+def ensure_directory(path, mode, gid):
+    os.makedirs(path, mode=mode, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        die("account path must be a real directory, not a symlink: " + path)
+    if os.geteuid() != 0 and info.st_uid != os.geteuid():
+        die("account directory must be owned by the provisioning user: " + path)
+    if info.st_gid != gid:
+        try:
+            os.chown(path, -1, gid)
+        except OSError as exc:
+            die("cannot set account directory group on %s: %s" % (path, exc))
+    os.chmod(path, mode)
+
+
+def write_credential(path, content, mode, gid, newline):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags, mode)
+    except OSError as exc:
+        die("cannot safely open credential file %s: %s" % (path, exc))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            die("credential target must be a single-link regular file: " + path)
+        if os.geteuid() != 0 and info.st_uid != os.geteuid():
+            die("credential file must be owned by the provisioning user: " + path)
+        if info.st_gid != gid:
+            os.fchown(fd, -1, gid)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
+            fd = -1
+            handle.write(content)
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def main():
@@ -79,28 +118,63 @@ def main():
     if not kept:
         die("all cookies were non-OpenAI domains; nothing to install")
 
-    # --- slot path (acct1 shares the script root) ---
-    outdir = BASE if acct == "acct1" else os.path.join(BASE, "accounts", acct)
-    os.makedirs(outdir, exist_ok=True)
+    # CHATGPT_AUTH_DIR targets the service vault. Without it, preserve the
+    # legacy developer layout and keep local credentials owner-only.
+    service_vault = bool(os.environ.get("CHATGPT_AUTH_DIR"))
+    target_gid = int(os.environ.get("CHATGPT_AUTH_GID", os.getegid()))
+    directory_mode = 0o750 if service_vault else 0o700
+    credential_mode = 0o640 if service_vault else 0o600
+    previous_umask = os.umask(0o027 if service_vault else 0o077)
+    try:
+        if service_vault:
+            auth_root = os.path.abspath(os.environ["CHATGPT_AUTH_DIR"])
+            ensure_directory(auth_root, directory_mode, target_gid)
+            outdir = os.path.join(auth_root, acct)
+            ensure_directory(outdir, directory_mode, target_gid)
+        elif acct == "acct1":
+            # acct1's legacy location is the scripts directory; do not chmod it.
+            outdir = BASE
+        else:
+            accounts_root = os.path.join(BASE, "accounts")
+            ensure_directory(accounts_root, directory_mode, target_gid)
+            outdir = os.path.join(accounts_root, acct)
+            ensure_directory(outdir, directory_mode, target_gid)
 
-    # --- backup what is being replaced ---
-    existing = [f for f in ("cookies.json", "access_token.txt")
-                if os.path.exists(os.path.join(outdir, f))]
-    if existing:
-        bak = os.path.join(outdir, "cred-backup-" + time.strftime("%Y%m%d-%H%M%S"))
-        os.makedirs(bak, exist_ok=True)
-        for f in existing:
-            shutil.copy2(os.path.join(outdir, f), os.path.join(bak, f))
-        print("backup -> " + bak)
+        # --- backup what is being replaced; backups stay owner-only ---
+        existing = []
+        for filename in ("cookies.json", "access_token.txt"):
+            source = os.path.join(outdir, filename)
+            try:
+                info = os.lstat(source)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                die("existing credential must be a single-link regular file: " + source)
+            existing.append(filename)
+        if existing:
+            bak = os.path.join(outdir, "cred-backup-" + time.strftime("%Y%m%d-%H%M%S"))
+            os.makedirs(bak, mode=0o700, exist_ok=False)
+            os.chmod(bak, 0o700)
+            for filename in existing:
+                source = os.path.join(outdir, filename)
+                destination = os.path.join(bak, filename)
+                shutil.copy2(source, destination)
+                os.chmod(destination, 0o600)
+            print("backup -> " + bak)
 
-    # --- write in the exact layout the runtime expects ---
-    cj_path = os.path.join(outdir, "cookies.json")
-    at_path = os.path.join(outdir, "access_token.txt")
-    with open(cj_path, "w", encoding="utf-8", newline="\n") as fh:
-        json.dump(kept, fh, ensure_ascii=False)
-        fh.write("\n")
-    with open(at_path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(token)  # single line, no trailing newline
+        # --- write in the exact layout the runtime expects ---
+        cj_path = os.path.join(outdir, "cookies.json")
+        at_path = os.path.join(outdir, "access_token.txt")
+        write_credential(
+            cj_path,
+            json.dumps(kept, ensure_ascii=False) + "\n",
+            credential_mode,
+            target_gid,
+            "\n",
+        )
+        write_credential(at_path, token, credential_mode, target_gid, "")
+    finally:
+        os.umask(previous_umask)
 
     print("installed -> " + outdir)
     print("identity sub=%s exp=%s" % (sub, exp))
