@@ -4958,6 +4958,10 @@ class ChatGPTAPI:
         self.last_headers = {}
         self.last_body = ""
         self.last_status = 0
+        self.last_requirements_failure = None
+        self.last_failure_stage = None
+        self.last_failure_submitted = None
+        self.last_failure_status = None
         self.quota = {}  # 观测用：最近一次响应的限速相关头
         self.last_truncated = False   # 上一次响应是否被截断（IncompleteRead / 超时）
         self.last_partial_path = None  # 截断/超时已收内容的落盘路径（无则 None）
@@ -5505,21 +5509,63 @@ class ChatGPTAPI:
 
     # ---------- PoW ----------
     def requirements(self):
+        """Fetch the sentinel token without erasing the preflight failure.
+
+        The public two-tuple stays compatible with install_mcp.py and existing
+        callers. ``last_requirements_failure`` carries a bounded classification
+        for the send/rotation layer; synthetic 502 denotes an invalid 200 body,
+        not an upstream HTTP status.
+        """
+        self.last_requirements_failure = None
         st, body = self.req("POST", API_BASE + "/backend-api/sentinel/chat-requirements",
                             {"p": None, "generator": "chat_requirements_cache_key", "proofofwork": None})
         if st != 200:
+            self.last_requirements_failure = {
+                "status": st if isinstance(st, int) and not isinstance(st, bool) else 0,
+                "kind": "http_status",
+            }
             return None, None
         try:
             d = json.loads(body)
         except json.JSONDecodeError:
             print("WARN: chat-requirements 返回非 JSON：%r" % (body[:200],), flush=True)
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_json"}
             return None, None
         if not isinstance(d, dict):
-            # F-12：形状不对（null/数组）→ 拿不到 token 就按拿不到处理
+            # F-12：形状不对（null/数组）→ 按上游协议失败处理，不能伪装成 HTTP 200。
             print("WARN: chat-requirements 返回的不是对象：%r" % (body[:200],), flush=True)
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_shape"}
             return None, None
-        p = _as_dict(d.get("proofofwork"))
-        return d.get("token"), solve(p.get("seed", ""), p.get("difficulty", "0"))
+        token = d.get("token")
+        if not isinstance(token, str) or not token.strip():
+            self.last_requirements_failure = {"status": 502, "kind": "missing_token"}
+            return None, None
+        challenge = d.get("proofofwork")
+        if not isinstance(challenge, dict):
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_pow_challenge"}
+            return None, None
+        seed = challenge.get("seed")
+        difficulty = challenge.get("difficulty")
+        # Never synthesize a proof from absent challenge fields. In particular,
+        # pow_solver.solve(seed, "") accepts the first candidate because the
+        # empty hash prefix compares equal to the empty difficulty string.
+        if (
+            not isinstance(seed, str) or not seed.strip()
+            or not isinstance(difficulty, str)
+            or not difficulty.strip()
+            or len(difficulty) > 8
+            or any(ch not in "0123456789abcdefABCDEF" for ch in difficulty)
+        ):
+            self.last_requirements_failure = {"status": 502, "kind": "invalid_pow_challenge"}
+            return None, None
+        # The solver compares hexadecimal prefixes lexicographically; normalize
+        # accepted uppercase hex so equivalent challenges have identical semantics.
+        difficulty = difficulty.lower()
+        proof = solve(seed, difficulty)
+        if not isinstance(proof, str) or not proof.strip():
+            self.last_requirements_failure = {"status": 502, "kind": "pow_solver_failed"}
+            return None, None
+        return token, proof
 
     # ---------- send ----------
     def send(self, conv_id, text, parent_message_id, req_token, proof, timeout=420, model=None):
@@ -7462,6 +7508,10 @@ def _send_prompt_impl(
     # r1d/r1e 实证：提示词 11 个 derive、26 个 test 到达会话时全部消失）。
     # 若将来确实要支持注释头，改成显式标记（如 `//prompt-comment:`）再删。
     pfile = os.path.basename(prompt_file)
+    api.last_failure_stage = None
+    api.last_failure_submitted = None
+    api.last_failure_status = None
+    api.last_send_certainty = "NOT_SUBMITTED"
 
     if api.is_anon:
         # 匿名态 POST 恒 403（Turnstile），必须走浏览器通道
@@ -7470,7 +7520,10 @@ def _send_prompt_impl(
     if new_chat:
         tail = None  # 新会话无 parent
     else:
-        tail, raw = api.live_tail(conv_id, tries=2)
+        if callable(getattr(api, "live_tail_once", None)):
+            tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
+        else:
+            tail, raw = api.live_tail(conv_id, tries=2)
         if not tail:
             tail = api.cached_tail(conv_id)
             print("using cached tail:", tail, flush=True)
@@ -7506,44 +7559,53 @@ def _send_prompt_impl(
     st, resp = 0, ""
     for attempt in (1, 2):
         req_token, proof = api.requirements()
-        # A requirements token alone is insufficient: the conversation endpoint
-        # requires a non-empty PoW proof as well. Fail closed before POST when
-        # solving did not converge (solve() deliberately returns an empty string).
         if (
             not isinstance(req_token, str) or not req_token.strip()
             or not isinstance(proof, str) or not proof.strip()
         ):
             if api.account == "nologin":
-                # 匿名态拿不到 requirements（服务端 401），不做 60s 重试，直接让轮转换身份。
-                # No conversation POST has been submitted at this point.
+                # Anonymous sessions cannot obtain requirements; let account
+                # rotation move to an authenticated identity. No POST occurred.
                 api.last_send_certainty = "NOT_SUBMITTED"
+                api.last_failure_stage = "requirements"
+                api.last_failure_submitted = False
+                api.last_failure_status = 401
                 print("FAIL: nologin 无法获取 requirements（服务端要求登录）", flush=True)
                 return 401, None, None
-            # 失败定性（用户裁定 2026-11-19）：代理问题修代理；上游限速按返回体时限退避
-            kind = api.classify_failure(getattr(api, "last_status", 0),
-                                        getattr(api, "last_body", ""))
+
+            # Requirements is a pre-POST gate. Never block the durable worker
+            # on upstream Retry-After; 401/403/429 and dependency failures must
+            # return immediately to the caller with their authoritative status.
+            kind = api.classify_failure(
+                getattr(api, "last_status", 0),
+                getattr(api, "last_body", ""),
+            )
             print("requirements 失败，定性=%s" % kind, flush=True)
             if kind == "proxy":
                 api.repair_proxy()
                 time.sleep(3)
-            else:
-                time.sleep(api._retry_after(60, getattr(api, "last_body", "")))
-            req_token, proof = api.requirements()
+                req_token, proof = api.requirements()
+
             if (
                 not isinstance(req_token, str) or not req_token.strip()
                 or not isinstance(proof, str) or not proof.strip()
             ):
                 api.last_send_certainty = "NOT_SUBMITTED"
-                print("FAIL: no requirements token", flush=True)
-                # requirements is a pre-POST gate. Preserve an authoritative
-                # HTTP failure so the caller can apply the correct account cooldown/rotation
-                # account; never collapse 401/403/429/5xx into status 0.
-                # HTTP 200 without a usable token is a malformed preflight,
-                # not a successful conversation POST.
-                requirements_status = getattr(api, "last_status", 0)
-                if requirements_status == 200:
-                    requirements_status = 0
-                return requirements_status, None, None
+                failure = getattr(api, "last_requirements_failure", None) or {}
+                failure_status = failure.get("status", getattr(api, "last_status", 0))
+                if not isinstance(failure_status, int) or isinstance(failure_status, bool):
+                    failure_status = 0
+                if failure_status == 200:
+                    failure_status = 502
+                api.last_failure_stage = "requirements"
+                api.last_failure_submitted = False
+                api.last_failure_status = failure_status
+                print(
+                    "FAIL: no requirements token/proof (status=%s; POST not submitted; no blocking backoff)"
+                    % failure_status,
+                    flush=True,
+                )
+                return failure_status, None, None
 
         t0 = time.time()
         # A16：思考模式单条实测可达 19 分钟，7 分钟会误杀；分档超时按是否思考给
@@ -8543,11 +8605,24 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         )
         return "OUTCOME_UNKNOWN", None
 
-    attempts.append({
+    failure_stage = getattr(api, "last_failure_stage", None)
+    failure_submitted = getattr(api, "last_failure_submitted", None)
+    attempt_record = {
         "account": name,
         "status": status,
         "conv_id": conv,
-    })
+    }
+    if failure_stage:
+        attempt_record["stage"] = failure_stage
+        attempt_record["submitted"] = failure_submitted
+    attempts.append(attempt_record)
+
+    if failure_stage == "requirements" and status not in (401, 403, 429):
+        # This failure happened before /conversation was submitted. It is a
+        # shared dependency/proxy failure, not an account-level failure and
+        # not an unknown remote side effect. Stop rather than rotate identities.
+        print("rotate: %s requirements 阶段依赖失败（status=%s；未提交 POST）" % (name, status), flush=True)
+        return "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE", None
 
     if isinstance(conv, ConvRef) and conv.mismatch:
         # HTTP 200 with no unique verified conversation ID is already a
@@ -8575,7 +8650,18 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
     elif status == 403:
         reason, ttl = "HTTP 403（PoW/风控，冷却后重试）", COOLDOWN_403
     elif status == 429:
-        reason, ttl = "HTTP 429 限速冷却", COOLDOWN_429
+        reason = "HTTP 429 限速冷却"
+        if failure_stage == "requirements":
+            # Preserve the server-declared cooldown without sleeping in the
+            # worker. _retry_after clamps upstream values to [5, 3600] seconds.
+            retry_after = getattr(api, "_retry_after", None)
+            try:
+                ttl = int(retry_after(60)) if callable(retry_after) else COOLDOWN_429
+            except (TypeError, ValueError, OverflowError):
+                ttl = COOLDOWN_429
+            ttl = max(5, min(ttl, 3600))
+        else:
+            ttl = COOLDOWN_429
     elif status == 0 and name == "nologin":
         reason, ttl = "匿名浏览器通道不可用（CDP/Turnstile）", 1800
     elif status == 0:
@@ -8590,12 +8676,38 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
             "HTTP %s requirements unavailable before conversation POST" % status,
             60,
         )
+
     def failed(s):
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
         if reason:
             mark_unavailable(s, name, reason, ttl)
 
-    st.update(mutate_rotation(failed))
+    try:
+        st.update(mutate_rotation(failed))
+    except OSError as exc:
+        if failure_stage == "requirements" and status == 429:
+            global LAST_CREATE_FAILURE
+            LAST_CREATE_FAILURE = {
+                "account": name,
+                "stage": "requirements",
+                "submitted": False,
+                "status": 429,
+                "cooldown_persisted": False,
+                "cooldown_seconds": ttl if isinstance(ttl, (int, float)) else COOLDOWN_429,
+                "detail": "%s: %s" % (type(exc).__name__, exc),
+            }
+            attempts[-1].update({
+                "status": "COOLDOWN_PERSISTENCE_FAILED",
+                "cooldown_persisted": False,
+                "detail": LAST_CREATE_FAILURE["detail"],
+            })
+            print(
+                "CRITICAL: %s requirements 429 cooldown could not be persisted; "
+                "stop account rotation before any conversation POST" % name,
+                flush=True,
+            )
+            return "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None
+        raise
 
     print(
         "rotate: %s 建会话失败(st=%s)，切下一身份" % (name, status),
@@ -8622,6 +8734,9 @@ def _mark_success(st, name, conv, prompt_file, attempts):
                       "attempts": attempts}, ensure_ascii=False), flush=True)
 
 
+LAST_CREATE_FAILURE = None
+
+
 def create_chat_rotating(
     prompt_file, thinking=None, *, work_item_context=None, account=None
 ):
@@ -8633,6 +8748,8 @@ def create_chat_rotating(
 
     HTTP 413 是单次发送的终止结果，不允许轮换或匿名兜底。
     """
+    global LAST_CREATE_FAILURE
+    LAST_CREATE_FAILURE = None
     if account == "default":
         account = "acct1"
     if thinking is None:
@@ -8685,6 +8802,38 @@ def create_chat_rotating(
             thinking_requested,
         )
         outcomes[name] = status
+
+        if status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED":
+            print(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "terminal": True,
+                        "terminal_cause": "COOLDOWN_PERSISTENCE_FAILED",
+                        "remote_post_submitted": False,
+                        "attempts": attempts,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 5
+
+        if status == "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE":
+            print(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "terminal": True,
+                        "terminal_cause": "REQUIREMENTS_UNAVAILABLE",
+                        "remote_post_submitted": False,
+                        "attempts": attempts,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return 4
 
         if status == "OUTCOME_UNKNOWN":
             print(
