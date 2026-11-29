@@ -39,9 +39,8 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 
-# The repository runtime is writable; the existing account vault is read-only.
-# Group=chatgpt-sender grants traversal/read access without granting the MCP
-# process permission to replace or mutate stored credentials.
+# Keep ChatGPT credentials read-only. Runtime state and prompt files live
+# under /var/lib/so-mcp; the service group only grants vault traversal/read.
 ReadWritePaths=/var/lib/so-mcp
 ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts
 

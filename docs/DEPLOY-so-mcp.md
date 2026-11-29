@@ -208,17 +208,50 @@ account's runtime overlay files before restarting so the new vault credentials
 are mirrored.
 
 The service runs as `User=ubuntu`, `Group=chatgpt-sender`. Keep the existing
-credential vault owned by `chatgpt-sender:chatgpt-sender` with directories
-mode `0750` and credential files mode `0660`; the service needs read/traverse
-access, not write access. The runtime directory is owned by `ubuntu:ubuntu`
-with mode `0700`. Do not recursively chown the existing vault to `ubuntu`.
+credential vault owned by `chatgpt-sender:chatgpt-sender` with least-privilege
+modes:
+
+- `/var/lib/chatgpt-session-ops`: `0710` (the service group may traverse, but
+  cannot list or write the parent directory).
+- `accounts/` and each `acctN/` directory: `0750` (group read/traverse).
+- `cookies.json` and `access_token.txt`: `0640` (group read only; no group
+  write).
+
+The service needs read/traverse access, not write access. The runtime directory
+is owned by `ubuntu:ubuntu` with mode `0700`. Do not recursively chown the
+existing vault to `ubuntu`, and do not grant the service group write access to
+credential files. The account-provisioning workflow must apply these modes to
+new accounts as well as existing ones.
 
 ```bash
 sudo install -d -o ubuntu -g ubuntu -m 0700 \
   /var/lib/so-mcp/chatgpt-session-ops
 # Credentials and account directories are provisioned by the existing
 # account-management workflow. Do not recreate, chown, or chmod the vault here.
+# Verify using the exact service identity; this reads metadata only, not secrets.
+sudo -u ubuntu -g chatgpt-sender test -x /var/lib/chatgpt-session-ops
 sudo -u ubuntu -g chatgpt-sender test -r /var/lib/chatgpt-session-ops/accounts
+sudo -u ubuntu -g chatgpt-sender test -x /var/lib/chatgpt-session-ops/accounts
+sudo -u ubuntu -g chatgpt-sender python - <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+root = Path("/var/lib/chatgpt-session-ops/accounts")
+for account in sorted(root.iterdir()):
+    if not re.fullmatch(r"acct[1-9][0-9]*", account.name):
+        continue
+    if not account.is_dir() or not os.access(account, os.R_OK | os.X_OK):
+        sys.exit("account directory is not readable/traversable: " + account.name)
+    for name in ("cookies.json", "access_token.txt"):
+        path = account / name
+        if not path.is_file() or not os.access(path, os.R_OK):
+            sys.exit("credential is not readable: " + account.name + "/" + name)
+        if os.access(path, os.W_OK):
+            sys.exit("credential must not be writable: " + account.name + "/" + name)
+print("PASS: account vault is readable and not writable by ubuntu:chatgpt-sender")
+PY
 ```
 
 Do not put mutable rotation/ownership/proxy files or live credentials under

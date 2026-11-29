@@ -38,6 +38,15 @@ def test_service_uses_the_immutable_runtime_artifact():
     assert "ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts" in service
 
 
+def test_deploy_runbook_documents_least_privilege_vault_permissions():
+    root = Path(__file__).resolve().parents[1]
+    docs = (root / "docs" / "DEPLOY-so-mcp.md").read_text()
+    assert "`0710`" in docs
+    assert "`0750`" in docs
+    assert "`0640`" in docs
+    assert "must not be writable" in docs
+
+
 def test_deploy_runbook_documents_events_opt_in_and_oauth_scope_gate():
     root = Path(__file__).resolve().parents[1]
     docs = (root / "docs" / "DEPLOY-so-mcp.md").read_text()
