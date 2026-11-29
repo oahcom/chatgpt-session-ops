@@ -102,6 +102,10 @@ class AuthContext:
 # authority and the dedicated access-management capability.
 TOOL_REQUIRED_SCOPES = {
     "work_item.create": ("session_ops.work_item.write",),
+    "work_item.create.v1": ("session_ops.work_item.write",),
+    "work_item.get.v1": ("session_ops.work_item.read",),
+    "work_item.list.v1": ("session_ops.work_item.read",),
+    "work_item.spec.update.v1": ("session_ops.work_item.write",),
     "work_item.get": ("session_ops.work_item.read",),
     "work_item.list": ("session_ops.work_item.read",),
     "work_item.update": ("session_ops.work_item.write",),

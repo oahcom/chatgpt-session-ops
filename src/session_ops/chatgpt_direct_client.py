@@ -1391,11 +1391,16 @@ class ChatGPTDirectClient:
             if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
                 raise SessionOpsError("NOT_FOUND", "WorkItem not found")
             item = conn.execute(
-                "SELECT created_at, status FROM work_items WHERE work_item_id=?",
+                "SELECT created_at, status, workflow_version FROM work_items WHERE work_item_id=?",
                 (work_item_id,),
             ).fetchone()
             if not item:
                 raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            if item["workflow_version"] != 0:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "v1 WorkItems require an active Assignment-scoped submit; v0.1 submit is disabled",
+                )
             session_owner = conn.execute(
                 "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
                 (conversation_id,),

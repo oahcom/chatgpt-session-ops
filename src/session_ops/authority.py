@@ -58,6 +58,13 @@ MAX_QUERY_CHARS = 2048
 MAX_QUERY_BYTES = 8192
 MAX_HTTP_BODY_BYTES = 65536
 MAX_MCP_RESPONSE_BYTES = 65536
+MAX_SPEC_TEXT_CHARS = 4000
+MAX_SPEC_LIST_ITEMS = 50
+PRIMARY_ISSUE_REPOSITORIES = frozenset({
+    "oahcom/chatgpt-session-ops",
+    "oahcom/ai-memory-adapter",
+    "oahcom/AiMemoryBrainArchitecture",
+})
 _NO_OPERATION_RECEIPT = object()
 DB_TIMEOUT_SECONDS = 3.0
 ADAPTER_TIMEOUT_SECONDS = 8.0
@@ -84,6 +91,85 @@ CREATE TABLE IF NOT EXISTS work_item_grants (
     FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
         ON UPDATE RESTRICT ON DELETE RESTRICT
 );
+
+
+CREATE TABLE IF NOT EXISTS work_item_specs (
+    spec_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    version INTEGER NOT NULL CHECK (version >= 1),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 1),
+    objective TEXT NOT NULL CHECK (length(trim(objective)) BETWEEN 1 AND 4000),
+    in_scope_json TEXT NOT NULL,
+    non_goals_json TEXT NOT NULL,
+    acceptance_criteria_json TEXT NOT NULL,
+    priority INTEGER NOT NULL CHECK (priority BETWEEN 1 AND 5),
+    source_issue_snapshot_json TEXT,
+    source_issue_digest TEXT,
+    source_issue_observed_at TEXT,
+    source_issue_updated_at TEXT,
+    knowledge_commit TEXT NOT NULL,
+    knowledge_digest TEXT NOT NULL,
+    knowledge_claims_json TEXT NOT NULL,
+    created_by_principal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (work_item_id, version),
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CHECK (
+        (source_issue_snapshot_json IS NULL AND source_issue_digest IS NULL
+         AND source_issue_observed_at IS NULL AND source_issue_updated_at IS NULL)
+        OR
+        (source_issue_snapshot_json IS NOT NULL AND source_issue_digest IS NOT NULL
+         AND length(source_issue_digest) = 64 AND source_issue_observed_at IS NOT NULL
+         AND source_issue_updated_at IS NOT NULL)
+    )
+);
+
+CREATE TABLE IF NOT EXISTS work_item_dependencies (
+    work_item_id TEXT NOT NULL,
+    spec_version INTEGER NOT NULL CHECK (spec_version >= 1),
+    depends_on_work_item_id TEXT NOT NULL,
+    dependency_kind TEXT NOT NULL CHECK (dependency_kind = 'hard'),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (work_item_id, spec_version, depends_on_work_item_id),
+    CHECK (work_item_id <> depends_on_work_item_id),
+    FOREIGN KEY (work_item_id, spec_version)
+        REFERENCES work_item_specs(work_item_id, version)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    FOREIGN KEY (depends_on_work_item_id)
+        REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS ix_work_item_specs_current
+ON work_item_specs(work_item_id, version DESC);
+
+CREATE INDEX IF NOT EXISTS ix_work_item_dependencies_target
+ON work_item_dependencies(depends_on_work_item_id, work_item_id, spec_version);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_specs_no_update
+BEFORE UPDATE ON work_item_specs
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItemSpec versions are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_specs_no_delete
+BEFORE DELETE ON work_item_specs
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItemSpec versions are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_dependencies_no_update
+BEFORE UPDATE ON work_item_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem dependency edges are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_dependencies_no_delete
+BEFORE DELETE ON work_item_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'WorkItem dependency edges are immutable');
+END;
 
 CREATE TABLE IF NOT EXISTS authority_landing_events (
     event_id TEXT PRIMARY KEY NOT NULL,
@@ -330,6 +416,131 @@ def _utc_now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(whole_seconds)) + ".%06dZ" % microseconds
 
 
+def _spec_text(value: Any, field: str, *, max_chars: int = MAX_SPEC_TEXT_CHARS) -> str:
+    if not isinstance(value, str):
+        raise AuthorityError("%s must be text" % field)
+    normalized = value.strip()
+    if not normalized or len(normalized) > max_chars or "\x00" in normalized:
+        raise AuthorityError("%s must contain 1..%d characters" % (field, max_chars))
+    return normalized
+
+
+def _spec_text_list(value: Any, field: str, *, required: bool) -> List[str]:
+    if not isinstance(value, list) or len(value) > MAX_SPEC_LIST_ITEMS:
+        raise AuthorityError("%s must be a list of at most %d strings" % (field, MAX_SPEC_LIST_ITEMS))
+    if required and not value:
+        raise AuthorityError("%s must not be empty" % field)
+    result = [_spec_text(item, field + "[]", max_chars=1000) for item in value]
+    if len(set(result)) != len(result):
+        raise AuthorityError("%s must not contain duplicates" % field)
+    return result
+
+
+def _spec_timestamp(value: Any, field: str) -> str:
+    normalized = _spec_text(value, field, max_chars=64)
+    if not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})",
+        normalized,
+    ):
+        raise AuthorityError("%s must be an RFC3339 timestamp with timezone" % field)
+    return normalized
+
+
+def _validate_idempotency_uuid4(value: Any) -> str:
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise AuthorityError("idempotency_key must be a canonical UUIDv4") from exc
+    if parsed.version != 4 or str(parsed) != value:
+        raise AuthorityError("idempotency_key must be a canonical UUIDv4")
+    return value
+
+
+def _spec_sha(value: Any, field: str, length: int) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{%d}" % length, value):
+        raise AuthorityError("%s must be %d lowercase hexadecimal characters" % (field, length))
+    return value
+
+
+def _canonical_work_item_spec(
+    *, kind: str, objective: Any, in_scope: Any, non_goals: Any,
+    acceptance_criteria: Any, priority: Any, dependencies: Any,
+    primary_issue_repo: Any, primary_issue_number: Any,
+    source_issue_snapshot: Any, source_issue_observed_at: Any,
+    source_issue_updated_at: Any, knowledge_commit: Any,
+    knowledge_digest: Any, knowledge_claims: Any,
+) -> Dict[str, Any]:
+    if kind not in ("development", "operational"):
+        raise AuthorityError("kind must be development or operational")
+    if isinstance(priority, bool) or not isinstance(priority, int) or not 1 <= priority <= 5:
+        raise AuthorityError("priority must be an integer from 1 to 5")
+    if not isinstance(dependencies, list) or len(dependencies) > MAX_SPEC_LIST_ITEMS:
+        raise AuthorityError("dependencies must be a list of at most %d WorkItem IDs" % MAX_SPEC_LIST_ITEMS)
+    normalized_dependencies = []
+    for dependency in dependencies:
+        validate_work_item_id(dependency)
+        if dependency in normalized_dependencies:
+            raise AuthorityError("dependencies must not contain duplicates")
+        normalized_dependencies.append(dependency)
+    normalized_dependencies.sort()
+
+    repo = primary_issue_repo
+    number = primary_issue_number
+    snapshot_json = None
+    source_digest = None
+    observed_at = None
+    source_updated_at = None
+    has_issue_fields = any(value is not None for value in (
+        repo, number, source_issue_snapshot, source_issue_observed_at, source_issue_updated_at
+    ))
+    if kind == "development" and not has_issue_fields:
+        raise AuthorityError("development WorkItems require a primary Issue snapshot")
+    if has_issue_fields:
+        if not isinstance(repo, str) or repo not in PRIMARY_ISSUE_REPOSITORIES:
+            raise AuthorityError("primary_issue_repo is not in the v1 repository allowlist")
+        if isinstance(number, bool) or not isinstance(number, int) or number < 1:
+            raise AuthorityError("primary_issue_number must be a positive integer")
+        if not isinstance(source_issue_snapshot, dict):
+            raise AuthorityError("source_issue_snapshot must be an object")
+        if set(source_issue_snapshot) - {"title", "body", "state", "labels"}:
+            raise AuthorityError("source_issue_snapshot contains unsupported fields")
+        title = _spec_text(source_issue_snapshot.get("title"), "source_issue_snapshot.title", max_chars=512)
+        body = source_issue_snapshot.get("body")
+        if not isinstance(body, str) or len(body) > 50000 or "\x00" in body:
+            raise AuthorityError("source_issue_snapshot.body must be text up to 50000 characters")
+        state = source_issue_snapshot.get("state")
+        if state not in ("open", "closed"):
+            raise AuthorityError("source_issue_snapshot.state must be open or closed")
+        labels = _spec_text_list(source_issue_snapshot.get("labels", []), "source_issue_snapshot.labels", required=False)
+        labels = sorted(labels, key=lambda item: item.casefold())
+        snapshot = {"title": title, "body": body, "state": state, "labels": labels}
+        snapshot_json = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        source_digest = hashlib.sha256(snapshot_json.encode("utf-8")).hexdigest()
+        observed_at = _spec_timestamp(source_issue_observed_at, "source_issue_observed_at")
+        source_updated_at = _spec_timestamp(source_issue_updated_at, "source_issue_updated_at")
+    elif kind == "development":
+        raise AuthorityError("development WorkItems require primary Issue provenance")
+
+    return {
+        "kind": kind,
+        "objective": _spec_text(objective, "objective"),
+        "in_scope": _spec_text_list(in_scope, "in_scope", required=True),
+        "non_goals": _spec_text_list(non_goals, "non_goals", required=False),
+        "acceptance_criteria": _spec_text_list(acceptance_criteria, "acceptance_criteria", required=True),
+        "priority": priority,
+        "dependencies": normalized_dependencies,
+        "primary_issue_repo": repo,
+        "primary_issue_number": number,
+        "source_issue_snapshot_json": snapshot_json,
+        "source_issue_digest": source_digest,
+        "source_issue_observed_at": observed_at,
+        "source_issue_updated_at": source_updated_at,
+        "knowledge_commit": _spec_sha(knowledge_commit, "knowledge_commit", 40),
+        "knowledge_digest": _spec_sha(knowledge_digest, "knowledge_digest", 64),
+        "knowledge_claims": _spec_text_list(knowledge_claims, "knowledge_claims", required=True),
+    }
+
+
 def _validate_principal_id(value: str, field: str = "principal_id") -> str:
     if not isinstance(value, str) or not PRINCIPAL_ID_RE.fullmatch(value):
         raise InvalidPrincipal("%s is malformed" % field)
@@ -448,6 +659,43 @@ class SecureWorkItemStore:
         conn = self._connect()
         try:
             conn.executescript(AUTHZ_DDL)
+            # V2 metadata is additive. Existing v0.1 WorkItems remain explicit
+            # workflow_version=0 operational shells; never synthesize a Spec,
+            # Assignment, Attempt or primary Issue for historical rows.
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                work_item_columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(work_items)").fetchall()
+                }
+                additions = {
+                    "workflow_version": "INTEGER NOT NULL DEFAULT 0",
+                    "kind": "TEXT NOT NULL DEFAULT 'legacy_unclassified'",
+                    "primary_issue_repo": "TEXT",
+                    "primary_issue_number": "INTEGER",
+                    "revision": "INTEGER NOT NULL DEFAULT 0",
+                    "current_spec_version": "INTEGER NOT NULL DEFAULT 0",
+                }
+                for column, definition in additions.items():
+                    if column not in work_item_columns:
+                        conn.execute(
+                            "ALTER TABLE work_items ADD COLUMN %s %s" % (column, definition)
+                        )
+                conn.execute(
+                    "UPDATE work_items SET workflow_version=0, kind='legacy_unclassified', "
+                    "revision=0, current_spec_version=0 "
+                    "WHERE workflow_version IS NULL OR kind IS NULL "
+                    "OR revision IS NULL OR current_spec_version IS NULL"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_work_items_v2_kind_revision "
+                    "ON work_items(workflow_version, kind, revision, current_spec_version)"
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
             audit_columns = {
                 row["name"]
                 for row in conn.execute(
@@ -1083,17 +1331,436 @@ class SecureWorkItemStore:
             conn.close()
         return WorkItem(work_item_id, "active", now, now)
 
+    def create_work_item_v1(
+        self,
+        principal: Principal,
+        *,
+        kind: str,
+        objective: str,
+        in_scope: List[str],
+        non_goals: List[str],
+        acceptance_criteria: List[str],
+        priority: int,
+        knowledge_commit: str,
+        knowledge_digest: str,
+        knowledge_claims: List[str],
+        idempotency_key: str,
+        dependencies: Optional[List[str]] = None,
+        primary_issue_repo: Optional[str] = None,
+        primary_issue_number: Optional[int] = None,
+        source_issue_snapshot: Optional[Dict[str, Any]] = None,
+        source_issue_observed_at: Optional[str] = None,
+        source_issue_updated_at: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Create a v1 WorkItem, immutable initial Spec and hard edges atomically."""
+        spec = _canonical_work_item_spec(
+            kind=kind, objective=objective, in_scope=in_scope,
+            non_goals=non_goals, acceptance_criteria=acceptance_criteria,
+            priority=priority, dependencies=dependencies or [],
+            primary_issue_repo=primary_issue_repo,
+            primary_issue_number=primary_issue_number,
+            source_issue_snapshot=source_issue_snapshot,
+            source_issue_observed_at=source_issue_observed_at,
+            source_issue_updated_at=source_issue_updated_at,
+            knowledge_commit=knowledge_commit, knowledge_digest=knowledge_digest,
+            knowledge_claims=knowledge_claims,
+        )
+        operation_id = _validate_idempotency_uuid4(idempotency_key)
+        work_item_id = "wi_" + str(uuid.uuid4())
+        spec_id = "wsp_" + str(uuid.uuid4())
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            replay = self._operation_begin(
+                conn, principal, "work_item.create.v1", operation_id, spec
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+
+            dependency_ids = spec["dependencies"]
+            if dependency_ids:
+                placeholders = ",".join("?" for _ in dependency_ids)
+                rows = conn.execute(
+                    "SELECT work_item_id FROM work_item_owners "
+                    "WHERE tenant_id=? AND work_item_id IN (%s)" % placeholders,
+                    (principal.tenant_id, *dependency_ids),
+                ).fetchall()
+                visible = {row["work_item_id"] for row in rows}
+                if visible != set(dependency_ids):
+                    raise NotAuthorized()
+
+            conn.execute(
+                "INSERT INTO work_items(work_item_id,status,created_at,updated_at,"
+                "workflow_version,kind,primary_issue_repo,primary_issue_number,revision,current_spec_version) "
+                "VALUES (?,'active',?,?,1,?,?,?,1,1)",
+                (work_item_id, now, now, spec["kind"], spec["primary_issue_repo"], spec["primary_issue_number"]),
+            )
+            conn.execute(
+                "INSERT INTO work_item_owners(work_item_id,tenant_id,owner_principal_id,created_at) "
+                "VALUES (?,?,?,?)",
+                (work_item_id, principal.tenant_id, principal.principal_id, now),
+            )
+            conn.execute(
+                "INSERT INTO work_item_specs("
+                "spec_id,work_item_id,version,schema_version,objective,in_scope_json,"
+                "non_goals_json,acceptance_criteria_json,priority,source_issue_snapshot_json,"
+                "source_issue_digest,source_issue_observed_at,source_issue_updated_at,"
+                "knowledge_commit,knowledge_digest,knowledge_claims_json,created_by_principal_id,created_at) "
+                "VALUES (?,?,1,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    spec_id, work_item_id, spec["objective"],
+                    json.dumps(spec["in_scope"], separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(spec["non_goals"], separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(spec["acceptance_criteria"], separators=(",", ":"), ensure_ascii=False),
+                    spec["priority"], spec["source_issue_snapshot_json"],
+                    spec["source_issue_digest"], spec["source_issue_observed_at"],
+                    spec["source_issue_updated_at"], spec["knowledge_commit"],
+                    spec["knowledge_digest"],
+                    json.dumps(spec["knowledge_claims"], separators=(",", ":"), ensure_ascii=False),
+                    principal.principal_id, now,
+                ),
+            )
+            for dependency_id in dependency_ids:
+                conn.execute(
+                    "INSERT INTO work_item_dependencies("
+                    "work_item_id,spec_version,depends_on_work_item_id,dependency_kind,created_at) "
+                    "VALUES (?,1,?,'hard',?)",
+                    (work_item_id, dependency_id, now),
+                )
+            self._audit(
+                conn, principal, "work_item.create.v1", work_item_id=work_item_id,
+                request_id=request_id or operation_id,
+            )
+            result = {
+                "work_item_id": work_item_id,
+                "workflow_version": 1,
+                "kind": spec["kind"],
+                "status": "active",
+                "revision": 1,
+                "spec_version": 1,
+                "primary_issue": (
+                    {
+                        "repository_full_name": spec["primary_issue_repo"],
+                        "issue_number": spec["primary_issue_number"],
+                        "url": "https://github.com/%s/issues/%d" % (
+                            spec["primary_issue_repo"], spec["primary_issue_number"]
+                        ),
+                        "snapshot_digest": spec["source_issue_digest"],
+                        "observed_at": spec["source_issue_observed_at"],
+                        "updated_at": spec["source_issue_updated_at"],
+                    } if spec["primary_issue_repo"] else None
+                ),
+                "spec": {
+                    "spec_id": spec_id, "version": 1, "schema_version": 1,
+                    "objective": spec["objective"], "in_scope": spec["in_scope"],
+                    "non_goals": spec["non_goals"],
+                    "acceptance_criteria": spec["acceptance_criteria"],
+                    "priority": spec["priority"], "dependencies": dependency_ids,
+                    "knowledge_commit": spec["knowledge_commit"],
+                    "knowledge_digest": spec["knowledge_digest"],
+                    "knowledge_claims": spec["knowledge_claims"],
+                },
+                "created_at": now, "updated_at": now,
+            }
+            self._operation_complete(conn, principal, "work_item.create.v1", operation_id, result)
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def get_work_item_v1(self, principal: Principal, work_item_id: str) -> Dict[str, Any]:
+        validate_work_item_id(work_item_id)
+        conn = self._connect()
+        try:
+            self._require(conn, principal, work_item_id, "read")
+            row = conn.execute(
+                "SELECT work_item_id,status,created_at,updated_at,workflow_version,kind,"
+                "primary_issue_repo,primary_issue_number,revision,current_spec_version "
+                "FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if row is None or row["workflow_version"] != 1:
+                raise NotAuthorized()
+            result = dict(row)
+            result["primary_issue"] = None
+            result["spec"] = None
+            if row["primary_issue_repo"]:
+                result["primary_issue"] = {
+                    "repository_full_name": row["primary_issue_repo"],
+                    "issue_number": row["primary_issue_number"],
+                    "url": "https://github.com/%s/issues/%d" % (
+                        row["primary_issue_repo"], row["primary_issue_number"]
+                    ),
+                }
+            if row["current_spec_version"]:
+                spec_row = conn.execute(
+                    "SELECT * FROM work_item_specs WHERE work_item_id=? AND version=?",
+                    (work_item_id, row["current_spec_version"]),
+                ).fetchone()
+                if spec_row is None:
+                    raise AuthorityError("current WorkItemSpec pointer is missing")
+                spec = dict(spec_row)
+                for field in ("in_scope_json", "non_goals_json", "acceptance_criteria_json", "knowledge_claims_json"):
+                    spec[field[:-5]] = json.loads(spec.pop(field))
+                if spec.get("source_issue_snapshot_json") is not None:
+                    spec["source_issue_snapshot"] = json.loads(spec.pop("source_issue_snapshot_json"))
+                dependencies = conn.execute(
+                    "SELECT depends_on_work_item_id FROM work_item_dependencies "
+                    "WHERE work_item_id=? AND spec_version=? ORDER BY depends_on_work_item_id",
+                    (work_item_id, row["current_spec_version"]),
+                ).fetchall()
+                spec["dependencies"] = [item["depends_on_work_item_id"] for item in dependencies]
+                result["spec"] = spec
+                if result["primary_issue"] is not None:
+                    result["primary_issue"]["snapshot_digest"] = spec_row["source_issue_digest"]
+                    result["primary_issue"]["observed_at"] = spec_row["source_issue_observed_at"]
+                    result["primary_issue"]["updated_at"] = spec_row["source_issue_updated_at"]
+            return result
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _validate_dependency_dag(
+        conn: sqlite3.Connection, work_item_id: str, dependencies: List[str]
+    ) -> None:
+        rows = conn.execute(
+            "SELECT d.work_item_id,d.depends_on_work_item_id "
+            "FROM work_item_dependencies d JOIN work_items w "
+            "ON w.work_item_id=d.work_item_id AND w.current_spec_version=d.spec_version"
+        ).fetchall()
+        adjacency: Dict[str, List[str]] = {}
+        for row in rows:
+            adjacency.setdefault(row["work_item_id"], []).append(row["depends_on_work_item_id"])
+        adjacency[work_item_id] = list(dependencies)
+        visiting = set()
+        visited = set()
+
+        def visit(node: str) -> None:
+            if node in visiting:
+                raise AuthorityError("WorkItem dependency graph contains a cycle")
+            if node in visited:
+                return
+            visiting.add(node)
+            for dependency in adjacency.get(node, []):
+                visit(dependency)
+            visiting.remove(node)
+            visited.add(node)
+
+        for node in tuple(adjacency):
+            visit(node)
+
+    def update_work_item_spec_v1(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        kind: str,
+        objective: str,
+        in_scope: List[str],
+        non_goals: List[str],
+        acceptance_criteria: List[str],
+        priority: int,
+        knowledge_commit: str,
+        knowledge_digest: str,
+        knowledge_claims: List[str],
+        idempotency_key: str,
+        dependencies: Optional[List[str]] = None,
+        primary_issue_repo: Optional[str] = None,
+        primary_issue_number: Optional[int] = None,
+        source_issue_snapshot: Optional[Dict[str, Any]] = None,
+        source_issue_observed_at: Optional[str] = None,
+        source_issue_updated_at: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Append a new immutable Spec version and atomically switch the current pointer."""
+        validate_work_item_id(work_item_id)
+        spec = _canonical_work_item_spec(
+            kind=kind, objective=objective, in_scope=in_scope,
+            non_goals=non_goals, acceptance_criteria=acceptance_criteria,
+            priority=priority, dependencies=dependencies or [],
+            primary_issue_repo=primary_issue_repo,
+            primary_issue_number=primary_issue_number,
+            source_issue_snapshot=source_issue_snapshot,
+            source_issue_observed_at=source_issue_observed_at,
+            source_issue_updated_at=source_issue_updated_at,
+            knowledge_commit=knowledge_commit, knowledge_digest=knowledge_digest,
+            knowledge_claims=knowledge_claims,
+        )
+        _validate_idempotency_uuid4(idempotency_key)
+        operation_payload = {"work_item_id": work_item_id, "spec": spec}
+        spec_id = "wsp_" + str(uuid.uuid4())
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            replay = self._operation_begin(
+                conn, principal, "work_item.spec.update.v1", idempotency_key, operation_payload
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+            item = conn.execute(
+                "SELECT workflow_version,kind,primary_issue_repo,primary_issue_number,"
+                "current_spec_version,revision,status FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None or item["workflow_version"] != 1:
+                raise AuthorityError("only v1 WorkItems can receive a v1 Spec update")
+            if item["status"] in TERMINAL_STATUSES:
+                raise AuthorityError("terminal WorkItems cannot be re-specified")
+            dependency_ids = spec["dependencies"]
+            if dependency_ids:
+                placeholders = ",".join("?" for _ in dependency_ids)
+                rows = conn.execute(
+                    "SELECT work_item_id FROM work_item_owners "
+                    "WHERE tenant_id=? AND work_item_id IN (%s)" % placeholders,
+                    (principal.tenant_id, *dependency_ids),
+                ).fetchall()
+                if {row["work_item_id"] for row in rows} != set(dependency_ids):
+                    raise NotAuthorized()
+            self._validate_dependency_dag(conn, work_item_id, dependency_ids)
+
+            attempts_exist = False
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_work_item_attempts'"
+            ).fetchone()
+            if table is not None:
+                attempts_exist = conn.execute(
+                    "SELECT 1 FROM chatgpt_work_item_attempts WHERE work_item_id=? LIMIT 1",
+                    (work_item_id,),
+                ).fetchone() is not None
+            if attempts_exist and (
+                spec["primary_issue_repo"] != item["primary_issue_repo"]
+                or spec["primary_issue_number"] != item["primary_issue_number"]
+            ):
+                raise AuthorityError("primary Issue binding is immutable after the first Attempt")
+
+            version = item["current_spec_version"] + 1
+            conn.execute(
+                "INSERT INTO work_item_specs("
+                "spec_id,work_item_id,version,schema_version,objective,in_scope_json,"
+                "non_goals_json,acceptance_criteria_json,priority,source_issue_snapshot_json,"
+                "source_issue_digest,source_issue_observed_at,source_issue_updated_at,"
+                "knowledge_commit,knowledge_digest,knowledge_claims_json,created_by_principal_id,created_at) "
+                "VALUES (?,?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    spec_id, work_item_id, version, spec["objective"],
+                    json.dumps(spec["in_scope"], separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(spec["non_goals"], separators=(",", ":"), ensure_ascii=False),
+                    json.dumps(spec["acceptance_criteria"], separators=(",", ":"), ensure_ascii=False),
+                    spec["priority"], spec["source_issue_snapshot_json"],
+                    spec["source_issue_digest"], spec["source_issue_observed_at"],
+                    spec["source_issue_updated_at"], spec["knowledge_commit"],
+                    spec["knowledge_digest"],
+                    json.dumps(spec["knowledge_claims"], separators=(",", ":"), ensure_ascii=False),
+                    principal.principal_id, now,
+                ),
+            )
+            for dependency_id in dependency_ids:
+                conn.execute(
+                    "INSERT INTO work_item_dependencies("
+                    "work_item_id,spec_version,depends_on_work_item_id,dependency_kind,created_at) "
+                    "VALUES (?,?,?,'hard',?)",
+                    (work_item_id, version, dependency_id, now),
+                )
+            conn.execute(
+                "UPDATE work_items SET kind=?,primary_issue_repo=?,primary_issue_number=?,"
+                "current_spec_version=?,revision=revision+1,updated_at=? WHERE work_item_id=?",
+                (spec["kind"], spec["primary_issue_repo"], spec["primary_issue_number"], version, now, work_item_id),
+            )
+            self._audit(
+                conn, principal, "work_item.spec.update.v1", work_item_id=work_item_id,
+                request_id=request_id or idempotency_key,
+            )
+            result = {
+                "work_item_id": work_item_id, "workflow_version": 1,
+                "kind": spec["kind"], "revision": item["revision"] + 1,
+                "spec_version": version, "spec_id": spec_id,
+                "dependencies": dependency_ids, "updated_at": now,
+                "primary_issue": (
+                    {"repository_full_name": spec["primary_issue_repo"],
+                     "issue_number": spec["primary_issue_number"],
+                     "url": "https://github.com/%s/issues/%d" % (spec["primary_issue_repo"], spec["primary_issue_number"]),
+                     "snapshot_digest": spec["source_issue_digest"]}
+                    if spec["primary_issue_repo"] else None
+                ),
+            }
+            self._operation_complete(
+                conn, principal, "work_item.spec.update.v1", idempotency_key, result
+            )
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def list_work_items_v1(
+        self,
+        principal: Principal,
+        *,
+        status: Optional[WorkItemStatus] = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+        cursor: Optional[str] = None,
+    ) -> Page:
+        """List only v1 WorkItems owned by this principal; role reads use Assignment APIs."""
+        limit = _validate_page_size(limit)
+        if status is not None and status not in STATUSES:
+            raise AuthorityError("unknown WorkItem status")
+        decoded = _decode_cursor(cursor, "work_items_v1")
+        conn = self._connect()
+        try:
+            sql = (
+                "SELECT w.work_item_id,w.updated_at FROM work_items w "
+                "JOIN work_item_owners o ON o.work_item_id=w.work_item_id "
+                "WHERE w.workflow_version=1 AND o.tenant_id=? AND o.owner_principal_id=?"
+            )
+            params: List[Any] = [principal.tenant_id, principal.principal_id]
+            if status is not None:
+                sql += " AND w.status=?"
+                params.append(status)
+            if decoded is not None:
+                sql += " AND (w.updated_at < ? OR (w.updated_at=? AND w.work_item_id>?))"
+                params.extend([decoded["updated_at"], decoded["updated_at"], decoded["work_item_id"]])
+            sql += " ORDER BY w.updated_at DESC,w.work_item_id ASC LIMIT ?"
+            params.append(limit + 1)
+            rows = conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+        has_more = len(rows) > limit
+        visible = rows[:limit]
+        items = [self.get_work_item_v1(principal, row["work_item_id"]) for row in visible]
+        next_cursor = None
+        if has_more and visible:
+            last = visible[-1]
+            next_cursor = _encode_cursor({
+                "kind": "work_items_v1",
+                "updated_at": last["updated_at"],
+                "work_item_id": last["work_item_id"],
+            })
+        return Page(items, next_cursor)
+
     def get_work_item(self, principal: Principal, work_item_id: str) -> WorkItem:
         validate_work_item_id(work_item_id)
         conn = self._connect()
         try:
             self._require(conn, principal, work_item_id, "read")
             row = conn.execute(
-                "SELECT work_item_id, status, created_at, updated_at "
+                "SELECT work_item_id, status, created_at, updated_at, workflow_version "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
-            if row is None:
+            if row is None or row["workflow_version"] != 0:
                 raise NotAuthorized()
             return _row_to_work_item(row)
         finally:
@@ -1123,7 +1790,7 @@ class SecureWorkItemStore:
                 "SELECT w.work_item_id, w.status, w.created_at, w.updated_at "
                 "FROM work_items AS w "
                 "JOIN work_item_owners AS o ON o.work_item_id = w.work_item_id "
-                "WHERE o.tenant_id = ? AND (o.owner_principal_id = ? OR EXISTS "
+                "WHERE w.workflow_version = 0 AND o.tenant_id = ? AND (o.owner_principal_id = ? OR EXISTS "
                 "(SELECT 1 FROM work_item_grants AS g "
                 "WHERE g.work_item_id = w.work_item_id "
                 "AND g.principal_id = ? AND g.scope = 'read'))"
@@ -1189,10 +1856,10 @@ class SecureWorkItemStore:
                 conn.execute("COMMIT")
                 return WorkItem(**replay)
             row = conn.execute(
-                "SELECT status, updated_at FROM work_items WHERE work_item_id = ?",
+                "SELECT status, updated_at, workflow_version FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
-            if row is None:
+            if row is None or row["workflow_version"] != 0:
                 raise NotAuthorized()
             if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
                 raise AuthorityError("work item has changed; refresh and retry")
@@ -1358,11 +2025,15 @@ class SecureWorkItemStore:
                 conn.execute("COMMIT")
                 return WorkItem(**replay)
             row = conn.execute(
-                "SELECT status FROM work_items WHERE work_item_id = ?",
+                "SELECT status,workflow_version FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
             if row is None:
                 raise NotAuthorized()
+            if row["workflow_version"] == 1:
+                raise InvalidTransition(
+                    "v1 WorkItems require work_item.accept.v1 or work_item.cancel.v1"
+                )
             current = row["status"]
             if current in TERMINAL_STATUSES or status not in ALLOWED_TRANSITIONS[current]:
                 raise InvalidTransition("work item cannot transition from %s to %s" % (current, status))
@@ -1495,6 +2166,12 @@ class SecureWorkItemStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._require_owner(conn, principal, work_item_id)
+            item_version = conn.execute(
+                "SELECT workflow_version FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item_version is None or item_version["workflow_version"] != 0:
+                raise InvalidTransition("v0.1 grant tools cannot change v1 WorkItem capabilities")
             replay = self._operation_begin(
                 conn, principal, "work_item.grant", operation_id, arguments
             )
@@ -1553,6 +2230,12 @@ class SecureWorkItemStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             self._require_owner(conn, principal, work_item_id)
+            item_version = conn.execute(
+                "SELECT workflow_version FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item_version is None or item_version["workflow_version"] != 0:
+                raise InvalidTransition("v0.1 grant tools cannot change v1 WorkItem capabilities")
             replay = self._operation_begin(
                 conn, principal, "work_item.revoke", operation_id, arguments
             )
@@ -2046,11 +2729,13 @@ class SecureWorkItemStore:
                 return SessionLink(**replay)
 
             item = conn.execute(
-                "SELECT status FROM work_items WHERE work_item_id = ?",
+                "SELECT status,workflow_version FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
             if item is None:
                 raise NotAuthorized()
+            if item["workflow_version"] == 1:
+                raise InvalidTransition("v1 SessionLinks are created only by verified Assignment provisioning")
             if item["status"] in TERMINAL_STATUSES:
                 raise InvalidTransition(
                     "terminal WorkItem cannot receive a Session link"
@@ -2228,8 +2913,9 @@ class SecureWorkItemStore:
                 conn.execute("COMMIT")
                 return SessionLink(**replay) if replay is not None else None
             row = conn.execute(
-                "SELECT link_id, session_id, work_item_id, linked_at, unlinked_at "
-                "FROM session_links WHERE session_id = ? AND unlinked_at IS NULL",
+                "SELECT s.link_id, s.session_id, s.work_item_id, s.linked_at, s.unlinked_at, w.workflow_version "
+                "FROM session_links s JOIN work_items w ON w.work_item_id=s.work_item_id "
+                "WHERE s.session_id = ? AND s.unlinked_at IS NULL",
                 (session_id,),
             ).fetchone()
             if row is None:
@@ -2252,6 +2938,8 @@ class SecureWorkItemStore:
                 )
                 conn.execute("COMMIT")
                 return None
+            if row["workflow_version"] == 1:
+                raise InvalidTransition("v0.1 unlink cannot mutate a v1 Assignment SessionLink")
             if self._has_in_flight_work_item_submit(
                 conn, row["work_item_id"], principal.tenant_id, principal.principal_id
             ):
@@ -2314,6 +3002,12 @@ class SecureWorkItemStore:
             # Generic read grants must not enumerate execution identities.
             # The v2 Assignment-scoped read path is not implemented yet.
             self._require_owner(conn, principal, work_item_id)
+            item_version = conn.execute(
+                "SELECT workflow_version FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if item_version is None or item_version["workflow_version"] != 0:
+                raise NotAuthorized()
             sql = (
                 "SELECT s.link_id, s.session_id, s.work_item_id, "
                 "s.linked_at, s.unlinked_at "
@@ -2371,6 +3065,7 @@ class SecureWorkItemStore:
                 "FROM session_links AS s "
                 "JOIN work_items AS w ON w.work_item_id = s.work_item_id "
                 "WHERE s.session_id = ? AND s.unlinked_at IS NULL "
+                "AND w.workflow_version=0 "
                 "AND w.status NOT IN ('completed', 'cancelled')",
                 (session_id,),
             ).fetchone()

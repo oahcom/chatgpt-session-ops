@@ -292,6 +292,55 @@ TOOL_SCHEMAS = {
         {"idempotency_key": _IDEMPOTENCY_KEY},
         ("idempotency_key",),
     ),
+    "work_item.create.v1": _object_schema(
+        {
+            "kind": {"type": "string", "enum": ["development", "operational"]},
+            "primary_issue_repo": {
+                "type": "string",
+                "enum": [
+                    "oahcom/chatgpt-session-ops",
+                    "oahcom/ai-memory-adapter",
+                    "oahcom/AiMemoryBrainArchitecture",
+                ],
+            },
+            "primary_issue_number": {"type": "integer", "minimum": 1},
+            "source_issue_snapshot": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "body": {"type": "string", "maxLength": 50000},
+                    "state": {"type": "string", "enum": ["open", "closed"]},
+                    "labels": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 100}},
+                },
+                "required": ["title", "body", "state"],
+                "additionalProperties": False,
+            },
+            "source_issue_observed_at": {"type": "string", "minLength": 1, "maxLength": 64},
+            "source_issue_updated_at": {"type": "string", "minLength": 1, "maxLength": 64},
+            "objective": {"type": "string", "minLength": 1, "maxLength": 4000},
+            "in_scope": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "non_goals": {"type": "array", "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "acceptance_criteria": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "priority": {"type": "integer", "minimum": 1, "maximum": 5},
+            "dependencies": {"type": "array", "maxItems": 50, "items": _WORK_ITEM_ID},
+            "knowledge_commit": {"type": "string", "pattern": "^[0-9a-f]{40}$"},
+            "knowledge_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+            "knowledge_claims": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string", "minLength": 1, "maxLength": 1000}},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("kind", "objective", "in_scope", "non_goals", "acceptance_criteria", "priority", "knowledge_commit", "knowledge_digest", "knowledge_claims", "idempotency_key"),
+    ),
+    "work_item.get.v1": _object_schema(
+        {"work_item_id": _WORK_ITEM_ID},
+        ("work_item_id",),
+    ),
+    "work_item.list.v1": _object_schema(
+        {
+            "status": {"type": "string", "enum": ["active", "paused", "completed", "cancelled"]},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "cursor": {"type": "string", "maxLength": 2048},
+        },
+    ),
     "work_item.get": _object_schema(
         {"work_item_id": _WORK_ITEM_ID},
         ("work_item_id",),
@@ -415,12 +464,26 @@ TOOL_SCHEMAS = {
 
 
 _DB_MUTATION_TOOLS = frozenset({
-    "work_item.create", "work_item.update", "work_item.finish",
+    "work_item.create", "work_item.create.v1", "work_item.spec.update.v1", "work_item.update", "work_item.finish",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
 })
 
+# Versioned Spec updates share the immutable create schema and add the target
+# WorkItem identity. Keep v0.1 schemas frozen rather than silently extending them.
+_create_v1_properties = dict(TOOL_SCHEMAS["work_item.create.v1"]["properties"])
+_create_v1_required = tuple(TOOL_SCHEMAS["work_item.create.v1"]["required"])
+TOOL_SCHEMAS["work_item.spec.update.v1"] = _object_schema(
+    {"work_item_id": _WORK_ITEM_ID, **_create_v1_properties},
+    ("work_item_id",) + _create_v1_required,
+)
+
+
 TOOL_DESCRIPTIONS = {
-    "work_item.create": "Create a WorkItem owned by the authenticated principal. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.create": "Create a legacy v0.1 WorkItem shell. Prefer work_item.create.v1 for a versioned immutable WorkItemSpec.",
+    "work_item.create.v1": "Create a versioned WorkItem with immutable Spec, canonical Issue provenance, Engineering Knowledge revision and hard dependency edges. Requires a stable UUIDv4 idempotency_key.",
+    "work_item.get.v1": "Read a versioned WorkItem and its current immutable Spec and dependencies.",
+    "work_item.list.v1": "List v1 WorkItems owned by the authenticated principal; Worker/Reviewer reads use Assignment-scoped tools.",
+    "work_item.spec.update.v1": "Append a new immutable WorkItemSpec version and atomically advance the current Spec pointer. Existing Spec and dependency versions remain historical.",
     "work_item.get": "Get a WorkItem visible to the authenticated principal.",
     "work_item.list": "List visible WorkItems using keyset pagination.",
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
@@ -1379,7 +1442,75 @@ class MCPToolService:
             # values and may be reused; callers must provide a stable UUIDv4.
             args = _validate_arguments(name, normalized_arguments)
 
-            if name == "work_item.create":
+            if name == "work_item.create.v1":
+                data = self._run_db(
+                    lambda: self.store.create_work_item_v1(
+                        principal,
+                        kind=args["kind"],
+                        objective=args["objective"],
+                        in_scope=args["in_scope"],
+                        non_goals=args["non_goals"],
+                        acceptance_criteria=args["acceptance_criteria"],
+                        priority=args["priority"],
+                        knowledge_commit=args["knowledge_commit"],
+                        knowledge_digest=args["knowledge_digest"],
+                        knowledge_claims=args["knowledge_claims"],
+                        idempotency_key=args["idempotency_key"],
+                        dependencies=args.get("dependencies", []),
+                        primary_issue_repo=args.get("primary_issue_repo"),
+                        primary_issue_number=args.get("primary_issue_number"),
+                        source_issue_snapshot=args.get("source_issue_snapshot"),
+                        source_issue_observed_at=args.get("source_issue_observed_at"),
+                        source_issue_updated_at=args.get("source_issue_updated_at"),
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
+
+            elif name == "work_item.get.v1":
+                data = self._run_db(
+                    lambda: self.store.get_work_item_v1(principal, args["work_item_id"])
+                )
+
+            elif name == "work_item.list.v1":
+                page = self._run_db(
+                    lambda: self.store.list_work_items_v1(
+                        principal,
+                        status=args.get("status"),
+                        limit=args.get("limit", DEFAULT_PAGE_SIZE),
+                        cursor=args.get("cursor"),
+                    )
+                )
+                data = {
+                    "items": list(page),
+                    "next_cursor": page.next_cursor,
+                }
+
+            elif name == "work_item.spec.update.v1":
+                data = self._run_db(
+                    lambda: self.store.update_work_item_spec_v1(
+                        principal,
+                        args["work_item_id"],
+                        kind=args["kind"], objective=args["objective"],
+                        in_scope=args["in_scope"], non_goals=args["non_goals"],
+                        acceptance_criteria=args["acceptance_criteria"],
+                        priority=args["priority"],
+                        knowledge_commit=args["knowledge_commit"],
+                        knowledge_digest=args["knowledge_digest"],
+                        knowledge_claims=args["knowledge_claims"],
+                        idempotency_key=args["idempotency_key"],
+                        dependencies=args.get("dependencies", []),
+                        primary_issue_repo=args.get("primary_issue_repo"),
+                        primary_issue_number=args.get("primary_issue_number"),
+                        source_issue_snapshot=args.get("source_issue_snapshot"),
+                        source_issue_observed_at=args.get("source_issue_observed_at"),
+                        source_issue_updated_at=args.get("source_issue_updated_at"),
+                        request_id=request_id,
+                    ),
+                    mutation=True,
+                )
+
+            elif name == "work_item.create":
                 result = self._run_db(
                     lambda: self.store.create_work_item(
                         principal, request_id=request_id,
