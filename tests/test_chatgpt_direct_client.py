@@ -447,6 +447,50 @@ def test_multiworker_scheduler_runs_distinct_accounts_and_serializes_each_accoun
     assert client.max_inflight == 3
 
 
+def test_unknown_send_holds_its_account_and_conversation_until_reconciled(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "unknown-send", "unknown-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "blocked-same-account", "other-conv-acct1", "acct1", "2026-11-29T00:00:02Z")
+    _insert_queued_send(client, "allowed-other-account", "other-conv-acct2", "acct2", "2026-11-29T00:00:03Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='unknown-send'"
+        )
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+        assert submitted == ["allowed-other-account"]
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='succeeded',outcome_unknown=0 WHERE job_id='unknown-send'")
+        client._schedule_queued_jobs()
+        assert submitted == ["allowed-other-account", "blocked-same-account"]
+
+
+def test_unknown_create_holds_global_rotation_barrier(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_create(client, "unknown-create", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "send-after-unknown-create", "conv-after-unknown-create", "acct2", "2026-11-29T00:00:02Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='unknown-create'"
+        )
+    submitted = []
+    with patch.object(client._executor, "submit", side_effect=lambda fn, job_id: submitted.append(job_id)):
+        client._schedule_queued_jobs()
+    assert submitted == []
+
+
+def test_claim_refuses_send_when_same_account_has_unknown_outcome(tmp_path):
+    client = make_client(tmp_path, max_workers=4, max_inflight=2)
+    _insert_queued_send(client, "claim-unknown", "claim-unknown-conv", "acct1", "2026-11-29T00:00:01Z")
+    _insert_queued_send(client, "claim-after-unknown", "claim-after-unknown-conv", "acct1", "2026-11-29T00:00:02Z")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='claim-unknown'"
+        )
+    assert client._claim_job("claim-after-unknown") is None
+
+
 def test_deferred_claim_job_remains_a_fifo_blocker_for_its_account(tmp_path):
     client = make_client(tmp_path, max_workers=4, max_inflight=2)
     _insert_queued_send(client, "deferred-first", "deferred-conv-1", "acct1", "2026-11-29T00:00:01Z")

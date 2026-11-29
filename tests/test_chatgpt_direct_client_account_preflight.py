@@ -171,6 +171,14 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
         client._closed = False
         client.max_inflight = 1
         client._recover_queued_jobs()
+        # A recovered OUTCOME_UNKNOWN send without a provable account binding
+        # is a global safety barrier; do not start a queued create behind it.
+        self.assertEqual(client._executor.submitted, [])
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',outcome_unknown=0 WHERE job_id='running-1'"
+            )
+        client._recover_queued_jobs()
         self.assertEqual(client._executor.submitted, [(client._execute_job, ("queued-1",))])
 
     def test_execution_rechecks_pinned_account_health(self):
