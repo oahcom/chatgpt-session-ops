@@ -1568,3 +1568,32 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
         runtime_dir=tmp_path / "runtime",
     )
     second.stop()
+
+
+def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    database_path = tmp_path / "replacement-after-unlock-error.sqlite3"
+    original_flock = __import__("fcntl").flock
+
+    def fail_unlock(fd, operation):
+        if operation == __import__("fcntl").LOCK_UN:
+            raise OSError("injected flock unlock failure")
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr("src.session_ops.chatgpt_direct_client.fcntl.flock", fail_unlock)
+    with pytest.raises(OSError, match="injected flock unlock failure"):
+        client.stop()
+
+    # Closing the old descriptor releases the kernel flock; the Python
+    # process-global owner must be released even though explicit unlock failed.
+    monkeypatch.undo()
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    replacement.stop()

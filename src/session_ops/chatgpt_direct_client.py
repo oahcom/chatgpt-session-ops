@@ -146,8 +146,10 @@ class ChatGPTDirectClient:
                 if executor is not None:
                     executor.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._release_process_lock()
-                self._release_process_cli_owner()
+                try:
+                    self._release_process_lock()
+                finally:
+                    self._release_process_cli_owner()
             raise
 
     @classmethod
@@ -181,9 +183,13 @@ class ChatGPTDirectClient:
         try:
             self._executor.shutdown(wait=True, cancel_futures=True)
         finally:
-            self._release_process_lock()
-            self._release_process_cli_owner()
-            _ACTIVE_DIRECT_CLIENTS.discard(self)
+            try:
+                self._release_process_lock()
+            finally:
+                try:
+                    self._release_process_cli_owner()
+                finally:
+                    _ACTIVE_DIRECT_CLIENTS.discard(self)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
