@@ -315,6 +315,7 @@ def test_create_rotation_definitive_failure_is_not_outcome_unknown(tmp_path):
     row = {
         "tenant_id": "tenant-a",
         "principal_id": "principal-a",
+        "operation": "session.create",
         "requested_account": "auto",
         "prompt_path": "/tmp/prompt.txt",
     }
@@ -358,6 +359,7 @@ def test_pinned_create_requirements_failure_is_not_outcome_unknown(tmp_path):
     row = {
         "tenant_id": "tenant-a",
         "principal_id": "principal-a",
+        "operation": "session.create",
         "requested_account": "acct1",
         "prompt_path": "/tmp/prompt.txt",
     }
@@ -383,6 +385,7 @@ def test_send_requirements_failure_is_not_outcome_unknown(tmp_path):
     row = {
         "tenant_id": "tenant-a",
         "principal_id": "principal-a",
+        "operation": "session.send",
         "requested_account": "auto",
         "conversation_id": "conv-1",
         "prompt_path": "/tmp/prompt.txt",
