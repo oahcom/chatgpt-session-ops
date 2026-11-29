@@ -85,14 +85,18 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
         _api, _conv, _prompt_file, _new_chat, _thinking, **kwargs
     ):
         observed.update(kwargs)
+        user_message_id = kwargs.get("_user_message_id") or user_id
         callback = kwargs.get("_before_post_callback")
         if callback is not None:
-            callback()
+            callback(user_message_id)
+        submitted_callback = kwargs.get("_on_submitted_callback")
+        if submitted_callback is not None:
+            submitted_callback(user_message_id, 200, {})
         observed["prompt_label"] = _prompt_file
         observed["new_chat"] = _new_chat
         observed["certainty_before_post"] = _api.last_send_certainty
         _api._last_reply_text = reply
-        _api.last_user_message_id = user_id
+        _api.last_user_message_id = user_message_id
         _api.last_send_certainty = "SUBMITTED"
         return 200, str(archive_path), sender.ConvRef(
             _conv or conv_id, reply_complete=True, send_truncated=False
@@ -125,7 +129,7 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     args, observed, expected = _runtime(tmp_path, monkeypatch)
     checkpoints = []
 
-    evidence = sender.execute_work_item_submit(*args, before_post=lambda: checkpoints.append("POST_STARTED"))
+    evidence = sender.execute_work_item_submit(*args, before_post=lambda _message_id: checkpoints.append("POST_STARTED"))
 
     assert checkpoints == ["POST_STARTED"]
     assert observed["_before_post_callback"] is not None
@@ -165,6 +169,39 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     assert evidence["archive_size"] == expected["archive_path"].stat().st_size
 
 
+def test_chatgpt_send_uses_stable_message_id_and_persists_at_response_headers():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.is_anon = False
+    api.cookie = ""
+    api.token = ""
+    events = []
+    expected_message_id = str(uuid.uuid4())
+
+    def fake_req(_method, _url, body, _headers, timeout=120, **kwargs):
+        assert body["messages"][0]["id"] == expected_message_id
+        events.append("headers")
+        callback = kwargs.get("on_response_headers")
+        assert callable(callback)
+        callback(200, {"x-request-id": "req-1"})
+        events.append("sse_read_complete")
+        return 200, "complete"
+
+    api.req = fake_req
+    accepted = []
+    status, response = api.send(
+        "conversation-id", "prompt", "parent-id", "requirements", "proof",
+        user_message_id=expected_message_id,
+        on_submitted=lambda message_id, http_status, headers: accepted.append(
+            (message_id, http_status, headers)
+        ),
+    )
+    assert (status, response) == (200, "complete")
+    assert api.last_user_message_id == expected_message_id
+    assert api.last_send_certainty == "SUBMITTED"
+    assert accepted == [(expected_message_id, 200, {"x-request-id": "req-1"})]
+    assert events == ["headers", "sse_read_complete"]
+
+
 def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (429, "rate limited")
@@ -182,7 +219,7 @@ def test_execute_work_item_submit_preserves_ambiguous_post_429_status(
     checkpoints = []
 
     def ambiguous_post(*_args, **kwargs):
-        kwargs["_before_post_callback"]()
+        kwargs["_before_post_callback"](kwargs["_user_message_id"])
         raise sender.RemoteSendOutcomeUnknown(
             "conversation POST returned ambiguous HTTP 429", status=429
         )
@@ -191,7 +228,7 @@ def test_execute_work_item_submit_preserves_ambiguous_post_429_status(
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(
             *args,
-            before_post=lambda: checkpoints.append("POST_STARTED"),
+            before_post=lambda _message_id: checkpoints.append("POST_STARTED"),
         )
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
@@ -214,7 +251,7 @@ def test_execute_work_item_submit_preserves_definitive_429_status_before_post(
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(
             *args,
-            before_post=lambda: checkpoints.append("POST_STARTED"),
+            before_post=lambda _message_id: checkpoints.append("POST_STARTED"),
         )
 
     assert exc.value.code == "NOT_SUBMITTED"
@@ -289,7 +326,7 @@ def test_execute_work_item_submit_fails_closed_without_complete_evidence(
     args, _observed, _expected = _runtime(tmp_path, monkeypatch, **kwargs)
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -308,7 +345,7 @@ def test_execute_work_item_submit_fails_closed_without_secure_archive_platform(t
     args, observed, _expected = _runtime(tmp_path, monkeypatch)
     monkeypatch.delattr(sender.os, "O_NOFOLLOW", raising=False)
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: observed.update(post=True))
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: observed.update(post=True))
     assert exc.value.code == "NOT_SUBMITTED"
     assert exc.value.outcome_unknown is False
     assert observed == {}
@@ -328,7 +365,7 @@ def test_execute_work_item_submit_requires_assistant_to_follow_its_exact_user_me
     body["mapping"]["assistant-node"]["parent"] = str(uuid.uuid4())
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -353,7 +390,7 @@ def test_execute_work_item_submit_rejects_missing_or_mismatched_mapping_conversa
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -364,7 +401,7 @@ def test_execute_work_item_submit_rejects_invalid_attempt_before_send(tmp_path, 
     args = (args[0], "att_not-a-uuid", *args[2:])
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "NOT_SUBMITTED"
     assert exc.value.outcome_unknown is False
@@ -497,7 +534,7 @@ def test_execute_work_item_submit_rejects_non_child_assistant_message(tmp_path, 
     args[0].req = lambda _method, _url, **_kwargs: (200, json.dumps(body))
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -513,7 +550,7 @@ def test_execute_work_item_submit_rejects_symlinked_reply_archive(tmp_path, monk
     archive_path.symlink_to(target)
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
@@ -527,7 +564,7 @@ def test_mapping_get_transport_reset_is_outcome_unknown(tmp_path, monkeypatch):
 
     args[0].req = reset
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
 
@@ -539,7 +576,7 @@ def test_non_string_assistant_message_id_is_rejected(tmp_path, monkeypatch):
         _mapping(expected["user_message_id"], 123, expected["prompt"], expected["reply"], expected["conversation_id"]),
     )
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
 
@@ -550,7 +587,7 @@ def test_fifo_reply_archive_is_rejected_without_blocking(tmp_path, monkeypatch):
     archive_path.unlink()
     os.mkfifo(archive_path, 0o600)
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
-        sender.execute_work_item_submit(*args, before_post=lambda: None)
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
 
@@ -575,7 +612,7 @@ def test_execute_work_item_submit_does_not_post_without_secure_dirfd_support(
 
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(
-            *args, before_post=lambda: post_started.append(True)
+            *args, before_post=lambda _message_id: post_started.append(True)
         )
 
     assert exc.value.code == "NOT_SUBMITTED"
