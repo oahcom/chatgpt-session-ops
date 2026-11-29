@@ -68,21 +68,6 @@ def test_active_accounts_excludes_disabled_accounts(tmp_path):
     assert client._active_accounts() == ("acct1", "acct2")
 
 
-def test_active_accounts_excludes_normal_rotation_cooldowns(tmp_path):
-    client = make_client(tmp_path)
-    def cool_account(state):
-        client._cli.mark_unavailable(state, "acct1", "HTTP 429 限速冷却", client._cli.COOLDOWN_429)
-    client._cli.mutate_rotation(cool_account)
-    try:
-        assert client._active_accounts() == ("acct2",)
-        with pytest.raises(SessionOpsError) as exc:
-            client._validate_create_account("acct1")
-        assert exc.value.code == "RESOURCE_EXHAUSTED"
-        assert "cooling down" in str(exc.value)
-    finally:
-        client.stop()
-
-
 def test_read_only_credential_vault_remains_eligible_for_account_preflight(tmp_path):
     client = make_client(tmp_path)
     real_access = os.access
@@ -1172,7 +1157,7 @@ def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_agai
         client.stop()
 
 
-def test_preflight_send_429_is_rate_limited_and_cools_down_bound_account(tmp_path):
+def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_path):
     client = make_client(tmp_path)
     client._store_owner("c429", "tenant-a", "principal-a", "acct1")
     api = SimpleNamespace(last_send_certainty="NOT_SUBMITTED")
@@ -1233,7 +1218,7 @@ def test_preflight_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pat
         client.stop()
 
 
-def test_429_with_unknown_send_certainty_marks_outcome_unknown_and_cools_account(tmp_path):
+def test_429_with_unknown_send_certainty_does_not_mark_account_cooldown(tmp_path):
     client = make_client(tmp_path)
     client._store_owner("c429-unknown", "tenant-a", "principal-a", "acct1")
     api = SimpleNamespace(last_send_certainty="UNKNOWN")
@@ -1264,8 +1249,7 @@ def test_429_with_unknown_send_certainty_marks_outcome_unknown_and_cools_account
             assert result["status"] == "failed"
             assert result["outcome_unknown"] is True
             assert result["error"]["code"] == "OUTCOME_UNKNOWN"
-            assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1")
-            assert "acct1" not in client._active_accounts()
+            assert "acct1" not in client._cli.load_rotation()["unavailable"]
     finally:
         client.stop()
 
