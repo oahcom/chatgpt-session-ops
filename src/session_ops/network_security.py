@@ -1,0 +1,41 @@
+"""Runtime-independent public-destination checks for outbound network requests.
+
+IPv6 transition mechanisms can carry IPv4 destinations. Their outer
+ipaddress classification has changed between CPython releases, so inspect
+the embedded IPv4 endpoints directly before accepting the destination.
+"""
+from __future__ import annotations
+
+import ipaddress
+from typing import Union
+
+IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
+
+
+def is_public_destination(value: Union[str, IPAddress]) -> bool:
+    """Return whether an IP destination is publicly routable.
+
+    For 6to4, Teredo, and IPv4-mapped IPv6, the embedded IPv4 endpoint(s)
+    determine reachability. This deliberately avoids relying on the
+    runtime-specific is_global classification of the transition prefix.
+    """
+    try:
+        address = ipaddress.ip_address(value)
+    except (TypeError, ValueError):
+        return False
+
+    if isinstance(address, ipaddress.IPv6Address):
+        mapped = address.ipv4_mapped
+        if mapped is not None:
+            return is_public_destination(mapped)
+
+        six_to_four = address.sixtofour
+        if six_to_four is not None:
+            return is_public_destination(six_to_four)
+
+        teredo = address.teredo
+        if teredo is not None:
+            server, client = teredo
+            return is_public_destination(server) and is_public_destination(client)
+
+    return address.is_global
