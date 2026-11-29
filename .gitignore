@@ -76,3 +76,6 @@ tools/proton-batch/config.json
 tools/proton-batch/.venv/
 tools/proton-batch/accounts*.csv
 tools/proton-batch/accounts*.json
+
+# 运行期 stderr 转储（非代码产物）
+.err-*.txt
