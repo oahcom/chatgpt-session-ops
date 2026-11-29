@@ -1457,7 +1457,7 @@ def reply_digest(raw_body):
             "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
 
 
-def _load_json(path, default):
+def _load_json(path, default, *, fail_closed=False):
     """读状态 json。文件损坏时隔离为 .corrupt-<ts> 并告警，而不是静默返回空。
 
     静默返回空最危险的地方在于：下一次 _save_json 会把原来的内容永久覆盖掉
@@ -1476,6 +1476,13 @@ def _load_json(path, default):
     except FileNotFoundError:
         return copy.deepcopy(default)
     except (OSError, ValueError) as e:   # JSONDecodeError 是 ValueError 子类
+        if fail_closed:
+            # Security-sensitive state (account rotation/disable/cooldown) must
+            # never degrade to an empty healthy state. Keep the original file
+            # untouched so an operator can inspect and repair it.
+            raise RuntimeError(
+                "security-sensitive state file is unreadable or corrupt: %s" % path
+            ) from e
         try:
             size = os.path.getsize(path)
         except OSError:
@@ -2941,7 +2948,10 @@ def _normalize_rotation(st):
 
 
 def load_rotation():
-    return _normalize_rotation(_load_json(ROTATION_FILE, {}))
+    # A genuinely absent first-run file may use defaults. An existing but
+    # unreadable/corrupt file must fail closed: losing disabled/cooldown entries
+    # would silently make previously unavailable accounts eligible again.
+    return _normalize_rotation(_load_json(ROTATION_FILE, {}, fail_closed=True))
 
 
 def mutate_rotation(fn):
