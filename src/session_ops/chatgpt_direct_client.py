@@ -194,14 +194,26 @@ class ChatGPTDirectClient:
         self.prompt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         runtime_info = self.runtime_dir.lstat()
-        if (
-            not stat.S_ISDIR(runtime_info.st_mode)
-            or runtime_info.st_uid != os.geteuid()
-            or runtime_info.st_mode & 0o077
-        ):
+        if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
-                "runtime directory must be owned by the service user and mode 0700",
+                "runtime directory must be a directory owned by the service user",
+            )
+        if runtime_info.st_mode & 0o077:
+            # Tighten an existing legacy directory rather than silently using
+            # a world/group-readable location for credentials and quarantine state.
+            try:
+                os.chmod(self.runtime_dir, 0o700)
+            except OSError as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory permissions cannot be made private",
+                ) from exc
+            runtime_info = self.runtime_dir.lstat()
+        if runtime_info.st_mode & 0o077:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must be private (mode 0700)",
             )
         (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
         self._sync_runtime_accounts()
