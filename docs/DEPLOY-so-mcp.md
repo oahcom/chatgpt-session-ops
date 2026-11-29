@@ -758,6 +758,19 @@ queued plus running durable jobs (maximum 64); with 30 pool threads its default
 is 32. These settings do not authorize increasing upstream concurrency above
 four without a separate measured memory/latency review.
 
+For a pinned-account HTTP 429, use the upstream Retry-After/reset duration from
+the response body or header, bounded to 5–3600 seconds; use the configured
+cooldown only when the server supplies no usable duration. Persist the same
+duration in rotation state and the emergency quarantine fallback. A session
+send never rotates to another account to escape a 429 because conversation
+ownership is pinned. A pre-POST requirements 429 is retryable only after the
+cooldown was durably recorded; a 429 after the POST boundary remains
+`OUTCOME_UNKNOWN` and is never replayed.
+
+A WorkItem receipt in `EVIDENCE_DURABLE` has already completed the remote
+side effect. Retrying it is local-only finalization: the same idempotency key
+may wake the finalizer, but must never enqueue another conversation POST.
+
 The dispatcher schedules at most one outstanding send per pinned account and
 per conversation. Sends on different accounts may run concurrently. A
 `session.create` is an exclusive FIFO barrier because it mutates account
