@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from src.session_ops.authority import Principal, SecureWorkItemStore
+from src.session_ops.authority import InvalidTransition, Principal, SecureWorkItemStore
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
 
 
@@ -347,4 +347,26 @@ def test_prompt_close_failure_removes_partial_file(tmp_path, monkeypatch):
         client._write_prompt("partially persisted sensitive prompt")
 
     assert list(client.prompt_dir.iterdir()) == []
+    client.stop()
+
+
+@pytest.mark.parametrize("job_status", ["queued", "running"])
+def test_work_item_cannot_finish_while_submit_job_is_queued_or_running(tmp_path, job_status):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    authority = SecureWorkItemStore(client.database_path)
+    authority.initialize()
+    with client._connect() as conn:
+        conn.execute("UPDATE chatgpt_jobs SET status=? WHERE job_id=?", (job_status, result["job_id"]))
+
+    with pytest.raises(InvalidTransition, match="submit Job is queued or running"):
+        authority.finish_work_item(principal, work_item.work_item_id, "completed")
+
+    with client._connect() as conn:
+        assert conn.execute(
+            "SELECT status FROM work_items WHERE work_item_id=?", (work_item.work_item_id,)
+        ).fetchone()[0] == "active"
+        assert conn.execute(
+            "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()[0] == job_status
     client.stop()
