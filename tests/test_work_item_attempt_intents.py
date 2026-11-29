@@ -1714,6 +1714,64 @@ def test_restart_reconciles_accepted_work_item_without_reposting(tmp_path, monke
         restarted.stop()
 
 
+def test_collector_error_after_http_acceptance_switches_to_get_reconciliation(tmp_path, monkeypatch):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = type("FakeAPI", (), {
+        "session": FakeSession(),
+        "base_dir": str(client.runtime_dir / "accounts" / "acct1"),
+        "account": "acct1",
+    })()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+    user_message_id = str(uuid.uuid4())
+    calls = []
+
+    def fake_execute(*_args, before_post=None, on_submitted=None, **_kwargs):
+        calls.append("EXECUTE_POST")
+        before_post(user_message_id)
+        on_submitted(user_message_id, 200, {})
+        raise client._cli.WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "SSE collector ended after accepted response headers", True
+        )
+
+    def fake_reconcile(*_args):
+        calls.append("GET_RECONCILE")
+        _fake_api, evidence = make_durable_evidence(
+            client, intent, work_item, conversation_id
+        )
+        return evidence
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    monkeypatch.setattr(client._cli, "reconcile_work_item_submit", fake_reconcile, raising=False)
+    client._run_work_item_submit(row)
+
+    assert calls == ["EXECUTE_POST", "GET_RECONCILE"]
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,user_message_id,submitted_at,http_status "
+            "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "succeeded"
+    assert job["outcome_unknown"] == 0
+    assert receipt["state"] == "FINALIZED"
+    assert receipt["user_message_id"] == user_message_id
+    assert receipt["submitted_at"]
+    assert receipt["http_status"] == 200
+    client.stop()
+
+
 def test_restart_retries_accepted_reconciliation_after_prior_unknown_failure(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
