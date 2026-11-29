@@ -215,6 +215,35 @@ class FakeStore:
         )
 
 
+class FakeSessionOps:
+    def __init__(self):
+        self.calls = []
+
+    def enqueue(self, **_kwargs):
+        raise AssertionError("unexpected generic enqueue")
+
+    def get_job(self, **_kwargs):
+        raise AssertionError("unexpected job lookup")
+
+    def list_sessions(self, **_kwargs):
+        raise AssertionError("unexpected session list")
+
+    def read_session(self, **_kwargs):
+        raise AssertionError("unexpected session read")
+
+    def prepare_work_item_submit_intent(self, **kwargs):
+        self.calls.append(kwargs)
+        return {
+            "attempt_id": "att_11111111-1111-4111-8111-111111111111",
+            "job_id": "cgj_11111111-1111-4111-8111-111111111111",
+            "operation": "work_item.submit.v1",
+            "status": "queued",
+            "created_at": "2026-11-29T12:00:00Z",
+            "conversation_id": kwargs["conversation_id"],
+            "scheduled": True,
+        }
+
+
 class FakeMemoryAdapterClient:
     """In-process replacement: no executable or subprocess is started."""
 
@@ -278,6 +307,93 @@ class MCPContractTests(unittest.TestCase):
     # --------------------------------------------------------------
     # WorkItem, Session, and ChatGPT tools: one successful dispatch each
     # --------------------------------------------------------------
+
+    def test_work_item_submit_dispatches_owner_context_to_private_worker(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="test-request",
+        )
+        self.assert_success(result)
+        self.assertEqual(
+            session_ops.calls,
+            [{
+                "tenant_id": TENANT,
+                "principal_id": OWNER,
+                "work_item_id": WORK_ITEM_ID,
+                "conversation_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+                "account": "auto",
+            }],
+        )
+        self.assertEqual(result["data"]["attempt_id"], "att_11111111-1111-4111-8111-111111111111")
+        self.assertEqual(result["data"]["job_id"], "cgj_11111111-1111-4111-8111-111111111111")
+        self.assertEqual(result["data"]["operation"], "work_item.submit.v1")
+        self.assertTrue(result["data"]["scheduled"])
+        self.assertNotIn("prompt", result["data"])
+
+    def test_work_item_submit_requires_both_work_item_and_session_write_scopes(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(scopes=("session_ops.work_item.write",)),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "PERMISSION_DENIED")
+        self.assertEqual(
+            result["error"]["details"]["required_scopes"],
+            ["session_ops.work_item.write", "session_ops.session.write"],
+        )
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_rejects_caller_supplied_identity_fields(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+                "tenant_id": "attacker-tenant",
+                "principal_id": "attacker-principal",
+            },
+            make_auth(),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "INVALID_ARGUMENT")
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_without_private_worker_is_dependency_unavailable(self):
+        result = self.service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "DEPENDENCY_UNAVAILABLE")
 
     def test_work_item_create(self):
         result = self.dispatch("work_item.create")
