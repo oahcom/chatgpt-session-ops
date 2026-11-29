@@ -281,7 +281,7 @@ def test_invalid_attempt_path_never_deletes_file_outside_private_prompt_dir(tmp_
     client.stop()
 
 
-def test_repeated_post_marker_revalidates_pinned_account_before_retry(tmp_path):
+def test_post_started_marker_is_single_use_even_if_session_binding_changes(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     claimed = client._claim_job(result["job_id"])
@@ -862,17 +862,18 @@ def test_submit_receipt_is_created_with_attempt_and_is_immutable(tmp_path):
                 (result["attempt_id"],),
             )
     client.stop()
-def test_post_started_checkpoint_is_committed_before_any_remote_io_and_idempotent(tmp_path):
+def test_post_started_checkpoint_is_committed_before_remote_io_and_single_use(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(intent["job_id"])["status"] == "running"
 
     first = client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
-    second = client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
-
-    assert first == second == {
+    assert first == {
         "attempt_id": intent["attempt_id"], "job_id": intent["job_id"], "state": "POST_STARTED"
     }
+    with pytest.raises(SessionOpsError) as exc:
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    assert exc.value.code == "OUTCOME_UNKNOWN"
     with db_connection(client._connect()) as conn:
         receipt = conn.execute(
             "SELECT state,post_started_at FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
@@ -1083,7 +1084,7 @@ def test_missing_submit_receipt_fails_closed_on_work_item_finish(tmp_path):
     client.stop()
 
 
-def test_post_started_retry_revalidation_failure_remains_outcome_unknown(tmp_path):
+def test_post_started_marker_reentry_after_prompt_tamper_remains_outcome_unknown(tmp_path):
     client, _principal, _work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, _principal, _work_item, conversation_id, str(uuid.uuid4()))
     assert client._claim_job(intent["job_id"])["status"] == "running"
