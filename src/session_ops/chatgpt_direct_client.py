@@ -1683,8 +1683,33 @@ class ChatGPTDirectClient:
                     if prior_error.get("retryable") is True:
                         # A NOT_SUBMITTED receipt proves the conversation POST
                         # was never crossed. Reuse the same immutable Attempt
-                        # and idempotency key, but restore a fresh private prompt
-                        # file before making the durable Job claimable again.
+                        # and idempotency key, but respect the pinned account's
+                        # Retry-After cooldown and restore a private prompt file.
+                        rotation = self._load_rotation_state()
+                        if self._cli.is_unavailable(rotation, resolved_account):
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "pinned conversation account remains in Retry-After cooldown",
+                                retryable=True,
+                            )
+                        health = conn.execute(
+                            "SELECT state FROM chatgpt_account_health WHERE account=?",
+                            (resolved_account,),
+                        ).fetchone()
+                        if health and health["state"] != "active":
+                            raise SessionOpsError(
+                                "DEPENDENCY_UNAVAILABLE",
+                                "pinned conversation account requires operator recovery",
+                            )
+                        outstanding = conn.execute(
+                            "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+                        ).fetchone()[0]
+                        if outstanding >= self.max_queue_size:
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "ChatGPT job queue is full; retry after capacity is available",
+                                retryable=True,
+                            )
                         old_prompt_path = existing_job["prompt_path"]
                         prompt_path = self._write_prompt(prompt)
                         receipt_reset = conn.execute(
@@ -1703,6 +1728,7 @@ class ChatGPTDirectClient:
                                 "CONFLICT", "retryable NOT_SUBMITTED Attempt could not be safely re-armed"
                             )
                         conn.execute("COMMIT")
+                        prompt_path = None
                         if old_prompt_path and old_prompt_path != prompt_path:
                             self._cleanup_prompt_file(old_prompt_path)
                         scheduled = (
@@ -1821,6 +1847,7 @@ class ChatGPTDirectClient:
                  resolved_account, conversation_id, session_link_id, now),
             )
             conn.execute("COMMIT")
+            prompt_path = None
             scheduled = self._dispatch_queued_work_item_job(job_id) if dispatch else False
             return {
                 "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
