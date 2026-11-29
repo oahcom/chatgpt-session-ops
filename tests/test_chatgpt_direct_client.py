@@ -399,3 +399,41 @@ def test_send_requirements_failure_is_not_outcome_unknown(tmp_path):
         assert "before remote submission" in str(exc)
     else:
         raise AssertionError("pre-submit send failure was accepted")
+
+def test_get_job_is_scoped_to_exact_tenant_and_principal(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    queued = client.enqueue(
+        principal_id="principal-a",
+        tenant_id="tenant-a",
+        operation="session.create",
+        arguments={"account": "acct1"},
+        idempotency_key="job-owner-boundary",
+    )
+
+    assert client.get_job(
+        principal_id="principal-a",
+        tenant_id="tenant-a",
+        job_id=queued["job_id"],
+    )["job_id"] == queued["job_id"]
+
+    for principal_id, tenant_id in (
+        ("principal-b", "tenant-a"),
+        ("principal-a", "tenant-b"),
+    ):
+        try:
+            client.get_job(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                job_id=queued["job_id"],
+            )
+        except SessionOpsError as exc:
+            assert exc.code == "NOT_FOUND"
+        else:
+            raise AssertionError("cross-principal or cross-tenant job read was allowed")
