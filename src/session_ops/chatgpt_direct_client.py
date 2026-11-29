@@ -1331,6 +1331,14 @@ class ChatGPTDirectClient:
             return False
         return True
 
+    def _dispatch_finalization_job(self, job_id):
+        """Best-effort local-only retry for an already durable receipt."""
+        try:
+            self._executor.submit(self._finalize_work_item_job, job_id)
+        except RuntimeError:
+            return False
+        return True
+
     def prepare_work_item_submit_intent(
         self, *, tenant_id, principal_id, work_item_id, conversation_id,
         prompt, idempotency_key, account="auto", dispatch=True,
@@ -1445,7 +1453,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at, requested_account "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -1458,7 +1466,7 @@ class ChatGPTDirectClient:
                     (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
                 ).fetchone()
                 existing_receipt = conn.execute(
-                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id "
+                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
                     "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
                     (existing_attempt["attempt_id"],) if existing_attempt else ("",),
                 ).fetchone()
@@ -1479,11 +1487,23 @@ class ChatGPTDirectClient:
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
-                scheduled = (
-                    self._dispatch_queued_work_item_job(existing_job["job_id"])
-                    if dispatch and existing_job["status"] == "queued"
-                    else False
-                )
+                scheduled = False
+                if dispatch and existing_job["status"] == "queued":
+                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
+                elif (
+                    dispatch
+                    and existing_job["status"] == "failed"
+                    and existing_receipt["state"] == "EVIDENCE_DURABLE"
+                ):
+                    try:
+                        prior_error = json.loads(existing_job["error_json"] or "{}")
+                    except (TypeError, ValueError):
+                        prior_error = {}
+                    if prior_error.get("code") == "FINALIZATION_PENDING":
+                        # Same-key replay may retry only the local finalizer.
+                        # The durable receipt is the source of truth; never
+                        # route this Job back through the conversation POST.
+                        scheduled = self._dispatch_finalization_job(existing_job["job_id"])
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
                     "operation": operation, "status": existing_job["status"],

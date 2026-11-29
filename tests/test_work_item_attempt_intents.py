@@ -2074,7 +2074,8 @@ def test_uncertain_work_item_submit_states_are_never_retryable(tmp_path, receipt
 
 def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
     row = client._claim_job(intent["job_id"])
     api, evidence = make_durable_evidence(client, intent, work_item, conversation_id)
     calls = []
@@ -2129,14 +2130,25 @@ def test_durable_evidence_finalization_retry_is_local_only_and_retryable(tmp_pat
         assert json.loads(job["error_json"])["retryable"] is True
         assert receipt["state"] == "EVIDENCE_DURABLE"
 
-        # Exercise the same local-only recovery used at startup, synchronously
-        # for the test. It must finalize the durable receipt without re-sending.
+        # An idempotent replay can request a local-only finalization retry.
+        # Run it synchronously for the test; it must never enqueue the POST path.
         monkeypatch.setattr(
             client._executor,
             "submit",
             lambda fn, *args, **kwargs: fn(*args, **kwargs),
         )
-        client._recover_finalization_jobs()
+        replay = client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id,
+            conversation_id=conversation_id,
+            prompt="hello",
+            idempotency_key=idempotency_key,
+            dispatch=True,
+        )
+        assert replay["attempt_id"] == intent["attempt_id"]
+        assert replay["job_id"] == intent["job_id"]
+        assert replay["scheduled"] is True
 
         with db_connection(client._connect()) as conn:
             job = conn.execute(
