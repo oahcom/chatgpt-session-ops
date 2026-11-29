@@ -1578,9 +1578,39 @@ def _proc_state(pid):
         return PROC_UNKNOWN   # 意外异常同样不能当死亡证据
 
 
-def _proc_start_time(pid):
-    """进程启动时间（Windows 用 FILETIME 整数，POSIX 用 /proc 的 st_mtime）。
+def _proc_start_time_kind():
+    """进程身份时间戳的单位/来源；缺少可靠来源时返回 None。"""
+    if os.name == "nt":
+        return "windows-filetime-100ns"
+    if os.name == "posix" and os.path.isfile("/proc/self/stat"):
+        return "linux-proc-stat-starttime-ticks"
+    return None
 
+
+def _linux_proc_stat_start_time(raw):
+    """解析 Linux /proc/<pid>/stat 的 field 22，兼容 comm 中的空格和右括号。"""
+    if not isinstance(raw, str):
+        return None
+    close = raw.rfind(")")
+    if close < 0:
+        return None
+    fields = raw[close + 1:].split()
+    # 截断后的字段从 field 3 (state) 开始；field 22 是相对索引 19。
+    if len(fields) <= 19:
+        return None
+    value = fields[19]
+    if not value.isascii() or not value.isdigit() or len(value) > 20:
+        return None
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _proc_start_time(pid):
+    """进程启动身份：Windows 用 FILETIME，Linux 用 /proc/<pid>/stat field 22。
+
+    不使用 /proc/<pid> 目录 st_mtime：它不是内核定义的进程启动时间。
     读不到返回 None —— 调用方必须把 None 当「身份不可确认」，禁止据此回收锁。
     """
     pid = _parse_pid(pid)   # F-07：同款严格解析，不给 int() 折叠留通道
@@ -1602,7 +1632,10 @@ def _proc_start_time(pid):
                 return (c.dwHighDateTime << 32) | c.dwLowDateTime
             finally:
                 k32.CloseHandle(h)
-        return os.stat("/proc/%d" % pid).st_mtime
+        if _proc_start_time_kind() != "linux-proc-stat-starttime-ticks":
+            return None
+        with open("/proc/%d/stat" % pid, "r", encoding="ascii") as f:
+            return _linux_proc_stat_start_time(f.read())
     except Exception:
         return None
 
@@ -1629,6 +1662,20 @@ def _parse_start_time(value):
     elif value < 0:
         return False, None
     return True, value
+
+
+def _process_identity_matches(info, current_start):
+    """True/False 表示身份匹配/明确不匹配；None 表示格式或来源未知，必须 fail-closed。"""
+    if not isinstance(info, dict):
+        return None
+    kind = _proc_start_time_kind()
+    if not kind or info.get("process_start_time_kind") != kind:
+        # 缺少版本字段的 POSIX 旧锁记录的是目录 st_mtime，不能与 field 22 比较。
+        return None
+    stored_ok, stored = _parse_start_time(info.get("process_start_time"))
+    if not stored_ok or stored is None or type(stored) is not type(current_start):
+        return None
+    return stored == current_start
 
 
 def _write_all(fd, data):
@@ -1735,10 +1782,9 @@ def _lock_holder_stale(lock):
         return False
     # F-10：存储的启动时间必须先验格式——损坏值（"corrupted"/bool/dict/NaN）
     # 不得当 pid_reused 证据，否则存活进程的锁会被误回收。
-    stored_ok, stored = _parse_start_time(info.get("process_start_time"))
-    if not stored_ok:
-        return False
-    return stored is not None and stored != cur
+    matches = _process_identity_matches(info, cur)
+    # 只有同一身份来源下的明确不匹配才能判定 PID 复用；旧格式/未知格式不回收。
+    return matches is False
 
 
 class LockTimeout(RuntimeError):
@@ -1888,6 +1934,8 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
                 payload = json.dumps({
                     "pid": os.getpid(),
                     "process_start_time": _proc_start_time(os.getpid()),
+                "process_start_time_kind": _proc_start_time_kind(),
+                    "process_start_time_kind": _proc_start_time_kind(),
                     "created_at": time.time(),
                     "thread": me,
                     "path": os.path.basename(path),
@@ -1991,10 +2039,10 @@ def _lease_reclaimable(info, now=None, expect_run_id=None):
         return False, "identity_unreadable"
     # F-10：存储的 process_start_time 先验格式。损坏值（bool/str/dict/NaN）
     # 不得当 pid_reused 证据——那等于把「身份不可读」错误升级成「允许回收」。
-    stored_ok, stored = _parse_start_time(info.get("process_start_time"))
-    if not stored_ok:
+    matches = _process_identity_matches(info, cur)
+    if matches is None:
         return False, "identity_unreadable"
-    if stored is not None and stored != cur:
+    if not matches:
         return True, "pid_reused"
     return False, "alive"
 
@@ -2403,6 +2451,7 @@ def acquire_slot(task_id, run_id=None, cap=SLOT_CAP, base=None, lease_sec=LEASE_
                         "run_id": run_id,
                         "pid": os.getpid(),
                         "process_start_time": _proc_start_time(os.getpid()),
+                        "process_start_time_kind": _proc_start_time_kind(),
                         "started_at": now,
                         "heartbeat_at": now,
                         "lease_until": now + lease_sec,
