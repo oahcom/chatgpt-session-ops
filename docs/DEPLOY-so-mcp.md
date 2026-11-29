@@ -582,7 +582,8 @@ old encrypted subscriptions active.
 `/healthz` reports HTTP process liveness only. When Events are enabled,
 `/readyz` separately reports whether the in-process dispatcher thread is
 running and returns bounded aggregate data: pending/sending/delivered/failed
-counts, oldest pending age, retry exhaustion, attempt totals, active/expired
+counts, events without a matching subscriber, oldest pending age, retry
+exhaustion, attempt totals, active/expired
 subscriptions, subscription refreshes, callback challenge-verification
 failures, last delivery status classes, callback latency/status counters for
 the current process, SQLite busy errors, secret-decryption failures, and
@@ -603,8 +604,12 @@ journalctl -u so-mcp.service --since -15min --no-pager
 Investigate when `dispatcher.running=false` while pending deliveries exist,
 `oldest_pending_age_seconds` remains above 120, `retry_exhausted` is nonzero,
 or callback 4xx/5xx, 410, 413, SQLite-busy, or secret-decryption counters
-increase. Check callback reachability and subscription expiry first. Do not
-replay the historical legacy Sender Outbox. Do not manually edit delivery
+increase. A nonzero `events_without_subscribers` count means terminal events
+were retained without any matching delivery; alert on a sustained nonzero
+count and verify the expected ChatGPT Work subscription is active and its
+WorkItem filter matches. This is a bounded retained-outbox count, not a count
+of historical events already pruned. Check callback reachability and
+subscription expiry first. Do not replay the historical legacy Sender Outbox. Do not manually edit delivery
 leases or encrypted subscription rows. For a dispatcher crash, preserve the
 database/key pair, inspect the secret-free `/readyz` snapshot and journal,
 then restart the single MCP service in the approved window; leases recover
