@@ -7290,6 +7290,7 @@ def _send_prompt_impl(
     _landing_store=None,
     _landing_work_item_id=None,
     _landing_attempt_id=None,
+    _before_post_callback=None,
 ):
     """完整投递流程：tail → requirements+PoW → POST → 收割 → 落盘。
 
@@ -7384,6 +7385,8 @@ def _send_prompt_impl(
             send_timeout = override
             print("timeout: %ss (source=%s)"
                   % (send_timeout, SEND_TIMEOUT_SOURCE or "env"), flush=True)
+        if _before_post_callback is not None:
+            _before_post_callback()
         st, resp = api.send(conv_id, text, tail, req_token, proof, model=model,
                             timeout=send_timeout)
         send_certainty = getattr(api, "last_send_certainty", None)
@@ -7708,7 +7711,7 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             )
         archive_fd = os.open(
             os.path.basename(archive_path),
-            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
             dir_fd=directory_fd,
         )
         file_stat = os.fstat(archive_fd)
@@ -7778,9 +7781,9 @@ def _verify_work_item_mapping(raw_body, user_message_id, prompt_text, assistant_
             "OUTCOME_UNKNOWN", "conversation mapping is missing", True
         )
     assistant_message_id = assistant_digest.get("message_id")
-    if not assistant_message_id:
+    if not isinstance(assistant_message_id, str) or not assistant_message_id:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "complete assistant message id is missing", True
+            "OUTCOME_UNKNOWN", "complete assistant message id is missing or malformed", True
         )
 
     user_matches = []
@@ -7873,10 +7876,12 @@ def execute_work_item_submit(
     attempt_id,
     work_item_id,
     conv_id,
+    session_link_id,
     prompt_file,
     prompt_text,
     thinking=None,
     operation="session.send",
+    before_post=None,
 ):
     """Execute one preallocated create/send Attempt and return evidence only."""
     from src.session_ops.authority import (
@@ -7884,18 +7889,34 @@ def execute_work_item_submit(
         validate_work_item_id,
     )
 
-    validate_work_item_id(work_item_id)
+    try:
+        validate_work_item_id(work_item_id)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "WorkItem id is invalid", False
+        ) from exc
     if operation not in ("session.create", "session.send"):
         raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "unsupported WorkItem operation", False)
     if operation == "session.create":
-        if conv_id is not None:
-            raise WorkItemSubmitEvidenceError(
-                "NOT_SUBMITTED", "session.create must not carry a pre-existing conversation id", False
-            )
-        new_chat = True
-    else:
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED",
+            "session.create requires the durable ping-bootstrap and task-send evidence path",
+            False,
+        )
+    if not isinstance(session_link_id, str) or not re.fullmatch(
+        r"sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+        session_link_id,
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "preallocated SessionLink identity is invalid", False
+        )
+    try:
         validate_conversation_id(conv_id)
-        new_chat = False
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "target conversation id is invalid", False
+        ) from exc
+    new_chat = False
     if not isinstance(attempt_id, str) or len(attempt_id) != 40 or not attempt_id.startswith("att_"):
         raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False)
     try:
@@ -7914,6 +7935,7 @@ def execute_work_item_submit(
     account = getattr(api, "account", None)
     if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
         raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "WorkItem submit requires one pinned login account", False)
+    expected_account = account
 
     try:
         turn_id, begin_path = log_begin(api, conv_id, prompt_label, prompt_text)
@@ -7934,6 +7956,7 @@ def execute_work_item_submit(
             text=prompt_text,
             _landing_work_item_id=work_item_id,
             _landing_attempt_id=attempt_id,
+            _before_post_callback=before_post,
         )
     except Exception as exc:
         try:
@@ -8004,45 +8027,65 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "actual conversation id is not canonical", True
         ) from exc
-    get_status, mapping_body = api.req(
-        "GET", API_BASE + "/backend-api/conversation/" + actual_conv_id,
-        timeout=_cap_timeout(120),
-    )
-    if get_status != 200:
-        raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "conversation mapping could not be verified after send", True
+    try:
+        get_status, mapping_body = api.req(
+            "GET", API_BASE + "/backend-api/conversation/" + actual_conv_id,
+            timeout=_cap_timeout(120),
         )
-    full_reply, mapping_complete = api.harvest_mapping_checked(mapping_body)
-    digest = reply_digest(mapping_body)
-    reply_sha256 = hashlib.sha256(reply.encode("utf-8")).hexdigest()
-    if (
-        not mapping_complete
-        or not digest
-        or full_reply != reply
-        or digest.get("chars") != len(reply)
-        or digest.get("sha256") != reply_sha256
-    ):
-        raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "conversation mapping does not prove the complete reply", True
+        if get_status != 200:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation mapping could not be verified after send", True
+            )
+        full_reply, mapping_complete = api.harvest_mapping_checked(mapping_body)
+        digest = reply_digest(mapping_body)
+        reply_sha256 = hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        if (
+            not mapping_complete
+            or not digest
+            or full_reply != reply
+            or digest.get("chars") != len(reply)
+            or digest.get("sha256") != reply_sha256
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation mapping does not prove the complete reply", True
+            )
+        assistant_message_id = _verify_work_item_mapping(
+            mapping_body, user_message_id, prompt_text, digest, reply
         )
-    assistant_message_id = _verify_work_item_mapping(
-        mapping_body, user_message_id, prompt_text, digest, reply
-    )
-    archive = _read_work_item_reply_archive(
-        api, archive_path, actual_conv_id, prompt_file, reply
-    )
+        archive = _read_work_item_reply_archive(
+            api, archive_path, actual_conv_id, prompt_file, reply
+        )
+        if getattr(api, "account", None) != expected_account:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem submission", True
+            )
+    except WorkItemSubmitEvidenceError:
+        raise
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "post-send evidence verification failed: %s" % exc, True
+        ) from exc
     return {
         "evidence_version": 1,
-        "operation": operation,
+        "attempt_operation": "work_item.submit.v1",
+        "remote_operation": operation,
         "attempt_id": attempt_id,
         "work_item_id": work_item_id,
+        "target_conversation_id": conv_id,
         "conversation_id": actual_conv_id,
+        "session_link_id": session_link_id,
         "account": account,
+        "http_status": status,
+        "send_certainty": certainty,
         "user_message_id": user_message_id,
         "assistant_message_id": assistant_message_id,
         "reply_complete": True,
+        "reply_state": reply_state,
+        "prompt_chars": len(prompt_text),
+        "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
         "reply_chars": len(reply),
         "reply_sha256": reply_sha256,
+        "mapping_sha256": hashlib.sha256(_as_text(mapping_body).encode("utf-8")).hexdigest(),
         **archive,
     }
 
@@ -9082,6 +9125,22 @@ def _main_impl():
     if args and args[0] in ("--help", "-h"):
         print(__doc__)
         return 0
+    if work_item_id is not None:
+        print(
+            json.dumps(
+                {
+                    "result": "error",
+                    "code": "WORK_ITEM_SUBMIT_DISABLED",
+                    "error": (
+                        "direct CLI WorkItem sends are disabled; use the in-process "
+                        "SO MCP submit path after verified evidence and atomic finalization are enabled"
+                    ),
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+        return 2
     # --account 先摘出来：否则 `--account acct1 --owner/--anon-xxx` 会被当成位置参数
     if len(args) >= 2 and args[0] == "--account":
         account, explicit_account = args[1], True

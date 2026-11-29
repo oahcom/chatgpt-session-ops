@@ -567,7 +567,7 @@ class SecureWorkItemStore:
                 # preserved and startup fails closed rather than guessing.
                 ambiguous_consumed_links = conn.execute(
                     "SELECT COUNT(*) FROM authority_landing_events AS e "
-                    "WHERE e.consumed_at IS NOT NULL AND ("
+                    "WHERE e.link_id IS NULL AND e.consumed_at IS NOT NULL AND ("
                     "SELECT COUNT(*) FROM session_links AS s "
                     "WHERE s.session_id = e.session_id "
                     "AND s.work_item_id = e.work_item_id "
@@ -597,8 +597,8 @@ class SecureWorkItemStore:
                     "SELECT 1 FROM session_links AS s "
                     "WHERE s.link_id = e.link_id "
                     "AND s.session_id = e.session_id "
-                    "AND s.work_item_id = e.work_item_id "
-                    "AND s.linked_at = e.consumed_at)"
+                    "AND s.work_item_id = e.work_item_id) "
+                    "OR (e.link_id IS NOT NULL AND e.consumed_at IS NULL)"
                 ).fetchone()[0]
                 if invalid_link_references:
                     raise AuthorityError(
@@ -1266,10 +1266,20 @@ class SecureWorkItemStore:
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
         if schema_count == 0:
             return False
+        receipt_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' "
+            "AND name='chatgpt_work_item_submit_receipts'"
+        ).fetchone()
+        if receipt_table is None:
+            raise AuthorityError("ChatGPT submit queue schema is incomplete")
         required_job_columns = {
             "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown"
         }
         required_attempt_columns = {"job_id", "work_item_id", "operation"}
+        required_receipt_columns = {
+            "job_id", "attempt_id", "work_item_id", "tenant_id", "principal_id",
+            "account", "conversation_id", "session_link_id", "state",
+        }
         job_columns = {
             row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
         }
@@ -1277,20 +1287,44 @@ class SecureWorkItemStore:
             row["name"]
             for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
         }
+        receipt_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chatgpt_work_item_submit_receipts)")
+        }
         if not required_job_columns.issubset(job_columns) or not required_attempt_columns.issubset(
             attempt_columns
-        ):
+        ) or not required_receipt_columns.issubset(receipt_columns):
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
+        inconsistent_receipt = conn.execute(
+            "SELECT 1 FROM chatgpt_work_item_attempts AS a "
+            "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "
+            "LEFT JOIN chatgpt_work_item_submit_receipts AS r "
+            "ON r.job_id = j.job_id AND r.attempt_id = a.attempt_id "
+            "WHERE a.work_item_id = ? AND a.operation = 'work_item.submit.v1' "
+            "AND (r.attempt_id IS NULL OR r.work_item_id != a.work_item_id "
+            "OR r.tenant_id != a.tenant_id OR r.principal_id != a.principal_id "
+            "OR r.account != a.account OR r.conversation_id != a.conversation_id "
+            "OR r.session_link_id IS NULL OR NOT EXISTS ("
+            "SELECT 1 FROM session_links s WHERE s.link_id=r.session_link_id "
+            "AND s.session_id=a.conversation_id AND s.work_item_id=a.work_item_id)) LIMIT 1",
+            (work_item_id,),
+        ).fetchone()
+        if inconsistent_receipt is not None:
+            raise AuthorityError("WorkItem submit receipt is missing or inconsistent")
         return conn.execute(
             "SELECT 1 FROM chatgpt_jobs AS j "
             "LEFT JOIN chatgpt_work_item_attempts AS a ON a.job_id = j.job_id "
+            "LEFT JOIN chatgpt_work_item_submit_receipts AS r "
+            "ON r.job_id = j.job_id AND r.attempt_id = a.attempt_id "
             "WHERE j.tenant_id = ? AND j.principal_id = ? "
             "AND j.operation = 'work_item.submit.v1' "
             "AND (a.job_id IS NULL OR "
             "(a.work_item_id = ? AND a.operation = 'work_item.submit.v1')) "
             "AND (j.status IN ('queued', 'running') "
-            "OR (j.status = 'failed' AND j.outcome_unknown = 1)) LIMIT 1",
-            (tenant_id, principal_id, work_item_id),
+            "OR (j.status = 'failed' AND j.outcome_unknown = 1) "
+            "OR (a.work_item_id = ? AND r.state IN "
+            "('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN'))) LIMIT 1",
+            (tenant_id, principal_id, work_item_id, work_item_id),
         ).fetchone() is not None
 
     def finish_work_item(
@@ -1554,6 +1588,227 @@ class SecureWorkItemStore:
             conn.close()
 
     # -- Trusted landing evidence and Session links -------------------------
+
+
+    def finalize_work_item_submit(self, principal: Principal, job_id: str, attempt_id: str) -> Dict[str, Any]:
+        """Atomically finalize a send against its existing WorkItem SessionLink.
+
+        session.send Attempts never create or replace SessionLinks; provisioning
+        is the sole path allowed to create a link.
+        """
+        if not isinstance(job_id, str) or not job_id.startswith("cgj_"):
+            raise AuthorityError("invalid WorkItem submit Job id")
+        if not isinstance(attempt_id, str) or not re.fullmatch(
+            r"att_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            attempt_id,
+        ):
+            raise AuthorityError("invalid WorkItem submit Attempt id")
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT j.*,a.attempt_id,a.work_item_id,a.tenant_id AS attempt_tenant_id,"
+                "a.principal_id AS attempt_principal_id,a.account AS attempt_account,"
+                "a.conversation_id AS attempt_conversation_id,a.operation AS attempt_operation,"
+                "a.request_digest AS attempt_request_digest,"
+                "r.state AS receipt_state,r.evidence_json,r.evidence_sha256,r.archive_path,"
+                "r.archive_sha256,r.archive_size,r.work_item_id AS receipt_work_item_id,"
+                "r.tenant_id AS receipt_tenant_id,r.principal_id AS receipt_principal_id,"
+                "r.account AS receipt_account,r.conversation_id AS receipt_conversation_id,"
+                "r.session_link_id AS receipt_session_link_id "
+                "FROM chatgpt_jobs j "
+                "JOIN chatgpt_work_item_attempts a ON a.job_id=j.job_id "
+                "JOIN chatgpt_work_item_submit_receipts r ON r.job_id=j.job_id AND r.attempt_id=a.attempt_id "
+                "WHERE j.job_id=? AND a.attempt_id=?",
+                (job_id, attempt_id),
+            ).fetchone()
+            if row is None:
+                raise NotAuthorized()
+            if row["tenant_id"] != principal.tenant_id or row["principal_id"] != principal.principal_id:
+                raise NotAuthorized()
+            identity = (
+                row["operation"] == "work_item.submit.v1"
+                and row["attempt_operation"] == "work_item.submit.v1"
+                and row["tenant_id"] == row["attempt_tenant_id"] == row["receipt_tenant_id"]
+                and row["principal_id"] == row["attempt_principal_id"] == row["receipt_principal_id"]
+                and row["work_item_id"] == row["receipt_work_item_id"]
+                and row["attempt_account"] == row["receipt_account"]
+                and row["conversation_id"] == row["attempt_conversation_id"] == row["receipt_conversation_id"]
+                and row["requested_account"] == row["attempt_account"]
+                and row["payload_hash"] == row["attempt_request_digest"]
+                and bool(row["receipt_session_link_id"])
+            )
+            if not identity:
+                raise AuthorityError("WorkItem submit Job/Attempt/receipt identity mismatch")
+            if row["receipt_state"] in ("FINALIZED", "REJECTED"):
+                encoded = row["evidence_json"]
+                if not isinstance(encoded, str) or hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["evidence_sha256"]:
+                    raise AuthorityError("terminal WorkItem submit evidence digest mismatch")
+                if row["receipt_state"] == "FINALIZED" and row["status"] == "succeeded":
+                    result = json.loads(row["result_json"] or "{}")
+                    conn.execute("COMMIT")
+                    return result
+                if row["receipt_state"] == "REJECTED" and row["status"] == "failed":
+                    error = json.loads(row["error_json"] or "{}")
+                    conn.execute("COMMIT")
+                    return {"status": "rejected", "job_id": job_id, "error": error}
+                raise InvalidTransition("terminal WorkItem submit receipt and Job status disagree")
+            if row["receipt_state"] != "EVIDENCE_DURABLE":
+                raise QuarantineNotCleared("WorkItem submit evidence is not durably verified")
+            if row["status"] not in ("running", "failed"):
+                raise InvalidTransition("WorkItem submit Job is not eligible for finalization")
+            if row["status"] == "failed":
+                prior_error = json.loads(row["error_json"] or "{}")
+                if prior_error.get("code") != "FINALIZATION_PENDING":
+                    raise InvalidTransition("failed WorkItem submit Job is not awaiting finalization")
+            encoded = row["evidence_json"]
+            if not isinstance(encoded, str) or hashlib.sha256(encoded.encode("utf-8")).hexdigest() != row["evidence_sha256"]:
+                raise AuthorityError("WorkItem submit evidence digest mismatch")
+            evidence = json.loads(encoded)
+            expected = {
+                "evidence_version": 1,
+                "attempt_operation": "work_item.submit.v1",
+                "remote_operation": "session.send",
+                "attempt_id": attempt_id,
+                "work_item_id": row["work_item_id"],
+                "target_conversation_id": row["attempt_conversation_id"],
+                "conversation_id": row["attempt_conversation_id"],
+                "session_link_id": row["receipt_session_link_id"],
+                "account": row["attempt_account"],
+                "http_status": 200,
+                "send_certainty": "SUBMITTED",
+                "reply_complete": True,
+                "reply_state": "captured",
+                "archive_path": row["archive_path"],
+                "archive_sha256": row["archive_sha256"],
+                "archive_size": row["archive_size"],
+            }
+            if any(evidence.get(key) != value for key, value in expected.items()):
+                raise AuthorityError("WorkItem submit evidence does not match its durable receipt")
+            self._require_owner(conn, principal, row["work_item_id"])
+            item = conn.execute(
+                "SELECT status FROM work_items WHERE work_item_id=?",
+                (row["work_item_id"],),
+            ).fetchone()
+            if item is None or item["status"] != "active":
+                raise InvalidTransition("WorkItem must remain active during submit finalization")
+            owner = conn.execute(
+                "SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?",
+                (row["attempt_conversation_id"],),
+            ).fetchone()
+            if (
+                owner is None
+                or owner["tenant_id"] != principal.tenant_id
+                or owner["principal_id"] != principal.principal_id
+                or owner["account"] != row["attempt_account"]
+            ):
+                raise AuthorityError("WorkItem submit conversation owner/account binding mismatch")
+
+            now = _utc_now()
+            bound_link = conn.execute(
+                "SELECT link_id,session_id,work_item_id FROM session_links WHERE link_id=?",
+                (row["receipt_session_link_id"],),
+            ).fetchone()
+            if (
+                bound_link is None
+                or bound_link["session_id"] != row["attempt_conversation_id"]
+                or bound_link["work_item_id"] != row["work_item_id"]
+            ):
+                error = {"code": "SESSION_LINK_REQUIRED", "retryable": False}
+                conn.execute(
+                    "UPDATE chatgpt_work_item_submit_receipts SET state='REJECTED' "
+                    "WHERE job_id=? AND attempt_id=? AND state='EVIDENCE_DURABLE'",
+                    (job_id, attempt_id),
+                )
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0,completed_at=? "
+                    "WHERE job_id=? AND status IN ('running','failed')",
+                    (json.dumps(error), now, job_id),
+                )
+                self._audit(
+                    conn, principal, "work_item.submit_rejected", work_item_id=row["work_item_id"],
+                    session_id=row["attempt_conversation_id"], request_id=job_id,
+                )
+                conn.execute("COMMIT")
+                return {"status": "rejected", "job_id": job_id, "error": error}
+            landing = conn.execute(
+                "SELECT event_id,session_id,match,evidence_complete,consumed_at,rejected_at,link_id "
+                "FROM authority_landing_events WHERE work_item_id=? AND attempt_id=?",
+                (row["work_item_id"], attempt_id),
+            ).fetchone()
+            if landing is None:
+                event_id = "le_" + str(uuid.uuid4())
+                conn.execute(
+                    "INSERT INTO authority_landing_events "
+                    "(event_id,session_id,work_item_id,attempt_id,link_id,match,evidence_complete,created_at,consumed_at,rejected_at,rejection_reason) "
+                    "VALUES(?,?,?,?,NULL,'confirmed',1,?,NULL,NULL,NULL)",
+                    (event_id, row["attempt_conversation_id"], row["work_item_id"], attempt_id, now),
+                )
+            else:
+                event_id = landing["event_id"]
+                if (
+                    landing["session_id"] != row["attempt_conversation_id"]
+                    or landing["match"] != "confirmed"
+                    or not landing["evidence_complete"]
+                    or landing["consumed_at"] is not None
+                    or landing["rejected_at"] is not None
+                    or landing["link_id"] is not None
+                ):
+                    raise QuarantineNotCleared("WorkItem Attempt landing event conflicts with durable evidence")
+            # Bind this submit to the exact SessionLink captured at admission.
+            # Do not reactivate or replace a historical link during finalization.
+            link_id = row["receipt_session_link_id"]
+            consumed = conn.execute(
+                "UPDATE authority_landing_events SET consumed_at=?,link_id=? "
+                "WHERE event_id=? AND session_id=? AND work_item_id=? AND attempt_id=? "
+                "AND match='confirmed' AND evidence_complete=1 AND consumed_at IS NULL "
+                "AND rejected_at IS NULL AND link_id IS NULL",
+                (now, link_id, event_id, row["attempt_conversation_id"], row["work_item_id"], attempt_id),
+            ).rowcount
+            if consumed != 1:
+                raise QuarantineNotCleared("WorkItem Attempt landing evidence was consumed concurrently")
+            result = {
+                "job_id": job_id,
+                "attempt_id": attempt_id,
+                "work_item_id": row["work_item_id"],
+                "conversation_id": row["attempt_conversation_id"],
+                "account": row["attempt_account"],
+                "link_id": link_id,
+                "evidence_sha256": row["evidence_sha256"],
+                "archive_sha256": row["archive_sha256"],
+                "reply_sha256": evidence["reply_sha256"],
+                "reply_chars": evidence["reply_chars"],
+                "reply_state": "captured",
+                "receipt_durable": True,
+            }
+            self._audit(
+                conn, principal, "work_item.submit", work_item_id=row["work_item_id"],
+                session_id=row["attempt_conversation_id"], link_id=link_id, request_id=job_id,
+            )
+            receipt_changed = conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET state='FINALIZED',finalized_at=? "
+                "WHERE job_id=? AND attempt_id=? AND state='EVIDENCE_DURABLE'",
+                (now, job_id, attempt_id),
+            ).rowcount
+            job_changed = conn.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',conversation_id=?,resolved_account=?,"
+                "result_json=?,error_json=NULL,outcome_unknown=0,completed_at=? "
+                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status IN ('running','failed')",
+                (row["attempt_conversation_id"], row["attempt_account"],
+                 json.dumps(result, ensure_ascii=False, sort_keys=True), now,
+                 job_id, principal.tenant_id, principal.principal_id),
+            ).rowcount
+            if receipt_changed != 1 or job_changed != 1:
+                raise AuthorityError("WorkItem submit finalization lost its state transition")
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
 
     def _record_trusted_landing(
@@ -1997,6 +2252,12 @@ class SecureWorkItemStore:
                 )
                 conn.execute("COMMIT")
                 return None
+            if self._has_in_flight_work_item_submit(
+                conn, row["work_item_id"], principal.tenant_id, principal.principal_id
+            ):
+                raise InvalidTransition(
+                    "Session cannot be unlinked while its WorkItem submit Job is unresolved"
+                )
             now = _utc_now()
             changed = conn.execute(
                 "UPDATE session_links SET unlinked_at = ? "

@@ -45,6 +45,7 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
     attempt_id = "att_" + str(uuid.uuid4())
     work_item_id = "wi_" + str(uuid.uuid4())
     conv_id = str(uuid.uuid4())
+    session_link_id = "sl_" + str(uuid.uuid4())
     user_id = str(uuid.uuid4())
     assistant_id = str(uuid.uuid4())
     prompt = "the exact immutable prompt"
@@ -80,6 +81,9 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
         _api, _conv, _prompt_file, _new_chat, _thinking, **kwargs
     ):
         observed.update(kwargs)
+        callback = kwargs.get("_before_post_callback")
+        if callback is not None:
+            callback()
         observed["prompt_label"] = _prompt_file
         observed["new_chat"] = _new_chat
         observed["certainty_before_post"] = _api.last_send_certainty
@@ -96,11 +100,12 @@ def _runtime(tmp_path, monkeypatch, *, archive_text=None, mapping_text=None, get
         observed["log_end_target"] = args[3]
 
     monkeypatch.setattr(sender, "log_end", fake_log_end)
-    args = (api, attempt_id, work_item_id, conv_id, prompt_file, prompt)
+    args = (api, attempt_id, work_item_id, conv_id, session_link_id, prompt_file, prompt)
     return args, observed, {
         "attempt_id": attempt_id,
         "work_item_id": work_item_id,
         "conversation_id": conv_id,
+        "session_link_id": session_link_id,
         "user_message_id": user_id,
         "assistant_message_id": assistant_id,
         "prompt": prompt,
@@ -114,9 +119,12 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     tmp_path, monkeypatch
 ):
     args, observed, expected = _runtime(tmp_path, monkeypatch)
+    checkpoints = []
 
-    evidence = sender.execute_work_item_submit(*args)
+    evidence = sender.execute_work_item_submit(*args, before_post=lambda: checkpoints.append("POST_STARTED"))
 
+    assert checkpoints == ["POST_STARTED"]
+    assert observed["_before_post_callback"] is not None
     assert observed["_landing_attempt_id"] == expected["attempt_id"]
     assert observed["_landing_work_item_id"] == expected["work_item_id"]
     assert observed["prompt_label"] == os.path.basename(expected["prompt_file"])
@@ -125,14 +133,23 @@ def test_execute_work_item_submit_returns_verified_evidence_for_preallocated_att
     assert observed["certainty_before_post"] == "NOT_SUBMITTED"
     assert observed["log_end_target"] == expected["conversation_id"]
     assert evidence["evidence_version"] == 1
-    assert evidence["operation"] == "session.send"
+    assert evidence["attempt_operation"] == "work_item.submit.v1"
+    assert evidence["remote_operation"] == "session.send"
     assert evidence["attempt_id"] == expected["attempt_id"]
     assert evidence["work_item_id"] == expected["work_item_id"]
+    assert evidence["target_conversation_id"] == expected["conversation_id"]
     assert evidence["conversation_id"] == expected["conversation_id"]
+    assert evidence["session_link_id"] == expected["session_link_id"]
     assert evidence["account"] == "acct1"
+    assert evidence["http_status"] == 200
+    assert evidence["send_certainty"] == "SUBMITTED"
     assert evidence["user_message_id"] == expected["user_message_id"]
     assert evidence["assistant_message_id"] == expected["assistant_message_id"]
     assert evidence["reply_complete"] is True
+    assert evidence["prompt_chars"] == len(expected["prompt"])
+    assert evidence["prompt_sha256"] == sender.hashlib.sha256(
+        expected["prompt"].encode("utf-8")
+    ).hexdigest()
     assert evidence["reply_sha256"] == sender.hashlib.sha256(
         expected["reply"].encode("utf-8")
     ).hexdigest()
@@ -148,13 +165,12 @@ def test_execute_work_item_create_uses_new_chat_and_returns_actual_session_id(
     args, observed, expected = _runtime(tmp_path, monkeypatch)
     args = (args[0], args[1], args[2], None, *args[4:])
 
-    evidence = sender.execute_work_item_submit(*args, operation="session.create")
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, operation="session.create")
 
-    assert observed["new_chat"] is True
-    assert observed["certainty_before_post"] == "NOT_SUBMITTED"
-    assert str(observed["log_end_target"]) == expected["conversation_id"]
-    assert evidence["operation"] == "session.create"
-    assert evidence["conversation_id"] == expected["conversation_id"]
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert observed == {}
 
 
 @pytest.mark.parametrize(
@@ -242,6 +258,29 @@ def test_save_reply_creates_owner_only_archive_and_directory(tmp_path, capsys):
     assert "saved reply" in capsys.readouterr().out
 
 
+def test_legacy_direct_work_item_cli_is_disabled_before_any_send(tmp_path, monkeypatch, capsys):
+    work_item_id = "wi_" + str(uuid.uuid4())
+    monkeypatch.setattr(
+        sender.sys,
+        "argv",
+        [
+            "chatgpt_send.py",
+            "--work-item", work_item_id,
+            "--principal", "principal-test",
+            "--tenant", "tenant-test",
+            "--db", str(tmp_path / "must-not-be-created.sqlite3"),
+            "--new", str(tmp_path / "prompt.txt"),
+        ],
+    )
+
+    result = sender.main()
+
+    output = json.loads(capsys.readouterr().out)
+    assert result == 2
+    assert output["code"] == "WORK_ITEM_SUBMIT_DISABLED"
+    assert not (tmp_path / "must-not-be-created.sqlite3").exists()
+
+
 def test_execute_work_item_submit_rejects_non_child_assistant_message(tmp_path, monkeypatch):
     args, _observed, expected = _runtime(tmp_path, monkeypatch)
     body = json.loads(
@@ -274,5 +313,41 @@ def test_execute_work_item_submit_rejects_symlinked_reply_archive(tmp_path, monk
     with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
         sender.execute_work_item_submit(*args)
 
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_mapping_get_transport_reset_is_outcome_unknown(tmp_path, monkeypatch):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+
+    def reset(*_args, **_kwargs):
+        raise ConnectionResetError("mapping GET reset")
+
+    args[0].req = reset
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_non_string_assistant_message_id_is_rejected(tmp_path, monkeypatch):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    args[0].req = lambda *_args, **_kwargs: (
+        200,
+        _mapping(expected["user_message_id"], 123, expected["prompt"], expected["reply"]),
+    )
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+
+
+def test_fifo_reply_archive_is_rejected_without_blocking(tmp_path, monkeypatch):
+    args, _observed, expected = _runtime(tmp_path, monkeypatch)
+    archive_path = expected["archive_path"]
+    archive_path.unlink()
+    os.mkfifo(archive_path, 0o600)
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args)
     assert exc.value.code == "OUTCOME_UNKNOWN"
     assert exc.value.outcome_unknown is True
