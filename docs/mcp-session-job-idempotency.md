@@ -9,6 +9,14 @@ same-key/same-payload retry returns the original job ID and its current or
 terminal durable receipt. This survives an MCP process restart because the
 receipt is in the MCP-owned SQLite database.
 
+For `chatgpt.session.send`, an HTTP 200 response is not sufficient to mark the
+job successful. The direct client also requires `reply_complete is True` and
+`send_truncated` to be false. A missing or false completeness signal is stored
+as `failed` with `outcome_unknown=true`; the remote submission is not repeated.
+Replaying the same idempotency key returns that same terminal receipt. The
+caller must inspect the existing conversation before deciding whether a new
+send is appropriate.
+
 ## Preferred client contract
 
 Clients should generate and persist a UUIDv4 `idempotency_key` before making

@@ -1707,7 +1707,11 @@ class ChatGPTDirectClient:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
-        if status != 200 or getattr(conv, "send_truncated", False):
+        if (
+            status != 200
+            or getattr(conv, "send_truncated", False)
+            or getattr(conv, "reply_complete", None) is not True
+        ):
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)
         import hashlib
