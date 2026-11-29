@@ -663,6 +663,8 @@ class ChatGPTDirectClient:
                 "OLD.state = NEW.state OR "
                 "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
                 "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
+                "(OLD.state='OUTCOME_UNKNOWN' AND NEW.state='EVIDENCE_DURABLE' "
+                "AND OLD.submitted_at IS NOT NULL AND OLD.http_status=200 AND OLD.user_message_id IS NOT NULL) OR "
                 "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
                 ") "
                 "BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END"
@@ -756,7 +758,9 @@ class ChatGPTDirectClient:
                 "outcome_unknown=0,error_json=NULL WHERE status='running' "
                 "AND operation='work_item.submit.v1' AND EXISTS ("
                 "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
-                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='POST_STARTED' "
+                "WHERE r.job_id=chatgpt_jobs.job_id "
+                "AND ((chatgpt_jobs.status='running' AND r.state='POST_STARTED') OR "
+                "(chatgpt_jobs.status='failed' AND chatgpt_jobs.outcome_unknown=1 AND r.state='OUTCOME_UNKNOWN')) "
                 "AND r.submitted_at IS NOT NULL AND r.http_status=200 AND r.user_message_id IS NOT NULL)"
             )
             conn.execute(
@@ -1855,16 +1859,28 @@ class ChatGPTDirectClient:
             or not receipt["session_link_id"]
         ):
             raise SessionOpsError("CONFLICT", "WorkItem submit receipt is missing or inconsistent")
-        if receipt["state"] == "OUTCOME_UNKNOWN" or (
-            receipt["state"] == "POST_STARTED" and not allow_post_started
+        accepted_checkpoint = bool(
+            receipt["submitted_at"]
+            and receipt["http_status"] == 200
+            and receipt["user_message_id"]
+        )
+        if receipt["state"] == "OUTCOME_UNKNOWN" and not (
+            allow_post_started and accepted_checkpoint
+        ):
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "remote POST may have started; this Attempt must not be claimed or replayed",
+            )
+        if receipt["state"] == "POST_STARTED" and not (
+            allow_post_started and accepted_checkpoint
         ):
             raise SessionOpsError(
                 "OUTCOME_UNKNOWN",
                 "remote POST may have started; this Attempt must not be claimed or replayed",
             )
         allowed_receipt_states = {"PREPARED", "EVIDENCE_DURABLE"}
-        if allow_post_started:
-            allowed_receipt_states.add("POST_STARTED")
+        if allow_post_started and accepted_checkpoint:
+            allowed_receipt_states.update(("POST_STARTED", "OUTCOME_UNKNOWN"))
         if receipt["state"] not in allowed_receipt_states:
             raise SessionOpsError("CONFLICT", "WorkItem submit receipt is terminal and cannot be claimed")
         if (
@@ -2069,8 +2085,8 @@ class ChatGPTDirectClient:
                     raise SessionOpsError("CONFLICT", "a different evidence payload is already durable")
                 conn.execute("COMMIT")
                 return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
-            if receipt["state"] != "POST_STARTED":
-                raise SessionOpsError("CONFLICT", "WorkItem evidence requires POST_STARTED state")
+            if receipt["state"] not in ("POST_STARTED", "OUTCOME_UNKNOWN"):
+                raise SessionOpsError("CONFLICT", "WorkItem evidence requires an accepted POST checkpoint")
             if receipt["user_message_id"] != evidence.get("user_message_id"):
                 raise SessionOpsError("CONFLICT", "WorkItem evidence user message id differs from durable POST identity")
             if receipt["submitted_at"] is None or receipt["http_status"] != 200:
@@ -2171,7 +2187,8 @@ class ChatGPTDirectClient:
             changed = conn.execute(
                 "UPDATE chatgpt_work_item_submit_receipts SET state='EVIDENCE_DURABLE',"
                 "evidence_json=?,evidence_sha256=?,archive_path=?,archive_sha256=?,"
-                "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? AND state='POST_STARTED'",
+                "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? "
+                "AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
                 (encoded, evidence_digest, archive_path, evidence["archive_sha256"],
                  archive_size, _now(), job_id, attempt_id),
             ).rowcount
@@ -2346,7 +2363,7 @@ class ChatGPTDirectClient:
                     # IMMEDIATE transaction excludes finish/pause/admission.
                     allow_accepted_reconcile = bool(
                         receipt_state
-                        and receipt_state["state"] == "POST_STARTED"
+                        and receipt_state["state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
                         and receipt_state["submitted_at"]
                         and receipt_state["http_status"] == 200
                         and receipt_state["user_message_id"]
