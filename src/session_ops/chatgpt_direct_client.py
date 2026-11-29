@@ -598,8 +598,11 @@ class ChatGPTDirectClient:
                 "DEPENDENCY_UNAVAILABLE",
                 "account quarantine persistence failed; all ChatGPT sends are disabled",
             )
-        self._refresh_emergency_quarantine()
-        emergency_unavailable = set(self._emergency_unavailable_accounts)
+        if hasattr(self, "_emergency_quarantine_path"):
+            self._refresh_emergency_quarantine()
+        emergency_unavailable = set(
+            getattr(self, "_emergency_unavailable_accounts", set())
+        )
         return tuple(
             account for account in accounts
             if health.get(account, "active") == "active"
