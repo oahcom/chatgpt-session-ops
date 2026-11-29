@@ -398,11 +398,14 @@ class ChatGPTDirectClient:
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
+        emergency_unavailable = getattr(
+            self, "_emergency_unavailable_accounts", set()
+        )
         return tuple(
             account for account in accounts
             if health.get(account, "active") == "active"
             and account not in operator_disabled
-            and account not in self._emergency_unavailable_accounts
+            and account not in emergency_unavailable
         )
 
     def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
