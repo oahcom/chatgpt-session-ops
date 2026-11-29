@@ -1324,7 +1324,7 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
-        assert api.requirements_calls == 2
+        assert api.requirements_calls == 1
         assert api.send_calls == 0
         cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
         assert cooldown["reason"] == "HTTP 429 限速冷却"
@@ -1404,7 +1404,7 @@ def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp
         assert result["status"] == "failed"
         assert result["outcome_unknown"] is False
         assert result["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
-        assert api.requirements_calls == 2
+        assert api.requirements_calls == 1
         assert api.send_calls == 0
     finally:
         client.stop()
