@@ -29,12 +29,37 @@ from src.session_ops.memory_adapter_client import (  # noqa: E402
     MemoryAdapterError,
     MemoryProvenance,
 )
+from src.session_ops import memory_adapter_client as memory_adapter_client_module  # noqa: E402
+
+
+def _process_state(pid: int) -> str | None:
+    """Read process state portably on POSIX (procfs when present, otherwise ps)."""
+    if os.path.isdir("/proc"):
+        try:
+            raw = Path("/proc/%d/stat" % pid).read_text(encoding="ascii")
+        except OSError:
+            return None
+        fields = raw[raw.rfind(")") + 2:].split()
+        return fields[0] if fields else "UNKNOWN"
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=1.0, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "UNKNOWN"
+    state = result.stdout.strip()
+    return state[0] if result.returncode == 0 and state else None
 
 FAKE_ADAPTER = r'''
 import json, os, subprocess, sys, time
 
 scenario = os.environ.get("FAKE_SCENARIO", "store_ok")
 record = os.environ.get("FAKE_RECORD")
+
+if scenario == "no_stdin_read":
+    time.sleep(5)
+    sys.exit(0)
 
 raw = sys.stdin.readline()
 if record:
@@ -182,6 +207,33 @@ elif scenario == "retrieve_scope_violation":
             "score": 0.8,
         },
     ]}))
+elif scenario == "retrieve_wrong_session":
+    emit(ok({"entries": [{
+        "memory_id": "mem-1",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-002",
+        "content": "wrong session",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.85,
+    }]}))
+elif scenario == "retrieve_bad_score":
+    emit(ok({"entries": [{
+        "memory_id": "mem-1",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-001",
+        "content": "bad score",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": float("nan"),
+    }]}))
+elif scenario == "response_no_lf":
+    sys.stdout.write(json.dumps(ok({"memory_id": "mem-no-lf"})))
+elif scenario == "deep_response":
+    nested = {"leaf": "value"}
+    for _ in range(70):
+        nested = {"next": nested}
+    emit(ok({"memory_id": "mem-deep", "nested": nested}))
 elif scenario == "malformed_json":
     sys.stdout.write("this is not json\n")
 elif scenario == "two_lines":
@@ -212,6 +264,27 @@ elif scenario == "descendant_holds_pipes":
 elif scenario == "timeout":
     time.sleep(5)
     emit(ok({"memory_id": "mem-1"}))
+elif scenario == "child_holds_pipes_after_parent_exit":
+    import subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as f:
+            f.write(str(child.pid))
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stdout_after_parent_exit":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stderr=subprocess.DEVNULL)
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stderr_after_parent_exit":
+    subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.DEVNULL)
+    emit(ok({"memory_id": "mem-parent-exit"}))
+elif scenario == "child_holds_stdin_after_parent_exit":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child_pid_file = os.environ.get("FAKE_CHILD_PID_FILE")
+    if child_pid_file:
+        with open(child_pid_file, "w", encoding="utf-8") as f:
+            f.write(str(child.pid))
+    emit(ok({"memory_id": "mem-parent-exit"}))
 elif scenario.startswith("error_"):
     emit(fail(scenario[len("error_"):]))
 elif scenario == "unknown_error_code":
@@ -274,6 +347,7 @@ class MemoryAdapterClientTestCase(unittest.TestCase):
         ]
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class InvocationTestCase(MemoryAdapterClientTestCase):
     def test_command_is_invoked_as_argv_without_shell(self) -> None:
         # Assertion 13
@@ -360,6 +434,7 @@ class InvocationTestCase(MemoryAdapterClientTestCase):
         self.assertEqual(request["payload"]["metadata"], {})
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class ResponseParsingTestCase(MemoryAdapterClientTestCase):
     def test_stdout_is_protocol_only(self) -> None:
         # Assertion 15
@@ -488,6 +563,7 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
         self.assertIsInstance(result.entries, tuple)
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class TransportErrorTestCase(MemoryAdapterClientTestCase):
     def test_missing_executable_maps_to_adapter_unavailable(self) -> None:
         # Assertion 20
@@ -514,6 +590,7 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
             )
         self.assertEqual(ctx.exception.code, "ADAPTER_TIMEOUT")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
     def test_timeout_kills_pipe_holding_descendant_and_joins_all_threads(self) -> None:
         pid_file = Path(self.tmpdir) / "descendant.pid"
         os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
@@ -537,14 +614,8 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
         deadline = time.monotonic() + 1.0
         state = None
         while time.monotonic() < deadline:
-            try:
-                raw = Path("/proc/%d/stat" % descendant_pid).read_text(encoding="ascii")
-            except FileNotFoundError:
-                state = None
-                break
-            fields = raw[raw.rfind(")") + 2:].split()
-            state = fields[0] if fields else "UNKNOWN"
-            if state in ("Z", "X"):
+            state = _process_state(descendant_pid)
+            if state in ("Z", "X") or state is None:
                 break
             time.sleep(0.01)
         self.assertIn(
@@ -590,6 +661,7 @@ class TransportErrorTestCase(MemoryAdapterClientTestCase):
         self.assertEqual(len(self.invocations()), 1)
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class ErrorMappingTestCase(MemoryAdapterClientTestCase):
     def test_recognized_ma_error_codes_are_preserved(self) -> None:
         expected = {
@@ -653,6 +725,7 @@ class ErrorMappingTestCase(MemoryAdapterClientTestCase):
             )
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class DegradationTestCase(MemoryAdapterClientTestCase):
     def test_ma_failure_does_not_break_existing_so_functionality(self) -> None:
         # Assertion 25
@@ -689,7 +762,101 @@ class DegradationTestCase(MemoryAdapterClientTestCase):
         )
 
 
+@unittest.skipUnless(os.name == "posix", "requires supported POSIX adapter subprocess execution")
 class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
+    def test_work_item_id_requires_lowercase_canonical_uuidv4(self) -> None:
+        uppercase_id = "wi_" + str(uuid.uuid4()).upper()
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("retrieve_empty").retrieve(work_item_id=uppercase_id, query="q")
+        self.assertEqual(caught.exception.code, "INVALID_ID")
+        self.assertEqual(self.invocations(), [])
+
+    def test_provenance_timestamp_requires_utc_rfc3339(self) -> None:
+        valid = (
+            "2026-11-21T10:00:00Z",
+            "2026-11-21T10:00:00+00:00",
+            "2026-11-21T10:00:00.123456Z",
+        )
+        invalid = (
+            "2026-11-21X10:00:00T+00:00",
+            "2026-11-21T10:00:00+00:00:00",
+            "2026-11-21T10:00:00,123Z",
+            "2026-11-21T10:00:00+01:00",
+            "2026-11-21T10:00:00-00:00",
+        )
+        for value in valid:
+            self.assertTrue(memory_adapter_client_module._valid_utc_timestamp(value), value)
+        for value in invalid:
+            self.assertFalse(memory_adapter_client_module._valid_utc_timestamp(value), value)
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok").store(
+                    work_item_id=self.work_item_id,
+                    session_id="session-001",
+                    content="small",
+                    provenance=MemoryProvenance("conversation", "source", value),
+                )
+            self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
+        self.assertEqual(self.invocations(), [])
+
+    def test_provenance_source_type_must_be_from_contract_enum(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=MemoryProvenance(
+                    "arbitrary_source", "source", "2026-11-21T10:00:00Z"
+                ),
+            )
+        self.assertEqual(caught.exception.code, "INVALID_PROVENANCE")
+        self.assertEqual(self.invocations(), [])
+
+    def test_cyclic_metadata_is_rejected_before_spawn(self) -> None:
+        metadata: dict[str, object] = {}
+        metadata["self"] = metadata
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+                metadata=metadata,
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(self.invocations(), [])
+
+    def test_request_json_depth_64_is_accepted_and_65_is_rejected(self) -> None:
+        def nested(depth: int) -> dict:
+            value: object = "leaf"
+            for index in range(depth):
+                value = [value] if index % 2 == 0 else {"next": value}
+            return {"deep": value}
+
+        accepted = self.client("store_ok").store(
+            work_item_id=self.work_item_id,
+            session_id="session-001",
+            content="small",
+            provenance=self.provenance(),
+            metadata=nested(60),
+        )
+        self.assertTrue(accepted.memory_id)
+        calls_before = len(self.invocations())
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("store_ok").store(
+                work_item_id=self.work_item_id,
+                session_id="session-001",
+                content="small",
+                provenance=self.provenance(),
+                metadata=nested(61),
+            )
+        self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual(len(self.invocations()), calls_before)
+
+    def test_response_json_depth_is_bounded_after_parsing(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("deep_response")._invoke("store", {}, "request-deep-response")
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
     def test_request_frame_exact_limit_is_accepted_and_one_byte_over_is_rejected(self) -> None:
         client = self.client("store_ok")
         payload = {"padding": ""}
@@ -838,6 +1005,7 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             self.client("stderr_over", timeout_seconds=3)._invoke("store", {}, "request-stderr-over")
         self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
     def test_output_overflow_kills_child_process_group(self) -> None:
         pid_file = Path(self.tmpdir) / "child.pid"
         os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
@@ -850,18 +1018,129 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
         deadline = time.monotonic() + 1.0
         state = None
         while time.monotonic() < deadline:
-            try:
-                raw = Path("/proc/%d/stat" % child_pid).read_text(encoding="ascii")
-            except FileNotFoundError:
-                state = None
-                break
-            fields = raw[raw.rfind(")") + 2:].split()
-            state = fields[0] if fields else "UNKNOWN"
-            if state in ("Z", "X"):
+            state = _process_state(child_pid)
+            if state in ("Z", "X") or state is None:
                 break
             time.sleep(0.01)
         self.assertIn(state, (None, "Z", "X"),
                       "process-group descendant is still active (state=%r)" % state)
+
+    def test_deadline_includes_inherited_output_pipes_after_parent_exit(self) -> None:
+        for scenario in (
+            "child_holds_stdout_after_parent_exit",
+            "child_holds_stderr_after_parent_exit",
+            "child_holds_pipes_after_parent_exit",
+        ):
+            started = time.monotonic()
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client(scenario, timeout_seconds=0.2)._invoke(
+                    "store", {}, "request-pipe-holder"
+                )
+            elapsed = time.monotonic() - started
+            self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT", scenario)
+            self.assertLess(elapsed, 1.0, "pipe EOF must be covered by the one wall-clock deadline")
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group identity")
+    def test_process_group_is_never_signaled_after_leader_reap(self) -> None:
+        real_wait = subprocess.Popen.wait
+        real_killpg = os.killpg
+        reaped: set[int] = set()
+
+        def tracked_wait(process, *args, **kwargs):
+            result = real_wait(process, *args, **kwargs)
+            reaped.add(process.pid)
+            return result
+
+        def tracked_killpg(pgid, sig):
+            self.assertNotIn(pgid, reaped, "killpg used a numeric PGID after leader reaping")
+            return real_killpg(pgid, sig)
+
+        for scenario, expected in (
+            ("child_holds_pipes_after_parent_exit", "ADAPTER_TIMEOUT"),
+            ("stdout_flood", "SERIALIZATION_ERROR"),
+            ("store_ok", "ADAPTER_CRASHED"),
+        ):
+            reaped.clear()
+            with mock.patch.object(subprocess.Popen, "wait", tracked_wait), \
+                    mock.patch("src.session_ops.memory_adapter_client.os.killpg", side_effect=tracked_killpg):
+                if scenario == "store_ok":
+                    with mock.patch("src.session_ops.memory_adapter_client.os.write",
+                                    side_effect=BrokenPipeError("injected request pipe failure")):
+                        with self.assertRaises(MemoryAdapterError) as caught:
+                            self.client(scenario)._invoke("store", {}, "request-reap-order")
+                else:
+                    with self.assertRaises(MemoryAdapterError) as caught:
+                        self.client(scenario, timeout_seconds=0.2 if "holds" in scenario else 3)._invoke(
+                            "store", {}, "request-reap-order"
+                        )
+                self.assertEqual(caught.exception.code, expected)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX waitid semantics")
+    def test_external_child_reap_never_signals_unstable_process_group_id(self) -> None:
+        def externally_reap(_idtype, pid, _options):
+            os.waitpid(pid, 0)
+            raise ChildProcessError
+
+        with mock.patch("src.session_ops.memory_adapter_client.os.waitid",
+                        side_effect=externally_reap), \
+                mock.patch("src.session_ops.memory_adapter_client.os.killpg") as killpg:
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok")._invoke("store", {}, "request-external-reap")
+        self.assertEqual(caught.exception.code, "ADAPTER_CRASHED")
+        killpg.assert_not_called()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux F_SETPIPE_SZ")
+    def test_deadline_includes_blocked_request_write(self) -> None:
+        import fcntl
+
+        real_popen = subprocess.Popen
+
+        def small_pipe_popen(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            fcntl.fcntl(process.stdin.fileno(), fcntl.F_SETPIPE_SZ, 4096)
+            return process
+
+        started = time.monotonic()
+        with mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen",
+                        side_effect=small_pipe_popen):
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("no_stdin_read", timeout_seconds=0.2)._invoke(
+                    "store", {"blob": "x" * 65000}, "request-write-timeout"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_TIMEOUT")
+        self.assertLess(time.monotonic() - started, 1.0)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process-group containment")
+    def test_success_terminates_descendant_that_closed_all_output_pipes(self) -> None:
+        pid_file = Path(self.tmpdir) / "stdin-holder.pid"
+        os.environ["FAKE_CHILD_PID_FILE"] = str(pid_file)
+        self.client("child_holds_stdin_after_parent_exit")._invoke(
+            "store", {}, "request-child-stdin"
+        )
+        descendant_pid = int(pid_file.read_text(encoding="ascii"))
+        deadline = time.monotonic() + 1.0
+        state = None
+        while time.monotonic() < deadline:
+            state = _process_state(descendant_pid)
+            if state in ("Z", "X") or state is None:
+                break
+            time.sleep(0.01)
+        self.assertIn(state, (None, "Z", "X"), "descendant survived completed adapter invocation")
+
+
+
+
+class WindowsPlatformPolicyTestCase(MemoryAdapterClientTestCase):
+    def test_windows_adapter_execution_fails_closed_before_spawn(self) -> None:
+        with mock.patch("src.session_ops.memory_adapter_client.os.name", "nt"), \
+                mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen") as popen:
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok")._invoke(
+                    "store", {}, "request-windows-unsupported"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_UNAVAILABLE")
+        popen.assert_not_called()
+
 
 
 if __name__ == "__main__":
