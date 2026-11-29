@@ -99,7 +99,7 @@ def test_mcp_work_item_submit_reaches_real_direct_client_worker_admission(tmp_pa
     scheduled = []
 
     def capture_submit(fn, job_id):
-        assert fn == client._execute_job
+        assert fn == client._dispatch_job
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
@@ -151,7 +151,7 @@ def test_new_work_item_intent_is_scheduled_only_after_durable_commit(tmp_path):
     scheduled = []
 
     def capture_submit(fn, job_id):
-        assert fn == client._execute_job
+        assert fn == client._dispatch_job
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
