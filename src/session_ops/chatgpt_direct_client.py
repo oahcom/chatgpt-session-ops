@@ -84,6 +84,7 @@ class ChatGPTDirectClient:
         self._rotation_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._emergency_unavailable_accounts = set()
         self._process_lock_file = self._acquire_process_lock()
         try:
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -359,6 +360,25 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _quarantine_account(self, account: str, reason: str):
+        """Fail closed if the primary rotation cooldown could not be persisted."""
+        self._emergency_unavailable_accounts.add(account)
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'cooldown_persistence_failed', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=excluded.state, reason=excluded.reason,
+                           updated_at=excluded.updated_at""",
+                    (account, reason, _now()),
+                )
+        except Exception:
+            # The in-process quarantine remains active even if the fallback
+            # SQLite write also fails. Restart recovery then requires operator
+            # inspection of the rotation-state persistence failure.
+            pass
+
     def _load_rotation_state(self):
         """Read account rotation state before any send; failures are pre-submit."""
         try:
@@ -382,6 +402,7 @@ class ChatGPTDirectClient:
             account for account in accounts
             if health.get(account, "active") == "active"
             and account not in operator_disabled
+            and account not in self._emergency_unavailable_accounts
         )
 
     def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
@@ -674,11 +695,17 @@ class ChatGPTDirectClient:
                 # The upstream 429 is already authoritative. A local state-file
                 # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
                 cooldown_persisted = False
+            if not cooldown_persisted:
+                self._quarantine_account(
+                    account,
+                    "HTTP 429 received but rotation cooldown persistence failed; "
+                    "manual account recovery required",
+                )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
-                else "upstream rejected send with HTTP 429; account cooldown "
-                     "could not be confirmed persisted"
+                else "upstream rejected send with HTTP 429; account quarantined "
+                     "because cooldown persistence failed"
             )
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
         if (
