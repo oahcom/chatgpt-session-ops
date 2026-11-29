@@ -36,6 +36,11 @@ class SessionOpsError(RuntimeError):
         super().__init__(detail or code)
 
 
+# scripts.chatgpt_send exposes process-global configuration. Exactly one
+# DirectClient may own that module in a process, regardless of DB/runtime path.
+_PROCESS_CLI_OWNER_LOCK = threading.Lock()
+
+
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
 
@@ -90,8 +95,16 @@ class ChatGPTDirectClient:
         self._quarantine_storage_failed = False
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
         self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
-        self._process_lock_file = self._acquire_process_lock()
+        self._process_cli_owner_acquired = False
+        self._process_lock_file = None
+        if not _PROCESS_CLI_OWNER_LOCK.acquire(blocking=False):
+            raise SessionOpsError(
+                "SERVICE_UNAVAILABLE",
+                "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
+            )
+        self._process_cli_owner_acquired = True
         try:
+            self._process_lock_file = self._acquire_process_lock()
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
@@ -105,6 +118,7 @@ class ChatGPTDirectClient:
                     executor.shutdown(wait=True, cancel_futures=True)
             finally:
                 self._release_process_lock()
+                self._release_process_cli_owner()
             raise
 
     @classmethod
@@ -139,11 +153,26 @@ class ChatGPTDirectClient:
             self._executor.shutdown(wait=True, cancel_futures=True)
         finally:
             self._release_process_lock()
+            self._release_process_cli_owner()
+
+    def _release_process_cli_owner(self) -> None:
+        if not getattr(self, "_process_cli_owner_acquired", False):
+            return
+        self._process_cli_owner_acquired = False
+        _PROCESS_CLI_OWNER_LOCK.release()
 
     def _acquire_process_lock(self) -> Any:
-        """Enforce one process per durable queue database."""
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = Path(str(self.database_path) + ".lock")
+        """Enforce one process per runtime directory and shared account pool."""
+        self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        runtime_info = self.runtime_dir.lstat()
+        if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must be a directory owned by the service user",
+            )
+        if runtime_info.st_mode & 0o077:
+            os.chmod(self.runtime_dir, 0o700)
+        lock_path = self.runtime_dir / ".chatgpt-direct-client.lock"
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(lock_path, flags, 0o600)
         try:
@@ -159,7 +188,7 @@ class ChatGPTDirectClient:
             except BlockingIOError as exc:
                 raise SessionOpsError(
                     "SERVICE_UNAVAILABLE",
-                    "another SO MCP process already owns this ChatGPT queue database",
+                    "another SO MCP process already owns this ChatGPT runtime directory",
                 ) from exc
             return os.fdopen(fd, "a+")
         except BaseException:
