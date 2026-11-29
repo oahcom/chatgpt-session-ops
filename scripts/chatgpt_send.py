@@ -1581,9 +1581,14 @@ def _proc_state(pid):
 
 
 def _proc_start_time(pid):
-    """进程启动时间（Windows 用 FILETIME 整数，POSIX 用 /proc 的 st_mtime）。
+    """Return a stable process identity timestamp, or None when it is unreadable.
 
-    读不到返回 None —— 调用方必须把 None 当「身份不可确认」，禁止据此回收锁。
+    Windows uses the kernel creation FILETIME. Linux uses the boot ID plus field 22
+    (starttime) from /proc/<pid>/stat. A /proc PID directory's st_mtime is not a
+    process-start timestamp and must never be used for PID-reuse decisions.
+
+    The Linux value is tagged so legacy numeric st_mtime values fail closed instead
+    of being compared with the new clock-tick identity and treated as PID reuse.
     """
     pid = _parse_pid(pid)   # F-07：同款严格解析，不给 int() 折叠留通道
     if pid is None:
@@ -1604,8 +1609,55 @@ def _proc_start_time(pid):
                 return (c.dwHighDateTime << 32) | c.dwLowDateTime
             finally:
                 k32.CloseHandle(h)
-        return os.stat("/proc/%d" % pid).st_mtime
+        if not sys.platform.startswith("linux"):
+            return None  # Other POSIX platforms have no defined Linux procfs identity.
+        stat_path = "/proc/%d/stat" % pid
+        boot_id_path = "/proc/sys/kernel/random/boot_id"
+        with open(stat_path, "r", encoding="ascii") as f:
+            raw_stat = f.read()
+        with open(boot_id_path, "r", encoding="ascii") as f:
+            boot_id = f.read().strip()
+        return _linux_proc_start_identity(pid, raw_stat, boot_id)
     except Exception:
+        return None
+
+
+def _linux_proc_start_identity(pid, raw_stat, boot_id):
+    """Build a versioned Linux process identity; unreadable components mean UNKNOWN."""
+    pid = _parse_pid(pid)
+    if pid is None:
+        return None
+    ticks = _parse_linux_proc_stat_start_ticks(raw_stat, expected_pid=pid)
+    if ticks is None or not isinstance(boot_id, str):
+        return None
+    try:
+        normalized_boot_id = str(uuid.UUID(boot_id.strip()))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return "linux-proc-stat-v1:%s:%d" % (normalized_boot_id, ticks)
+
+
+def _parse_linux_proc_stat_start_ticks(raw, expected_pid=None):
+    """Extract stat field 22 despite spaces or ')' inside comm; optionally verify PID."""
+    if not isinstance(raw, str):
+        return None
+    pid_text, separator, _ = raw.partition(" ")
+    if not separator or not pid_text.isdecimal():
+        return None
+    if expected_pid is not None and pid_text != str(expected_pid):
+        return None
+    open_paren = len(pid_text) + 1
+    if raw[open_paren:open_paren + 1] != "(":
+        return None
+    close = raw.rfind(")")
+    if close < open_paren:
+        return None
+    fields = raw[close + 1:].split()  # field 3 (state) is index 0
+    if len(fields) <= 19 or not fields[19].isdecimal():
+        return None
+    try:
+        return int(fields[19], 10)
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -1614,14 +1666,24 @@ def _parse_start_time(value):
 
     返回 (valid, normalized_value)。
     None       → (True, None)   旧格式兼容，视为未记录启动时间。
-    bool/str/非 int|float/NaN/±inf/负数 → (False, None)  字段损坏——不得当
+    bool/非 int|float/非版本化 Linux 身份/NaN/±inf/负数 → (False, None) 字段损坏——不得当
                   pid_reused 证据，调用方应按 identity_unreadable 处理（禁止回收）。
     非负 int / 有限非负 float → (True, value)  原值返回。**不转 float**——
                   Windows FILETIME 是 17 位大整数，float() 丢精度会把同一个值
                   判成不等（误报 pid_reused）。
+    linux-proc-stat-v1:<boot-id>:<ticks> → (True, value)，包含本次启动 ID 与内核启动 tick。
     """
     if value is None:
         return True, None
+    if isinstance(value, str):
+        try:
+            prefix, boot_id, ticks = value.split(":", 2)
+            if prefix != "linux-proc-stat-v1" or not ticks.isdecimal():
+                return False, None
+            normalized = str(uuid.UUID(boot_id))
+            return True, "linux-proc-stat-v1:%s:%d" % (normalized, int(ticks, 10))
+        except (ValueError, TypeError, OverflowError):
+            return False, None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False, None
     if isinstance(value, float):
@@ -1631,6 +1693,18 @@ def _parse_start_time(value):
     elif value < 0:
         return False, None
     return True, value
+
+
+def _compare_process_start_times(stored, current):
+    """Return True (same), False (different), or None (unreadable/incompatible)."""
+    if stored is None or current is None:
+        return None
+    if isinstance(stored, str) and isinstance(current, str):
+        return stored == current
+    if (isinstance(stored, (int, float)) and not isinstance(stored, bool)
+            and isinstance(current, (int, float)) and not isinstance(current, bool)):
+        return stored == current
+    return None
 
 
 def _write_all(fd, data):
@@ -1740,7 +1814,7 @@ def _lock_holder_stale(lock):
     stored_ok, stored = _parse_start_time(info.get("process_start_time"))
     if not stored_ok:
         return False
-    return stored is not None and stored != cur
+    return _compare_process_start_times(stored, cur) is False
 
 
 class LockTimeout(RuntimeError):
@@ -1996,8 +2070,12 @@ def _lease_reclaimable(info, now=None, expect_run_id=None):
     stored_ok, stored = _parse_start_time(info.get("process_start_time"))
     if not stored_ok:
         return False, "identity_unreadable"
-    if stored is not None and stored != cur:
-        return True, "pid_reused"
+    if stored is not None:
+        comparison = _compare_process_start_times(stored, cur)
+        if comparison is None:
+            return False, "identity_unreadable"
+        if comparison is False:
+            return True, "pid_reused"
     return False, "alive"
 
 

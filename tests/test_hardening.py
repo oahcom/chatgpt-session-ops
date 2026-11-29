@@ -36,6 +36,13 @@ def _read(path):
         return f.read()
 
 
+def _different_start_time(value, delta):
+    if isinstance(value, str) and value.startswith("linux-proc-stat-v1:"):
+        prefix, boot_id, ticks = value.rsplit(":", 2)
+        return "%s:%s:%d" % (prefix, boot_id, int(ticks) + delta)
+    return value + delta
+
+
 def load_module():
     spec = importlib.util.spec_from_file_location("chatgpt_send_under_test", SCRIPT)
     m = importlib.util.module_from_spec(spec)
@@ -451,6 +458,78 @@ class TestStateFiles(TmpBase):
         self.assertEqual(m._win_open_error_to_state(1168), m.PROC_DEAD)  # ERROR_NOT_FOUND
         self.assertEqual(m._win_open_error_to_state(5), m.PROC_UNKNOWN)  # ERROR_ACCESS_DENIED
         self.assertEqual(m._win_open_error_to_state(0), m.PROC_UNKNOWN)  # 意外值保守处理
+
+    def test_linux_proc_stat_start_time_parses_field_22(self):
+        """Linux comm may contain spaces and ')'; starttime is stat field 22."""
+        fields = ["S"] + ["0"] * 18 + ["98765"]
+        raw = "4242 (worker ) with parens) " + " ".join(fields)
+        self.assertEqual(m._parse_linux_proc_stat_start_ticks(raw), 98765)
+        self.assertEqual(m._parse_linux_proc_stat_start_ticks(raw, expected_pid=4242), 98765)
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks(raw, expected_pid=4343))
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks("4242 (broken"))
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks("4242 (x) S 1 2"))
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks(
+            "4242 worker) " + " ".join(fields)))
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks(
+            "4242 ) " + " ".join(fields)))
+        invalid = fields[:]
+        invalid[19] = "not-a-tick"
+        self.assertIsNone(m._parse_linux_proc_stat_start_ticks(
+            "4242 (worker) " + " ".join(invalid)))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs identity")
+    def test_proc_start_time_uses_boot_id_and_stat_starttime(self):
+        pid = os.getpid()
+        with open("/proc/%d/stat" % pid, encoding="ascii") as f:
+            raw = f.read()
+        ticks = m._parse_linux_proc_stat_start_ticks(raw)
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            boot_id = f.read().strip()
+        expected = "linux-proc-stat-v1:%s:%d" % (boot_id, ticks)
+        self.assertEqual(m._linux_proc_start_identity(pid, raw, boot_id), expected)
+        self.assertEqual(m._proc_start_time(pid), expected)
+        self.assertIsNone(m._linux_proc_start_identity(pid, raw, None))
+        self.assertIsNone(m._linux_proc_start_identity(pid, raw, "malformed-boot-id"))
+        self.assertIsNone(m._linux_proc_start_identity(pid + 1, raw, boot_id))
+        real_open = open
+        def missing_proc_stat(path, *args, **kwargs):
+            if path == "/proc/%d/stat" % pid:
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+        def missing_boot_id(path, *args, **kwargs):
+            if path == "/proc/sys/kernel/random/boot_id":
+                raise PermissionError(path)
+            return real_open(path, *args, **kwargs)
+        with mock.patch("builtins.open", side_effect=missing_proc_stat):
+            self.assertIsNone(m._proc_start_time(pid))
+        with mock.patch("builtins.open", side_effect=missing_boot_id):
+            self.assertIsNone(m._proc_start_time(pid))
+        with mock.patch.object(sys, "platform", "darwin"):
+            self.assertIsNone(m._proc_start_time(pid), "non-Linux POSIX must fail closed")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux procfs identity")
+    def test_legacy_proc_directory_mtime_is_not_pid_reuse_evidence(self):
+        """Old numeric /proc/<pid> st_mtime records must fail closed during migration."""
+        pid = os.getpid()
+        legacy = os.stat("/proc/%d" % pid).st_mtime
+        lock = os.path.join(self.tmp, "legacy-proc-mtime.lock")
+        with open(lock, "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, "process_start_time": legacy}, f)
+        self.assertFalse(m._lock_holder_stale(lock))
+        ok, why = m._lease_reclaimable({
+            "run_id": "legacy", "lease_until": 0, "pid": pid,
+            "process_start_time": legacy,
+        }, now=time.time())
+        self.assertFalse(ok)
+        self.assertEqual(why, "identity_unreadable")
+        current = m._proc_start_time(pid)
+        prefix, boot_id, ticks = current.rsplit(":", 2)
+        self.assertTrue(m._compare_process_start_times(current, current))
+        self.assertFalse(m._compare_process_start_times(
+            current, "%s:%s:%d" % (prefix, boot_id, int(ticks) + 1)))
+        self.assertFalse(m._compare_process_start_times(
+            current, "%s:12345678-1234-1234-1234-123456789abc:%s" % (prefix, ticks)))
+        self.assertIsNone(m._compare_process_start_times(legacy, current))
 
     def test_proc_state_unknown_blocks_lock_reclaim(self):
         """F-03 事故路径：查询失败被当成死亡 → 活锁被误删。UNKNOWN 绝不能触发回收。"""
@@ -2503,7 +2582,7 @@ class TestProxy(TmpBase):
         lock = os.path.join(self.tmp, "c.json.lock")
         real = m._proc_start_time(os.getpid())
         self._write_lock(lock, {"pid": os.getpid(),
-                                "process_start_time": (real or 0) + 12345,
+                                "process_start_time": _different_start_time(real, 12345),
                                 "created_at": time.time() - 999})
         self.assertTrue(m._lock_holder_stale(lock))
 
@@ -2673,11 +2752,11 @@ class TestProxy(TmpBase):
                                  "损坏 start_time=%r 不得触发回收" % (bad,))
 
     def test_lock_valid_start_time_mismatch_is_reclaimed(self):
-        """合法数字但确实不等（PID 复用）→ 可回收（不能矫枉过正）。"""
+        """合法且同格式的启动身份确实不等（PID 复用）→ 可回收。"""
         lock = os.path.join(self.tmp, "f10-valid.lock")
         real = m._proc_start_time(os.getpid())
         self._write_lock(lock, {"pid": os.getpid(),
-                                "process_start_time": (real or 0) + 99999,
+                                "process_start_time": _different_start_time(real, 99999),
                                 "created_at": time.time() - 999})
         self.assertTrue(m._lock_holder_stale(lock))
 
@@ -2688,12 +2767,18 @@ class TestProxy(TmpBase):
         self.assertTrue(ok)
         self.assertIsNone(v)
         # 合法 int / float → 原值返回（不转 float，防 FILETIME 精度丢失）
-        for good in (12345, 12345.678, 0, 0.0):
+        for good in (12345, 12345.678, 0, 0.0, 2**64 - 1, 2**64 - 2,
+                     "linux-proc-stat-v1:12345678-1234-1234-1234-123456789abc:98765"):
             ok, v = m._parse_start_time(good)
             self.assertTrue(ok, "合法值 %r 应通过" % (good,))
             self.assertEqual(v, good, "必须原值返回，不得 float() 归一化")
+            if isinstance(good, int) and good > 2**53:
+                round_trip = json.loads(json.dumps(good))
+                self.assertEqual(round_trip, good)
+                self.assertNotEqual(round_trip, good - 1)
         # 损坏 → False（含 F-10 第二十一轮补：±inf / 负数）
-        for bad in (True, False, "12345", [1], {"a": 1}, float("nan"),
+        for bad in (True, False, "12345", "linux-proc-stat-v1:not-a-uuid:1",
+                    [1], {"a": 1}, float("nan"),
                     float("inf"), float("-inf"), -1, -0.5):
             ok, v = m._parse_start_time(bad)
             self.assertFalse(ok, "损坏值 %r 应判无效" % (bad,))
@@ -3553,6 +3638,31 @@ class TestLandingMismatch(TmpBase):
 class TestSlotsAndLease(TmpBase):
     """B8 原子领槽 + B15 租约回收的回归（审查要求的实现证据）。"""
 
+    @unittest.skipUnless(sys.platform.startswith("linux") or os.name == "nt",
+                         "requires Linux procfs or Windows process identity")
+    def test_00_proc_start_time_stable_after_process_churn(self):
+        """After earlier test classes, fd/child churn must not make this live lock stale."""
+        pid = os.getpid()
+        before = m._proc_start_time(pid)
+        self.assertIsNotNone(before)
+        lock = os.path.join(self.tmp, "proc-start-stable.lock")
+        with open(lock, "w", encoding="utf-8") as f:
+            json.dump({"pid": pid, "process_start_time": before,
+                       "created_at": time.time() - 999}, f)
+
+        for _ in range(32):
+            fd = os.open(os.devnull, os.O_RDONLY)
+            os.close(fd)
+        for _ in range(5):
+            subprocess.run([sys.executable, "-c", "pass"], check=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        after = m._proc_start_time(pid)
+        self.assertEqual(after, before, "进程身份不能随 fd/子进程活动改变")
+        self.assertEqual(m._proc_state(pid), m.PROC_ALIVE)
+        self.assertFalse(m._try_reclaim_stale(lock), "活进程持有的锁不得被回收")
+        self.assertTrue(os.path.exists(lock), "活锁必须保留")
+
     def test_release_slot_non_path_returns_false(self):
         """F-37：slot_path 不是路径时返回 False（契约值），不得让 os.path 炸 TypeError。"""
         for bad in ([1], True, float("inf"), {"p": 1}, object()):
@@ -3703,7 +3813,9 @@ class TestSlotsAndLease(TmpBase):
         path = os.path.join(self.tmp, "lease-alive.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump({"pid": os.getpid(),
-                       "process_start_time": m._proc_start_time(os.getpid()),
+                       # 即使启动身份不匹配，只要 PID 仍活着，force-release 也必须拒绝。
+                       "process_start_time": _different_start_time(
+                           m._proc_start_time(os.getpid()), 1),
                        "run_id": "rid"}, f)
         approval = os.path.join(self.tmp, "approve-alive.json")
         with open(approval, "w", encoding="utf-8") as f:
@@ -3989,10 +4101,10 @@ class TestSlotsAndLease(TmpBase):
                 self.assertEqual(why, "identity_unreadable")
 
     def test_lease_reclaimable_valid_start_time_mismatch_is_pid_reused(self):
-        """合法数字但确实不等（PID 复用）→ pid_reused（不能矫枉过正）。"""
+        """合法且同格式的启动身份确实不等（PID 复用）→ pid_reused。"""
         real = m._proc_start_time(os.getpid())
         info = {"run_id": "r1", "pid": os.getpid(),
-                "lease_until": 0, "process_start_time": (real or 0) + 99999}
+                "lease_until": 0, "process_start_time": _different_start_time(real, 99999)}
         ok, why = m._lease_reclaimable(info, now=self._now())
         self.assertTrue(ok)
         self.assertEqual(why, "pid_reused")
@@ -4162,7 +4274,7 @@ class TestSlotsAndLease(TmpBase):
         real_start = m._proc_start_time(os.getpid())
         ok, why = m._lease_reclaimable({
             "run_id": "r1", "lease_until": self._now() - 1,
-            "pid": os.getpid(), "process_start_time": (real_start or 0) + 999})
+            "pid": os.getpid(), "process_start_time": _different_start_time(real_start, 999)})
         self.assertTrue(ok)
         self.assertEqual(why, "pid_reused")
 
@@ -4347,11 +4459,14 @@ class TestSlotsAndLease(TmpBase):
             else:
                 raise last_err
             seen["alive"], seen["why"] = m._lease_reclaimable(info)
+            seen["identity"] = info.get("process_start_time")
             return "ok"
 
         val, st = m.lease_run(p, "t", body, lease_sec=0.4, heartbeat_sec=0.1, max_sec=10)
         self.assertEqual(st, "DONE")
         self.assertFalse(seen.get("alive"), "心跳续期后租约不应可回收：%r" % (seen,))
+        self.assertEqual(seen.get("identity"), m._proc_start_time(os.getpid()),
+                         "心跳不得降级或改写进程身份")
 
     def test_lease_run_timeout_cancels_body(self):
         """超时后执行体必须真的停了：收到 cancel 就返回，且不再产生副作用。"""
