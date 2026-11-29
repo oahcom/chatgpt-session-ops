@@ -230,9 +230,12 @@ class ChatGPTDirectClient:
             if not re.fullmatch(r"acct[1-9][0-9]*", entry.name) or entry.is_symlink() or not entry.is_dir():
                 continue
             cookies, token = entry / "cookies.json", entry / "access_token.txt"
+            # The account vault is intentionally mounted read-only by systemd.
+            # The CLI may attempt a best-effort cookie refresh, but it catches
+            # read-only write failures; sending requires readable credentials only.
             if (cookies.is_symlink() or token.is_symlink() or not cookies.is_file()
-                    or not token.is_file() or not os.access(cookies, os.R_OK | os.W_OK)
-                    or not os.access(token, os.R_OK | os.W_OK)):
+                    or not token.is_file() or not os.access(cookies, os.R_OK)
+                    or not os.access(token, os.R_OK)):
                 continue
             accounts.append(entry.name)
         with self._connect() as conn:
@@ -270,6 +273,8 @@ class ChatGPTDirectClient:
             and not (entry / "access_token.txt").is_symlink()
             and (entry / "cookies.json").is_file()
             and (entry / "access_token.txt").is_file()
+            and os.access(entry / "cookies.json", os.R_OK)
+            and os.access(entry / "access_token.txt", os.R_OK)
         )
 
     def _write_prompt(self, prompt: str):
