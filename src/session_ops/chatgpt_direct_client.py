@@ -2826,6 +2826,14 @@ class ChatGPTDirectClient:
             self._store_owner(
                 result["conversation_id"], row["tenant_id"], row["principal_id"], receipt["account"]
             )
+            stored_owner = self._owner(
+                result["conversation_id"], row["tenant_id"], row["principal_id"]
+            )
+            if stored_owner.get("account") != receipt["account"]:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN",
+                    "session.create conversation ID is already bound to a different account",
+                )
             with self._db_lock, self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 updated = conn.execute(
