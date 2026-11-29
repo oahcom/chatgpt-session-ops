@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -316,6 +317,11 @@ class ChatGPTDirectClient:
             if existing:
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+                if existing["status"] == "queued":
+                    # A prior worker may have exhausted bounded claim retries
+                    # while the database was busy. An idempotent replay is a
+                    # safe way to schedule the same still-queued Job again.
+                    self._executor.submit(self._execute_job, existing["job_id"])
                 return self._job_payload(existing)
         if operation == "session.create":
             self._validate_create_account(requested_account)
@@ -357,12 +363,58 @@ class ChatGPTDirectClient:
         self._executor.submit(self._execute_job, job_id)
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
-    def _execute_job(self, job_id):
+    def _claim_job(self, job_id):
+        """Atomically claim a queued job across all processes sharing SQLite.
+
+        The instance-local lock is only an in-process optimization. The
+        BEGIN IMMEDIATE transaction and conditional UPDATE are the actual
+        cross-process ownership boundary. A losing claimant must never run
+        the remote operation.
+        """
         with self._db_lock, self._connect() as conn:
-            row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if not row or row["status"] != "queued":
-                return
-            conn.execute("UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?", (_now(), job_id))
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                changed = conn.execute(
+                    """UPDATE chatgpt_jobs
+                       SET status='running', started_at=?
+                       WHERE job_id=? AND status='queued'""",
+                    (_now(), job_id),
+                ).rowcount
+                if changed != 1:
+                    conn.execute("ROLLBACK")
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='running'",
+                    (job_id,),
+                ).fetchone()
+                if row is None:
+                    raise SessionOpsError("INTERNAL", "claimed ChatGPT job could not be read")
+                conn.execute("COMMIT")
+                return row
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    def _execute_job(self, job_id, claim_retry=0):
+        try:
+            row = self._claim_job(job_id)
+        except sqlite3.OperationalError as exc:
+            # Claim acquisition is pre-POST. Busy/locked errors leave the Job
+            # queued and are safe to retry with bounded backoff. Other SQLite
+            # failures remain visible to the executor caller/diagnostics.
+            message = str(exc).lower()
+            if "locked" not in message and "busy" not in message:
+                raise
+            retry_delays = (0.05, 0.1, 0.2)
+            if claim_retry < len(retry_delays):
+                time.sleep(retry_delays[claim_retry])
+                self._executor.submit(
+                    self._execute_job, job_id, claim_retry + 1
+                )
+            return
+        if row is None:
+            return
         try:
             result = self._run_operation(row)
             with self._db_lock, self._connect() as conn:
