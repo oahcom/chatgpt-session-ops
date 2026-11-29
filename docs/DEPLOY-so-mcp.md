@@ -769,9 +769,15 @@ same-conversation, and create-barrier ordering even if a caller bypasses the
 in-process scheduler. A failed Job with `outcome_unknown=1` remains a durable
 reservation blocker: sends on its known account/conversation wait for explicit
 reconciliation; an unknown create or unresolvable account blocks new sends and
-rotation. UNKNOWN is never treated as a free worker/account slot and is never
-automatically replayed. The process lock remains mandatory; these claim checks
-are not permission to run multiple service processes.
+rotation. A WorkItem receipt with a durable HTTP 200 response-header checkpoint
+also retains its original `user_message_id`; after restart it is re-queued
+only for a read-only conversation GET, exact prompt/message/assistant-child
+verification, and archive finalization. That recovery path never issues a
+second conversation POST. A `POST_STARTED` receipt without the accepted
+checkpoint remains `OUTCOME_UNKNOWN` and is never automatically replayed.
+UNKNOWN is never treated as a free worker/account slot. The process lock remains
+mandatory; these claim checks are not permission to run multiple service
+processes.
 
 Each job is claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
 conditional `queued` to `running` update. The default direct-client constructor
