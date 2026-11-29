@@ -19,6 +19,21 @@ class SoMcpServiceUnitTests(unittest.TestCase):
         )
         self.assertNotIn("/opt/so-mcp", self.unit)
 
+    def test_deployment_archive_includes_runtime_import_dependencies(self):
+        paths_file = Path(__file__).resolve().parents[1] / "deploy" / "paths.txt"
+        managed_paths = {
+            line.strip()
+            for line in paths_file.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        }
+        for required in (
+            "src/session_ops/chatgpt_direct_client.py",
+            "scripts/chatgpt_send.py",
+            "scripts/pow_solver.py",
+        ):
+            with self.subTest(path=required):
+                self.assertIn(required, managed_paths)
+
     def test_service_runs_with_account_vault_group(self):
         self.assertIn("User=ubuntu", self.unit)
         self.assertIn("Group=chatgpt-sender", self.unit)
