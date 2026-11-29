@@ -10,13 +10,16 @@ No shell, no retry, no network, no MCP, no third-party dependency.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
+import selectors
 import signal
 import subprocess
-import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Sequence
 
 CONTRACT_VERSION = "0.1"
@@ -51,6 +54,153 @@ MAX_RESULTS = 50
 MAX_STDOUT_BYTES = 65_536
 MAX_STDERR_BYTES = 4_096
 MAX_REQUEST_ID_BYTES = 128
+MAX_JSON_DEPTH = 64
+RESERVED_METADATA_KEY = "_so_contract"
+PROVENANCE_SOURCE_TYPES = frozenset(
+    {"conversation", "user_instruction", "execution_result", "external_reference"}
+)
+_RFC3339_UTC = re.compile(
+    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-5][0-9](?:\.[0-9]{1,9})?(?:Z|\+00:00)$"
+)
+
+
+_RUST_UNICODE_WHITESPACE = (
+    " \t\n\r\v\f\u0085\u00a0\u1680\u2000\u2001\u2002\u2003"
+    "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
+    "\u202f\u205f\u3000"
+)
+
+
+def _utf8_size_bounded(value: str, limit: int) -> int:
+    """Count UTF-8 bytes without allocating an encoded copy of an oversized string."""
+    size = 0
+    for char in value:
+        codepoint = ord(char)
+        if codepoint <= 0x7F:
+            size += 1
+        elif codepoint <= 0x7FF:
+            size += 2
+        elif 0xD800 <= codepoint <= 0xDFFF:
+            raise ValueError("string contains an invalid Unicode surrogate")
+        elif codepoint <= 0xFFFF:
+            size += 3
+        else:
+            size += 4
+        if size > limit:
+            return size
+    return size
+
+
+def _valid_nonempty_text(value: Any, limit: int) -> bool:
+    if not isinstance(value, str) or not value:
+        return False
+    try:
+        size = _utf8_size_bounded(value, limit)
+    except ValueError:
+        return False
+    return size <= limit and not _is_blank_text(value)
+
+
+def _is_blank_text(value: str) -> bool:
+    """Match Rust char::is_whitespace/str::trim, excluding Python's extra C0 set."""
+    return not value.strip(_RUST_UNICODE_WHITESPACE)
+
+
+def _encode_json_bounded(value: Any, limit: int, *, newline: bool = False) -> bytearray:
+    """Encode JSON incrementally; reject oversized/deep values before building a frame."""
+    budget = 0
+
+    def charge(amount: int) -> None:
+        nonlocal budget
+        budget += amount
+        if budget > limit:
+            raise ValueError("JSON value exceeds the %d-byte limit" % limit)
+
+    def validate(item: Any, depth: int) -> None:
+        if depth > MAX_JSON_DEPTH:
+            raise ValueError("JSON nesting exceeds %d levels" % MAX_JSON_DEPTH)
+        if item is None:
+            charge(4)
+        elif item is True:
+            charge(4)
+        elif item is False:
+            charge(5)
+        elif isinstance(item, str):
+            charge(_utf8_size_bounded(item, limit) + 2)
+        elif isinstance(item, int):
+            if item.bit_length() > limit * 4:
+                raise ValueError("integer exceeds JSON byte budget")
+            charge(len(str(item)))
+        elif isinstance(item, float):
+            if not math.isfinite(item):
+                raise ValueError("non-finite numbers are not valid JSON")
+            charge(len(repr(item)))
+        elif isinstance(item, dict):
+            charge(2)
+            for index, (key, child) in enumerate(item.items()):
+                if not isinstance(key, str):
+                    raise TypeError("JSON object keys must be strings")
+                if index:
+                    charge(1)
+                charge(_utf8_size_bounded(key, limit) + 3)
+                validate(child, depth + 1)
+        elif isinstance(item, (list, tuple)):
+            charge(2)
+            for index, child in enumerate(item):
+                if index:
+                    charge(1)
+                validate(child, depth + 1)
+        else:
+            raise TypeError("value of type %s is not JSON serializable" % type(item).__name__)
+
+    validate(value, 1)
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+    output = bytearray()
+    total = 0
+    suffix = b"\n" if newline else b""
+    for chunk in encoder.iterencode(value):
+        encoded = chunk.encode("utf-8")
+        total += len(encoded)
+        if total + len(suffix) > limit:
+            raise ValueError("JSON value exceeds the %d-byte limit" % limit)
+        output.extend(encoded)
+    output.extend(suffix)
+    return output
+
+
+def _valid_work_item_id(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 39 or not value.startswith("wi_"):
+        return False
+    try:
+        parsed = uuid.UUID(value[3:])
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return parsed.version == 4 and str(parsed) == value[3:]
+
+
+def _valid_utc_timestamp(value: Any) -> bool:
+    if not isinstance(value, str) or not _RFC3339_UTC.fullmatch(value):
+        return False
+    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        parsed = datetime.fromisoformat(normalized)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() == timedelta(0)
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("non-finite JSON constant %s is not permitted" % value)
+
+
+def _is_finite_unit_interval(value: Any) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return False
+    return math.isfinite(number) and 0.0 <= number <= 1.0
 
 
 @dataclass(frozen=True)
@@ -106,134 +256,266 @@ def _bounded(text: str | None) -> str:
 
 
 def _run_bounded_process(
-    command: Sequence[str], request: bytes, timeout_seconds: float
-) -> tuple[int, bytes, bytes, bool, bool]:
-    """Run one adapter call under a single deadline and bound both output pipes."""
-    deadline = time.monotonic() + timeout_seconds
-    process = subprocess.Popen(
-        list(command),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        shell=False,
-        start_new_session=(os.name == "posix"),
-        bufsize=0,
+    command: Sequence[str], request: bytes | bytearray, timeout_seconds: float
+) -> tuple[int, bytearray, bytearray, bool, bool, bool]:
+    """Run one adapter call with hard byte caps and a single monotonic deadline."""
+    if os.name == "posix":
+        return _run_bounded_process_posix(command, request, timeout_seconds)
+    raise OSError(
+        "Windows Memory Adapter execution is disabled until a retained primary-thread "
+        "handle and cancellable overlapped pipe I/O are implemented and verified"
     )
-    overflow = threading.Event()
-    output: dict[str, bytes] = {"stdout": b"", "stderr": b""}
 
-    def remaining() -> float:
-        return max(0.0, deadline - time.monotonic())
+
+def _run_bounded_process_posix(
+    command: Sequence[str], request: bytes | bytearray, timeout_seconds: float
+) -> tuple[int, bytearray, bytearray, bool, bool, bool]:
+    """Use nonblocking pipes so inherited pipe holders cannot extend the deadline."""
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    if not all(hasattr(os, name) for name in ("waitid", "P_PID", "WEXITED", "WNOHANG", "WNOWAIT")):
+        raise OSError("safe POSIX process-group cleanup requires waitid(WNOWAIT)")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise OSError("safe POSIX process-group cleanup requires the default SIGCHLD disposition")
+    selector = selectors.DefaultSelector()
+    try:
+        process = subprocess.Popen(
+            list(command),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=True,
+            bufsize=0,
+        )
+    except BaseException:
+        selector.close()
+        raise
+    stdout = bytearray()
+    stderr = bytearray()
+    offset = 0
+    request_view = memoryview(request)
+    timed_out = False
+    overflow = False
+    io_error = False
+    group_identity_held = True
+
+    def register_pipe(pipe, events: int, kind: str) -> None:
+        os.set_blocking(pipe.fileno(), False)
+        selector.register(pipe, events, kind)
+
+    def close_pipe(pipe) -> None:
+        try:
+            selector.unregister(pipe)
+        except (KeyError, ValueError):
+            pass
+        try:
+            pipe.close()
+        except OSError:
+            pass
 
     def stop_group() -> None:
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
+        nonlocal group_identity_held, io_error
+        if not group_identity_held:
+            return
+        def terminate_direct_child_after_identity_error() -> None:
+            nonlocal group_identity_held, io_error
+            group_identity_held = False
+            io_error = True
+            try:
                 process.kill()
-        except (OSError, ProcessLookupError):
-            pass
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1.0)
+            except ChildProcessError:
+                process.returncode = -signal.SIGCHLD
+            except subprocess.TimeoutExpired:
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                try:
+                    process.wait(timeout=1.0)
+                except ChildProcessError:
+                    process.returncode = -signal.SIGCHLD
 
-    def drain(name: str, pipe, limit: int) -> None:
-        chunks = bytearray()
-        try:
-            while len(chunks) <= limit:
-                chunk = pipe.read(min(8192, limit + 1 - len(chunks)))
-                if not chunk:
+        identity_deadline = min(deadline, time.monotonic() + 0.05)
+        interrupted = 0
+        while True:
+            try:
+                os.waitid(
+                    os.P_PID, process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                )
+                break
+            except InterruptedError:
+                interrupted += 1
+                if interrupted >= 16 or time.monotonic() >= identity_deadline:
+                    # EINTR does not consume the child's wait status. Popen.wait
+                    # has not run, and exclusive wait ownership is a precondition,
+                    # so the unreaped leader still pins this private PGID. Kill the
+                    # group now, before reaping the leader, rather than leaking
+                    # descendants via a direct-child-only fallback.
+                    io_error = True
                     break
-                chunks.extend(chunk)
-                if len(chunks) > limit:
-                    overflow.set()
-                    stop_group()
-                    break
-        finally:
-            output[name] = bytes(chunks)
-            pipe.close()
-
-    stdout_thread = threading.Thread(
-        target=drain,
-        args=("stdout", process.stdout, MAX_STDOUT_BYTES),
-        name="memory-adapter-stdout-drain",
-        daemon=True,
-    )
-    stderr_thread = threading.Thread(
-        target=drain,
-        args=("stderr", process.stderr, MAX_STDERR_BYTES),
-        name="memory-adapter-stderr-drain",
-        daemon=True,
-    )
-    stdout_thread.start()
-    stderr_thread.start()
-
-    def write_request() -> None:
+                continue
+            except ChildProcessError:
+                # If the leader is no longer waitable, the numeric PGID may have
+                # been reused. Fail closed: never signal without fresh identity proof.
+                group_identity_held = False
+                process.returncode = -signal.SIGCHLD
+                io_error = True
+                return
+            except OSError:
+                # The identity check failed for a reason other than ECHILD.
+                # Do not signal the group; kill and reap only the still-waitable
+                # direct child, then surface the transport failure.
+                terminate_direct_child_after_identity_error()
+                return
         try:
-            process.stdin.write(request)
-            process.stdin.flush()
-        except (BrokenPipeError, OSError):
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
-        finally:
+        except OSError:
+            io_error = True
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+    try:
+        register_pipe(process.stdout, selectors.EVENT_READ, "stdout")
+        register_pipe(process.stderr, selectors.EVENT_READ, "stderr")
+        if request:
+            register_pipe(process.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
             process.stdin.close()
 
-    writer = threading.Thread(
-        target=write_request,
-        name="memory-adapter-request-writer",
-        daemon=True,
-    )
-    writer.start()
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            events = selector.select(remaining)
+            if not events:
+                timed_out = True
+                break
+            for key, _ in events:
+                pipe = key.fileobj
+                kind = key.data
+                if kind == "stdin":
+                    try:
+                        written = os.write(pipe.fileno(), request_view[offset:offset + 8192])
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        io_error = offset < len(request)
+                        close_pipe(pipe)
+                        if io_error:
+                            break
+                        continue
+                    if written <= 0:
+                        io_error = offset < len(request)
+                        close_pipe(pipe)
+                        if io_error:
+                            break
+                        continue
+                    offset += written
+                    if offset >= len(request):
+                        close_pipe(pipe)
+                    continue
 
-    timed_out = False
-    try:
-        process.wait(timeout=remaining())
-    except subprocess.TimeoutExpired:
-        timed_out = True
+                target = stdout if kind == "stdout" else stderr
+                limit = MAX_STDOUT_BYTES if kind == "stdout" else MAX_STDERR_BYTES
+                remaining_bytes = limit + 1 - len(target)
+                try:
+                    chunk = os.read(pipe.fileno(), min(8192, remaining_bytes))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    io_error = True
+                    close_pipe(pipe)
+                    break
+                if not chunk:
+                    close_pipe(pipe)
+                    continue
+                target.extend(chunk)
+                if len(target) > limit:
+                    overflow = True
+                    break
+            if overflow or io_error:
+                break
 
-    if overflow.is_set():
-        stop_group()
+        if not timed_out and not overflow and not io_error:
+            # Observe exit without reaping. The unreaped session leader keeps its
+            # PID/PGID reserved, so killpg cannot target a reused numeric group ID.
+            # Always tear down the private group before Popen.wait() releases it;
+            # this also catches descendants that deliberately closed every pipe.
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                try:
+                    child_state = os.waitid(
+                        os.P_PID, process.pid,
+                        os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                    )
+                except InterruptedError:
+                    continue
+                except ChildProcessError:
+                    # Another reaper consumed the leader's wait status. Its
+                    # numeric PID/PGID is no longer safe to signal.
+                    group_identity_held = False
+                    process.returncode = -signal.SIGCHLD
+                    io_error = True
+                    break
+                if child_state is not None and child_state.si_pid == process.pid:
+                    stop_group()
+                    break
+                time.sleep(min(0.01, remaining))
 
-    # The writer, direct-child wait, and both pipe drains share the same
-    # absolute deadline. A direct child may exit while a descendant keeps the
-    # inherited stdout/stderr descriptors open, so process.wait() alone is not
-    # sufficient to establish completion.
-    for thread in (writer, stdout_thread, stderr_thread):
-        thread.join(timeout=remaining())
+        if timed_out or overflow or io_error:
+            stop_group()
 
-    if time.monotonic() >= deadline:
-        timed_out = True
+        if process.returncode is None and group_identity_held:
+            try:
+                process.wait(timeout=1.0 if timed_out or overflow or io_error else max(0.0, deadline - time.monotonic()))
+                group_identity_held = False
+            except ChildProcessError:
+                group_identity_held = False
+                process.returncode = -signal.SIGCHLD
+                io_error = True
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                stop_group()
+                process.kill()
+                process.wait(timeout=1.0)
+                group_identity_held = False
+    except BaseException:
+        if process.returncode is None and group_identity_held:
+            stop_group()
+            try:
+                process.wait(timeout=1.0)
+                group_identity_held = False
+            except ChildProcessError:
+                group_identity_held = False
+                process.returncode = -signal.SIGCHLD
+                io_error = True
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=1.0)
+                group_identity_held = False
+        raise
+    finally:
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None:
+                close_pipe(pipe)
+        selector.close()
 
-    if any(thread.is_alive() for thread in (writer, stdout_thread, stderr_thread)):
-        if time.monotonic() >= deadline:
-            timed_out = True
-        stop_group()
+    return process.returncode, stdout, stderr, timed_out, overflow, io_error
 
-    if timed_out or overflow.is_set():
-        stop_group()
 
-    # Reap the direct child and finish thread cleanup with a separate, finite
-    # cleanup budget. Never perform an unbounded wait/join after the deadline.
-    cleanup_seconds = 0.25
-    try:
-        process.wait(timeout=cleanup_seconds)
-    except subprocess.TimeoutExpired:
-        stop_group()
-        process.kill()
-        try:
-            process.wait(timeout=cleanup_seconds)
-        except subprocess.TimeoutExpired:
-            # The process was killed; preserve bounded return even if the OS
-            # has not made the exit observable within the cleanup allowance.
-            pass
-
-    cleanup_deadline = time.monotonic() + cleanup_seconds
-    for thread in (writer, stdout_thread, stderr_thread):
-        thread.join(timeout=max(0.0, cleanup_deadline - time.monotonic()))
-
-    return (
-        process.returncode if process.returncode is not None else -signal.SIGKILL,
-        output["stdout"],
-        output["stderr"],
-        timed_out,
-        overflow.is_set(),
-    )
 
 class MemoryAdapterClient:
     def __init__(
@@ -242,8 +524,19 @@ class MemoryAdapterClient:
         *,
         timeout_seconds: float = 10.0,
     ) -> None:
+        if (not isinstance(command, (list, tuple)) or not command
+                or any(not isinstance(part, str) or not part for part in command)):
+            raise ValueError("command must be a non-empty argv sequence of strings")
+        try:
+            timeout_value = float(timeout_seconds)
+        except (TypeError, OverflowError, ValueError):
+            timeout_value = float("nan")
+        if (isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_value) or timeout_value <= 0):
+            raise ValueError("timeout_seconds must be a finite positive number")
         self.command = tuple(command)
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = timeout_value
 
     # -- protocol ---------------------------------------------------------
 
@@ -253,9 +546,11 @@ class MemoryAdapterClient:
         payload: dict[str, Any],
         request_id: str,
     ) -> dict[str, Any]:
+        if not _valid_nonempty_text(request_id, MAX_REQUEST_ID_BYTES):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "request_id must be a non-empty string")
         try:
-            request_id_bytes = len(request_id.encode("utf-8"))
-        except UnicodeEncodeError as exc:
+            request_id_bytes = _utf8_size_bounded(request_id, MAX_REQUEST_ID_BYTES)
+        except ValueError as exc:
             raise MemoryAdapterError("INVALID_REQUEST", request_id, str(exc))
         if request_id_bytes > MAX_REQUEST_ID_BYTES:
             raise MemoryAdapterError("INVALID_REQUEST", request_id, "request_id exceeds the 128-byte limit")
@@ -266,19 +561,12 @@ class MemoryAdapterClient:
             "payload": payload,
         }
         try:
-            request_bytes = (
-                json.dumps(
-                    request, ensure_ascii=False, allow_nan=False, separators=(",", ":")
-                ).encode("utf-8")
-                + b"\n"
-            )
-        except (TypeError, ValueError, UnicodeError) as exc:
+            request_bytes = _encode_json_bounded(request, MAX_REQUEST_BYTES, newline=True)
+        except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
             raise MemoryAdapterError("INVALID_REQUEST", request_id, str(exc))
-        if len(request_bytes) > MAX_REQUEST_BYTES:
-            raise MemoryAdapterError("INVALID_REQUEST", request_id, "request exceeds the 65536-byte frame limit")
 
         try:
-            returncode, stdout, stderr, timed_out, overflow = _run_bounded_process(
+            returncode, stdout, stderr, timed_out, overflow, io_error = _run_bounded_process(
                 self.command, request_bytes, self.timeout_seconds
             )
         except FileNotFoundError as exc:
@@ -311,6 +599,11 @@ class MemoryAdapterClient:
                 "SERIALIZATION_ERROR", request_id,
                 "memory adapter output exceeded the protocol byte limit",
             )
+        if io_error:
+            raise MemoryAdapterError(
+                "ADAPTER_CRASHED", request_id,
+                "memory adapter subprocess I/O failed or left a background process-group member",
+            )
         if returncode != 0:
             raise MemoryAdapterError(
                 "ADAPTER_CRASHED",
@@ -320,29 +613,15 @@ class MemoryAdapterClient:
             )
 
         try:
-            stdout_text = stdout.decode("utf-8")
-        except UnicodeDecodeError as exc:
+            if not stdout.endswith(b"\n") or stdout.count(b"\n") != 1:
+                raise ValueError("memory adapter response must be exactly one LF-terminated JSON line")
+            stdout_text = stdout[:-1].decode("utf-8")
+        except (UnicodeDecodeError, ValueError) as exc:
             raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, str(exc))
-        lines = [
-            line for line in stdout_text.splitlines() if line.strip()
-        ]
-        if not lines:
-            raise MemoryAdapterError(
-                "SERIALIZATION_ERROR",
-                request_id,
-                "memory adapter produced no protocol response",
-            )
-        if len(lines) > 1:
-            raise MemoryAdapterError(
-                "SERIALIZATION_ERROR",
-                request_id,
-                "memory adapter produced %d protocol lines, expected 1"
-                % len(lines),
-            )
 
         try:
-            response = json.loads(lines[0])
-        except ValueError as exc:
+            response = json.loads(stdout_text, parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError) as exc:
             raise MemoryAdapterError(
                 "SERIALIZATION_ERROR",
                 request_id,
@@ -353,6 +632,13 @@ class MemoryAdapterClient:
                 "SERIALIZATION_ERROR",
                 request_id,
                 "memory adapter response is not a JSON object",
+            )
+        try:
+            _encode_json_bounded(response, MAX_STDOUT_BYTES)
+        except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR", request_id,
+                "memory adapter response exceeds JSON structure limits: %s" % exc,
             )
         if response.get("request_id") != request_id:
             raise MemoryAdapterError(
@@ -416,19 +702,39 @@ class MemoryAdapterClient:
         provenance: MemoryProvenance,
         metadata: dict[str, Any] | None = None,
     ) -> StoredMemory:
-        if not isinstance(content, str) or not content.strip():
+        if not _valid_work_item_id(work_item_id):
+            raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
+        if not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
+            raise MemoryAdapterError("INVALID_ID", None, "session_id must be a non-empty string")
+        if not isinstance(content, str):
             raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
         try:
-            content_bytes = len(content.encode("utf-8"))
-        except UnicodeEncodeError as exc:
+            content_bytes = _utf8_size_bounded(content, MAX_CONTENT_BYTES)
+        except ValueError as exc:
             raise MemoryAdapterError("INVALID_CONTENT", None, str(exc))
         if content_bytes > MAX_CONTENT_BYTES:
             raise MemoryAdapterError("INVALID_CONTENT", None, "content exceeds the 8192-byte UTF-8 limit")
+        if not content or _is_blank_text(content):
+            raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
+        if not isinstance(provenance, MemoryProvenance):
+            raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance must be a MemoryProvenance value")
+        if (not isinstance(provenance.source_type, str)
+                or provenance.source_type not in PROVENANCE_SOURCE_TYPES
+                or not _valid_nonempty_text(provenance.source_type, MAX_REQUEST_BYTES)
+                or not _valid_nonempty_text(provenance.source_id, MAX_REQUEST_BYTES)
+                or not _valid_nonempty_text(provenance.captured_at, MAX_REQUEST_BYTES)
+                or not _valid_utc_timestamp(provenance.captured_at)):
+            raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance requires source_type, source_id, and a UTC RFC3339 captured_at")
         metadata_value = {} if metadata is None else metadata
         if not isinstance(metadata_value, dict) or len(metadata_value) > MAX_METADATA_PROPERTIES:
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
         if any(not isinstance(key, str) for key in metadata_value):
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
+        if RESERVED_METADATA_KEY in metadata_value:
+            raise MemoryAdapterError(
+                "INVALID_PROVENANCE", None,
+                "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
+            )
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
@@ -464,16 +770,24 @@ class MemoryAdapterClient:
         limit: int = 10,
         threshold: float = 0.34,
     ) -> RetrieveResult:
-        if not isinstance(query, str) or not query.strip():
+        if not _valid_work_item_id(work_item_id):
+            raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
+        if session_id is not None and not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
+            raise MemoryAdapterError("INVALID_ID", None, "session_id must be a non-empty string when supplied")
+        if not isinstance(query, str):
             raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
         try:
-            query_bytes = len(query.encode("utf-8"))
-        except UnicodeEncodeError as exc:
+            query_bytes = _utf8_size_bounded(query, MAX_QUERY_BYTES)
+        except ValueError as exc:
             raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
         if query_bytes > MAX_QUERY_BYTES:
             raise MemoryAdapterError("INVALID_REQUEST", None, "query exceeds the 8192-byte UTF-8 limit")
+        if not query or _is_blank_text(query):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RESULTS:
             raise MemoryAdapterError("INVALID_REQUEST", None, "limit must be between 1 and 50")
+        if not _is_finite_unit_interval(threshold):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "threshold must be a finite number between 0 and 1")
         request_id = str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
@@ -502,7 +816,7 @@ class MemoryAdapterClient:
                     "memory adapter returned a non-object entry",
                 )
             entry_work_item_id = raw.get("work_item_id")
-            if entry_work_item_id != work_item_id:
+            if not isinstance(entry_work_item_id, str) or entry_work_item_id != work_item_id:
                 raise MemoryAdapterError(
                     "SCOPE_VIOLATION",
                     request_id,
@@ -511,8 +825,7 @@ class MemoryAdapterClient:
                 )
             entry_session_id = raw.get("session_id")
             if (
-                not isinstance(entry_session_id, str)
-                or not entry_session_id.strip()
+                not _valid_nonempty_text(entry_session_id, MAX_REQUEST_BYTES)
                 or entry_session_id.strip() != entry_session_id
             ):
                 raise MemoryAdapterError(
@@ -528,31 +841,50 @@ class MemoryAdapterClient:
                     "memory adapter returned an entry outside the requested "
                     "session scope",
                 )
+            memory_id = raw.get("memory_id")
+            if not _valid_nonempty_text(memory_id, MAX_REQUEST_ID_BYTES):
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR", request_id,
+                    "entry is malformed: invalid memory_id",
+                )
             raw_content = raw.get("content")
             try:
                 raw_content_bytes = (
-                    len(raw_content.encode("utf-8"))
+                    _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES)
                     if isinstance(raw_content, str)
                     else MAX_CONTENT_BYTES + 1
                 )
-            except UnicodeEncodeError:
+            except ValueError:
                 raw_content_bytes = MAX_CONTENT_BYTES + 1
-            if raw_content_bytes > MAX_CONTENT_BYTES:
+            if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or _is_blank_text(raw_content):
                 raise MemoryAdapterError(
                     "SERIALIZATION_ERROR",
                     request_id,
                     "memory adapter returned content exceeding the 8192-byte UTF-8 limit",
                 )
+            provenance = raw.get("provenance")
+            if not isinstance(provenance, dict):
+                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance")
+            try:
+                _encode_json_bounded(provenance, MAX_STDOUT_BYTES)
+            except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance: %s" % exc)
+            created_at = raw.get("created_at")
+            if not _valid_nonempty_text(created_at, MAX_REQUEST_ID_BYTES) or not _valid_utc_timestamp(created_at):
+                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid created_at")
+            score = raw.get("score")
+            if not _is_finite_unit_interval(score):
+                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "entry is malformed: invalid score")
             try:
                 entries.append(
                     RetrievedMemory(
-                        memory_id=str(raw["memory_id"]),
+                        memory_id=memory_id,
                         work_item_id=entry_work_item_id,
                         session_id=entry_session_id,
                         content=raw_content,
-                        provenance=dict(raw.get("provenance") or {}),
-                        created_at=str(raw["created_at"]),
-                        score=float(raw["score"]),
+                        provenance=provenance,
+                        created_at=created_at,
+                        score=float(score),
                     )
                 )
             except (KeyError, TypeError, ValueError) as exc:
