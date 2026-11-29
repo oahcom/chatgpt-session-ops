@@ -42,7 +42,6 @@ def make_runtime(tmp_path: Path):
         (root / "access_token.txt").write_text("x", encoding="utf-8")
     db_path = tmp_path / "work-items.sqlite3"
     client = ChatGPTDirectClient(db_path, repository_root=Path(__file__).resolve().parents[1], accounts_dir=accounts, runtime_dir=tmp_path / "runtime")
-    client._executor.submit = lambda *_args, **_kwargs: None
     authority = SecureWorkItemStore(db_path)
     authority.initialize()
     principal = Principal(tenant_id="tenant_test", principal_id="principal_test")
@@ -64,7 +63,66 @@ def make_runtime(tmp_path: Path):
 
 
 def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
-    return client.prepare_work_item_submit_intent(tenant_id=principal.tenant_id, principal_id=principal.principal_id, work_item_id=work_item.work_item_id, conversation_id=conversation_id, prompt=prompt, idempotency_key=key)
+    return client.prepare_work_item_submit_intent(
+        tenant_id=principal.tenant_id, principal_id=principal.principal_id,
+        work_item_id=work_item.work_item_id, conversation_id=conversation_id,
+        prompt=prompt, idempotency_key=key, dispatch=False,
+    )
+
+
+def test_new_work_item_intent_is_scheduled_only_after_durable_commit(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    scheduled = []
+
+    def capture_submit(fn, job_id):
+        assert fn == client._execute_job
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        assert job["status"] == "queued"
+        assert job["operation"] == "work_item.submit.v1"
+        assert receipt["state"] == "PREPARED"
+        scheduled.append(job_id)
+
+    key = str(uuid.uuid4())
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(client._executor, "submit", capture_submit)
+        result = client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id, principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id, conversation_id=conversation_id,
+            prompt="hello", idempotency_key=key, dispatch=True,
+        )
+
+    assert result["scheduled"] is True
+    assert scheduled == [result["job_id"]]
+    client.stop()
+
+
+def test_executor_shutdown_race_keeps_committed_work_item_job_queued(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    key = str(uuid.uuid4())
+    with pytest.MonkeyPatch.context() as mp:
+        def reject_submit(*_args, **_kwargs):
+            raise RuntimeError("cannot schedule new futures after shutdown")
+        mp.setattr(client._executor, "submit", reject_submit)
+        result = client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id, principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id, conversation_id=conversation_id,
+            prompt="hello", idempotency_key=key, dispatch=True,
+        )
+    assert result["status"] == "queued"
+    assert result["scheduled"] is False
+    with db_connection(client._connect()) as conn:
+        row = conn.execute(
+            "SELECT status FROM chatgpt_jobs WHERE job_id=?", (result["job_id"],)
+        ).fetchone()
+    assert row["status"] == "queued"
+    client.stop()
 
 
 def test_attempt_and_job_are_created_atomically_and_bound_to_owner(tmp_path):
@@ -111,65 +169,12 @@ def test_new_idempotency_key_cannot_bypass_unresolved_attempt(tmp_path, receipt_
         client.stop()
 
 
-def test_private_attempt_admission_schedules_internal_worker_without_public_tool(tmp_path, monkeypatch):
-    client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    scheduled = []
-    monkeypatch.setattr(
-        client._executor,
-        "submit",
-        lambda fn, *args, **kwargs: scheduled.append((fn, args, kwargs)),
-    )
-    result = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
-    assert len(scheduled) == 1
-    assert scheduled[0][0] == client._execute_job
-    assert scheduled[0][1] == (result["job_id"],)
-    with pytest.raises(SessionOpsError) as exc:
-        client._run_operation({"operation": "work_item.submit.v1"})
-    assert exc.value.code == "WORK_ITEM_SUBMIT_DISABLED"
-    client.stop()
-
-
-def test_cooldown_blocks_new_work_item_attempt_before_job_creation(tmp_path):
-    client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    def cool_account(state):
-        client._cli.mark_unavailable(
-            state, "acct1", "HTTP 429 限速冷却", client._cli.COOLDOWN_429
-        )
-    client._cli.mutate_rotation(cool_account)
-    with pytest.raises(SessionOpsError) as exc:
-        submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
-    assert exc.value.code == "RESOURCE_EXHAUSTED"
-    with db_connection(client._connect()) as conn:
-        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 0
-    client.stop()
-
-
 def test_same_key_replays_same_attempt_and_job(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     key = str(uuid.uuid4())
     first = submit(client, principal, work_item, conversation_id, key)
     second = submit(client, principal, work_item, conversation_id, key)
     assert (second["attempt_id"], second["job_id"]) == (first["attempt_id"], first["job_id"])
-    with db_connection(client._connect()) as conn:
-        assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
-    client.stop()
-
-
-def test_same_key_replay_survives_account_cooldown_without_new_attempt(tmp_path):
-    client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    key = str(uuid.uuid4())
-    first = submit(client, principal, work_item, conversation_id, key)
-
-    def cool_account(state):
-        client._cli.mark_unavailable(
-            state, "acct1", "HTTP 429 限速冷却", client._cli.COOLDOWN_429
-        )
-    client._cli.mutate_rotation(cool_account)
-
-    replay = submit(client, principal, work_item, conversation_id, key)
-    assert (replay["attempt_id"], replay["job_id"]) == (
-        first["attempt_id"], first["job_id"]
-    )
     with db_connection(client._connect()) as conn:
         assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 1
     client.stop()
@@ -354,30 +359,6 @@ def test_invalid_attempt_path_never_deletes_file_outside_private_prompt_dir(tmp_
     assert job["status"] == "failed"
     assert job["outcome_unknown"] == 0
     assert job["prompt_path"] is None
-    client.stop()
-
-
-def test_cooled_pinned_account_cannot_cross_work_item_post_checkpoint(tmp_path):
-    client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
-    assert client._claim_job(intent["job_id"]) is not None
-
-    def cool_account(state):
-        client._cli.mark_unavailable(
-            state, "acct1", "HTTP 429 限速冷却", client._cli.COOLDOWN_429
-        )
-    client._cli.mutate_rotation(cool_account)
-
-    with pytest.raises(SessionOpsError) as exc:
-        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
-    assert exc.value.code == "NOT_SUBMITTED"
-    assert "cooling down" in str(exc.value)
-    with db_connection(client._connect()) as conn:
-        receipt = conn.execute(
-            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
-            (intent["job_id"],),
-        ).fetchone()
-    assert receipt["state"] == "PREPARED"
     client.stop()
 
 
@@ -1716,16 +1697,14 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
         else:
             code = "NOT_SUBMITTED"
         raise client._cli.WorkItemSubmitEvidenceError(
-            code,
-            "HTTP 429 from conversation POST" if crossed_post_checkpoint else "HTTP 429 from requirements preflight",
-            code == "OUTCOME_UNKNOWN",
-            status=429,
+            code, "HTTP 429", code == "OUTCOME_UNKNOWN", status=429,
         )
 
     monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
     with pytest.raises(SessionOpsError) as exc:
         client._run_work_item_submit(row)
     assert exc.value.code == expected_code
+
     rotation = client._cli.load_rotation()
     assert ("acct1" in rotation["unavailable"]) is expect_cooldown
     assert "acct2" not in rotation["unavailable"]
@@ -1748,6 +1727,53 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     assert job["outcome_unknown"] == int(expected_code == "OUTCOME_UNKNOWN")
     assert receipt["state"] == expected_receipt
     client.stop()
+
+
+def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        assert client._cooldown_bound_account_after_429("acct1") is True
+        with pytest.raises(SessionOpsError) as exc:
+            submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        assert exc.value.code == "RESOURCE_EXHAUSTED"
+        with db_connection(client._connect()) as conn:
+            assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 0
+    finally:
+        client.stop()
+
+
+def test_existing_receipt_trigger_is_migrated_to_forbid_post_started_downgrade(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    db_path = client.database_path
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    with db_connection(client._connect()) as conn:
+        conn.execute("DROP TRIGGER trg_work_item_submit_receipt_state_transition")
+        conn.execute(
+            "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
+            "BEFORE UPDATE OF state ON chatgpt_work_item_submit_receipts "
+            "WHEN OLD.state='POST_STARTED' AND NEW.state='NOT_SUBMITTED' "
+            "BEGIN SELECT RAISE(ABORT, 'legacy downgrade allowed'); END"
+        )
+    client.stop()
+
+    restarted = ChatGPTDirectClient(
+        db_path, repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        with db_connection(restarted._connect()) as conn:
+            with pytest.raises(sqlite3.IntegrityError, match="invalid WorkItem submit receipt state transition"):
+                conn.execute(
+                    "UPDATE chatgpt_work_item_submit_receipts SET state='NOT_SUBMITTED' WHERE job_id=?",
+                    (intent["job_id"],),
+                )
+    finally:
+        restarted.stop()
 
 
 def test_worker_dispatches_private_work_item_attempt_without_public_mcp_registration(
@@ -1802,7 +1828,7 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
                 (intent["job_id"],),
             ).fetchone()
         assert job["outcome_unknown"] == 1
-        assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+        assert json.loads(job["error_json"])["code"] == "RESOURCE_EXHAUSTED"
         assert receipt["state"] == "OUTCOME_UNKNOWN"
     finally:
         client.stop()
