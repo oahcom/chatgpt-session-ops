@@ -8046,6 +8046,23 @@ def create_chat_rotating(prompt_file, thinking=None, result_out=None):
             )
             return finish(0, "OUTCOME_UNKNOWN", account="nologin")
 
+        if status == 413:
+            print(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "terminal": True,
+                        "terminal_cause": "HTTP_413",
+                        "account": "nologin",
+                        "outcomes": outcomes,
+                        "attempts": attempts,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return finish(1, "HTTP_413", account="nologin")
+
         outcomes["nologin"] = status
 
     else:
