@@ -1,4 +1,5 @@
 import json
+import gc
 import subprocess
 import sys
 import os
@@ -1454,6 +1455,86 @@ def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rot
         assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
     finally:
         client.stop()
+
+
+def test_gc_finalizer_releases_runtime_flock_before_cli_owner(tmp_path):
+    client = make_client(tmp_path)
+    database_path = tmp_path / "replacement.sqlite3"
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    del client
+    gc.collect()
+
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    replacement.stop()
+
+
+@pytest.mark.parametrize(
+    "marker_json",
+    [
+        '{"version":2,"accounts":{}}',
+        '{"version":1,"accounts":[]}',
+        '{"version":1,"accounts":{"invalid":{"until":9999999999}}}',
+        '{"version":1,"accounts":{"acct1":{"until":true}}}',
+        '{"version":1,"accounts":{"acct1":{"until":9999999999,"reason":7}}}',
+    ],
+)
+def test_emergency_quarantine_rejects_invalid_schema_and_entries(tmp_path, marker_json):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").write_text(marker_json, encoding="utf-8")
+    os.chmod(runtime_dir / "account-quarantine.json", 0o600)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_wrong_owner(tmp_path):
+    client = make_client(tmp_path)
+    client._quarantine_account("acct1", "429 cooldown persistence failed")
+    expected_uid = os.geteuid()
+    try:
+        with patch("src.session_ops.chatgpt_direct_client.os.geteuid", return_value=expected_uid + 1):
+            with pytest.raises(SessionOpsError) as exc:
+                client._read_emergency_quarantine()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+def test_runtime_directory_is_tightened_before_cli_locking(tmp_path):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir, 0o755)
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        assert runtime_dir.stat().st_mode & 0o777 == 0o700
+    finally:
+        replacement.stop()
 
 
 def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
