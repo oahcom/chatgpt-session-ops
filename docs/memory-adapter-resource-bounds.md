@@ -10,6 +10,7 @@ transport safety ceilings. All text limits are UTF-8 bytes, not character counts
 | Stored content | 8,192 UTF-8 bytes |
 | Retrieval query | 8,192 UTF-8 bytes |
 | Top-level metadata properties | 128 |
+| Metadata bytes | Bounded by the enclosing 65,536-byte request frame; no separate envelope cap |
 | Retrieved entries | 50 |
 | Session context entries | 6 |
 | Session context aggregate content | 49,152 UTF-8 bytes |
@@ -30,8 +31,12 @@ The implementation reuses existing frozen v0.1 error codes
 new protocol error code. `max_chars` remains an independent character-count
 budget for retrieval output.
 
-The Python client's existing per-call deadline covers request writing, child
-execution, and completion of both output streams. The budget numbers remain candidate ceilings pending owner/reviewer
-ratification. This change adds no MA v0.1 error code and makes no protocol-version
-change; it reuses the existing v0.1 error-code set. Owner/reviewer ratification
-of the candidate resource budgets remains required before merge/deploy.
+The Python client's existing 10-second per-call deadline covers request writing,
+child execution, and completion of both output streams. The paired resource
+profile was ratified by the delegated repository owner on 2026-11-29 for the
+v0.1 direct JSONL implementation. Metadata has no separate 8,192-byte envelope
+cap: its serialized bytes are bounded by the enclosing 65,536-byte request
+frame, alongside the 128-property ceiling. This decision adds no v0.1 error
+code and makes no protocol-version change; existing `INVALID_REQUEST`,
+`INVALID_CONTENT`, and `SERIALIZATION_ERROR` codes are reused. `max_chars`
+remains an independent character-count budget for retrieval output.
