@@ -959,6 +959,38 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _mark_account_auth_unavailable(self, account: str, reason: str) -> None:
+        """Persist an upstream 401 as a durable account-health exclusion."""
+        detail = str(reason or "upstream HTTP 401; authorized reauthentication required")
+        self._emergency_unavailable_accounts.add(account)
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'auth_unavailable', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=excluded.state, reason=excluded.reason,
+                           updated_at=excluded.updated_at""",
+                    (account, detail, _now()),
+                )
+        except Exception:
+            # A failed auth-health write must not leave the rejected identity
+            # eligible after restart. Disable admission globally and install
+            # the same fatal startup interlock used by quarantine failures.
+            self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(
+                    account, "auth_unavailable persistence failed: " + detail
+                )
+            except Exception:
+                pass
+            print(
+                "CRITICAL: auth-unavailable account state could not be persisted; "
+                "all ChatGPT account admission is disabled",
+                file=sys.stderr,
+                flush=True,
+            )
+
     def _quarantine_account(self, account: str, reason: str, *, cooldown_seconds=None):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
         try:
@@ -2504,6 +2536,10 @@ class ChatGPTDirectClient:
                             context["http_status"],
                         )
             except Exception as exc:
+                if getattr(exc, "status", None) == 401:
+                    self._mark_account_auth_unavailable(
+                        context["account"], "WorkItem upstream HTTP 401; authorized reauthentication required"
+                    )
                 if context["submitted_at"] is not None:
                     if getattr(exc, "status", None) == 429:
                         retry_after = getattr(api, "_retry_after", None)
@@ -2650,6 +2686,13 @@ class ChatGPTDirectClient:
                             retryable=True,
                         )
                     state = self._cli.load_rotation()
+                    unavailable = state.get("unavailable", {})
+                    for failed_account, failure in unavailable.items():
+                        if failed_account in active and "401" in str((failure or {}).get("reason", "")):
+                            self._mark_account_auth_unavailable(
+                                failed_account,
+                                "session.create upstream HTTP 401; authorized reauthentication required",
+                            )
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
                     account = last.get("account")
@@ -2700,6 +2743,10 @@ class ChatGPTDirectClient:
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
+        if status == 401:
+            self._mark_account_auth_unavailable(
+                account, "session.send upstream HTTP 401; authorized reauthentication required"
+            )
         if status == 429 and send_certainty == "NOT_SUBMITTED":
             # A requirements-preflight 429 is known not-submitted because no
             # conversation POST was made. A conversation-POST 429 remains UNKNOWN
@@ -2801,6 +2848,9 @@ class ChatGPTDirectClient:
         if status != 200:
             detail = f"upstream conversation read returned HTTP {status}"
             if status == 401:
+                self._mark_account_auth_unavailable(
+                    owner["account"], "session.read upstream HTTP 401; authorized reauthentication required"
+                )
                 raise SessionOpsError("UNAUTHENTICATED", detail)
             if status == 429:
                 retry_after = getattr(api, "_retry_after", None)
