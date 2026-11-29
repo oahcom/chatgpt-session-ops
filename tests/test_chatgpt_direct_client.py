@@ -729,3 +729,62 @@ def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown
     assert job["status"] == "failed"
     assert job["outcome_unknown"] is True
     assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def _assert_requirements_403_is_permission_denied(tmp_path, operation):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeApi:
+        account = "acct1"
+        last_status = 403
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+
+    api = FakeApi()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            return 403, None, None
+
+    client._cli = FakeCli()
+    arguments = {"account": "acct1"}
+    if operation == "session.send":
+        client._store_owner("conv-403", "t1", "p1", "acct1")
+        arguments.update({"conversation_id": "conv-403", "prompt": "test"})
+
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation=operation,
+        arguments=arguments, idempotency_key=f"requirements-403-{operation}",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+
+    job = client.get_job(
+        principal_id="p1", tenant_id="t1", job_id=queued["job_id"]
+    )
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "PERMISSION_DENIED"
+    assert job["outcome_unknown"] is False
+    assert job["error"]["retryable"] is False
+
+
+def test_pinned_session_create_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.create")
+
+
+def test_pinned_session_send_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.send")
