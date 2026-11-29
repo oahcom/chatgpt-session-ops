@@ -6,6 +6,8 @@ import concurrent.futures
 import json
 import os
 import stat
+import subprocess
+import sys
 import threading
 import uuid
 from datetime import datetime as RealDateTime
@@ -340,6 +342,67 @@ def test_save_reply_directory_replacement_cannot_redirect_archive_write(tmp_path
     assert len(archived) == 1
     assert archived[0].read_text(encoding="utf-8").endswith("must stay in original directory\n")
     assert list(attacker_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "mkfifo")
+    or not hasattr(os, "O_NONBLOCK")
+    or os.open not in getattr(os, "supports_dir_fd", set()),
+    reason="requires POSIX FIFO and dir_fd support",
+)
+def test_save_reply_fifo_replacement_is_rejected_without_blocking(tmp_path):
+    child = r"""
+import os
+import sys
+import uuid
+from scripts import chatgpt_send as sender
+
+base = sys.argv[1]
+api = object.__new__(sender.ChatGPTAPI)
+api.base_dir = base
+original_create = sender._atomic_create_exclusive_at
+
+def replace_with_fifo(directory_fd, filename, content):
+    original_create(directory_fd, filename, content)
+    os.unlink(filename, dir_fd=directory_fd)
+    os.mkfifo(os.path.join(base, "replies", filename), 0o600)
+
+sender._atomic_create_exclusive_at = replace_with_fifo
+try:
+    api.save_reply(
+        str(uuid.uuid4()), "prompt.txt", "reply", require_secure=True
+    )
+except OSError as exc:
+    if "unexpected type" not in str(exc):
+        raise
+    raise SystemExit(0)
+raise SystemExit("FIFO archive was accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", child, str(tmp_path)],
+        cwd=os.getcwd(),
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_save_reply_fails_closed_without_secure_directory_handle(tmp_path, monkeypatch):
+    api = object.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    monkeypatch.setattr(sender.os, "supports_dir_fd", set())
+
+    with pytest.raises(OSError, match="secure reply archive requires"):
+        api.save_reply(
+            str(uuid.uuid4()), "prompt.txt", "trusted evidence", require_secure=True
+        )
+    assert not (tmp_path / "replies").exists()
+
+    # Ordinary non-WorkItem sends retain the documented path-based fallback.
+    archive = api.save_reply(str(uuid.uuid4()), "prompt.txt", "ordinary reply")
+    assert archive and Path(archive).is_file()
 
 
 def test_legacy_direct_work_item_cli_is_disabled_before_any_send(tmp_path, monkeypatch, capsys):
