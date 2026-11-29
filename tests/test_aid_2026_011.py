@@ -304,7 +304,8 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
+        # A conversation POST 429 has no verified no-side-effect guarantee.
+        self.assertEqual(api.last_send_certainty, "UNKNOWN")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
         with (
@@ -519,6 +520,14 @@ class AID2026011Tests(unittest.TestCase):
                 m._send_prompt_impl(
                     accepted, None, prompt, new_chat=True, thinking=False
                 )
+            rate_limited = AmbiguousAPI()
+            rate_limited.status = 429
+            rate_limited.certainty = "UNKNOWN"
+            with self.assertRaises(m.RemoteSendOutcomeUnknown) as raised:
+                m._send_prompt_impl(
+                    rate_limited, None, prompt, new_chat=True, thinking=False
+                )
+            self.assertEqual(raised.exception.status, 429)
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""
@@ -653,6 +662,28 @@ class AID2026011Tests(unittest.TestCase):
         self.assertEqual(len(calls), len(LEGACY_ROTATION_PRIMARY) + 1)
         self.assertEqual(set(calls[:len(LEGACY_ROTATION_PRIMARY)]), set(LEGACY_ROTATION_PRIMARY))
         self.assertEqual(calls[len(LEGACY_ROTATION_PRIMARY)], "nologin")
+
+    def test_anonymous_transport_failure_keeps_long_cooldown(self):
+        api = StubAPI("nologin")
+        api.last_status = 0
+        attempts = []
+        with (
+            mock.patch.object(m, "ChatGPTAPI", return_value=api),
+            mock.patch.object(m, "send_prompt", return_value=(0, None, None)),
+            mock.patch("builtins.print"),
+        ):
+            status, conversation_id = m._attempt_create(
+                self.read_rotation(), "nologin", "unused-prompt.txt", attempts
+            )
+
+        self.assertEqual(status, 0)
+        self.assertIsNone(conversation_id)
+        saved = self.read_rotation()
+        self.assertEqual(
+            saved["unavailable"]["nologin"]["reason"],
+            "匿名浏览器通道不可用（CDP/Turnstile）",
+        )
+        self.assertEqual(saved["unavailable"]["nologin"]["ttl"], 1800)
 
     def test_200_without_conv_id_stops_rotation(self):
         """Assert a 200 without identity does not cause another account attempt."""
