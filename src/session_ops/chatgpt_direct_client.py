@@ -1505,6 +1505,14 @@ class ChatGPTDirectClient:
         with self._dispatch_lock:
             return job_id in self._scheduled_jobs
 
+    def _dispatch_finalization_job(self, job_id):
+        """Best-effort local-only retry for an already durable receipt."""
+        try:
+            self._executor.submit(self._finalize_work_item_job, job_id)
+        except RuntimeError:
+            return False
+        return True
+
     def prepare_work_item_submit_intent(
         self, *, tenant_id, principal_id, work_item_id, conversation_id,
         prompt, idempotency_key, account="auto", dispatch=True,
@@ -1632,7 +1640,7 @@ class ChatGPTDirectClient:
                     (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
                 ).fetchone()
                 existing_receipt = conn.execute(
-                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id "
+                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
                     "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
                     (existing_attempt["attempt_id"],) if existing_attempt else ("",),
                 ).fetchone()
@@ -1653,11 +1661,23 @@ class ChatGPTDirectClient:
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
                 conn.execute("COMMIT")
-                scheduled = (
-                    self._dispatch_queued_work_item_job(existing_job["job_id"])
-                    if dispatch and existing_job["status"] == "queued"
-                    else False
-                )
+                scheduled = False
+                if dispatch and existing_job["status"] == "queued":
+                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
+                elif (
+                    dispatch
+                    and existing_job["status"] == "failed"
+                    and existing_receipt["state"] == "EVIDENCE_DURABLE"
+                ):
+                    try:
+                        prior_error = json.loads(existing_job["error_json"] or "{}")
+                    except (TypeError, ValueError):
+                        prior_error = {}
+                    if prior_error.get("code") == "FINALIZATION_PENDING":
+                        # Same-key replay retries only the local finalizer.
+                        # The durable receipt is authoritative; never route
+                        # this Job back through the conversation POST.
+                        scheduled = self._dispatch_finalization_job(existing_job["job_id"])
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
                     "operation": operation, "status": existing_job["status"],
@@ -2358,7 +2378,11 @@ class ChatGPTDirectClient:
                         (job_id,),
                     ).fetchone()
                 if state is None or state["status"] not in ("succeeded", "failed"):
-                    raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
+                    raise SessionOpsError(
+                        "FINALIZATION_PENDING",
+                        "WorkItem finalizer did not commit a terminal Job",
+                        retryable=True,
+                    )
             else:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
@@ -2531,6 +2555,7 @@ class ChatGPTDirectClient:
                 raise SessionOpsError(
                     "FINALIZATION_PENDING",
                     "verified WorkItem evidence is durable; only local finalization may be retried",
+                    retryable=True,
                 )
             return finalized
         finally:
