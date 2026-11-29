@@ -426,6 +426,14 @@ def _insert_queued_create(client, job_id, created_at):
         )
 
 
+def test_one_dispatcher_four_collectors_is_valid_configuration(tmp_path):
+    client = make_client(tmp_path, max_workers=1, max_inflight=4, max_queue_size=9)
+    assert client._executor._max_workers == 1
+    assert client._collector_executor._max_workers == 4
+    assert client.max_inflight == 4
+    client.stop()
+
+
 def test_single_dispatcher_can_feed_four_collectors(tmp_path):
     client = make_client(tmp_path, max_workers=1, max_inflight=4, max_queue_size=9)
     for account in ("acct3", "acct6"):
@@ -837,11 +845,21 @@ def test_four_distinct_account_sends_execute_concurrently_without_live_network(t
         time.sleep(0.02)
     assert started == set(job_ids)
     assert states == {job_id: "succeeded" for job_id in job_ids}
-    assert client.max_workers == 30 and client.max_inflight == 4
+    assert client._executor._max_workers == 30
+    assert client._collector_executor._max_workers == 4
+    assert client.max_inflight == 4
 
 
 def test_direct_send_queue_rejects_non_integer_capacity_and_worker_values(tmp_path):
-    for kwargs in ({"max_queue_size": 1.5}, {"max_queue_size": True}, {"max_workers": 1.0}, {"max_workers": True}):
+    for kwargs in (
+        {"max_queue_size": 1.5},
+        {"max_queue_size": True},
+        {"max_workers": 1.0},
+        {"max_workers": True},
+        {"max_inflight": 1.5},
+        {"max_inflight": True},
+        {"max_inflight": 5},
+    ):
         try:
             ChatGPTDirectClient(
                 tmp_path / "mcp.sqlite3",
@@ -1149,7 +1167,7 @@ def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
         job_id = next(iter(job_ids))
         assert all(result["status"] == "queued" for result in results)
         # The scheduler deduplicates wake-ups for the same durable Job.
-        assert executor.submissions == [(client._execute_job, (job_id,))]
+        assert executor.submissions == [(client._dispatch_job, (job_id,))]
     finally:
         client.stop()
 
@@ -1184,7 +1202,7 @@ def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
     client._execute_job(job_id)
     assert len(executor.submissions) == 1
     function, args = executor.submissions.pop()
-    assert function == client._execute_job
+    assert function == client._dispatch_job
     assert args == (job_id, 1)
     # Exhaustion leaves the durable row queued rather than marking a remote
     # operation failed or unknown; a later idempotent replay can recover it.
@@ -1200,7 +1218,7 @@ def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
         idempotency_key="busy-claim-retry",
     )
     assert replay["job_id"] == job_id
-    assert executor.submissions == [(client._execute_job, (job_id,))]
+    assert executor.submissions == [(client._dispatch_job, (job_id,))]
 
 
 def test_idempotency_key_rejects_different_payload_or_operation(tmp_path):
