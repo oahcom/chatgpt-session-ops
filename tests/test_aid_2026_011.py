@@ -306,6 +306,26 @@ class AID2026011Tests(unittest.TestCase):
         self.assertEqual(status, 429)
         self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
 
+    def test_anonymous_status_zero_retains_long_cooldown(self):
+        with (
+            mock.patch.object(m, "ChatGPTAPI", side_effect=StubAPI),
+            mock.patch.object(m, "send_prompt", return_value=(0, None, None)),
+            mock.patch("builtins.print"),
+        ):
+            state = m.load_rotation()
+            status, conversation_id = m._attempt_create(
+                state, "nologin", "prompt.md", []
+            )
+
+        self.assertEqual(status, 0)
+        self.assertIsNone(conversation_id)
+        saved = self.read_rotation()
+        self.assertEqual(
+            saved["unavailable"]["nologin"]["reason"],
+            "匿名浏览器通道不可用（CDP/Turnstile）",
+        )
+        self.assertEqual(saved["unavailable"]["nologin"]["ttl"], 1800)
+
     def test_requirements_429_is_preserved_and_rotates_before_conversation_post(self):
         """A repeated requirements 429 is pre-POST and must cool down the account."""
         created = []
