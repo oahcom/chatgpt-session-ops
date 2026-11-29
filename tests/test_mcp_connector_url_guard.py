@@ -240,7 +240,7 @@ class TestTransitionAddressRejections(GuardTestCase):
                     self.assert_rejected(
                         "https://callback.example.test/mcp",
                         "UNSAFE_ENDPOINT",
-                        f"callback.example.test resolves to {ip}",
+                        f"callback.example.test resolves to {ipaddress.ip_address(ip)}",
                     )
 
     def test_public_transition_addresses_and_controls_allowed(self):
