@@ -5904,109 +5904,55 @@ class ChatGPTAPI:
             body = text[:limit]
             note = "\n> 已按 CHATGPT_REPLY_MAX_CHARS=%d 截断，原文 %d 字符\n" % (limit, len(text))
         archive_text = "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body)
-        if archive_key is not None:
-            if (
-                not isinstance(archive_key, str)
-                or not re.fullmatch(r"[0-9a-f]{32}", archive_key)
-                or directory_fd is None
-            ):
-                raise OSError("deterministic evidence archive requires a canonical key and secure dir_fd support")
-            filename = "reply-%s-create-%s.md" % (short, archive_key)
-            rel = "replies/" + filename
-            path = os.path.join(replies_dir, filename)
-            created_fd = None
-            try:
+        try:
+            if archive_key is not None:
+                if (
+                    not isinstance(archive_key, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", archive_key)
+                    or directory_fd is None
+                ):
+                    raise OSError("deterministic evidence archive requires a canonical key and secure dir_fd support")
+                filename = "reply-%s-create-%s.md" % (short, archive_key)
+                rel = "replies/" + filename
+                path = os.path.join(replies_dir, filename)
+                created_fd = None
                 try:
-                    created_identity, created_fd = _atomic_create_exclusive_at(
-                        directory_fd, filename, archive_text
-                    )
-                except FileExistsError:
-                    # A prior process may have created this exact per-Job
-                    # archive and crashed before committing its receipt. Reuse
-                    # it only if its bytes and filesystem identity are exact.
-                    archive_fd = os.open(
-                        filename,
-                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
-                        dir_fd=directory_fd,
-                    )
                     try:
-                        archive_stat = os.fstat(archive_fd)
-                        expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
-                        if (
-                            not stat.S_ISREG(archive_stat.st_mode)
-                            or archive_stat.st_uid != expected_uid
-                            or archive_stat.st_nlink != 1
-                            or stat.S_IMODE(archive_stat.st_mode) != 0o600
-                            or archive_stat.st_size != len(archive_text.encode("utf-8"))
-                        ):
-                            raise OSError("existing deterministic reply archive has unsafe metadata")
-                        existing = bytearray()
-                        while len(existing) <= 32 * 1024 * 1024:
-                            chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - len(existing)))
-                            if not chunk:
-                                break
-                            existing.extend(chunk)
-                        if bytes(existing) != archive_text.encode("utf-8"):
-                            raise OSError("existing deterministic reply archive does not match verified evidence")
-                    finally:
-                        os.close(archive_fd)
-                    print("reused verified reply -> %s (%d chars)" % (rel, len(text)), flush=True)
-                    return path
-                archive_fd = None
-                try:
-                    current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
-                    opened_directory_stat = os.fstat(directory_fd)
-                    if (
-                        not stat.S_ISDIR(current_directory_stat.st_mode)
-                        or (current_directory_stat.st_dev, current_directory_stat.st_ino)
-                        != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
-                    ):
-                        raise OSError("reply archive directory changed during creation")
-                    archive_fd = os.open(
-                        filename,
-                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
-                        dir_fd=directory_fd,
-                    )
-                    archive_stat = os.fstat(archive_fd)
-                    expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
-                    if (
-                        not stat.S_ISREG(archive_stat.st_mode)
-                        or archive_stat.st_uid != expected_uid
-                        or archive_stat.st_nlink != 1
-                        or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
-                    ):
-                        raise OSError("reply archive has unexpected type, owner, link count, or identity")
-                    os.fchmod(archive_fd, 0o600)
-                    os.fsync(archive_fd)
-                    os.fsync(directory_fd)
-                finally:
-                    if archive_fd is not None:
-                        os.close(archive_fd)
-            finally:
-                if created_fd is not None:
-                    os.close(created_fd)
-        else:
-            timestamp = datetime.now().strftime("%H%M%S")
-            seq = 0
-            created_fd = None
-            try:
-                while True:
-                    suffix = "" if seq == 0 else "-%d" % seq
-                    filename = "reply-%s-%s%s.md" % (short, timestamp, suffix)
-                    rel = "replies/" + filename
-                    path = os.path.join(replies_dir, filename)
-                    try:
-                        if directory_fd is not None:
-                            created_identity, created_fd = _atomic_create_exclusive_at(
-                                directory_fd, filename, archive_text
-                            )
-                        else:
-                            _atomic_create_exclusive(path, archive_text)
-                            created_identity = None
-                        break
+                        created_identity, created_fd = _atomic_create_exclusive_at(
+                            directory_fd, filename, archive_text
+                        )
                     except FileExistsError:
-                        seq += 1
-                if directory_fd is not None:
+                        # A prior process may have created this exact per-Job
+                        # archive and crashed before committing its receipt. Reuse
+                        # it only if its bytes and filesystem identity are exact.
+                        archive_fd = os.open(
+                            filename,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=directory_fd,
+                        )
+                        try:
+                            archive_stat = os.fstat(archive_fd)
+                            expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                            if (
+                                not stat.S_ISREG(archive_stat.st_mode)
+                                or archive_stat.st_uid != expected_uid
+                                or archive_stat.st_nlink != 1
+                                or stat.S_IMODE(archive_stat.st_mode) != 0o600
+                                or archive_stat.st_size != len(archive_text.encode("utf-8"))
+                            ):
+                                raise OSError("existing deterministic reply archive has unsafe metadata")
+                            existing = bytearray()
+                            while len(existing) <= 32 * 1024 * 1024:
+                                chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - len(existing)))
+                                if not chunk:
+                                    break
+                                existing.extend(chunk)
+                            if bytes(existing) != archive_text.encode("utf-8"):
+                                raise OSError("existing deterministic reply archive does not match verified evidence")
+                        finally:
+                            os.close(archive_fd)
+                        print("reused verified reply -> %s (%d chars)" % (rel, len(text)), flush=True)
+                        return path
                     archive_fd = None
                     try:
                         current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
@@ -6030,21 +5976,75 @@ class ChatGPTAPI:
                             or archive_stat.st_nlink != 1
                             or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
                         ):
-                            raise OSError(
-                                "reply archive has unexpected type, owner, link count, or identity"
-                            )
+                            raise OSError("reply archive has unexpected type, owner, link count, or identity")
                         os.fchmod(archive_fd, 0o600)
                         os.fsync(archive_fd)
                         os.fsync(directory_fd)
                     finally:
                         if archive_fd is not None:
                             os.close(archive_fd)
-            finally:
-                if created_fd is not None:
-                    os.close(created_fd)
-        try:
-            if created_fd is not None:
-                os.close(created_fd)
+                finally:
+                    if created_fd is not None:
+                        os.close(created_fd)
+            else:
+                timestamp = datetime.now().strftime("%H%M%S")
+                seq = 0
+                created_fd = None
+                try:
+                    while True:
+                        suffix = "" if seq == 0 else "-%d" % seq
+                        filename = "reply-%s-%s%s.md" % (short, timestamp, suffix)
+                        rel = "replies/" + filename
+                        path = os.path.join(replies_dir, filename)
+                        try:
+                            if directory_fd is not None:
+                                created_identity, created_fd = _atomic_create_exclusive_at(
+                                    directory_fd, filename, archive_text
+                                )
+                            else:
+                                _atomic_create_exclusive(path, archive_text)
+                                created_identity = None
+                            break
+                        except FileExistsError:
+                            seq += 1
+                    if directory_fd is not None:
+                        archive_fd = None
+                        try:
+                            current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                            opened_directory_stat = os.fstat(directory_fd)
+                            if (
+                                not stat.S_ISDIR(current_directory_stat.st_mode)
+                                or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                                != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                            ):
+                                raise OSError("reply archive directory changed during creation")
+                            archive_fd = os.open(
+                                filename,
+                                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                                dir_fd=directory_fd,
+                            )
+                            archive_stat = os.fstat(archive_fd)
+                            expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                            if (
+                                not stat.S_ISREG(archive_stat.st_mode)
+                                or archive_stat.st_uid != expected_uid
+                                or archive_stat.st_nlink != 1
+                                or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
+                            ):
+                                raise OSError(
+                                    "reply archive has unexpected type, owner, link count, or identity"
+                                )
+                            os.fchmod(archive_fd, 0o600)
+                            os.fsync(archive_fd)
+                            os.fsync(directory_fd)
+                        finally:
+                            if archive_fd is not None:
+                                os.close(archive_fd)
+                finally:
+                    if created_fd is not None:
+                        os.close(created_fd)
+    
+        finally:
             if directory_fd is not None:
                 os.close(directory_fd)
         print("saved reply -> %s (%d chars)" % (rel, len(text)), flush=True)
