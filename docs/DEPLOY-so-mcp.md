@@ -584,9 +584,10 @@ old encrypted subscriptions active.
 running and returns bounded aggregate data: pending/sending/delivered/failed
 counts, oldest pending age, retry exhaustion, attempt totals, active/expired
 subscriptions, subscription refreshes, callback challenge-verification
-failures, last delivery status classes, callback latency/status counters for
-the current process, SQLite busy errors, secret-decryption failures, and
-database/WAL byte sizes. Dispatcher logs record exception categories only;
+failures, `events_without_subscribers` (completion outbox rows with no
+matching delivery row), last delivery status classes, callback latency/status
+counters for the current process, SQLite busy errors, secret-decryption
+failures, and database/WAL byte sizes. Dispatcher logs record exception categories only;
 they deliberately omit exception text because network errors can contain
 callback URLs. The endpoint never returns event IDs, WorkItem IDs, principal
 IDs, callback URLs, signing secrets, or payload contents. When Events are
@@ -603,8 +604,18 @@ journalctl -u so-mcp.service --since -15min --no-pager
 Investigate when `dispatcher.running=false` while pending deliveries exist,
 `oldest_pending_age_seconds` remains above 120, `retry_exhausted` is nonzero,
 or callback 4xx/5xx, 410, 413, SQLite-busy, or secret-decryption counters
-increase. Check callback reachability and subscription expiry first. Do not
-replay the historical legacy Sender Outbox. Do not manually edit delivery
+increase. Check callback reachability and subscription expiry first.
+
+If `events_without_subscribers` increases while the product flow expects a
+completion notification in the initiating Work conversation, verify that the
+subscription was created and is still active before the WorkItem transition.
+Treat this as a fan-out/registration gap, not a failed delivery: there is no
+delivery row to retry. Do not replay the event cursor or manufacture a
+delivery. Restore the authorized subscription for future events, record the
+missed completion for operator reconciliation, and keep the aggregate metric
+free of event, WorkItem, principal, and callback identifiers.
+
+Do not replay the historical legacy Sender Outbox. Do not manually edit delivery
 leases or encrypted subscription rows. For a dispatcher crash, preserve the
 database/key pair, inspect the secret-free `/readyz` snapshot and journal,
 then restart the single MCP service in the approved window; leases recover
