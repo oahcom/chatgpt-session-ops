@@ -8155,6 +8155,168 @@ def _verify_work_item_mapping(
     return assistant_message_id
 
 
+def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, submitted_at, conversation_id=None):
+    """GET-only reconciliation for an accepted session.create POST.
+
+    A candidate is accepted only when its mapping contains the exact durable
+    user_message_id and exact prompt, plus one terminal direct-child assistant
+    response. This function never issues a conversation POST.
+    """
+    try:
+        parsed_user_id = uuid.UUID(user_message_id)
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create message identity is invalid", True
+        ) from exc
+    if parsed_user_id.version != 4 or str(parsed_user_id) != user_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create message identity is not canonical UUIDv4", True
+        )
+    if not isinstance(prompt_text, str) or not prompt_text:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create prompt is unavailable for reconciliation", True
+        )
+    if not isinstance(submitted_at, str) or not submitted_at:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create HTTP acceptance timestamp is missing", True
+        )
+    account = getattr(api, "account", None)
+    if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create reconciliation requires the original account", True
+        )
+    if getattr(api, "is_anon", False):
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "anonymous accounts cannot reconcile session.create", True
+        )
+    from src.session_ops.authority import validate_conversation_id
+    if conversation_id:
+        candidates = [{"id": conversation_id}]
+    else:
+        conversations, list_status, detail = api.list_conversations(page_size=100, max_pages=100)
+        if list_status != 200 or detail:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation list is incomplete during session.create reconciliation", True
+            )
+        try:
+            submitted_epoch = datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
+            ) from exc
+        candidates = []
+        for item in conversations:
+            updated = item.get("updated")
+            try:
+                if isinstance(updated, (int, float)):
+                    updated_epoch = float(updated)
+                elif isinstance(updated, str):
+                    updated_epoch = datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp()
+                else:
+                    updated_epoch = None
+            except (TypeError, ValueError, OverflowError):
+                updated_epoch = None
+            # Unknown timestamps are retained as candidates, never silently
+            # discarded; a failed GET therefore leaves the receipt unresolved.
+            if updated_epoch is None or updated_epoch >= submitted_epoch - 600:
+                candidates.append(item)
+        if len(candidates) > 200:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "too many recent conversations to safely reconcile session.create", True
+            )
+
+    api._require_secure_reply_archive = True
+    api.last_user_message_id = user_message_id
+    matches = []
+    for item in candidates:
+        candidate_id = item.get("id")
+        try:
+            validate_conversation_id(candidate_id)
+        except Exception:
+            continue
+        status, raw_body = api.req(
+            "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
+            timeout=_cap_timeout(120),
+        )
+        if status != 200:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "candidate conversation GET failed during session.create reconciliation", True
+            )
+        if getattr(api, "account", None) != account:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "ChatGPT account changed during session.create reconciliation", True
+            )
+        try:
+            mapping_data = json.loads(_as_text(raw_body))
+            mapping = mapping_data.get("mapping") if isinstance(mapping_data, dict) else None
+            if not isinstance(mapping, dict):
+                raise ValueError("mapping missing")
+            user_nodes = [
+                node for node in mapping.values()
+                if isinstance(node, dict)
+                and isinstance(node.get("message"), dict)
+                and node["message"].get("id") == user_message_id
+            ]
+        except Exception as exc:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "candidate conversation mapping is malformed", True
+            ) from exc
+        if not user_nodes:
+            continue
+        reply, complete = api.harvest_mapping_checked(raw_body)
+        digest = reply_digest(raw_body)
+        if (
+            not complete or not isinstance(reply, str) or not reply or not digest
+            or digest.get("chars") != len(reply)
+            or digest.get("sha256") != hashlib.sha256(reply.encode("utf-8")).hexdigest()
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create mapping does not contain a complete assistant reply", True
+            )
+        assistant_message_id = _verify_work_item_mapping(
+            raw_body, user_message_id, prompt_text, digest, reply, candidate_id
+        )
+        terminal = [
+            node.get("message") for node in mapping.values()
+            if isinstance(node, dict) and isinstance(node.get("message"), dict)
+            and node["message"].get("id") == assistant_message_id
+        ]
+        if (
+            len(terminal) != 1
+            or terminal[0].get("status") != "finished_successfully"
+            or terminal[0].get("end_turn") is not True
+            or terminal[0].get("recipient") not in (None, "all")
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True
+            )
+        matches.append((candidate_id, reply))
+        if len(matches) > 1:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True
+            )
+    if len(matches) != 1:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True
+        )
+    matched_conversation_id, matched_reply = matches[0]
+    api._last_reply_text = matched_reply
+    prompt_label = os.path.basename(os.fspath(prompt_file))
+    archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply)
+    if not archive_path:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True
+        )
+    archive = _read_work_item_reply_archive(
+        api, archive_path, matched_conversation_id, prompt_label, matched_reply
+    )
+    return {
+        "conversation_id": matched_conversation_id, "account": account,
+        "reply_state": "captured", "receipt_durable": True,
+        **archive,
+    }
+
+
 def reconcile_work_item_submit(
     api,
     attempt_id,
@@ -8681,7 +8843,7 @@ def send_prompt_for_work_item(
         # active-link conflict is marked REJECTED only after its link
         # transaction has rolled back. Other DB failures remain retryable.
         return result, None, exc
-def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None):
+def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None, *, before_post=None, on_submitted=None):
     """完整投递流程（外层）：先固化提示词，再发送，最后补写回复。
 
     R373-02 的核心：**提示词必须在发送前落盘**。留不住就不发送——
@@ -8698,8 +8860,13 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None):
     try:
         api._last_reply_text = None      # None=未捕获；""=明确空回复（R373-05）
         reply_state = "unavailable"
-        result = _send_prompt_impl(api, conv_id, prompt_file, new_chat, thinking,
-                                   text=text)
+        result = _send_prompt_impl(
+            api, conv_id, prompt_file, new_chat, thinking, text=text,
+            _before_post_callback=before_post,
+            _user_message_id=getattr(api, "last_user_message_id", None),
+            _on_submitted_callback=on_submitted,
+            _allow_403_retry=before_post is None,
+        )
     except BaseException as e:
         # 抛异常也要补齐本轮：begin 已落盘，这里补 end 让状态可见
         try:
@@ -8724,7 +8891,7 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None):
     return result
 
 
-def _attempt_create(st, name, prompt_file, attempts, thinking=None):
+def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_context=None):
     """用指定身份建会话并记录结果；返回 (status, conv_id)。
 
     HTTP 413 是本次发送的终止信号，不是账号级故障，
@@ -8747,12 +8914,27 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         return "INIT_FAIL", None
 
     try:
+        before_post = on_submitted = None
+        if work_item_context is not None:
+            # Allocate the immutable message identity before the POST boundary;
+            # callbacks are scoped to the account selected by this rotation step.
+            api.last_user_message_id = str(uuid.uuid4())
+            before_callback = work_item_context.get("before_post")
+            submitted_callback = work_item_context.get("on_submitted")
+            if callable(before_callback):
+                before_post = lambda message_id: before_callback(name, message_id)
+            if callable(submitted_callback):
+                on_submitted = lambda message_id, status, headers: submitted_callback(
+                    name, message_id, status, headers
+                )
         status, _path, conv = send_prompt(
             api,
             None,
             prompt_file,
             new_chat=True,
             thinking=thinking,
+            before_post=before_post,
+            on_submitted=on_submitted,
         )
 
     except ThinkingModelUnavailable as e:
@@ -8992,13 +9174,15 @@ def create_chat_rotating(
     )
 
     for name in plan:
-        status, conv = _attempt_create(
-            st,
-            name,
-            prompt_file,
-            attempts,
-            thinking_requested,
-        )
+        if work_item_context is None:
+            status, conv = _attempt_create(
+                st, name, prompt_file, attempts, thinking_requested
+            )
+        else:
+            status, conv = _attempt_create(
+                st, name, prompt_file, attempts, thinking_requested,
+                work_item_context=work_item_context,
+            )
         outcomes[name] = status
 
         if status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED":
@@ -9140,9 +9324,13 @@ def create_chat_rotating(
             flush=True,
         )
 
-        status, conv = _attempt_create(
-            st, "nologin", prompt_file, attempts, thinking
-        )
+        if work_item_context is None:
+            status, conv = _attempt_create(st, "nologin", prompt_file, attempts, thinking)
+        else:
+            status, conv = _attempt_create(
+                st, "nologin", prompt_file, attempts, thinking,
+                work_item_context=work_item_context,
+            )
 
         if conv:
             _mark_success(st, "nologin", conv, prompt_file, attempts)

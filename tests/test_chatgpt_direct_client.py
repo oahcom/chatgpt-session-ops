@@ -107,8 +107,12 @@ def test_session_create_does_not_mutate_process_environment(tmp_path):
     }):
         with patch.object(client._cli, "load_rotation", side_effect=[previous, completed]), patch.object(
             client._cli, "create_chat_rotating", side_effect=fake_create
-        ), patch.object(client, "_store_owner"):
+        ), patch.object(
+            client, "_reconcile_session_create",
+            return_value={"conversation_id": "new", "account": "acct1", "receipt_durable": True},
+        ) as reconcile:
             result = client._run_operation(row)
+        reconcile.assert_called_once_with(row, conversation_id="new")
         assert result["conversation_id"] == "new"
         assert os.environ["CHATGPT_ANON_FALLBACK"] == "1"
         assert os.environ["CHATGPT_ALLOWED_ACCOUNTS"] == "acct2"
@@ -379,6 +383,262 @@ def test_direct_send_queue_rejects_non_integer_capacity_and_worker_values(tmp_pa
         except ValueError:
             continue
         raise AssertionError(f"direct send queue accepted invalid configuration: {kwargs!r}")
+
+
+def test_session_create_receipt_checkpoints_pin_message_identity_and_http_acceptance(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client, "_execute_job"):
+        job = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto", "prompt": "ping"},
+            idempotency_key="create-receipt-checkpoint",
+        )
+    with client._connect() as conn:
+        receipt = conn.execute(
+            "SELECT state,requested_account FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+        assert tuple(receipt) == ("PREPARED", "auto")
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?",
+            ("2026-01-01T00:00:00Z", job["job_id"]),
+        )
+
+    message_id = "123e4567-e89b-42d3-a456-426614174000"
+    client.mark_session_create_post_started(job["job_id"], "acct1", message_id, allowed_accounts=("acct1",))
+    client.mark_session_create_submitted(job["job_id"], "acct1", message_id, 200)
+    with client._connect() as conn:
+        receipt = conn.execute(
+            "SELECT state,account,user_message_id,http_status,submitted_at "
+            "FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+    assert receipt["state"] == "SUBMITTED"
+    assert receipt["account"] == "acct1"
+    assert receipt["user_message_id"] == message_id
+    assert receipt["http_status"] == 200
+    assert receipt["submitted_at"]
+    client.stop()
+
+
+def test_session_create_restart_requeues_only_pre_post_and_never_replays_post_started(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client, "_execute_job"):
+        prepared = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto", "prompt": "prepared"},
+            idempotency_key="create-restart-prepared",
+        )
+        started = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto", "prompt": "started"},
+            idempotency_key="create-restart-started",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id IN (?,?)",
+            ("2026-01-01T00:00:00Z", prepared["job_id"], started["job_id"]),
+        )
+    client.mark_session_create_post_started(
+        started["job_id"], "acct1", "123e4567-e89b-42d3-a456-426614174001", allowed_accounts=("acct1",)
+    )
+    database_path = client.database_path
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    repository_root = client.repository_root
+    client.stop()
+
+    with patch.object(ChatGPTDirectClient, "_execute_job"):
+        restarted = ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    with restarted._connect() as conn:
+        jobs = {
+            row["job_id"]: (row["status"], row["outcome_unknown"])
+            for row in conn.execute(
+                "SELECT job_id,status,outcome_unknown FROM chatgpt_jobs WHERE job_id IN (?,?)",
+                (prepared["job_id"], started["job_id"]),
+            )
+        }
+        receipts = {
+            row["job_id"]: row["state"]
+            for row in conn.execute(
+                "SELECT job_id,state FROM chatgpt_session_create_receipts WHERE job_id IN (?,?)",
+                (prepared["job_id"], started["job_id"]),
+            )
+        }
+    assert jobs[prepared["job_id"]] == ("queued", 0)
+    assert receipts[prepared["job_id"]] == "PREPARED"
+    assert jobs[started["job_id"]] == ("failed", 1)
+    assert receipts[started["job_id"]] == "OUTCOME_UNKNOWN"
+    restarted.stop()
+
+
+def test_session_create_accepted_restart_dispatches_get_only_reconciliation(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client, "_execute_job"):
+        job = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "acct1", "prompt": "accepted create"},
+            idempotency_key="create-accepted-restart",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?",
+            ("2026-01-01T00:00:00Z", job["job_id"]),
+        )
+    message_id = "123e4567-e89b-42d3-a456-426614174003"
+    client.mark_session_create_post_started(job["job_id"], "acct1", message_id, allowed_accounts=("acct1",))
+    client.mark_session_create_submitted(job["job_id"], "acct1", message_id, 200)
+    database_path = client.database_path
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    repository_root = client.repository_root
+    client.stop()
+
+    with patch.object(ChatGPTDirectClient, "_execute_job"):
+        restarted = ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    with restarted._connect() as conn:
+        state = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+    assert tuple(state) == ("queued", 0)
+
+    reconciled = {"conversation_id": "recovered-conversation", "account": "acct1", "receipt_durable": True}
+
+    def fake_reconcile(_row):
+        with restarted._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,"
+                "archive_path=?,archive_sha256=?,archive_size=? WHERE job_id=?",
+                ("recovered-conversation", "/tmp/reply.md", "a" * 64, 10, job["job_id"]),
+            )
+        return reconciled
+
+    with patch.object(restarted, "_reconcile_session_create", side_effect=fake_reconcile) as get_only, patch.object(
+        restarted, "_run_operation", side_effect=AssertionError("accepted create must never POST again")
+    ):
+        restarted._execute_job(job["job_id"])
+    get_only.assert_called_once()
+    with restarted._connect() as conn:
+        job_state = conn.execute(
+            "SELECT status,conversation_id FROM chatgpt_jobs WHERE job_id=?", (job["job_id"],)
+        ).fetchone()
+        receipt_state = conn.execute(
+            "SELECT state,conversation_id FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+    assert tuple(job_state) == ("succeeded", "recovered-conversation")
+    assert tuple(receipt_state) == ("FINALIZED", "recovered-conversation")
+    restarted.stop()
+
+
+def test_session_create_restart_completes_job_from_finalized_receipt(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client, "_execute_job"):
+        job = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "acct1", "prompt": "finalized create"},
+            idempotency_key="create-finalizer-restart",
+        )
+    with client._connect() as conn:
+        prompt_path = conn.execute(
+            "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job["job_id"],)
+        ).fetchone()["prompt_path"]
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?",
+            ("2026-01-01T00:00:00Z", job["job_id"]),
+        )
+        conn.execute(
+            "UPDATE chatgpt_session_create_receipts SET state='POST_STARTED',account=?,user_message_id=? WHERE job_id=?",
+            ("acct1", "123e4567-e89b-42d3-a456-426614174004", job["job_id"]),
+        )
+        conn.execute(
+            "UPDATE chatgpt_session_create_receipts SET state='SUBMITTED',submitted_at=?,http_status=200 WHERE job_id=?",
+            ("2026-01-01T00:00:01Z", job["job_id"]),
+        )
+        conn.execute(
+            "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,"
+            "archive_path=?,archive_sha256=?,archive_size=? WHERE job_id=?",
+            ("finalized-conversation", "/tmp/reply.md", "b" * 64, 20, job["job_id"]),
+        )
+    database_path = client.database_path
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    repository_root = client.repository_root
+    client.stop()
+
+    with patch.object(ChatGPTDirectClient, "_execute_job"):
+        restarted = ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    with restarted._connect() as conn:
+        state = conn.execute(
+            "SELECT status,conversation_id,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+    assert tuple(state) == ("succeeded", "finalized-conversation", 0)
+    assert not Path(prompt_path).exists()
+    with restarted._connect() as conn:
+        assert conn.execute(
+            "SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job["job_id"],)
+        ).fetchone()["prompt_path"] is None
+    restarted.stop()
+
+
+def test_session_create_idempotent_replay_reschedules_only_accepted_get_reconciliation(tmp_path):
+    client = make_client(tmp_path)
+    args = {"account": "acct1", "prompt": "accepted replay"}
+    with patch.object(client, "_execute_job"):
+        job = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments=args, idempotency_key="create-accepted-idempotent-replay",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?",
+            ("2026-01-01T00:00:00Z", job["job_id"]),
+        )
+    message_id = "123e4567-e89b-42d3-a456-426614174005"
+    client.mark_session_create_post_started(
+        job["job_id"], "acct1", message_id, allowed_accounts=("acct1",)
+    )
+    client.mark_session_create_submitted(job["job_id"], "acct1", message_id, 200)
+    client._record_job_failure(job["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+
+    with patch.object(client._executor, "submit") as submit:
+        replay = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments=args, idempotency_key="create-accepted-idempotent-replay",
+        )
+    assert replay["job_id"] == job["job_id"]
+    assert replay["status"] == "queued"
+    submit.assert_called_once()
+    assert submit.call_args.args[0].__name__ == "_execute_job"
+    with client._connect() as conn:
+        state = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,http_status,user_message_id FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (job["job_id"],),
+        ).fetchone()
+    assert tuple(state) == ("queued", 0)
+    assert tuple(receipt) == ("OUTCOME_UNKNOWN", 200, message_id)
+    client.stop()
 
 
 def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
@@ -997,7 +1257,10 @@ def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
 
     with patch.object(client._cli, "load_rotation", side_effect=[{"operator_disabled": []}, previous, completed]), patch.object(
         client._cli, "create_chat_rotating", side_effect=fake_create
-    ) as create, patch.object(client, "_store_owner"):
+    ) as create, patch.object(
+        client, "_reconcile_session_create",
+        return_value={"conversation_id": "new-conversation", "account": "acct2", "receipt_durable": True},
+    ) as reconcile:
         result = client._run_operation({
             "operation": "session.create",
             "requested_account": "acct2",
@@ -1008,6 +1271,11 @@ def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
         })
     assert result["conversation_id"] == "new-conversation"
     assert result["account"] == "acct2"
+    reconcile.assert_called_once_with(
+        {"operation": "session.create", "requested_account": "acct2", "prompt_path": str(tmp_path / "prompt.txt"),
+         "tenant_id": "tenant", "principal_id": "principal", "job_id": "job-1"},
+        conversation_id="new-conversation",
+    )
     kwargs = create.call_args.kwargs
     assert kwargs["account"] == "acct2"
     assert kwargs["work_item_context"]["job_id"] == "job-1"
