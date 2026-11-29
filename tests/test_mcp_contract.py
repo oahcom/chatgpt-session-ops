@@ -62,6 +62,7 @@ ALL_SCOPES = (
     "session_ops.context.read",
     "session_ops.chatgpt.session.read",
     "session_ops.chatgpt.session.write",
+    "session_ops.work_item.delegate",
 )
 
 

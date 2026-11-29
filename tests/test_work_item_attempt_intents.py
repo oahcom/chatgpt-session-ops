@@ -64,18 +64,6 @@ def make_runtime(tmp_path: Path):
     return client, principal, work_item, conversation_id
 
 
-def test_direct_client_connection_context_closes_handle_on_exit(tmp_path):
-    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
-    conn = client._connect()
-    try:
-        with conn:
-            conn.execute("SELECT 1").fetchone()
-        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
-            conn.execute("SELECT 1")
-    finally:
-        client.stop()
-
-
 def unlink_current_link(authority, principal, session_id):
     link = authority.get_active_link(principal, session_id)
     if link is not None:
@@ -240,6 +228,40 @@ def test_new_idempotency_key_cannot_bypass_unresolved_attempt(tmp_path, receipt_
             client._record_job_failure(first["job_id"], "OUTCOME_UNKNOWN", unknown=True)
         with pytest.raises(SessionOpsError, match="unresolved submit Attempt") as exc:
             submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        assert exc.value.code == "CONFLICT"
+    finally:
+        client.stop()
+
+
+def test_v0_submit_entrypoint_rejects_v1_work_item_until_assignment_path_exists(tmp_path):
+    client, principal, _legacy_work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        store = SecureWorkItemStore(client.database_path)
+        store.initialize()
+        v1 = store.create_work_item_v1(
+            principal,
+            kind="operational",
+            objective="v1 assignment-only submit",
+            in_scope=["Require active Assignment"],
+            non_goals=[],
+            acceptance_criteria=["Legacy owner submit is rejected"],
+            priority=1,
+            knowledge_commit="a" * 40,
+            knowledge_digest="b" * 64,
+            knowledge_claims=["claim:assignment-bound-submit"],
+            idempotency_key=str(uuid.uuid4()),
+        )
+        with pytest.raises(SessionOpsError) as exc:
+            client._prepare_work_item_submit_intent_locked(
+                tenant_id=principal.tenant_id,
+                principal_id=principal.principal_id,
+                work_item_id=v1["work_item_id"],
+                conversation_id=conversation_id,
+                prompt="must not dispatch without Assignment",
+                idempotency_key=str(uuid.uuid4()),
+                account="auto",
+                dispatch=False,
+            )
         assert exc.value.code == "CONFLICT"
     finally:
         client.stop()
@@ -1897,7 +1919,9 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
         row = client._claim_job(intent["job_id"])
         assert row is not None
         client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
-        client._record_job_failure(intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False)
+        client._record_job_failure(
+            intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False, retryable=True
+        )
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
@@ -1910,6 +1934,7 @@ def test_failure_cannot_downgrade_post_started_even_if_caller_claims_known_failu
         assert job["outcome_unknown"] == 1
         assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
         assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert json.loads(job["error_json"])["retryable"] is False
     finally:
         client.stop()
 
@@ -1919,7 +1944,9 @@ def test_prepared_receipt_overrides_caller_unknown_hint(tmp_path):
     try:
         intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
         assert client._claim_job(intent["job_id"]) is not None
-        client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+        client._record_job_failure(
+            intent["job_id"], "OUTCOME_UNKNOWN", unknown=True, retryable=True
+        )
         with db_connection(client._connect()) as conn:
             job = conn.execute(
                 "SELECT outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
@@ -1932,6 +1959,7 @@ def test_prepared_receipt_overrides_caller_unknown_hint(tmp_path):
         assert job["outcome_unknown"] == 0
         assert json.loads(job["error_json"])["code"] == "NOT_SUBMITTED"
         assert receipt["state"] == "NOT_SUBMITTED"
+        assert json.loads(job["error_json"])["retryable"] is True
     finally:
         client.stop()
 
@@ -2269,3 +2297,31 @@ def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
             (work_item.work_item_id, attempt_id),
         ).fetchone()[0] == 1
     client.stop()
+
+
+def test_direct_client_connection_context_closes_handle_on_exit(tmp_path):
+    client, _principal, _work_item, _conversation_id = make_runtime(tmp_path)
+    conn = client._connect()
+    try:
+        with conn:
+            conn.execute("SELECT 1").fetchone()
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            conn.execute("SELECT 1")
+    finally:
+        client.stop()
+
+
+def unlink_current_link(authority, principal, session_id):
+    link = authority.get_active_link(principal, session_id)
+    if link is not None:
+        authority.unlink_session(
+            principal, session_id, expected_link_id=link.link_id
+        )
+
+
+def submit(client, principal, work_item, conversation_id, key, prompt="hello"):
+    return client.prepare_work_item_submit_intent(
+        tenant_id=principal.tenant_id, principal_id=principal.principal_id,
+        work_item_id=work_item.work_item_id, conversation_id=conversation_id,
+        prompt=prompt, idempotency_key=key, dispatch=False,
+    )

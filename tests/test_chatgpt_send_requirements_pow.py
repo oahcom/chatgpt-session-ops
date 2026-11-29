@@ -52,11 +52,14 @@ class RequirementsProofGateTests(unittest.TestCase):
                 text="hello",
             )
 
-        self.assertEqual((status, path, conversation), (0, None, None))
-        self.assertEqual(api.requirements_calls, 2)
+        self.assertEqual((status, path, conversation), (502, None, None))
+        self.assertEqual(api.requirements_calls, 1)
         self.assertEqual(api.send_calls, 0, "conversation POST must be blocked without PoW proof")
         self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
-        self.assertIn("FAIL: no requirements token", output.getvalue())
+        self.assertEqual(api.last_failure_stage, "requirements")
+        self.assertFalse(api.last_failure_submitted)
+        self.assertEqual(api.last_failure_status, 502)
+        self.assertIn("FAIL: no requirements token/proof", output.getvalue())
 
 
 if __name__ == "__main__":

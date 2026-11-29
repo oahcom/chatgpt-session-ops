@@ -32,8 +32,9 @@ from src.session_ops.sqlite_security import (
 
 
 class SessionOpsError(RuntimeError):
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", *, retryable: bool = False):
         self.code = code
+        self.retryable = bool(retryable)
         super().__init__(detail or code)
 
 
@@ -905,9 +906,16 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
-    def _quarantine_account(self, account: str, reason: str):
+    def _quarantine_account(
+        self, account: str, reason: str, *, cooldown_seconds: int | float | None = None
+    ):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
-        deadline = time.time() + float(self._cli.COOLDOWN_429)
+        try:
+            cooldown = int(self._cli.COOLDOWN_429 if cooldown_seconds is None else cooldown_seconds)
+        except (TypeError, ValueError, OverflowError):
+            cooldown = int(self._cli.COOLDOWN_429)
+        cooldown = max(5, min(cooldown, 3600))
+        deadline = time.time() + cooldown
         self._emergency_unavailable_accounts.add(account)
         self._emergency_quarantine_deadlines[account] = deadline
         marker_persisted = False
@@ -1360,13 +1368,10 @@ class ChatGPTDirectClient:
     ):
         """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
 
-        This private v1 entrypoint backs the authenticated work_item.submit
-        MCP tool and persists the immutable Attempt/Job/receipt contract before
-        scheduling the committed Job on the in-process executor. The MCP
-        service requires session_ops.work_item.write and
-        session_ops.chatgpt.session.write and supplies tenant/principal from the
-        verified AuthContext. Never source those identities from tool arguments
-        or treat this as a generic enqueue API.
+        This private v1 entrypoint persists the immutable Attempt/Job/receipt
+        contract and schedules the committed Job on the in-process executor.
+        It is not registered as a public MCP tool; callers must already hold
+        the verified WorkItem owner context.
         """
         if self._closed:
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
@@ -1403,11 +1408,16 @@ class ChatGPTDirectClient:
             if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
                 raise SessionOpsError("NOT_FOUND", "WorkItem not found")
             item = conn.execute(
-                "SELECT created_at, status FROM work_items WHERE work_item_id=?",
+                "SELECT created_at, status, workflow_version FROM work_items WHERE work_item_id=?",
                 (work_item_id,),
             ).fetchone()
             if not item:
                 raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            if item["workflow_version"] != 0:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "v1 WorkItems require an active Assignment-scoped submit; v0.1 submit is disabled",
+                )
             session_owner = conn.execute(
                 "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
                 (conversation_id,),
@@ -2102,7 +2112,14 @@ class ChatGPTDirectClient:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
-            self._record_job_failure(job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN"))
+            # Durable receipt state, not a caller-provided certainty hint,
+            # determines whether this failed Job may have crossed the POST boundary.
+            self._record_job_failure(
+                job_id,
+                exc.code,
+                unknown=(exc.code == "OUTCOME_UNKNOWN"),
+                retryable=exc.retryable,
+            )
         except Exception:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
@@ -2115,7 +2132,7 @@ class ChatGPTDirectClient:
                         (job_id, row["prompt_path"]),
                     )
 
-    def _record_job_failure(self, job_id, code, *, unknown):
+    def _record_job_failure(self, job_id, code, *, unknown, retryable=False):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -2128,6 +2145,7 @@ class ChatGPTDirectClient:
                 return
             outcome_unknown = bool(unknown)
             final_code = code
+            final_retryable = bool(retryable)
             if job["operation"] == "work_item.submit.v1":
                 receipt = conn.execute(
                     "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
@@ -2137,6 +2155,7 @@ class ChatGPTDirectClient:
                 if state == "EVIDENCE_DURABLE":
                     final_code = "FINALIZATION_PENDING"
                     outcome_unknown = False
+                    final_retryable = True  # local finalization only; never another POST
                 elif state in ("PREPARED", "POST_STARTED"):
                     # The durable checkpoint is the side-effect boundary.
                     # Never trust a caller-provided `unknown=False` to downgrade
@@ -2151,6 +2170,7 @@ class ChatGPTDirectClient:
                     if next_state == "OUTCOME_UNKNOWN":
                         final_code = "OUTCOME_UNKNOWN"
                         outcome_unknown = True
+                        final_retryable = False
                     else:
                         if final_code == "OUTCOME_UNKNOWN":
                             final_code = "NOT_SUBMITTED"
@@ -2158,6 +2178,7 @@ class ChatGPTDirectClient:
                 elif state == "OUTCOME_UNKNOWN":
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
+                    final_retryable = False
                 elif state == "NOT_SUBMITTED":
                     if final_code == "OUTCOME_UNKNOWN":
                         final_code = "NOT_SUBMITTED"
@@ -2168,10 +2189,11 @@ class ChatGPTDirectClient:
                 else:
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
+                    final_retryable = False
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? "
                 "WHERE job_id=? AND status='running'",
-                (json.dumps({"code": final_code, "retryable": False}), int(outcome_unknown), _now(), job_id),
+                (json.dumps({"code": final_code, "retryable": final_retryable}), int(outcome_unknown), _now(), job_id),
             )
             conn.execute("COMMIT")
 
@@ -2269,32 +2291,59 @@ class ChatGPTDirectClient:
                         work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
                         account=None if requested == "auto" else requested,
                     )
+                    if exit_code == 5:
+                        failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
+                        failed_account = failure.get("account")
+                        cooldown_seconds = failure.get("cooldown_seconds")
+                        quarantine_targets = (
+                            (failed_account,) if failed_account in active else active
+                        )
+                        for target in quarantine_targets:
+                            self._quarantine_account(
+                                target,
+                                "requirements HTTP 429 cooldown persistence failed; "
+                                "conversation POST was not submitted",
+                                cooldown_seconds=cooldown_seconds,
+                            )
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED",
+                            "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                            "cooldown persistence failed, affected account quarantined, "
+                            "and this job will not retry automatically",
+                            retryable=False,
+                        )
                     state = self._cli.load_rotation()
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
                     account = last.get("account")
+                    if exit_code == 4:
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "ChatGPT requirements could not be obtained before the conversation POST; no remote session create was submitted",
+                            retryable=True,
+                        )
                     if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
                         unavailable = state.get("unavailable", {})
                         if requested != "auto":
                             reason = str(unavailable.get(requested, {}).get("reason", ""))
                             if "429" in reason:
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down")
+                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
                             if "401" in reason:
                                 raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
                             if "403" in reason:
                                 raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
                             if "requirements" in reason or "HTTP 5" in reason:
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
                         elif exit_code == 1:
                             reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
                             if active and all("429" in reason for reason in reasons):
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down")
+                                raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
                             if active and all("401" in reason for reason in reasons):
                                 raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
                             if any("403" in reason for reason in reasons):
                                 raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
                             if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
                             raise SessionOpsError("RESOURCE_EXHAUSTED", "no active account could create a ChatGPT session")
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
                 finally:
@@ -2315,6 +2364,7 @@ class ChatGPTDirectClient:
                 "RESOURCE_EXHAUSTED",
                 "recorded session account is rate limited and cooling down; "
                 "conversation ownership prevents account rotation",
+                retryable=True,
             )
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
@@ -2330,7 +2380,7 @@ class ChatGPTDirectClient:
                 else "upstream rejected send with HTTP 429; account quarantined "
                      "because cooldown persistence failed"
             )
-            raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+            raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
         if send_certainty == "NOT_SUBMITTED":
             # Requirements failures and definitive upstream 4xx responses are
             # known pre-POST outcomes. Never turn them into OUTCOME_UNKNOWN.
@@ -2347,6 +2397,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
                 "ChatGPT requirements preflight failed before conversation POST (HTTP %s)" % status,
+                retryable=True,
             )
         if (
             status != 200

@@ -30,6 +30,7 @@ import unittest
 from src.session_ops.authority import Principal
 from src.session_ops.mcp_auth import (
     MAX_TOKEN_BYTES,
+    INTERNAL_TOOL_REQUIRED_SCOPES,
     TOOL_REQUIRED_SCOPES,
     AuthContext,
     AuthenticationError,
@@ -50,6 +51,8 @@ from src.session_ops.mcp_server import TOOL_SCHEMAS
 from src.session_ops.scopes import (
     CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
+    SUPPORTED_SCOPES,
+    WORK_ITEM_DELEGATE_SCOPE,
 )
 
 
@@ -79,7 +82,10 @@ class TestRequiredScopesForTool(unittest.TestCase):
         self.assertIsInstance(required_scopes_for_tool("work_item.get"), tuple)
 
     def test_every_registered_tool_has_an_explicit_scope_mapping(self):
-        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+        registered = set(TOOL_SCHEMAS)
+        mapped = set(TOOL_REQUIRED_SCOPES)
+        self.assertTrue(registered.issubset(mapped))
+        self.assertEqual(mapped - registered, set(INTERNAL_TOOL_REQUIRED_SCOPES))
 
     def test_all_chatgpt_tools_use_the_dedicated_scope_contract(self):
         expected = {
@@ -89,6 +95,10 @@ class TestRequiredScopesForTool(unittest.TestCase):
             "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
             "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
         }
+        self.assertEqual(required_scopes_for_tool("work_item.submit"), ("session_ops.work_item.write", CHATGPT_SESSION_WRITE_SCOPE))
+        self.assertIn(WORK_ITEM_DELEGATE_SCOPE, SUPPORTED_SCOPES)
+        self.assertEqual(required_scopes_for_tool("work_item.capability.grant.v1"), (WORK_ITEM_DELEGATE_SCOPE,))
+        self.assertEqual(required_scopes_for_tool("work_item.capability.revoke.v1"), (WORK_ITEM_DELEGATE_SCOPE,))
         for name, scopes in expected.items():
             with self.subTest(tool=name):
                 self.assertEqual(required_scopes_for_tool(name), scopes)
