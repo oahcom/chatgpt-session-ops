@@ -626,13 +626,17 @@ def _atomic_create_exclusive_at(directory_fd, name, text):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("new reply archive has unexpected type or link count")
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            fd = -1  # ownership transferred to the file object
+        # Keep the original inode pinned until save_reply has verified that
+        # the directory entry still names this exact file. closefd=False is
+        # essential: closing here permits immediate inode-number reuse.
+        with os.fdopen(
+            fd, "w", encoding="utf-8", newline="\\n", closefd=False
+        ) as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
         os.fsync(directory_fd)
-        return (info.st_dev, info.st_ino)
+        return (info.st_dev, info.st_ino), fd
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -5751,6 +5755,7 @@ class ChatGPTAPI:
         archive_text = "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body)
         timestamp = datetime.now().strftime("%H%M%S")
         seq = 0
+        created_fd = None
         try:
             while True:
                 suffix = "" if seq == 0 else "-%d" % seq
@@ -5759,7 +5764,7 @@ class ChatGPTAPI:
                 path = os.path.join(replies_dir, filename)
                 try:
                     if directory_fd is not None:
-                        created_identity = _atomic_create_exclusive_at(
+                        created_identity, created_fd = _atomic_create_exclusive_at(
                             directory_fd, filename, archive_text
                         )
                     else:
@@ -5802,6 +5807,8 @@ class ChatGPTAPI:
                     if archive_fd is not None:
                         os.close(archive_fd)
         finally:
+            if created_fd is not None:
+                os.close(created_fd)
             if directory_fd is not None:
                 os.close(directory_fd)
         print("saved reply -> %s (%d chars)" % (rel, len(text)), flush=True)
