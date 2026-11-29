@@ -327,7 +327,7 @@ class AID2026011Tests(unittest.TestCase):
         self.assertEqual(saved["unavailable"]["nologin"]["ttl"], 1800)
 
     def test_requirements_429_is_preserved_and_rotates_before_conversation_post(self):
-        """A repeated requirements 429 is pre-POST and must cool down the account."""
+        """A requirements 429 is pre-POST and must cool down the account immediately."""
         created = []
 
         class Requirements429API:
@@ -383,7 +383,7 @@ class AID2026011Tests(unittest.TestCase):
 
         self.assertEqual(status, 429)
         self.assertIsNone(conversation_id)
-        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].requirements_calls, 1)
         self.assertEqual(created[0].send_calls, 0)
         saved = self.read_rotation()
         self.assertEqual(
@@ -452,7 +452,7 @@ class AID2026011Tests(unittest.TestCase):
 
         self.assertEqual(result, 0)
         self.assertEqual([api.account for api in created], ["acct1", "acct2"])
-        self.assertEqual(created[0].requirements_calls, 2)
+        self.assertEqual(created[0].requirements_calls, 1)
         self.assertEqual(created[0].send_calls, 0)
         saved = self.read_rotation()
         self.assertEqual(saved["unavailable"]["acct1"]["reason"], "HTTP 429 限速冷却")

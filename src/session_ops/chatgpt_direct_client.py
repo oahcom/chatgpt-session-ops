@@ -32,8 +32,9 @@ from src.session_ops.sqlite_security import (
 
 
 class SessionOpsError(RuntimeError):
-    def __init__(self, code: str, detail: str = ""):
+    def __init__(self, code: str, detail: str = "", *, retryable: bool = False):
         self.code = code
+        self.retryable = bool(retryable)
         super().__init__(detail or code)
 
 
@@ -957,7 +958,7 @@ class ChatGPTDirectClient:
                 conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": False}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": exc.retryable}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
         except Exception:
             with self._db_lock, self._connect() as conn:
                 conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
@@ -992,28 +993,34 @@ class ChatGPTDirectClient:
                     last = state.get("last") or {}
                     conversation_id = last.get("conv_id")
                     account = last.get("account")
+                    if exit_code == 4:
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "ChatGPT requirements could not be obtained before the conversation POST; no remote session create was submitted",
+                            retryable=True,
+                        )
                     if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
                         unavailable = state.get("unavailable", {})
                         if requested != "auto":
                             reason = str(unavailable.get(requested, {}).get("reason", ""))
                             if "429" in reason:
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down")
+                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
                             if "401" in reason:
                                 raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
                             if "403" in reason:
                                 raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
                             if "requirements" in reason or "HTTP 5" in reason:
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
                         elif exit_code == 1:
                             reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
                             if active and all("429" in reason for reason in reasons):
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down")
+                                raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
                             if active and all("401" in reason for reason in reasons):
                                 raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
                             if any("403" in reason for reason in reasons):
                                 raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
                             if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST")
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
                             raise SessionOpsError("RESOURCE_EXHAUSTED", "no active account could create a ChatGPT session")
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
                 finally:
@@ -1034,6 +1041,7 @@ class ChatGPTDirectClient:
                 "RESOURCE_EXHAUSTED",
                 "recorded session account is rate limited and cooling down; "
                 "conversation ownership prevents account rotation",
+                retryable=True,
             )
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
@@ -1074,7 +1082,7 @@ class ChatGPTDirectClient:
                 else "upstream rejected send with HTTP 429; account quarantined "
                      "because cooldown persistence failed"
             )
-            raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+            raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
         if send_certainty == "NOT_SUBMITTED":
             # Requirements failures and definitive upstream 4xx responses are
             # known pre-POST outcomes. Never turn them into OUTCOME_UNKNOWN.
@@ -1091,6 +1099,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
                 "ChatGPT requirements preflight failed before conversation POST (HTTP %s)" % status,
+                retryable=True,
             )
         if (
             status != 200

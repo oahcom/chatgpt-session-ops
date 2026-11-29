@@ -1,0 +1,170 @@
+"""Requirements preflight failures must preserve status and POST certainty."""
+from __future__ import annotations
+
+from unittest import mock
+
+from scripts import chatgpt_send as sender
+
+
+class RequirementsFailureAPI:
+    account = "acct1"
+    is_anon = False
+
+    def __init__(self, status, body="", *, failure_status=None):
+        self.status = status
+        self.body = body
+        self.failure_status = failure_status
+        self.last_status = 0
+        self.last_body = ""
+        self.last_headers = {}
+        self.last_requirements_failure = None
+        self.send_calls = 0
+        self.repair_calls = 0
+        self.requirements_calls = 0
+
+    def requirements(self):
+        self.requirements_calls += 1
+        self.last_status = self.status
+        self.last_body = self.body
+        self.last_headers = {}
+        self.last_requirements_failure = {
+            "status": self.failure_status if self.failure_status is not None else self.status,
+            "kind": "http_status",
+        }
+        return None, None
+
+    def classify_failure(self, status, body):
+        return sender.ChatGPTAPI.classify_failure(status, body)
+
+    def repair_proxy(self):
+        self.repair_calls += 1
+
+    def _retry_after(self, default, body=None):
+        return 5
+
+    def send(self, *args, **kwargs):
+        self.send_calls += 1
+        raise AssertionError("conversation POST must not run after requirements failure")
+
+
+def test_requirements_retains_authoritative_http_status():
+    api = object.__new__(sender.ChatGPTAPI)
+    api.req = mock.Mock(return_value=(429, "rate limited"))
+
+    assert api.requirements() == (None, None)
+    assert api.last_requirements_failure == {"status": 429, "kind": "http_status"}
+
+
+def test_requirements_invalid_200_body_is_not_reported_as_success():
+    api = object.__new__(sender.ChatGPTAPI)
+    api.req = mock.Mock(return_value=(200, "{}"))
+
+    assert api.requirements() == (None, None)
+    assert api.last_requirements_failure == {"status": 502, "kind": "missing_token"}
+
+
+def test_requirements_failures_are_known_pre_post_failures():
+    cases = [
+        (401, "unauthorized", 401),
+        (403, "Unusual activity", 403),
+        (429, "rate limited", 429),
+        (503, "upstream unavailable", 503),
+        (0, "proxy connection failed", 0),
+        (200, "invalid body", 502),
+    ]
+    for status, body, expected in cases:
+        with mock.patch.object(sender.time, "sleep") as sleep:
+            api = RequirementsFailureAPI(
+                status, body, failure_status=expected
+            )
+            result = sender._send_prompt_impl(
+                api, None, "prompt.md", new_chat=True, thinking=False, text="prompt"
+            )
+        assert result == (expected, None, None), (status, result)
+        assert api.last_failure_stage == "requirements"
+        assert api.last_failure_submitted is False
+        assert api.last_failure_status == expected
+        assert api.send_calls == 0
+        if status == 0:
+            assert api.repair_calls == 1
+            assert api.requirements_calls == 2
+            sleep.assert_called_once_with(3)
+        else:
+            assert api.requirements_calls == 1
+            # In particular, a 429 Retry-After of many hours must not occupy
+            # the sole durable job worker; the caller rotates immediately.
+            sleep.assert_not_called()
+
+
+def test_attempt_create_cools_account_for_requirements_429():
+    api = RequirementsFailureAPI(429, "rate limited")
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+
+    def fake_mutate(fn):
+        fn(state)
+        return state
+
+    def fake_send_prompt(*args, **kwargs):
+        api.last_failure_stage = "requirements"
+        api.last_failure_submitted = False
+        return 429, None, None
+
+    with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+            mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt), \
+            mock.patch.object(sender, "mutate_rotation", side_effect=fake_mutate):
+        status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
+
+    assert status == 429
+    assert conv is None
+    assert state["failures"]["acct1"] == 1
+    assert "429" in state["unavailable"]["acct1"]["reason"]
+    assert attempts[0]["stage"] == "requirements"
+    assert attempts[0]["submitted"] is False
+
+
+def test_attempt_create_stops_on_pre_post_dependency_failure_without_account_cooldown():
+    api = RequirementsFailureAPI(503, "upstream unavailable")
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+
+    def fake_send_prompt(*args, **kwargs):
+        api.last_failure_stage = "requirements"
+        api.last_failure_submitted = False
+        return 503, None, None
+
+    with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+            mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt):
+        status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
+
+    assert status == "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE"
+    assert conv is None
+    assert state["unavailable"] == {}
+    assert attempts[0]["stage"] == "requirements"
+    assert attempts[0]["submitted"] is False
+
+
+def test_create_rotation_stops_with_dependency_exit_code_before_anonymous_fallback():
+    state = {
+        "cursor": 0,
+        "unavailable": {},
+        "operator_disabled": [],
+        "failures": {},
+        "created": {},
+    }
+    attempts = []
+    with mock.patch.object(sender, "load_rotation", return_value=state), \
+            mock.patch.object(sender, "purge_expired", return_value=False), \
+            mock.patch.object(sender, "_rotation_primary", return_value=("acct1", "acct2")), \
+            mock.patch.object(sender, "rotation_plan", return_value=["acct1", "acct2"]), \
+            mock.patch.object(sender, "is_unavailable", return_value=False), \
+            mock.patch.object(
+                sender, "_attempt_create",
+                return_value=("PRE_SUBMIT_DEPENDENCY_UNAVAILABLE", None),
+            ) as attempt:
+        with mock.patch.object(sender, "time") as fake_time:
+            fake_time.sleep = lambda *_: None
+            code = sender.create_chat_rotating("prompt.md", account="auto", work_item_context={"job_id": "job-1"})
+
+    assert code == 4
+    attempt.assert_called_once()
