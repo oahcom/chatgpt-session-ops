@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -88,6 +89,7 @@ class ChatGPTDirectClient:
         self._emergency_quarantine_deadlines = {}
         self._quarantine_storage_failed = False
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
+        self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
         self._process_lock_file = self._acquire_process_lock()
         try:
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -192,8 +194,36 @@ class ChatGPTDirectClient:
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if self.runtime_dir.is_symlink():
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime directory must not be a symlink")
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+        except OSError as exc:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime directory must be a real directory") from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be a directory owned by the service user",
+                )
+            if runtime_info.st_mode & 0o077:
+                # Tighten an existing legacy directory through its pinned FD;
+                # do not chmod a path that could be swapped for a symlink.
+                os.fchmod(runtime_dir_fd, 0o700)
+                runtime_info = os.fstat(runtime_dir_fd)
+            if runtime_info.st_mode & 0o077:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be private (mode 0700)",
+                )
+        finally:
+            os.close(runtime_dir_fd)
+
+        # Create children only after the runtime root is private.  Creating
+        # prompt_dir with parents=True first would implicitly create runtime_dir
+        # using pathlib's default parent mode (typically 0755).
         self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
         try:
             prompt_stat = self.prompt_dir.lstat()
@@ -542,57 +572,152 @@ class ChatGPTDirectClient:
         # constructor already resolves runtime_dir/accounts/acctN correctly.
         return cli
 
-    def _load_emergency_quarantine(self):
-        """Load the independent, restart-durable fallback for failed rotation writes."""
+    def _read_emergency_quarantine(self):
+        """Read and validate the private marker; return only unexpired deadlines."""
         path = self._emergency_quarantine_path
         try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            if os.path.lexists(path):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine is a dangling link; refusing startup",
+                ) from exc
+            return {}
+        except OSError as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine cannot be inspected; refusing startup",
+            ) from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine has unsafe type/owner/mode; refusing startup",
+            )
+        try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return
         except (OSError, ValueError) as exc:
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
                 "emergency account quarantine is unreadable; refusing startup",
             ) from exc
-        if not isinstance(raw, dict) or raw.get("version") != 1 or not isinstance(raw.get("accounts"), dict):
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("version")) is not int
+            or raw.get("version") != 1
+            or not isinstance(raw.get("accounts"), dict)
+        ):
             raise SessionOpsError(
                 "DEPENDENCY_UNAVAILABLE",
                 "emergency account quarantine has an invalid schema; refusing startup",
             )
         now = time.time()
+        max_deadline = now + float(self._cli.COOLDOWN_429) + 5.0
+        deadlines = {}
         for account, item in raw["accounts"].items():
-            if not re.fullmatch(r"acct[1-9][0-9]*", account) or not isinstance(item, dict):
+            if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account) or not isinstance(item, dict):
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
                     "emergency account quarantine has an invalid entry; refusing startup",
                 )
+            value = item.get("until")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has a non-numeric deadline; refusing startup",
+                )
             try:
-                deadline = float(item["until"])
-            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                deadline = float(value)
+            except OverflowError as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an out-of-range deadline; refusing startup",
+                ) from exc
+            if not math.isfinite(deadline) or deadline < 0 or deadline > max_deadline:
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
                     "emergency account quarantine has an invalid deadline; refusing startup",
-                ) from exc
+                )
+            if "reason" in item and not isinstance(item["reason"], str):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid reason; refusing startup",
+                )
             if deadline > now:
-                self._emergency_quarantine_deadlines[account] = deadline
-                self._emergency_unavailable_accounts.add(account)
+                deadlines[account] = deadline
+        return deadlines
+
+    def _refresh_emergency_quarantine(self):
+        marker = str(self._emergency_quarantine_path)
+        with self._cli._file_lock(marker):
+            deadlines = self._read_emergency_quarantine()
+        self._emergency_quarantine_deadlines = deadlines
+        self._emergency_unavailable_accounts = set(deadlines)
+
+    def _load_emergency_quarantine(self):
+        """Load emergency state and refuse startup after an unpersistable quarantine."""
+        if os.path.lexists(self._quarantine_fatal_path):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            )
+        self._refresh_emergency_quarantine()
 
     def _persist_emergency_quarantine(self):
-        payload = {
-            "version": 1,
-            "accounts": {
-                account: {
-                    "until": deadline,
-                    "reason": "cooldown persistence failed",
-                }
-                for account, deadline in self._emergency_quarantine_deadlines.items()
-                if deadline > time.time()
-            },
-        }
-        self._cli._atomic_write(
-            str(self._emergency_quarantine_path),
-            json.dumps(payload, ensure_ascii=False, sort_keys=True),
+        marker = str(self._emergency_quarantine_path)
+        with self._cli._file_lock(marker):
+            merged = self._read_emergency_quarantine()
+            now = time.time()
+            for account, deadline in self._emergency_quarantine_deadlines.items():
+                if deadline > now:
+                    merged[account] = deadline
+            self._emergency_quarantine_deadlines = merged
+            self._emergency_unavailable_accounts = set(merged)
+            payload = {
+                "version": 1,
+                "accounts": {
+                    account: {
+                        "until": deadline,
+                        "reason": "cooldown persistence failed",
+                    }
+                    for account, deadline in merged.items()
+                },
+            }
+            self._cli._atomic_write(
+                marker,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            )
+
+    def _persist_quarantine_fatal_marker(self, account: str, reason: str):
+        """Best-effort independent startup interlock when both normal stores fail."""
+        payload = json.dumps({
+            "account": account,
+            "reason": reason,
+            "created_at": _now(),
+        }, ensure_ascii=False).encode("utf-8")
+        fd = os.open(
+            self._quarantine_fatal_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
         )
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            directory_fd = os.open(self.runtime_dir, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
 
     def _account_health(self, account: str) -> tuple[str, str]:
         with self._connect() as conn:
@@ -632,9 +757,17 @@ class ChatGPTDirectClient:
             # subsequent account admission in this process rather than risk a
             # second send. The definitive upstream 429 remains RESOURCE_EXHAUSTED.
             self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(account, reason)
+            except Exception:
+                # No persistence channel is available. Keep this process
+                # disabled and emit a critical operator-visible error; a later
+                # restart will also fail if the fatal marker was written.
+                pass
             print(
                 "CRITICAL: account quarantine could not be persisted; "
-                "all subsequent ChatGPT sends are disabled",
+                "all subsequent ChatGPT sends are disabled and startup is "
+                "interlocked when the fatal marker can be written",
                 file=sys.stderr,
                 flush=True,
             )
@@ -663,11 +796,11 @@ class ChatGPTDirectClient:
                 "DEPENDENCY_UNAVAILABLE",
                 "account quarantine persistence failed; all ChatGPT sends are disabled",
             )
-        emergency_unavailable = {
-            account
-            for account in getattr(self, "_emergency_unavailable_accounts", set())
-            if getattr(self, "_emergency_quarantine_deadlines", {}).get(account, float("inf")) > time.time()
-        }
+        if hasattr(self, "_emergency_quarantine_path"):
+            self._refresh_emergency_quarantine()
+        emergency_unavailable = set(
+            getattr(self, "_emergency_unavailable_accounts", set())
+        )
         return tuple(
             account for account in accounts
             if health.get(account, "active") == "active"

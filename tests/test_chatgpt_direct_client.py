@@ -1296,18 +1296,24 @@ def test_rotation_state_corruption_fails_closed_before_account_admission(tmp_pat
     client = make_client(tmp_path)
     try:
         Path(client._cli.ROTATION_FILE).write_text("{broken", encoding="utf-8")
-        try:
-            client._active_accounts()
-        except SessionOpsError as exc:
-            assert exc.code == "DEPENDENCY_UNAVAILABLE"
-        else:
-            raise AssertionError("corrupt rotation state must not become an empty healthy state")
+        with patch.object(client._cli, "send_prompt") as send_prompt:
+            try:
+                client._active_accounts()
+            except SessionOpsError as exc:
+                assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            else:
+                raise AssertionError("corrupt rotation state must not become an empty healthy state")
+            send_prompt.assert_not_called()
     finally:
         client.stop()
 
 
-def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_path):
+def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
     client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
     try:
         with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")), patch.object(
             client._cli, "_atomic_write", side_effect=OSError("marker filesystem unavailable")
@@ -1320,5 +1326,152 @@ def test_unpersistable_emergency_quarantine_disables_all_account_admission(tmp_p
             assert "all ChatGPT sends are disabled" in str(exc)
         else:
             raise AssertionError("unpersistable quarantine must disable all account admission")
+        assert (runtime_dir / ".account-quarantine-fatal").is_file()
     finally:
         client.stop()
+
+    try:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "operator recovery is required" in str(exc)
+    else:
+        raise AssertionError("startup must remain interlocked after unpersistable quarantine")
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    ["NaN", "Infinity", "-Infinity", "\"NaN\"", "1" + "0" * 400],
+)
+def test_emergency_quarantine_rejects_non_finite_or_non_numeric_deadlines(tmp_path, deadline):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").write_text(
+        '{"version":1,"accounts":{"acct1":{"until":%s}}}' % deadline,
+        encoding="utf-8",
+    )
+    os.chmod(runtime_dir / "account-quarantine.json", 0o600)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_dangling_symlink(tmp_path):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").symlink_to(runtime_dir / "missing-target")
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_insecure_marker_permissions(tmp_path):
+    client = make_client(tmp_path)
+    client._quarantine_account("acct1", "429 cooldown persistence failed")
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir / "account-quarantine.json", 0o644)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_rotation_state_rejects_dangling_symlink(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).symlink_to(tmp_path / "missing-rotation-target")
+        with pytest.raises(SessionOpsError) as exc:
+            client._active_accounts()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize(
+    "rotation_json",
+    [
+        '{"operator_disabled":"acct1"}',
+        '{"operator_disabled":["acct1"],"unavailable":"acct2"}',
+        '{"unavailable":{"acct1":{"epoch":NaN,"ttl":180}}}',
+        '{"unavailable":{"acct1":{"epoch":1,"ttl":Infinity}}}',
+        '{"unavailable":{"acct1":{"epoch":1,"ttl":0}}}',
+    ],
+)
+def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rotation_json):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).write_text(rotation_json, encoding="utf-8")
+        with pytest.raises(SessionOpsError) as exc:
+            client._active_accounts()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+def test_shared_runtime_quarantine_updates_merge_across_clients(tmp_path):
+    first = make_client(tmp_path)
+    second = ChatGPTDirectClient(
+        tmp_path / "second.sqlite3",
+        repository_root=first.repository_root,
+        accounts_dir=first.accounts_dir,
+        runtime_dir=first.runtime_dir,
+    )
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def quarantine(client, account):
+        try:
+            barrier.wait(timeout=2)
+            client._quarantine_account(account, "429 cooldown persistence failed")
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=quarantine, args=(first, "acct1")),
+        threading.Thread(target=quarantine, args=(second, "acct2")),
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        assert not errors
+        assert all(not thread.is_alive() for thread in threads)
+        marker = json.loads((first.runtime_dir / "account-quarantine.json").read_text(encoding="utf-8"))
+        assert set(marker["accounts"]) == {"acct1", "acct2"}
+        assert "acct2" not in first._active_accounts()
+        assert "acct1" not in second._active_accounts()
+    finally:
+        first.stop()
+        second.stop()
