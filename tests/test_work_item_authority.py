@@ -936,11 +936,15 @@ class UnlinkAndVisibilityTests(Base):
         self.store.grant(self.alice, item.work_item_id, "bob", "write")
         sid = conversation_id()
         attempt_id = self.record_landing(sid, item.work_item_id)
-        self.store.link_session(
+        link = self.store.link_session(
             self.alice, sid, item.work_item_id, attempt_id
         )
-        unauthorized_result = self.store.unlink_session(self.bob, sid)
-        absent_result = self.store.unlink_session(self.bob, conversation_id())
+        unauthorized_result = self.store.unlink_session(
+            self.bob, sid, expected_link_id=link.link_id
+        )
+        absent_result = self.store.unlink_session(
+            self.bob, conversation_id(), expected_link_id="sl_" + str(uuid.uuid4())
+        )
         self.assertIsNone(unauthorized_result)
         self.assertIsNone(absent_result)
         self.assertIsNotNone(self.store.get_active_link(self.alice, sid))

@@ -531,7 +531,9 @@ class RollbackPropagationTests(unittest.TestCase):
             side_effect=sqlite3.OperationalError("disk I/O error"),
         ):
             with self.assertRaises(sqlite3.OperationalError):
-                self.store.unlink_session(self.principal, SESSION_A)
+                self.store.unlink_session(
+                    self.principal, SESSION_A, expected_link_id=link.link_id
+                )
 
         row = self._raw_row(
             "SELECT unlinked_at FROM session_links WHERE link_id = ?",

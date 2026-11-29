@@ -1886,14 +1886,13 @@ class SecureWorkItemStore:
         self,
         principal: Principal,
         session_id: str,
-        expected_link_id: Optional[str] = None,
+        expected_link_id: str,
         request_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
     ) -> Optional[SessionLink]:
         """Unlink atomically; absent and unauthorized links both return None."""
         validate_conversation_id(session_id)
-        if expected_link_id is not None:
-            validate_link_id(expected_link_id)
+        validate_link_id(expected_link_id)
         arguments = {
             "session_id": session_id,
             "expected_link_id": expected_link_id,
@@ -1919,7 +1918,7 @@ class SecureWorkItemStore:
                 )
                 conn.execute("COMMIT")
                 return None
-            if expected_link_id is not None and row["link_id"] != expected_link_id:
+            if row["link_id"] != expected_link_id:
                 self._operation_complete(
                     conn, principal, "session.unlink", operation_id, None
                 )
