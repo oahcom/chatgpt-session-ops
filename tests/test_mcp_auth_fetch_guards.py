@@ -1016,7 +1016,7 @@ class TestTransitionAddressDestinations(unittest.TestCase):
                 _resolve_validated_address(
                     "https://callback.example.test/events", "MCP Events callback"
                 ),
-                ip,
+                str(__import__("ipaddress").ip_address(ip)),
             )
 
     def test_public_and_private_6to4(self):
