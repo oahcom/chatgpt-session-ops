@@ -127,6 +127,10 @@ TOOL_REQUIRED_SCOPES = {
         "session_ops.session.read",
         "session_ops.work_item.read",
     ),
+    "chatgpt.session.create": ("session_ops.session.write",),
+    "chatgpt.session.send": ("session_ops.session.write",),
+    "chatgpt.session.list": ("session_ops.session.read",),
+    "chatgpt.session.read": ("session_ops.session.read",),
 }
 
 
