@@ -43,9 +43,8 @@ _PROCESS_CLI_OWNER_LOCK = threading.Lock()
 _ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet()
 
 
-def _finalize_process_cli_owner(lock_file: Any, owner_lock: threading.Lock) -> None:
-    """Release the runtime flock before making the process-global CLI owner available."""
-    try:
+def _release_process_lock_files(lock_files: Any) -> None:
+    for lock_file in reversed(tuple(lock_files or ())):
         try:
             if not lock_file.closed:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
@@ -55,6 +54,12 @@ def _finalize_process_cli_owner(lock_file: Any, owner_lock: threading.Lock) -> N
             lock_file.close()
         except (AttributeError, OSError, ValueError):
             pass
+
+
+def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> None:
+    """Release DB/runtime flocks before making the process-global CLI owner available."""
+    try:
+        _release_process_lock_files(lock_files)
     finally:
         try:
             owner_lock.release()
@@ -117,7 +122,7 @@ class ChatGPTDirectClient:
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
         self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
         self._process_cli_owner_acquired = False
-        self._process_lock_file = None
+        self._process_lock_files = ()
         if not _PROCESS_CLI_OWNER_LOCK.acquire(blocking=False):
             raise SessionOpsError(
                 "SERVICE_UNAVAILABLE",
@@ -125,11 +130,11 @@ class ChatGPTDirectClient:
             )
         self._process_cli_owner_acquired = True
         try:
-            self._process_lock_file = self._acquire_process_lock()
+            self._process_lock_files = self._acquire_process_lock()
             self._process_cli_owner_finalizer = weakref.finalize(
                 self,
                 _finalize_process_cli_owner,
-                self._process_lock_file,
+                self._process_lock_files,
                 _PROCESS_CLI_OWNER_LOCK,
             )
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -193,8 +198,12 @@ class ChatGPTDirectClient:
             finalizer.detach()
         _PROCESS_CLI_OWNER_LOCK.release()
 
-    def _acquire_process_lock(self) -> Any:
-        """Enforce one process per runtime directory and shared account pool."""
+    def _acquire_process_lock(self) -> tuple[Any, ...]:
+        """Enforce one process per DB and one process per account runtime.
+
+        Acquire the durable queue DB lock first, then the shared account/runtime
+        lock. Every DirectClient follows this fixed order to avoid lock cycles.
+        """
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         runtime_info = self.runtime_dir.lstat()
         if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
@@ -204,38 +213,47 @@ class ChatGPTDirectClient:
             )
         if runtime_info.st_mode & 0o077:
             os.chmod(self.runtime_dir, 0o700)
-        lock_path = self.runtime_dir / ".chatgpt-direct-client.lock"
-        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(lock_path, flags, 0o600)
+
+        lock_specs = (
+            (
+                Path(str(self.database_path) + ".lock"),
+                "another SO MCP process already owns this ChatGPT queue database",
+            ),
+            (
+                self.runtime_dir / ".chatgpt-direct-client.lock",
+                "another SO MCP process already owns this ChatGPT runtime directory",
+            ),
+        )
+        lock_files = []
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
-                raise SessionOpsError(
-                    "DEPENDENCY_UNAVAILABLE",
-                    "direct ChatGPT queue lock must be a regular file owned by the service user",
-                )
-            os.fchmod(fd, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                raise SessionOpsError(
-                    "SERVICE_UNAVAILABLE",
-                    "another SO MCP process already owns this ChatGPT runtime directory",
-                ) from exc
-            return os.fdopen(fd, "a+")
+            for lock_path, conflict_detail in lock_specs:
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(lock_path, flags, 0o600)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "direct ChatGPT process lock must be a regular file owned by the service user",
+                        )
+                    os.fchmod(fd, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise SessionOpsError("SERVICE_UNAVAILABLE", conflict_detail) from exc
+                    lock_files.append(os.fdopen(fd, "a+"))
+                except BaseException:
+                    os.close(fd)
+                    raise
+            return tuple(lock_files)
         except BaseException:
-            os.close(fd)
+            _release_process_lock_files(lock_files)
             raise
 
     def _release_process_lock(self) -> None:
-        lock_file = getattr(self, "_process_lock_file", None)
-        if lock_file is None:
-            return
-        self._process_lock_file = None
-        try:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        finally:
-            lock_file.close()
+        lock_files = self._process_lock_files
+        self._process_lock_files = ()
+        _release_process_lock_files(lock_files)
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)
