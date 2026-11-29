@@ -1,0 +1,96 @@
+import base64
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+INSTALL_EXPORT = REPO_ROOT / "scripts" / "install_export.py"
+
+
+def _export_file(path: Path, token_suffix: str = "first") -> str:
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": "test-user", "exp": 2_000_000_000}).encode()
+    ).decode().rstrip("=")
+    token = "header." + payload + "." + token_suffix
+    path.write_text(
+        json.dumps(
+            {
+                "token": token,
+                "cookies": [
+                    {"name": "session", "value": "dummy-secret", "domain": ".chatgpt.com"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    return token
+
+
+def _run_install(export_path: Path, account: str, auth_dir: Path):
+    env = os.environ.copy()
+    env["CHATGPT_AUTH_DIR"] = str(auth_dir)
+    env["CHATGPT_AUTH_GID"] = str(os.getegid())
+    return subprocess.run(
+        [sys.executable, str(INSTALL_EXPORT), str(export_path), account],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_service_vault_provisioning_uses_group_read_only_modes_and_private_backups(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir(mode=0o710)
+    auth_dir = vault / "accounts"
+    export_path = tmp_path / "export.json"
+    _export_file(export_path)
+
+    first = _run_install(export_path, "acct7", auth_dir)
+    assert first.returncode == 0, first.stderr
+    account_dir = auth_dir / "acct7"
+    cookies = account_dir / "cookies.json"
+    token = account_dir / "access_token.txt"
+
+    assert stat.S_IMODE(auth_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(account_dir.stat().st_mode) == 0o750
+    assert stat.S_IMODE(cookies.stat().st_mode) == 0o640
+    assert stat.S_IMODE(token.stat().st_mode) == 0o640
+    assert auth_dir.stat().st_gid == os.getegid()
+    assert account_dir.stat().st_gid == os.getegid()
+    assert cookies.stat().st_gid == os.getegid()
+    assert token.stat().st_gid == os.getegid()
+    assert stat.S_IMODE(vault.stat().st_mode) == 0o710
+
+    _export_file(export_path, "second")
+    second = _run_install(export_path, "acct7", auth_dir)
+    assert second.returncode == 0, second.stderr
+
+    backups = list(account_dir.glob("cred-backup-*"))
+    assert len(backups) == 1
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o700
+    assert stat.S_IMODE((backups[0] / "cookies.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((backups[0] / "access_token.txt").stat().st_mode) == 0o600
+
+
+def test_service_vault_provisioning_refuses_symlink_credential_target(tmp_path):
+    vault = tmp_path / "vault"
+    vault.mkdir(mode=0o710)
+    auth_dir = vault / "accounts"
+    account_dir = auth_dir / "acct7"
+    account_dir.mkdir(parents=True, mode=0o750)
+    external = tmp_path / "external-secret.txt"
+    external.write_text("must-not-change", encoding="utf-8")
+    (account_dir / "cookies.json").symlink_to(external)
+
+    export_path = tmp_path / "export.json"
+    _export_file(export_path)
+    result = _run_install(export_path, "acct7", auth_dir)
+
+    assert result.returncode == 2
+    assert "single-link regular file" in result.stdout
+    assert external.read_text(encoding="utf-8") == "must-not-change"
