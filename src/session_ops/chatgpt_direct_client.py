@@ -88,6 +88,7 @@ class ChatGPTDirectClient:
         self._emergency_quarantine_deadlines = {}
         self._quarantine_storage_failed = False
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
+        self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
         self._process_lock_file = self._acquire_process_lock()
         try:
             self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
@@ -357,7 +358,12 @@ class ChatGPTDirectClient:
         return cli
 
     def _load_emergency_quarantine(self):
-        """Load the independent, restart-durable fallback for failed rotation writes."""
+        """Load emergency state and refuse startup after an unpersistable quarantine."""
+        if self._quarantine_fatal_path.exists():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            )
         path = self._emergency_quarantine_path
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
@@ -408,6 +414,33 @@ class ChatGPTDirectClient:
             json.dumps(payload, ensure_ascii=False, sort_keys=True),
         )
 
+    def _persist_quarantine_fatal_marker(self, account: str, reason: str):
+        """Best-effort independent startup interlock when both normal stores fail."""
+        payload = json.dumps({
+            "account": account,
+            "reason": reason,
+            "created_at": _now(),
+        }, ensure_ascii=False).encode("utf-8")
+        fd = os.open(
+            self._quarantine_fatal_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            0o600,
+        )
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            directory_fd = os.open(self.runtime_dir, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
     def _account_health(self, account: str) -> tuple[str, str]:
         with self._connect() as conn:
             row = conn.execute(
@@ -446,9 +479,17 @@ class ChatGPTDirectClient:
             # subsequent account admission in this process rather than risk a
             # second send. The definitive upstream 429 remains RESOURCE_EXHAUSTED.
             self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(account, reason)
+            except Exception:
+                # No persistence channel is available. Keep this process
+                # disabled and emit a critical operator-visible error; a later
+                # restart will also fail if the fatal marker was written.
+                pass
             print(
                 "CRITICAL: account quarantine could not be persisted; "
-                "all subsequent ChatGPT sends are disabled",
+                "all subsequent ChatGPT sends are disabled and startup is "
+                "interlocked when the fatal marker can be written",
                 file=sys.stderr,
                 flush=True,
             )
