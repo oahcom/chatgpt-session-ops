@@ -36,7 +36,7 @@ def test_send_prompt_does_not_wait_or_retry_requirements_401():
     with patch.object(chatgpt_send, "load_prompt_text", return_value="ping"), \
          patch.object(chatgpt_send.time, "sleep") as sleep, \
          patch.dict(os.environ, {"CHATGPT_THINKING": "0"}):
-        result = chatgpt_send.send_prompt(
+        result = chatgpt_send._send_prompt_impl(
             api, None, "unused-prompt", new_chat=True
         )
 
