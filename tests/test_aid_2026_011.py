@@ -304,7 +304,7 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
+        self.assertEqual(api.last_send_certainty, "UNKNOWN")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
         with (
@@ -519,6 +519,14 @@ class AID2026011Tests(unittest.TestCase):
                 m._send_prompt_impl(
                     accepted, None, prompt, new_chat=True, thinking=False
                 )
+            rate_limited = AmbiguousAPI()
+            rate_limited.status = 429
+            rate_limited.certainty = "UNKNOWN"
+            with self.assertRaises(m.RemoteSendOutcomeUnknown) as raised:
+                m._send_prompt_impl(
+                    rate_limited, None, prompt, new_chat=True, thinking=False
+                )
+            self.assertEqual(raised.exception.status, 429)
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""

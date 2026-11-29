@@ -964,6 +964,9 @@ class ChatGPTDirectClient:
         accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
         rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
+        # Rotation cooldowns are authoritative for every execution path,
+        # including pinned WorkItem sends. Do not admit a cooled account merely
+        # because it is still credential-valid and not operator-disabled.
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
         if getattr(self, "_quarantine_storage_failed", False):
@@ -980,6 +983,7 @@ class ChatGPTDirectClient:
             account for account in accounts
             if health.get(account, "active") == "active"
             and account not in operator_disabled
+            and not self._cli.is_unavailable(rotation, account)
             and account not in emergency_unavailable
         )
 
@@ -997,6 +1001,8 @@ class ChatGPTDirectClient:
             operator_disabled = set(self._load_rotation_state().get("operator_disabled", []))
             if requested_account in operator_disabled:
                 detail = f"account {requested_account} is operator-disabled"
+            elif self._cli.is_unavailable(self._load_rotation_state(), requested_account):
+                detail = f"account {requested_account} is cooling down after an upstream rate limit"
             elif requested_account not in self._available_credential_accounts():
                 detail = f"account {requested_account} has no complete credential set"
             else:
@@ -1401,6 +1407,24 @@ class ChatGPTDirectClient:
                     "created_at": existing_job["created_at"], "conversation_id": conversation_id,
                     "request_digest": request_digest,
                 }
+
+            unresolved_attempt = conn.execute(
+                "SELECT 1 FROM chatgpt_work_item_attempts AS a "
+                "JOIN chatgpt_jobs AS j ON j.job_id=a.job_id "
+                "JOIN chatgpt_work_item_submit_receipts AS r "
+                "ON r.job_id=j.job_id AND r.attempt_id=a.attempt_id "
+                "WHERE a.work_item_id=? AND a.operation='work_item.submit.v1' "
+                "AND (j.status IN ('queued','running') "
+                "OR (j.status='failed' AND j.outcome_unknown=1) "
+                "OR r.state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) "
+                "LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if unresolved_attempt is not None:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "WorkItem has an unresolved submit Attempt; reconcile it before creating another Attempt",
+                )
 
             if item["status"] != "active":
                 raise SessionOpsError("CONFLICT", "WorkItem is not active")
@@ -2019,14 +2043,34 @@ class ChatGPTDirectClient:
                 if state == "EVIDENCE_DURABLE":
                     final_code = "FINALIZATION_PENDING"
                     outcome_unknown = False
-                elif state in ("PREPARED", "POST_STARTED"):
-                    next_state = "OUTCOME_UNKNOWN" if state == "POST_STARTED" and unknown else "NOT_SUBMITTED"
+                elif state == "PREPARED":
+                    # No durable POST_STARTED checkpoint means the remote POST
+                    # boundary was never crossed; caller hints cannot make it unknown.
+                    next_state = "NOT_SUBMITTED"
                     conn.execute(
                         "UPDATE chatgpt_work_item_submit_receipts SET state=? "
-                        "WHERE job_id=? AND state=?",
-                        (next_state, job_id, state),
+                        "WHERE job_id=? AND state='PREPARED'",
+                        (next_state, job_id),
                     )
-                    outcome_unknown = next_state == "OUTCOME_UNKNOWN"
+                    outcome_unknown = False
+                elif state == "POST_STARTED":
+                    # The receipt, not an exception flag supplied by a caller,
+                    # is the source of truth. Never downgrade a started POST.
+                    next_state = "OUTCOME_UNKNOWN"
+                    final_code = "OUTCOME_UNKNOWN"
+                    conn.execute(
+                        "UPDATE chatgpt_work_item_submit_receipts SET state=? "
+                        "WHERE job_id=? AND state='POST_STARTED'",
+                        (next_state, job_id),
+                    )
+                    outcome_unknown = True
+                elif state == "OUTCOME_UNKNOWN":
+                    final_code = "OUTCOME_UNKNOWN"
+                    outcome_unknown = True
+                elif state == "NOT_SUBMITTED":
+                    if final_code == "OUTCOME_UNKNOWN":
+                        final_code = "NOT_SUBMITTED"
+                    outcome_unknown = False
                 elif state in ("FINALIZED", "REJECTED"):
                     conn.execute("COMMIT")
                     return
@@ -2066,18 +2110,27 @@ class ChatGPTDirectClient:
                 )
             except Exception as exc:
                 code = getattr(exc, "code", None)
-                if code == "NOT_SUBMITTED" and getattr(exc, "status", None) == 429:
+                if getattr(exc, "status", None) == 429:
                     cooldown_persisted = self._cooldown_bound_account_after_429(
                         context["account"]
                     )
-                    detail = (
-                        "upstream rejected WorkItem send with HTTP 429; "
+                    cooldown_detail = (
                         "pinned account cooldown recorded"
                         if cooldown_persisted
-                        else "upstream rejected WorkItem send with HTTP 429; "
-                             "pinned account quarantined because cooldown persistence failed"
+                        else "pinned account quarantined because cooldown persistence failed"
                     )
-                    raise SessionOpsError("RESOURCE_EXHAUSTED", detail) from exc
+                    if code == "NOT_SUBMITTED":
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED",
+                            "requirements preflight rejected WorkItem send with HTTP 429; " + cooldown_detail,
+                        ) from exc
+                    # A 429 returned by the conversation POST may still follow
+                    # a committed remote side effect. Cool the pinned account,
+                    # but preserve OUTCOME_UNKNOWN and forbid replay.
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "conversation POST returned HTTP 429; remote outcome is ambiguous; " + cooldown_detail,
+                    ) from exc
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
                 raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
@@ -2181,18 +2234,25 @@ class ChatGPTDirectClient:
         api = self._cli.ChatGPTAPI(account=account)
         status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
         send_certainty = getattr(api, "last_send_certainty", None)
-        if status == 429 and send_certainty == "NOT_SUBMITTED":
-            # A definitive 429 from requirements preflight or the conversation
-            # POST is known not-submitted. Preserve that outcome, cool down only
-            # the bound account, and never rotate an existing conversation.
+        if status == 429:
+            # Cool the bound account for either source. Only a requirements
+            # preflight 429 is definitively NOT_SUBMITTED; a conversation POST
+            # 429 remains ambiguous and must never be retried automatically.
             cooldown_persisted = self._cooldown_bound_account_after_429(account)
             detail = (
-                "upstream rejected send with HTTP 429; account cooldown recorded"
+                "account cooldown recorded"
                 if cooldown_persisted
-                else "upstream rejected send with HTTP 429; account quarantined "
-                     "because cooldown persistence failed"
+                else "account quarantined because cooldown persistence failed"
             )
-            raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+            if send_certainty == "NOT_SUBMITTED":
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "requirements preflight rejected send with HTTP 429; " + detail,
+                )
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "conversation POST returned HTTP 429; remote outcome is ambiguous; " + detail,
+            )
         if send_certainty == "NOT_SUBMITTED":
             # Requirements failures and definitive upstream 4xx responses are
             # known pre-POST outcomes. Never turn them into OUTCOME_UNKNOWN.

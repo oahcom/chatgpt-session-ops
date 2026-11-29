@@ -4895,6 +4895,10 @@ class ThinkingModelUnavailable(RuntimeError):
 class RemoteSendOutcomeUnknown(RuntimeError):
     """The conversation POST may have been accepted; never rotate or replay."""
 
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
+
 
 def _cookie_domain_allowed(domain):
     """Cookie 持久化边界（DECISION-156）：只允许 OpenAI 自有域。
@@ -5549,7 +5553,10 @@ class ChatGPTAPI:
         }, timeout=timeout)
         if 200 <= status < 300:
             self.last_send_certainty = "SUBMITTED"
-        elif status in (400, 401, 403, 404, 413, 422, 429):
+        elif status in (400, 401, 403, 404, 413, 422):
+            # A conversation POST 429 is not proof that the remote side effect
+            # was rejected. Keep it UNKNOWN; only requirements-preflight 429
+            # (which occurs before this method) is definitively NOT_SUBMITTED.
             self.last_send_certainty = "NOT_SUBMITTED"
         return status, response
 
@@ -7549,13 +7556,14 @@ def _send_prompt_impl(
         if send_certainty is None:
             send_certainty = (
                 "NOT_SUBMITTED"
-                if st in (400, 401, 403, 404, 413, 422, 429)
+                if st in (400, 401, 403, 404, 413, 422)
                 else "UNKNOWN"
             )
         if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
             raise RemoteSendOutcomeUnknown(
                 "ChatGPT conversation POST did not return an authoritative response "
-                "(status=%s); do not retry or rotate accounts" % st
+                "(status=%s); do not retry or rotate accounts" % st,
+                status=st,
             )
         # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
         # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
@@ -8159,7 +8167,10 @@ def execute_work_item_submit(
         except Exception:
             pass
         if isinstance(exc, RemoteSendOutcomeUnknown):
-            raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", str(exc), True) from exc
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", str(exc), True,
+                status=getattr(exc, "status", None),
+            ) from exc
         certainty = getattr(api, "last_send_certainty", "NOT_SUBMITTED")
         unknown = certainty in ("UNKNOWN", "SUBMITTED")
         raise WorkItemSubmitEvidenceError(

@@ -130,6 +130,19 @@ def test_worker_fails_closed_for_unfinished_work_item_submit(tmp_path):
     client.stop()
 
 
+def test_new_idempotency_key_is_blocked_while_prior_attempt_outcome_is_unresolved(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    first = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(first["job_id"]) is not None
+    client.mark_work_item_submit_post_started(first["job_id"], first["attempt_id"])
+    client._record_job_failure(first["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+
+    with pytest.raises(SessionOpsError) as exc:
+        submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert exc.value.code == "CONFLICT"
+    client.stop()
+
+
 def test_attempt_insert_failure_rolls_back_job_and_prompt(tmp_path):
     import sqlite3
 
@@ -278,6 +291,30 @@ def test_invalid_attempt_path_never_deletes_file_outside_private_prompt_dir(tmp_
     assert job["status"] == "failed"
     assert job["outcome_unknown"] == 0
     assert job["prompt_path"] is None
+    client.stop()
+
+
+def test_cooled_pinned_account_cannot_cross_work_item_post_checkpoint(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+
+    def cool_account(state):
+        client._cli.mark_unavailable(
+            state, "acct1", "HTTP 429 限速冷却", client._cli.COOLDOWN_429
+        )
+    client._cli.mutate_rotation(cool_account)
+
+    with pytest.raises(SessionOpsError) as exc:
+        client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert "cooling down" in str(exc.value)
+    with db_connection(client._connect()) as conn:
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert receipt["state"] == "PREPARED"
     client.stop()
 
 
@@ -1609,19 +1646,21 @@ def test_work_item_definitive_429_cools_only_pinned_account_and_stays_not_submit
         if crossed_post_checkpoint:
             before_post()
         raise client._cli.WorkItemSubmitEvidenceError(
-            "NOT_SUBMITTED",
-            "authoritative HTTP 429",
-            False,
+            "OUTCOME_UNKNOWN" if crossed_post_checkpoint else "NOT_SUBMITTED",
+            "HTTP 429 from conversation POST" if crossed_post_checkpoint else "HTTP 429 from requirements preflight",
+            crossed_post_checkpoint,
             status=429,
         )
 
     monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
     with pytest.raises(SessionOpsError) as exc:
         client._run_work_item_submit(row)
-    assert exc.value.code == "RESOURCE_EXHAUSTED"
+    assert exc.value.code == (
+        "OUTCOME_UNKNOWN" if crossed_post_checkpoint else "RESOURCE_EXHAUSTED"
+    )
 
-    # Whether the 429 came from requirements preflight or the explicit POST
-    # response, the pinned account is cooled down and the Attempt is not unknown.
+    # Both 429 sources cool only the pinned account. A preflight 429 is known
+    # not-submitted; a conversation POST 429 remains ambiguous after checkpoint.
     rotation = client._cli.load_rotation()
     assert rotation["unavailable"]["acct1"]["reason"] == "HTTP 429 限速冷却"
     assert client._cli.is_unavailable(rotation, "acct1") is True
@@ -1638,9 +1677,36 @@ def test_work_item_definitive_429_cools_only_pinned_account_and_stays_not_submit
             (intent["job_id"],),
         ).fetchone()
     assert job["status"] == "failed"
-    assert json.loads(job["error_json"])["code"] == "RESOURCE_EXHAUSTED"
-    assert job["outcome_unknown"] == 0
-    assert receipt["state"] == "NOT_SUBMITTED"
+    assert json.loads(job["error_json"])["code"] == exc.value.code
+    assert job["outcome_unknown"] == int(crossed_post_checkpoint)
+    assert receipt["state"] == (
+        "OUTCOME_UNKNOWN" if crossed_post_checkpoint else "NOT_SUBMITTED"
+    )
+    client.stop()
+
+
+def test_failure_transition_never_downgrades_post_started_from_caller_hint(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    assert client._claim_job(intent["job_id"]) is not None
+    client.mark_work_item_submit_post_started(intent["job_id"], intent["attempt_id"])
+
+    # Simulate a buggy/hostile caller passing unknown=False after POST_STARTED.
+    client._record_job_failure(intent["job_id"], "RESOURCE_EXHAUSTED", unknown=False)
+
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "failed"
+    assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+    assert job["outcome_unknown"] == 1
+    assert receipt["state"] == "OUTCOME_UNKNOWN"
     client.stop()
 
 
