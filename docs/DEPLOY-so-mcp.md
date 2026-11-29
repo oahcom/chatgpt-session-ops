@@ -633,10 +633,14 @@ The MCP resource metadata advertises the existing scopes
 `session_ops.chatgpt.session.read` and `session_ops.chatgpt.session.write`.
 Events do not introduce a separate OAuth scope: `events/list` requires the
 read scope, while `events/subscribe` and `events/unsubscribe` require the
-write scope. `work_item.finish` requires `session_ops.work_item.write` and
-is additionally restricted to the immutable WorkItem owner. This is only the
-resource-server contract; it does not prove that
-the configured authorization server/client actually issues those scopes.
+write scope. The legacy `chatgpt.session.create/send` tools use the already
+provisioned `session_ops.session.write` grant; `chatgpt.session.list/read`
+and `chatgpt.job.get` use `session_ops.session.read`. The new private
+`work_item.submit` admission requires both `session_ops.work_item.write`
+and `session_ops.chatgpt.session.write`. `work_item.finish` requires
+`session_ops.work_item.write` and is additionally restricted to the immutable
+WorkItem owner. This is only the resource-server contract; it does not prove
+that the configured authorization server/client actually issues those scopes.
 
 Before enabling Events, obtain a token through the real ChatGPT OAuth flow
 and verify (without logging the token) that its verified `scope` claim
