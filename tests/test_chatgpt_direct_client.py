@@ -1263,6 +1263,163 @@ def test_429_with_unknown_send_certainty_does_not_mark_account_cooldown(tmp_path
     finally:
         client.stop()
 
+def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_account(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("creq-429", "tenant-a", "principal-a", "acct1")
+
+    class Requirements429API:
+        account = "acct1"
+        is_anon = False
+        last_status = 429
+        last_body = '{"message":"rate limited"}'
+        last_send_certainty = None
+
+        def __init__(self):
+            self.requirements_calls = 0
+            self.send_calls = 0
+
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
+
+        def requirements(self):
+            self.requirements_calls += 1
+            self.last_status = 429
+            return None, None
+
+        def classify_failure(self, status, body):
+            return "rate_limit"
+
+        def _retry_after(self, fallback, body):
+            return 0
+
+        def send(self, *args, **kwargs):
+            self.send_calls += 1
+            raise AssertionError("conversation POST must not run without requirements")
+
+    api = Requirements429API()
+
+    def actual_preflight(_api, conversation_id, prompt_path):
+        return client._cli._send_prompt_impl(
+            _api,
+            conversation_id,
+            prompt_path,
+            new_chat=False,
+            thinking=False,
+            text="send once",
+        )
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=actual_preflight
+        ), patch("builtins.print"):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "creq-429", "prompt": "send once", "account": "auto"},
+                idempotency_key="existing-requirements-429",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+        assert result["status"] == "failed"
+        assert result["outcome_unknown"] is False
+        assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+        assert api.requirements_calls == 2
+        assert api.send_calls == 0
+        cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
+        assert cooldown["reason"] == "HTTP 429 限速冷却"
+        assert cooldown["ttl"] == client._cli.COOLDOWN_429
+    finally:
+        client.stop()
+
+
+def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("creq-503", "tenant-a", "principal-a", "acct1")
+
+    class Requirements503API:
+        account = "acct1"
+        is_anon = False
+        last_status = 503
+        last_body = "upstream unavailable"
+        last_send_certainty = None
+
+        def __init__(self):
+            self.requirements_calls = 0
+            self.send_calls = 0
+
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
+
+        def requirements(self):
+            self.requirements_calls += 1
+            self.last_status = 503
+            return None, None
+
+        def classify_failure(self, status, body):
+            return "upstream"
+
+        def _retry_after(self, fallback, body):
+            return 0
+
+        def send(self, *args, **kwargs):
+            self.send_calls += 1
+            raise AssertionError("conversation POST must not run after failed requirements")
+
+    api = Requirements503API()
+
+    def actual_preflight(_api, conversation_id, prompt_path):
+        return client._cli._send_prompt_impl(
+            _api,
+            conversation_id,
+            prompt_path,
+            new_chat=False,
+            thinking=False,
+            text="send once",
+        )
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=actual_preflight
+        ), patch("builtins.print"):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "creq-503", "prompt": "send once", "account": "auto"},
+                idempotency_key="existing-requirements-503",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+        assert result["status"] == "failed"
+        assert result["outcome_unknown"] is False
+        assert result["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+        assert api.requirements_calls == 2
+        assert api.send_calls == 0
+    finally:
+        client.stop()
+
+
 def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
     client = make_client(tmp_path)
     client._store_owner("c429-persist-failure", "tenant-a", "principal-a", "acct1")

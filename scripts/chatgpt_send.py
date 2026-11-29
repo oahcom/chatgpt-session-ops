@@ -7501,7 +7501,9 @@ def _send_prompt_impl(
         req_token, proof = api.requirements()
         if not req_token:
             if api.account == "nologin":
-                # 匿名态拿不到 requirements（服务端 401），不做 60s 重试，直接让轮转换身份
+                # 匿名态拿不到 requirements（服务端 401），不做 60s 重试，直接让轮转换身份。
+                # No conversation POST has been submitted at this point.
+                api.last_send_certainty = "NOT_SUBMITTED"
                 print("FAIL: nologin 无法获取 requirements（服务端要求登录）", flush=True)
                 return 401, None, None
             # 失败定性（用户裁定 2026-11-19）：代理问题修代理；上游限速按返回体时限退避
@@ -7515,9 +7517,10 @@ def _send_prompt_impl(
                 time.sleep(api._retry_after(60, getattr(api, "last_body", "")))
             req_token, proof = api.requirements()
             if not req_token:
+                api.last_send_certainty = "NOT_SUBMITTED"
                 print("FAIL: no requirements token", flush=True)
                 # requirements is a pre-POST gate. Preserve an authoritative
-                # HTTP failure so _attempt_create can cool down/rotate the
+                # HTTP failure so the caller can apply the correct account cooldown/rotation
                 # account; never collapse 401/403/429/5xx into status 0.
                 # HTTP 200 without a usable token is a malformed preflight,
                 # not a successful conversation POST.

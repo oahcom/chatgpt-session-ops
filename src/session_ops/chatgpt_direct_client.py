@@ -2177,6 +2177,23 @@ class ChatGPTDirectClient:
                      "because cooldown persistence failed"
             )
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+        if send_certainty == "NOT_SUBMITTED":
+            # Requirements failures and definitive upstream 4xx responses are
+            # known pre-POST outcomes. Never turn them into OUTCOME_UNKNOWN.
+            if status == 401:
+                raise SessionOpsError("UNAUTHENTICATED", "ChatGPT rejected the bound account credentials before conversation POST")
+            if status == 403:
+                raise SessionOpsError("PERMISSION_DENIED", "ChatGPT rejected the bound account before conversation POST")
+            if status == 413:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the prompt as too large before submission")
+            if status in (400, 422):
+                raise SessionOpsError("INVALID_ARGUMENT", "ChatGPT rejected the request before conversation POST")
+            if status == 404:
+                raise SessionOpsError("NOT_FOUND", "the bound ChatGPT conversation was not found")
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "ChatGPT requirements preflight failed before conversation POST (HTTP %s)" % status,
+            )
         if (
             status != 200
             or getattr(conv, "send_truncated", False)
