@@ -1833,6 +1833,84 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     client.stop()
 
 
+def test_retryable_not_submitted_preflight_reuses_same_attempt_after_cooldown(tmp_path):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+    old_prompt_path = row["prompt_path"]
+
+    client._record_job_failure(
+        intent["job_id"], "DEPENDENCY_UNAVAILABLE", unknown=False, retryable=True
+    )
+    with db_connection(client._connect()) as conn:
+        failed = conn.execute(
+            "SELECT status,error_json,outcome_unknown,prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,post_started_at FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert failed["status"] == "failed"
+    assert failed["outcome_unknown"] == 0
+    assert json.loads(failed["error_json"])["retryable"] is True
+    assert receipt["state"] == "NOT_SUBMITTED"
+    assert receipt["post_started_at"] is None
+
+    if old_prompt_path:
+        client._cleanup_prompt_file(old_prompt_path)
+        with db_connection(client._connect()) as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?",
+                (intent["job_id"],),
+            )
+
+    replay = client.prepare_work_item_submit_intent(
+        tenant_id=principal.tenant_id,
+        principal_id=principal.principal_id,
+        work_item_id=work_item.work_item_id,
+        conversation_id=conversation_id,
+        prompt="hello",
+        idempotency_key=idempotency_key,
+        dispatch=False,
+    )
+    assert replay["attempt_id"] == intent["attempt_id"]
+    assert replay["job_id"] == intent["job_id"]
+    assert replay["status"] == "queued"
+    assert replay["scheduled"] is False
+
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,prompt_path,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,post_started_at FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        assert conn.execute(
+            "SELECT count(*) FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (principal.tenant_id, principal.principal_id, idempotency_key),
+        ).fetchone()[0] == 1
+        assert conn.execute(
+            "SELECT count(*) FROM chatgpt_work_item_attempts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()[0] == 1
+    assert job["status"] == "queued"
+    assert job["outcome_unknown"] == 0
+    assert job["error_json"] is None
+    assert job["prompt_path"] and Path(job["prompt_path"]).is_file()
+    assert receipt["state"] == "PREPARED"
+    assert receipt["post_started_at"] is None
+
+    claimed = client._claim_job(intent["job_id"])
+    assert claimed is not None
+    assert claimed["_work_item_attempt"]["attempt_id"] == intent["attempt_id"]
+    client.stop()
+
+
 def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     try:
