@@ -40,6 +40,7 @@ class SessionOpsError(RuntimeError):
 # scripts.chatgpt_send exposes process-global configuration. Exactly one
 # DirectClient may own that module in a process, regardless of DB/runtime path.
 _PROCESS_CLI_OWNER_LOCK = threading.Lock()
+_ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet()
 
 
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
@@ -115,6 +116,7 @@ class ChatGPTDirectClient:
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
             self._recover_queued_jobs()
+            _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             try:
                 executor = getattr(self, "_executor", None)
@@ -158,6 +160,7 @@ class ChatGPTDirectClient:
         finally:
             self._release_process_lock()
             self._release_process_cli_owner()
+            _ACTIVE_DIRECT_CLIENTS.discard(self)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
