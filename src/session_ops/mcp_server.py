@@ -1940,7 +1940,7 @@ def build_mcp_server(
                 types.TextContent(
                     type="text",
                     text=(
-                        "Tool completed."
+                        json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
                         if envelope["ok"]
                         else envelope["error"]["message"]
                     ),
@@ -1969,19 +1969,32 @@ def build_mcp_server(
             state = request.scope.get("state", {})
             return state.get("session_ops_auth") if isinstance(state, dict) else None
 
-        async def on_events_list(ctx: Any, params: Any) -> Any:
+        def _require_event_auth(ctx: Any, required_scope: str) -> AuthContext:
+            from mcp.shared.exceptions import MCPError
             auth = _event_auth(ctx)
             if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_READ_SCOPE)
+                raise MCPError(
+                    code=-32001,
+                    message="Authentication required",
+                    data={"reason": "unauthenticated"},
+                )
+            try:
+                auth.require(required_scope)
+            except ScopeError as exc:
+                raise MCPError(
+                    code=-32003,
+                    message="Insufficient OAuth scope",
+                    data={"reason": "insufficient_scope", "required_scope": required_scope},
+                ) from exc
+            return auth
+
+        async def on_events_list(ctx: Any, params: Any) -> Any:
+            auth = _require_event_auth(ctx, EVENTS_READ_SCOPE)
             events_store._identity(auth)
             return {"events": events_store.event_catalog()}
 
         async def on_events_subscribe(ctx: Any, params: Any) -> Any:
-            auth = _event_auth(ctx)
-            if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_WRITE_SCOPE)
+            auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
 
             def create_subscription() -> Any:
                 payload = params.model_dump(by_alias=True, exclude_unset=True)
@@ -2016,10 +2029,7 @@ def build_mcp_server(
                 ) from exc
 
         async def on_events_unsubscribe(ctx: Any, params: Any) -> Any:
-            auth = _event_auth(ctx)
-            if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_WRITE_SCOPE)
+            auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
             return await asyncio.to_thread(
                 events_store.unsubscribe,
                 auth,
