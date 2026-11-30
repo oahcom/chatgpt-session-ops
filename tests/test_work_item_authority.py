@@ -37,6 +37,58 @@ from src.session_ops.authority import (  # noqa: E402
 from src.session_ops.work_items import InvalidTransition, SessionAlreadyLinked  # noqa: E402
 
 
+def _publish_crash_marker_atomically(marker_path, contents):
+    """Publish a complete crash-test marker with one same-filesystem rename."""
+    marker_path = Path(marker_path)
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="ascii",
+            dir=marker_path.parent,
+            prefix=f".{marker_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = Path(temporary.name)
+            temporary.write(contents)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, marker_path)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _wait_for_crash_marker(marker_path, expected_contents, deadline, process, message):
+    """Wait until the fully published marker has its exact expected contents."""
+    last_contents = None
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            last_contents = Path(marker_path).read_text(encoding="ascii")
+            last_error = None
+            if last_contents == expected_contents:
+                return
+        except (FileNotFoundError, OSError) as exc:
+            last_error = repr(exc)
+        if process.poll() is not None:
+            stdout, stderr = process.communicate()
+            raise AssertionError(
+                f"{message}; child exited before marker was ready: "
+                f"returncode={process.returncode}, stdout={stdout}, stderr={stderr}"
+            )
+        time.sleep(0.01)
+    raise AssertionError(
+        f"{message}; marker did not reach exact contents before deadline: "
+        f"expected={expected_contents!r}, observed={last_contents!r}, error={last_error}"
+    )
+
+
 def conversation_id() -> str:
     return str(uuid.uuid4())
 
@@ -416,6 +468,20 @@ class GrantTests(Base):
 
 
 class OperationReceiptTests(Base):
+    def test_crash_marker_atomic_publication_and_failure_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "ready.marker"
+            _publish_crash_marker_atomically(marker, "WAITING_FOR_TERMINATION")
+            self.assertEqual(marker.read_text(encoding="ascii"), "WAITING_FOR_TERMINATION")
+            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["ready.marker"])
+
+            failed_marker = Path(directory) / "failed.marker"
+            with patch.object(os, "replace", side_effect=OSError("publish failed")):
+                with self.assertRaisesRegex(OSError, "publish failed"):
+                    _publish_crash_marker_atomically(failed_marker, "NOT_PUBLISHED")
+            self.assertFalse(failed_marker.exists())
+            self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["ready.marker"])
+
     def test_grant_and_revoke_receipts_replay_and_reject_changed_arguments(self):
         item = self.store.create_work_item(self.alice)
         grant = self.store.grant(
@@ -473,7 +539,7 @@ class OperationReceiptTests(Base):
         operation_key = "stable-crash-recovery-1"
         marker = Path(self._tmp.name) / "mutation-committed.marker"
         child_code = r"""
-import sys, time
+import os, sys, tempfile, time
 from pathlib import Path
 from src.session_ops.authority import Principal, PrincipalRecord, SecureWorkItemStore, StaticPrincipalDirectory
 
@@ -483,11 +549,27 @@ store = SecureWorkItemStore(database_path, principal_directory=directory)
 store.initialize()
 original_create = store.create_work_item
 
+def publish_marker(path, contents):
+    fd, temporary = tempfile.mkstemp(dir=str(Path(path).parent), prefix=".marker.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+
 def create_then_lose_response(*args, **kwargs):
     result = original_create(*args, **kwargs)
     # The SQLite transaction and receipt are committed; the caller never gets
     # the result because the parent kills this process before it returns.
-    Path(marker_path).write_text("COMMITTED_WAITING_FOR_TERMINATION", encoding="ascii")
+    publish_marker(marker_path, "COMMITTED_WAITING_FOR_TERMINATION")
     time.sleep(60)
     return result
 
@@ -510,13 +592,10 @@ store.create_work_item(
         )
         try:
             deadline = time.monotonic() + 10
-            while time.monotonic() < deadline and not marker.exists():
-                if process.poll() is not None:
-                    stdout, stderr = process.communicate()
-                    self.fail(f"child exited before commit marker: {stdout} {stderr}")
-                time.sleep(0.01)
-            self.assertTrue(marker.exists(), "child did not commit the mutation")
-            self.assertEqual(marker.read_text(encoding="ascii"), "COMMITTED_WAITING_FOR_TERMINATION")
+            _wait_for_crash_marker(
+                marker, "COMMITTED_WAITING_FOR_TERMINATION", deadline, process,
+                "child did not commit the mutation",
+            )
             process.terminate()
             stdout, stderr = process.communicate(timeout=10)
             expected_returncode = -signal.SIGTERM if os.name == "posix" else 1
@@ -687,7 +766,9 @@ store.create_work_item(
             ready = Path(directory) / "transaction-open"
             idempotency_key = str(uuid.uuid4())
             child = r"""
+import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from src.session_ops.authority import Principal, SecureWorkItemStore
@@ -695,6 +776,22 @@ from src.session_ops.authority import Principal, SecureWorkItemStore
 database, ready, tenant_id, principal_id, idempotency_key = sys.argv[1:]
 store = SecureWorkItemStore(database)
 store.initialize()
+
+def publish_marker(path, contents):
+    fd, temporary = tempfile.mkstemp(dir=str(Path(path).parent), prefix=".marker.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
 def hold_before_receipt_commit(conn, principal, tool_name, receipt_key, result):
     if not conn.in_transaction:
@@ -707,7 +804,7 @@ def hold_before_receipt_commit(conn, principal, tool_name, receipt_key, result):
     ).fetchone()
     if receipt is None or receipt["state"] != "in_progress" or receipt["result_json"] is not None or receipt["completed_at"] is not None:
         raise RuntimeError("expected an uncommitted in_progress receipt before completion")
-    Path(ready).write_text("WAITING_FOR_TERMINATION", encoding="utf-8")
+    publish_marker(ready, "WAITING_FOR_TERMINATION")
     while True:
         time.sleep(1)
 
@@ -730,15 +827,10 @@ store.create_work_item(
             )
             try:
                 deadline = time.monotonic() + 10
-                while time.monotonic() < deadline and not ready.exists():
-                    if process.poll() is not None:
-                        break
-                    time.sleep(0.01)
-                self.assertTrue(
-                    ready.exists(),
+                _wait_for_crash_marker(
+                    ready, "WAITING_FOR_TERMINATION", deadline, process,
                     "child did not reach the uncommitted mutation/receipt transaction",
                 )
-                self.assertEqual(ready.read_text(encoding="utf-8"), "WAITING_FOR_TERMINATION")
                 self.assertIsNone(process.poll(), "child exited before termination was requested")
                 process.kill()
                 _stdout, stderr = process.communicate(timeout=5)
