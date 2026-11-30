@@ -1084,6 +1084,51 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _mark_account_auth_unavailable(self, account: str, reason: str) -> bool:
+        """Durably exclude an account after an authoritative upstream 401."""
+        updated_at = _now()
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'auth_unavailable', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                      THEN chatgpt_account_health.state ELSE 'auth_unavailable' END,
+                           reason=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                       THEN chatgpt_account_health.reason ELSE excluded.reason END,
+                           updated_at=excluded.updated_at""",
+                    (account, reason, updated_at),
+                )
+            return True
+        except Exception:
+            # A 401 is authoritative. If the durable health transition cannot
+            # be recorded, fail closed for all future account admissions.
+            self._emergency_unavailable_accounts.add(account)
+            self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(account, reason)
+            except Exception:
+                pass
+            print(
+                "CRITICAL: account auth failure could not be persisted; "
+                "all subsequent ChatGPT account admissions are disabled",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+    def _retry_after_seconds(self, api, body=None) -> float:
+        retry_after = getattr(api, "_retry_after", None)
+        try:
+            value = retry_after(60, body) if callable(retry_after) else self._cli.COOLDOWN_429
+            value = float(value)
+        except Exception:
+            value = float(self._cli.COOLDOWN_429)
+        if not math.isfinite(value):
+            value = float(self._cli.COOLDOWN_429)
+        return max(5.0, min(value, 3600.0))
+
     def _quarantine_account(self, account: str, reason: str, *, cooldown_seconds=None):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
         try:
@@ -2651,6 +2696,11 @@ class ChatGPTDirectClient:
                             context["http_status"],
                         )
             except Exception as exc:
+                if getattr(exc, "status", None) == 401:
+                    self._mark_account_auth_unavailable(
+                        context["account"],
+                        "WorkItem upstream HTTP 401; credentials rejected",
+                    )
                 if context["submitted_at"] is not None:
                     if getattr(exc, "status", None) == 429:
                         retry_after = getattr(api, "_retry_after", None)
@@ -2876,11 +2926,16 @@ class ChatGPTDirectClient:
                             "no remote session create was submitted",
                             retryable=True,
                         )
-
                     conversation_id = create_result.get("conversation_id")
                     account = create_result.get("account")
                     terminal_cause = create_result.get("terminal_cause")
                     outcomes = create_result.get("outcomes") or {}
+                    for failed_account in active:
+                        if outcomes.get(failed_account) == 401:
+                            self._mark_account_auth_unavailable(
+                                failed_account,
+                                "ChatGPT session.create upstream HTTP 401; credentials rejected",
+                            )
                     if terminal_cause == "SUCCESS":
                         if (
                             not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
@@ -2896,6 +2951,13 @@ class ChatGPTDirectClient:
                         attempted_statuses = [outcomes.get(name) for name in active]
                         state = self._cli.load_rotation()
                         unavailable = state.get("unavailable", {})
+                        for failed_account in active:
+                            failure_reason = str(unavailable.get(failed_account, {}).get("reason", ""))
+                            if outcomes.get(failed_account) is None and "401" in failure_reason:
+                                self._mark_account_auth_unavailable(
+                                    failed_account,
+                                    "ChatGPT session.create upstream HTTP 401; credentials rejected",
+                                )
                         if requested != "auto":
                             status = outcomes.get(requested)
                             reason = str(unavailable.get(requested, {}).get("reason", ""))
@@ -2995,6 +3057,11 @@ class ChatGPTDirectClient:
             # API certainty is lower-level evidence only. Receipt/Attempt state
             # is separately guarded by the Option A transition trigger; a
             # POST_STARTED receipt is never downgraded by this classification.
+            if status == 401:
+                self._mark_account_auth_unavailable(
+                    account,
+                    "ChatGPT upstream HTTP 401 before conversation POST; credentials rejected",
+                )
             raise self._known_send_failure(api, status)
         if (
             status != 200
@@ -3066,9 +3133,22 @@ class ChatGPTDirectClient:
         if status != 200:
             detail = f"upstream conversation read returned HTTP {status}"
             if status == 401:
+                self._mark_account_auth_unavailable(
+                    owner["account"],
+                    "ChatGPT conversation read upstream HTTP 401; credentials rejected",
+                )
                 raise SessionOpsError("UNAUTHENTICATED", detail)
             if status == 429:
-                raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+                cooldown_seconds = self._retry_after_seconds(api, upstream_error)
+                cooldown_persisted = self._cooldown_bound_account_after_429(
+                    owner["account"], cooldown_seconds=cooldown_seconds
+                )
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    detail + ("; pinned account cooldown recorded" if cooldown_persisted
+                              else "; pinned account quarantined because cooldown persistence failed"),
+                    retryable=cooldown_persisted,
+                )
             if status == 404:
                 raise SessionOpsError("NOT_FOUND", detail)
             if status in (408, 504) or (
