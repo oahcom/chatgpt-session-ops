@@ -834,6 +834,7 @@ def create_application(
         store,
         memory_adapter=config.get("memory_adapter_command"),
         session_ops=session_ops,
+        events_store=events_store,
     )
 
     background_tasks: list[Any] = []
