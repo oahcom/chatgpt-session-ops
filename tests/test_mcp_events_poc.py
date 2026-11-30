@@ -199,7 +199,7 @@ class MCPEventsCallbackTransportTests(unittest.TestCase):
 
 class MCPEventsStoreTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.tmp = tempfile.TemporaryDirectory()
         self.db = str(Path(self.tmp.name) / "events.sqlite3")
         self.callback = FakeCallback()
         self.store = MCPEventsStore(self.db, post_json=self.callback.post, encryption_key=b"k" * 32)
@@ -499,6 +499,297 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertNotIn("job-health", serialized)
         self.assertNotIn("callback_url", serialized)
         self.assertNotIn(self.delivery["url"], serialized)
+    def test_events_list_cursor_is_identity_and_filter_bound(self):
+        first = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-events-page-a", "A",
+            event_id="evt_events_page_a",
+        )
+        second = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-events-page-b", "B",
+            event_id="evt_events_page_b",
+        )
+        with self.store._db() as db:
+            db.execute(
+                "UPDATE event_outbox SET created_at=100 WHERE event_id=?",
+                (first,),
+            )
+            db.execute(
+                "UPDATE event_outbox SET created_at=200 WHERE event_id=?",
+                (second,),
+            )
+
+        authorize = lambda **_event: True
+        page_one = self.store.list_events(
+            tenant_id="tenant-a",
+            principal_id="issuer:user-a",
+            page_size=1,
+            authorize=authorize,
+        )
+        self.assertEqual([item["event_id"] for item in page_one["items"]], [first])
+        self.assertTrue(page_one["has_more"])
+        self.assertIsInstance(page_one["next_cursor"], str)
+
+        page_two = self.store.list_events(
+            tenant_id="tenant-a",
+            principal_id="issuer:user-a",
+            page_size=1,
+            cursor=page_one["next_cursor"],
+            authorize=authorize,
+        )
+        self.assertEqual([item["event_id"] for item in page_two["items"]], [second])
+        self.assertFalse(page_two["has_more"])
+
+        with self.assertRaisesRegex(ValueError, "caller or filters"):
+            self.store.list_events(
+                tenant_id="tenant-a",
+                principal_id="issuer:user-a",
+                page_size=1,
+                cursor=page_one["next_cursor"],
+                name="chatgpt.job.failed",
+                authorize=authorize,
+            )
+        with self.assertRaisesRegex(ValueError, "caller or filters"):
+            self.store.list_events(
+                tenant_id="tenant-a",
+                principal_id="issuer:user-b",
+                page_size=1,
+                cursor=page_one["next_cursor"],
+                authorize=authorize,
+            )
+
+    def test_events_ack_is_idempotent_and_changes_only_delivery(self):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
+            subscription = self.subscribe()
+        event_id = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-events-ack", "ack target",
+            event_id="evt_events_ack",
+        )
+        before_outbox = None
+        with self.store._db() as db:
+            before_outbox = tuple(db.execute(
+                "SELECT event_id,event_key,name,data_json,created_at "
+                "FROM event_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone())
+
+        key = str(uuid.uuid4())
+        authorize = lambda **_event: True
+        first = self.store.ack_event_deliveries(
+            tenant_id="tenant-a",
+            principal_id="issuer:user-a",
+            event_id=event_id,
+            subscription_id=subscription["id"],
+            outcome="delivered",
+            idempotency_key=key,
+            authorize=authorize,
+        )
+        replay = self.store.ack_event_deliveries(
+            tenant_id="tenant-a",
+            principal_id="issuer:user-a",
+            event_id=event_id,
+            subscription_id=subscription["id"],
+            outcome="delivered",
+            idempotency_key=key,
+            authorize=authorize,
+        )
+        self.assertFalse(first["idempotent_replay"])
+        self.assertTrue(replay["idempotent_replay"])
+        self.assertEqual(first["acknowledged_count"], 1)
+        self.assertEqual(replay["acknowledged_count"], 1)
+
+        with self.store._db() as db:
+            delivery = db.execute(
+                "SELECT status,ack_idempotency_key,ack_outcome "
+                "FROM event_deliveries WHERE event_id=? AND subscription_id=?",
+                (event_id, subscription["id"]),
+            ).fetchone()
+            after_outbox = tuple(db.execute(
+                "SELECT event_id,event_key,name,data_json,created_at "
+                "FROM event_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone())
+        self.assertEqual(delivery["status"], "delivered")
+        self.assertEqual(delivery["ack_idempotency_key"], key)
+        self.assertEqual(delivery["ack_outcome"], "delivered")
+        self.assertEqual(after_outbox, before_outbox)
+
+        with self.assertRaises(Exception) as caught:
+            self.store.ack_event_deliveries(
+                tenant_id="tenant-a",
+                principal_id="issuer:user-a",
+                event_id=event_id,
+                subscription_id=subscription["id"],
+                outcome="failed",
+                idempotency_key=str(uuid.uuid4()),
+                authorize=authorize,
+            )
+        self.assertEqual(getattr(caught.exception, "code", None), "CONFLICT")
+
+    def test_ack_rejects_old_terminal_version_after_newer_delivery(self):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
+            subscription = self.subscribe(job_id="job-terminal-order")
+
+        newer = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-terminal-order", "newer",
+            event_id="evt_terminal_v2",
+        )
+        older = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-terminal-order", "older",
+            event_id="evt_terminal_v1",
+        )
+        with self.store._db() as db:
+            db.execute(
+                "UPDATE event_outbox SET data_json=json_set(data_json,'$.terminal_version',2) "
+                "WHERE event_id=?",
+                (newer,),
+            )
+            db.execute(
+                "UPDATE event_outbox SET data_json=json_set(data_json,'$.terminal_version',1) "
+                "WHERE event_id=?",
+                (older,),
+            )
+
+        self.assertEqual(self.store.deliver_pending(limit=1), 1)
+        with self.store._db() as db:
+            newer_delivery = db.execute(
+                "SELECT status FROM event_deliveries WHERE event_id=?",
+                (newer,),
+            ).fetchone()
+        self.assertEqual(newer_delivery["status"], "delivered")
+
+        with self.assertRaises(Exception) as caught:
+            self.store.ack_event_deliveries(
+                tenant_id="tenant-a",
+                principal_id="issuer:user-a",
+                event_id=older,
+                subscription_id=subscription["id"],
+                outcome="delivered",
+                idempotency_key=str(uuid.uuid4()),
+                authorize=lambda **_event: True,
+            )
+        self.assertEqual(
+            getattr(caught.exception, "code", None),
+            "TERMINAL_VERSION_REGRESSION",
+        )
+        with self.store._db() as db:
+            old_delivery = db.execute(
+                "SELECT status,ack_idempotency_key FROM event_deliveries WHERE event_id=?",
+                (older,),
+            ).fetchone()
+        self.assertEqual(old_delivery["status"], "pending")
+        self.assertIsNone(old_delivery["ack_idempotency_key"])
+
+    def test_terminal_version_monotonic_assertion_rejects_regression_and_gap(self):
+        from src.session_ops.mcp_events import (
+            EventStoreError,
+            assert_terminal_version_monotonic,
+        )
+
+        assert_terminal_version_monotonic(0, 1, job_id="job-monotonic")
+        assert_terminal_version_monotonic(1, 2, job_id="job-monotonic")
+
+        with self.assertRaises(EventStoreError) as regression:
+            assert_terminal_version_monotonic(2, 1, job_id="job-monotonic")
+        self.assertEqual(regression.exception.code, "TERMINAL_VERSION_REGRESSION")
+
+        with self.assertRaises(EventStoreError) as gap:
+            assert_terminal_version_monotonic(1, 3, job_id="job-monotonic")
+        self.assertEqual(gap.exception.code, "TERMINAL_VERSION_GAP")
+
+    def test_schema_v5_delivery_ack_columns_migrate_without_changing_events(self):
+        event_id = self._insert_job_event_fixture(
+            "tenant-a", "issuer:user-a", "job-ack-migration", "migration",
+            event_id="evt_ack_migration",
+        )
+        with self.store._db() as db:
+            original = tuple(db.execute(
+                "SELECT event_id,event_key,name,data_json,created_at "
+                "FROM event_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone())
+            db.execute("ALTER TABLE event_deliveries DROP COLUMN ack_outcome")
+            db.execute("ALTER TABLE event_deliveries DROP COLUMN ack_idempotency_key")
+            db.execute("UPDATE event_schema_metadata SET version=5 WHERE singleton=1")
+
+        reopened = MCPEventsStore(
+            self.db,
+            post_json=self.callback.post,
+            encryption_key=b"k" * 32,
+        )
+        with reopened._db() as db:
+            columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(event_deliveries)")
+            }
+            schema_version = db.execute(
+                "SELECT version FROM event_schema_metadata WHERE singleton=1"
+            ).fetchone()["version"]
+            migrated = tuple(db.execute(
+                "SELECT event_id,event_key,name,data_json,created_at "
+                "FROM event_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone())
+        self.assertIn("ack_idempotency_key", columns)
+        self.assertIn("ack_outcome", columns)
+        self.assertEqual(schema_version, 6)
+        self.assertEqual(migrated, original)
+
+    def test_terminal_trigger_increments_version_for_two_allowed_transitions(self):
+        with self.store._db() as db:
+            db.execute(
+                """CREATE TABLE chatgpt_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    terminal_version INTEGER NOT NULL DEFAULT 0,
+                    completed_at TEXT,
+                    error_json TEXT,
+                    outcome_unknown INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            db.execute("BEGIN IMMEDIATE")
+            self.store.install_job_terminal_event_triggers_in_transaction(db)
+            db.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id,tenant_id,principal_id,status,terminal_version,
+                       completed_at,error_json,outcome_unknown
+                   ) VALUES(?,?,?,?,?,?,?,?)""",
+                (
+                    "job-terminal-increment",
+                    "tenant-a",
+                    "issuer:user-a",
+                    "running",
+                    0,
+                    "2026-11-30T00:00:00Z",
+                    '{"code":"FINALIZATION_PENDING"}',
+                    0,
+                ),
+            )
+            db.execute(
+                "UPDATE chatgpt_jobs SET status='failed' WHERE job_id=?",
+                ("job-terminal-increment",),
+            )
+            first = db.execute(
+                "SELECT terminal_version FROM chatgpt_jobs WHERE job_id=?",
+                ("job-terminal-increment",),
+            ).fetchone()[0]
+            db.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded' WHERE job_id=?",
+                ("job-terminal-increment",),
+            )
+            second = db.execute(
+                "SELECT terminal_version FROM chatgpt_jobs WHERE job_id=?",
+                ("job-terminal-increment",),
+            ).fetchone()[0]
+            db.commit()
+        self.assertEqual(first, 1)
+        self.assertEqual(second, 2)
 
     def test_callback_challenge_mismatch_rejects_subscription(self):
         self.store.post_json = lambda url, body, headers: (200, b'{"challenge":"wrong"}')
