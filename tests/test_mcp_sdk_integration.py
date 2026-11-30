@@ -168,7 +168,13 @@ class MCPSDKIntegrationTests(unittest.TestCase):
 
         self.assertIsInstance(result, self.types.ListToolsResult)
         actual_names = {tool.name for tool in result.tools}
-        self.assertEqual(actual_names, set(TOOL_SCHEMAS) - {"work_item.submit"})
+        expected_names = (
+            set(TOOL_SCHEMAS)
+            - {"work_item.submit", "chatgpt.events.list", "chatgpt.events.ack"}
+        )
+        self.assertEqual(actual_names, expected_names)
+        self.assertNotIn("chatgpt.events.list", actual_names)
+        self.assertNotIn("chatgpt.events.ack", actual_names)
 
     def test_real_tools_list_exposes_submit_only_after_explicit_enable(self):
         server = self._find_server()

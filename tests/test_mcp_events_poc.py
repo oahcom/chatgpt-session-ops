@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.session_ops.mcp_events import (
+    EVENT_SCHEMA_VERSION,
     CallbackEndpointError,
     MCPEventsStore,
     _post_public_https,
@@ -703,41 +704,77 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(gap.exception.code, "TERMINAL_VERSION_GAP")
 
     def test_schema_v5_delivery_ack_columns_migrate_without_changing_events(self):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
+            subscription = self.subscribe()
         event_id = self._insert_job_event_fixture(
-            "tenant-a", "issuer:user-a", "job-ack-migration", "migration",
-            event_id="evt_ack_migration",
+            "tenant-a",
+            "issuer:user-a",
+            "job-schema-v5",
+            "Finished",
+            event_id="evt_schema_v5_preserved",
         )
+
         with self.store._db() as db:
-            original = tuple(db.execute(
-                "SELECT event_id,event_key,name,data_json,created_at "
+            before_event = db.execute(
+                "SELECT event_id,event_key,tenant_id,principal_id,name,data_json,created_at "
                 "FROM event_outbox WHERE event_id=?",
                 (event_id,),
-            ).fetchone())
+            ).fetchone()
+            before_delivery = db.execute(
+                "SELECT event_id,subscription_id,status,attempts,next_attempt_at,"
+                "last_status,lease_until,lease_token,generation "
+                "FROM event_deliveries WHERE event_id=? AND subscription_id=?",
+                (event_id, subscription["id"]),
+            ).fetchone()
+
+            # Reconstruct the v5 shape. The partial index references the
+            # acknowledgement key, so remove it before dropping either column.
+            db.execute("DROP INDEX IF EXISTS idx_event_deliveries_ack_key")
             db.execute("ALTER TABLE event_deliveries DROP COLUMN ack_outcome")
             db.execute("ALTER TABLE event_deliveries DROP COLUMN ack_idempotency_key")
-            db.execute("UPDATE event_schema_metadata SET version=5 WHERE singleton=1")
+            db.execute(
+                "UPDATE event_schema_metadata SET version=5 WHERE singleton=1"
+            )
 
         reopened = MCPEventsStore(
             self.db,
             post_json=self.callback.post,
             encryption_key=b"k" * 32,
         )
+
         with reopened._db() as db:
             columns = {
-                row["name"] for row in db.execute("PRAGMA table_info(event_deliveries)")
+                row["name"]
+                for row in db.execute("PRAGMA table_info(event_deliveries)")
             }
             schema_version = db.execute(
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()["version"]
-            migrated = tuple(db.execute(
-                "SELECT event_id,event_key,name,data_json,created_at "
+            after_event = db.execute(
+                "SELECT event_id,event_key,tenant_id,principal_id,name,data_json,created_at "
                 "FROM event_outbox WHERE event_id=?",
                 (event_id,),
-            ).fetchone())
+            ).fetchone()
+            after_delivery = db.execute(
+                "SELECT event_id,subscription_id,status,attempts,next_attempt_at,"
+                "last_status,lease_until,lease_token,generation "
+                "FROM event_deliveries WHERE event_id=? AND subscription_id=?",
+                (event_id, subscription["id"]),
+            ).fetchone()
+            ack_index = db.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='index' AND name='idx_event_deliveries_ack_key'"
+            ).fetchone()
+
+        self.assertEqual(schema_version, EVENT_SCHEMA_VERSION)
         self.assertIn("ack_idempotency_key", columns)
         self.assertIn("ack_outcome", columns)
-        self.assertEqual(schema_version, 6)
-        self.assertEqual(migrated, original)
+        self.assertIsNotNone(ack_index)
+        self.assertEqual(tuple(after_event), tuple(before_event))
+        self.assertEqual(tuple(after_delivery), tuple(before_delivery))
 
     def test_terminal_trigger_increments_version_for_two_allowed_transitions(self):
         with self.store._db() as db:
@@ -803,12 +840,21 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
 
     def test_schema_v2_verification_cache_migrates_without_disabling_subscriptions(self):
-        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
             subscription = self.subscribe()
         self.assertEqual(len(self.callback.requests), 1)
+
         with self.store._db() as db:
-            db.execute("UPDATE event_schema_metadata SET version=2 WHERE singleton=1")
-            db.execute("ALTER TABLE callback_verifications DROP COLUMN verification_fingerprint")
+            db.execute(
+                "UPDATE event_schema_metadata SET version=2 WHERE singleton=1"
+            )
+            db.execute(
+                "ALTER TABLE callback_verifications "
+                "DROP COLUMN verification_fingerprint"
+            )
 
         reopened = MCPEventsStore(
             self.db,
@@ -817,34 +863,51 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
         with reopened._db() as db:
             active = db.execute(
-                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+                "SELECT active FROM event_subscriptions WHERE id=?",
+                (subscription["id"],),
             ).fetchone()["active"]
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")}
+            columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(callback_verifications)")
+            }
             schema_version = db.execute(
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()["version"]
+
         self.assertEqual(active, 1)
         self.assertIn("verification_fingerprint", columns)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, EVENT_SCHEMA_VERSION)
 
-        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
-            reopened.subscribe(self.auth, {
-                "name": "chatgpt.job.completed",
-                "arguments": {},
-                "delivery": self.delivery,
-            })
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
+            reopened.subscribe(
+                self.auth,
+                {
+                    "name": "chatgpt.job.completed",
+                    "arguments": {},
+                    "delivery": self.delivery,
+                },
+            )
         self.assertEqual(len(self.callback.requests), 2)
 
     def test_schema_v3_secret_fingerprint_migrates_without_losing_subscriptions(self):
-        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
             subscription = self.subscribe()
         self.assertEqual(len(self.callback.requests), 1)
+
         with self.store._db() as db:
             db.execute(
                 "ALTER TABLE callback_verifications "
                 "RENAME COLUMN verification_fingerprint TO secret_fingerprint"
             )
-            db.execute("UPDATE event_schema_metadata SET version=3 WHERE singleton=1")
+            db.execute(
+                "UPDATE event_schema_metadata SET version=3 WHERE singleton=1"
+            )
             legacy_fingerprint = db.execute(
                 "SELECT secret_fingerprint FROM callback_verifications"
             ).fetchone()["secret_fingerprint"]
@@ -857,26 +920,29 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
         with reopened._db() as db:
             active = db.execute(
-                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+                "SELECT active FROM event_subscriptions WHERE id=?",
+                (subscription["id"],),
             ).fetchone()["active"]
             columns = {
-                row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+                row["name"]
+                for row in db.execute("PRAGMA table_info(callback_verifications)")
             }
             row = db.execute(
-                "SELECT secret_fingerprint, verification_fingerprint "
+                "SELECT secret_fingerprint,verification_fingerprint "
                 "FROM callback_verifications"
             ).fetchone()
             schema_version = db.execute(
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()["version"]
+
         self.assertEqual(active, 1)
         self.assertIn("secret_fingerprint", columns)
         self.assertIn("verification_fingerprint", columns)
         self.assertEqual(row["secret_fingerprint"], legacy_fingerprint)
         self.assertEqual(row["verification_fingerprint"], "")
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, EVENT_SCHEMA_VERSION)
 
-        # The legacy secret-only cache must not bypass the subscription-bound
+        # A legacy secret-only cache must not bypass the subscription-bound
         # verification challenge after the schema upgrade.
         reopened._verify_callback(
             "tenant-a",
@@ -888,13 +954,19 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(len(self.callback.requests), 2)
 
     def test_schema_v3_verification_fingerprint_is_preserved(self):
-        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+        with patch(
+            "src.session_ops.mcp_events._resolve_validated_address",
+            return_value="93.184.216.34",
+        ):
             subscription = self.subscribe()
+
         with self.store._db() as db:
             original = db.execute(
                 "SELECT verification_fingerprint FROM callback_verifications"
             ).fetchone()["verification_fingerprint"]
-            db.execute("UPDATE event_schema_metadata SET version=3 WHERE singleton=1")
+            db.execute(
+                "UPDATE event_schema_metadata SET version=3 WHERE singleton=1"
+            )
 
         reopened = MCPEventsStore(
             self.db,
@@ -903,7 +975,8 @@ class MCPEventsStoreTests(unittest.TestCase):
         )
         with reopened._db() as db:
             active = db.execute(
-                "SELECT active FROM event_subscriptions WHERE id=?", (subscription["id"],)
+                "SELECT active FROM event_subscriptions WHERE id=?",
+                (subscription["id"],),
             ).fetchone()["active"]
             migrated = db.execute(
                 "SELECT verification_fingerprint FROM callback_verifications"
@@ -911,9 +984,10 @@ class MCPEventsStoreTests(unittest.TestCase):
             schema_version = db.execute(
                 "SELECT version FROM event_schema_metadata WHERE singleton=1"
             ).fetchone()["version"]
+
         self.assertEqual(active, 1)
         self.assertEqual(migrated, original)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, EVENT_SCHEMA_VERSION)
 
         reopened._verify_callback(
             "tenant-a",
