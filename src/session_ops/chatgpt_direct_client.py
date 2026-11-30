@@ -888,6 +888,7 @@ class ChatGPTDirectClient:
                     error_json TEXT,
                     outcome_unknown INTEGER NOT NULL DEFAULT 0,
                     terminal_version INTEGER NOT NULL DEFAULT 0 CHECK(terminal_version >= 0),
+                    arguments_json TEXT NOT NULL DEFAULT '{}',
                     UNIQUE(tenant_id, principal_id, operation, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS chatgpt_session_send_attempts (
@@ -1167,7 +1168,19 @@ class ChatGPTDirectClient:
                 "ON chatgpt_jobs(status, phase, harvest_after, created_at) "
                 "WHERE status='running' AND phase='harvesting'"
             )
-
+            if "arguments_json" not in job_columns:
+                conn.execute(
+                    "ALTER TABLE chatgpt_jobs "
+                    "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            conn.execute("""CREATE TABLE IF NOT EXISTS chatgpt_memory_harvests (
+                job_id TEXT PRIMARY KEY REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                work_item_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE, payload_digest TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('PERSISTED','FAILED','OUTCOME_UNKNOWN')),
+                memory_id TEXT, request_id TEXT NOT NULL, updated_at TEXT NOT NULL
+            )""")
             attempt_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
@@ -2221,10 +2234,11 @@ class ChatGPTDirectClient:
         job_id = "cgj_" + str(uuid.uuid4())
         conn.execute(
             """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
-               conversation_id,requested_account,prompt_path,created_at,payload_hash)
-               VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""",
+               conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json)
+               VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
             (job_id, tenant_id, principal_id, operation, idempotency_key,
-             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash),
+             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
+             json.dumps(args, ensure_ascii=False, sort_keys=True)),
         )
         if operation == "session.create":
             aid = "sca_" + uuid.uuid4().hex
@@ -2253,6 +2267,17 @@ class ChatGPTDirectClient:
                 conn = self._connect()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
+                    # Additive migration for legacy databases. This must
+                    # happen before _enqueue_locked() inserts arguments_json.
+                    job_columns = {
+                        row["name"]
+                        for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+                    }
+                    if "arguments_json" not in job_columns:
+                        conn.execute(
+                            "ALTER TABLE chatgpt_jobs "
+                            "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+                        )
                     existing = conn.execute(
                         "SELECT 1 FROM chatgpt_jobs "
                         "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",

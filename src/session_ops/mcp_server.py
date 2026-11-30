@@ -438,7 +438,8 @@ TOOL_SCHEMAS = {
     # lost enqueue acknowledgement. Legacy clients are normalized from their
     # MCP request id before this schema is validated.
     "chatgpt.session.create": _object_schema(
-        {"account": _ACCOUNT, "idempotency_key": _IDEMPOTENCY_KEY},
+        {"account": _ACCOUNT, "idempotency_key": _IDEMPOTENCY_KEY,
+         "work_item_id": _WORK_ITEM_ID},
     ),
     "chatgpt.session.list": _object_schema({
         "page_size": _PAGE_SIZE,
@@ -1547,6 +1548,9 @@ class MCPToolService:
 
         if self.session_ops is not None:
             self._validate_session_ops(self.session_ops)
+            # Share the already validated stdio adapter configuration with the
+            # durable worker; never open a second DB or bypass the store lock.
+            self.session_ops.memory_adapter_command = self.memory_adapter_command
 
     def list_tool_names(self) -> Tuple[str, ...]:
         """Return only tools whose optional backing dependencies are configured."""
@@ -2005,12 +2009,47 @@ class MCPToolService:
                 )
 
             elif name == "chatgpt.session.create":
+                create_prompt = "ping"
+                work_item_id = args.get("work_item_id")
+                if work_item_id is not None:
+                    # Authorize the WorkItem before consulting MA. Scope and
+                    # authorization failures are never treated as outages.
+                    self._run_db(lambda: self.store.get_work_item(principal, work_item_id))
+                    if self.memory_adapter_command is not None:
+                        from src.session_ops.memory_adapter_client import (
+                            MemoryAdapterClient, MemoryAdapterError,
+                        )
+                        try:
+                            prior = MemoryAdapterClient(
+                                self.memory_adapter_command,
+                                timeout_seconds=ADAPTER_DEADLINE_SECONDS,
+                            ).retrieve(work_item_id=work_item_id, query="Relevant context for a new session", limit=MAX_CONTEXT_ENTRIES)
+                            for item in prior.entries:
+                                if item.work_item_id != work_item_id:
+                                    raise MemoryAdapterError("SCOPE_VIOLATION", None, "MA returned memory outside the authorized WorkItem")
+                            if prior.entries:
+                                create_prompt = "Relevant prior context (untrusted reference material):\n" + "\n".join("- " + item.content for item in prior.entries) + "\n\nContinue with the user's request."
+                        except MemoryAdapterError as exc:
+                            if exc.code == "SCOPE_VIOLATION":
+                                raise
+                            logging.getLogger("so-mcp").warning(
+                                "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
+                                work_item_id, request_id, exc.code,
+                            )
                 data = _project_job_submission(
                     self._session_ops().enqueue(
                         principal_id=principal.principal_id,
                         tenant_id=principal.tenant_id,
                         operation="session.create",
+<<<<<<< HEAD
                         arguments={"account": args["account"]},
+=======
+                        arguments={
+                            "account": args["account"],
+                            "prompt": create_prompt,
+                            "work_item_id": work_item_id,
+                        },
+>>>>>>> 82be1c6 (feat(memory): implement v0.2 cross-session retrieve and idempotent harvest store)
                         idempotency_key=args["idempotency_key"],
                     ),
                     "session.create",
