@@ -785,6 +785,43 @@ class ChatGPTDirectClient:
                     health_migrated INTEGER NOT NULL
                 );
             """)
+            # Versioned append-only session.create Attempt migration.
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (0, 1):
+                raise RuntimeError(f"unsupported database schema version: {version}")
+            if version == 0:
+                conn.execute("BEGIN IMMEDIATE")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version == 0:
+                    conn.execute("CREATE TABLE chatgpt_session_create_attempts (attempt_id TEXT PRIMARY KEY NOT NULL, job_id TEXT NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT, created_at TEXT NOT NULL, UNIQUE(job_id,attempt_id))")
+                    conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN active_attempt_id TEXT REFERENCES chatgpt_session_create_attempts(attempt_id)")
+                    conn.execute("CREATE UNIQUE INDEX uq_chatgpt_jobs_active_attempt ON chatgpt_jobs(active_attempt_id) WHERE active_attempt_id IS NOT NULL")
+                    conn.execute("CREATE TRIGGER trg_session_create_active_attempt_same_job BEFORE UPDATE OF active_attempt_id ON chatgpt_jobs WHEN NEW.active_attempt_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM chatgpt_session_create_attempts a WHERE a.attempt_id=NEW.active_attempt_id AND a.job_id=NEW.job_id) BEGIN SELECT RAISE(ABORT,'active Attempt belongs to another Job'); END")
+                    conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_no_delete")
+                    conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_immutable")
+                    conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition")
+                    conn.execute("DROP INDEX IF EXISTS idx_chatgpt_session_create_recovery")
+                    conn.execute("ALTER TABLE chatgpt_session_create_receipts RENAME TO chatgpt_session_create_receipts_v0")
+                    conn.execute("CREATE TABLE chatgpt_session_create_receipts (attempt_id TEXT PRIMARY KEY NOT NULL, job_id TEXT NOT NULL, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL, requested_account TEXT NOT NULL, account TEXT, state TEXT NOT NULL CHECK(state IN ('PREPARED','POST_STARTED','SUBMITTED','FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED')), user_message_id TEXT, submitted_at TEXT, http_status INTEGER, conversation_id TEXT, archive_path TEXT, archive_sha256 TEXT, archive_size INTEGER, created_at TEXT NOT NULL, CHECK(state!='FINALIZED' OR (conversation_id IS NOT NULL AND archive_path IS NOT NULL AND archive_sha256 IS NOT NULL AND archive_size IS NOT NULL AND archive_size>0)), FOREIGN KEY(job_id,attempt_id) REFERENCES chatgpt_session_create_attempts(job_id,attempt_id) ON DELETE RESTRICT)")
+                    conn.execute("CREATE TRIGGER trg_session_create_attempt_immutable BEFORE UPDATE ON chatgpt_session_create_attempts BEGIN SELECT RAISE(ABORT,'session.create Attempt is immutable'); END")
+                    conn.execute("CREATE TRIGGER trg_session_create_attempt_no_delete BEFORE DELETE ON chatgpt_session_create_attempts BEGIN SELECT RAISE(ABORT,'session.create Attempt cannot be deleted'); END")
+                    conn.execute("CREATE TRIGGER trg_session_create_attempt_same_job BEFORE INSERT ON chatgpt_session_create_receipts WHEN NOT EXISTS (SELECT 1 FROM chatgpt_session_create_attempts a WHERE a.job_id=NEW.job_id AND a.attempt_id=NEW.attempt_id) BEGIN SELECT RAISE(ABORT,'receipt Attempt belongs to another Job'); END")
+                    conn.execute("CREATE TRIGGER trg_session_create_receipt_no_delete BEFORE DELETE ON chatgpt_session_create_receipts BEGIN SELECT RAISE(ABORT,'session.create receipt cannot be deleted'); END")
+                    conn.execute("CREATE TRIGGER trg_session_create_receipt_immutable BEFORE UPDATE ON chatgpt_session_create_receipts WHEN OLD.attempt_id IS NOT NEW.attempt_id OR OLD.job_id IS NOT NEW.job_id OR OLD.tenant_id IS NOT NEW.tenant_id OR OLD.principal_id IS NOT NEW.principal_id OR OLD.requested_account IS NOT NEW.requested_account OR OLD.created_at IS NOT NEW.created_at OR (OLD.account IS NOT NULL AND OLD.account IS NOT NEW.account) OR (OLD.user_message_id IS NOT NULL AND OLD.user_message_id IS NOT NEW.user_message_id) OR (OLD.submitted_at IS NOT NULL AND OLD.submitted_at IS NOT NEW.submitted_at) OR (OLD.http_status IS NOT NULL AND OLD.http_status IS NOT NEW.http_status) OR (OLD.conversation_id IS NOT NULL AND OLD.conversation_id IS NOT NEW.conversation_id) OR (OLD.archive_path IS NOT NULL AND OLD.archive_path IS NOT NEW.archive_path) OR (OLD.archive_sha256 IS NOT NULL AND OLD.archive_sha256 IS NOT NEW.archive_sha256) OR (OLD.archive_size IS NOT NULL AND OLD.archive_size IS NOT NEW.archive_size) BEGIN SELECT RAISE(ABORT,'session.create receipt identity/checkpoint is immutable'); END")
+                    conn.execute("CREATE TRIGGER trg_session_create_receipt_state_transition BEFORE UPDATE OF state ON chatgpt_session_create_receipts WHEN NOT (OLD.state=NEW.state OR (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR (OLD.state='POST_STARTED' AND NEW.state IN ('SUBMITTED','OUTCOME_UNKNOWN')) OR (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='FINALIZED')) BEGIN SELECT RAISE(ABORT,'invalid session.create receipt state transition'); END")
+                    old_rows = conn.execute("SELECT * FROM chatgpt_session_create_receipts_v0 ORDER BY created_at,job_id").fetchall()
+                    for old in old_rows:
+                        aid = "sca_" + uuid.uuid4().hex
+                        conn.execute("INSERT INTO chatgpt_session_create_attempts VALUES(?,?,?)", (aid, old["job_id"], old["created_at"]))
+                        conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (aid, old["job_id"], old["tenant_id"], old["principal_id"], old["requested_account"], old["account"], old["state"], old["user_message_id"], old["submitted_at"], old["http_status"], old["conversation_id"], old["archive_path"], old["archive_sha256"], old["archive_size"], old["created_at"]))
+                        conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, old["job_id"]))
+                    conn.execute("DROP TABLE chatgpt_session_create_receipts_v0")
+                    conn.execute("CREATE INDEX idx_chatgpt_session_create_recovery ON chatgpt_session_create_receipts(state,created_at)")
+                    conn.execute("PRAGMA user_version=1")
+                    violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+                    if violations:
+                        raise RuntimeError(f"session.create migration foreign-key violations: {violations!r}")
+                conn.execute("COMMIT")
             # CREATE TRIGGER IF NOT EXISTS leaves an older definition in place.
             # Reinstall the legacy-column-safe transition guard here; the
             # accepted-checkpoint extension is installed after its additive
@@ -896,24 +933,29 @@ class ChatGPTDirectClient:
             # Legacy queued creates have not been claimed; seed their PREPARED
             # receipt. Running legacy creates are intentionally not upgraded to
             # PREPARED because their remote POST certainty cannot be reconstructed.
-            conn.execute(
-                "INSERT OR IGNORE INTO chatgpt_session_create_receipts "
-                "(job_id,tenant_id,principal_id,requested_account,state,created_at) "
-                "SELECT job_id,tenant_id,principal_id,requested_account,'PREPARED',created_at "
-                "FROM chatgpt_jobs WHERE operation='session.create' AND status='queued'"
-            )
+            missing_create_jobs = conn.execute(
+                "SELECT job_id,tenant_id,principal_id,requested_account,created_at FROM chatgpt_jobs "
+                "WHERE operation='session.create' AND status='queued' AND active_attempt_id IS NULL AND requested_account IS NOT NULL"
+            ).fetchall()
+            for missing in missing_create_jobs:
+                aid = "sca_" + uuid.uuid4().hex
+                conn.execute("INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
+                             (aid, missing["job_id"], missing["created_at"]))
+                conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
+                             (aid, missing["job_id"], missing["tenant_id"], missing["principal_id"], missing["requested_account"], missing["created_at"]))
+                conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, missing["job_id"]))
             # A create that has not crossed the durable POST marker is safe to
             # replay. Once POST_STARTED exists, restart recovery must never POST.
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='running' AND operation='session.create' "
                 "AND EXISTS (SELECT 1 FROM chatgpt_session_create_receipts r "
-                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='PREPARED')"
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.attempt_id=chatgpt_jobs.active_attempt_id AND r.state='PREPARED')"
             )
             conn.execute(
                 "UPDATE chatgpt_session_create_receipts SET state='OUTCOME_UNKNOWN' "
                 "WHERE state='POST_STARTED' AND EXISTS (SELECT 1 FROM chatgpt_jobs j "
-                "WHERE j.job_id=chatgpt_session_create_receipts.job_id AND j.status='running')"
+                "WHERE j.job_id=chatgpt_session_create_receipts.job_id AND j.active_attempt_id=chatgpt_session_create_receipts.attempt_id AND j.status='running')"
             )
             now = _now()
             conn.execute(
@@ -957,7 +999,7 @@ class ChatGPTDirectClient:
             )
             finalized_creates = conn.execute(
                 "SELECT j.job_id,j.prompt_path,c.conversation_id,c.account FROM chatgpt_jobs j "
-                "JOIN chatgpt_session_create_receipts c ON c.job_id=j.job_id "
+                "JOIN chatgpt_session_create_receipts c ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id "
                 "WHERE j.operation='session.create' AND j.status IN ('running','failed') "
                 "AND c.state='FINALIZED' AND c.conversation_id IS NOT NULL"
             ).fetchall()
@@ -981,7 +1023,7 @@ class ChatGPTDirectClient:
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='failed' AND operation='session.create' "
                 "AND outcome_unknown=1 AND EXISTS ("
-                "SELECT 1 FROM chatgpt_session_create_receipts r WHERE r.job_id=chatgpt_jobs.job_id "
+                "SELECT 1 FROM chatgpt_session_create_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.attempt_id=chatgpt_jobs.active_attempt_id "
                 "AND r.state IN ('SUBMITTED','OUTCOME_UNKNOWN') AND r.submitted_at IS NOT NULL "
                 "AND r.http_status=200 AND r.user_message_id IS NOT NULL)"
             )
@@ -1570,6 +1612,42 @@ class ChatGPTDirectClient:
                 )
             return None
 
+    def _retry_not_submitted_create(self, conn, existing, prompt, prompt_path=None):
+        """Atomically append a fresh Attempt only when the prior POST is proven absent."""
+        if existing["operation"] != "session.create" or existing["status"] != "failed":
+            return False
+        try:
+            failure = json.loads(existing["error_json"] or "{}")
+        except (TypeError, ValueError):
+            return False
+        if not failure.get("retryable") or existing["outcome_unknown"]:
+            return False
+        prior = conn.execute(
+            "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=? "
+            "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)",
+            (existing["job_id"], existing["job_id"]),
+        ).fetchone()
+        if not prior or prior["state"] != "NOT_SUBMITTED":
+            return False
+        created = _now()
+        prompt_path = prompt_path or self._write_prompt(prompt)
+        attempt_id = "sca_" + uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
+            (attempt_id, existing["job_id"], created),
+        )
+        conn.execute(
+            "INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) "
+            "VALUES(?,?,?,?,?,'PREPARED',?)",
+            (attempt_id, existing["job_id"], existing["tenant_id"], existing["principal_id"], existing["requested_account"], created),
+        )
+        conn.execute(
+            "UPDATE chatgpt_jobs SET active_attempt_id=?,prompt_path=?,status='queued',started_at=NULL,completed_at=NULL,"
+            "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=0",
+            (attempt_id, prompt_path, existing["job_id"]),
+        )
+        return True
+
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
         if getattr(self, "_closed", False):
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
@@ -1589,6 +1667,7 @@ class ChatGPTDirectClient:
         # changed since it was accepted. New creates are preflighted before a
         # prompt file or queued job is created.
         with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
             if existing:
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
@@ -1596,7 +1675,7 @@ class ChatGPTDirectClient:
                 if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
                     receipt = conn.execute(
                         "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=?",
+                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
                         (existing["job_id"],),
                     ).fetchone()
                     if (
@@ -1612,6 +1691,8 @@ class ChatGPTDirectClient:
                         existing = conn.execute(
                             "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
                         ).fetchone()
+                if self._retry_not_submitted_create(conn, existing, args.get("prompt", "ping")):
+                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
                 if existing["status"] == "queued":
                     # A prior worker may have exhausted bounded claim retries
                     # while the database was busy. For accepted creates the
@@ -1647,7 +1728,7 @@ class ChatGPTDirectClient:
                 if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
                     receipt = conn.execute(
                         "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=?",
+                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
                         (existing["job_id"],),
                     ).fetchone()
                     if (
@@ -1663,6 +1744,8 @@ class ChatGPTDirectClient:
                         existing = conn.execute(
                             "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
                         ).fetchone()
+                if self._retry_not_submitted_create(conn, existing, prompt):
+                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
                 existing_payload = self._job_payload(existing)
                 if existing["status"] == "queued":
                     existing_job_id = existing["job_id"]
@@ -1680,12 +1763,12 @@ class ChatGPTDirectClient:
                 conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
                     VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
                 if operation == "session.create":
-                    conn.execute(
-                        "INSERT INTO chatgpt_session_create_receipts "
-                        "(job_id,tenant_id,principal_id,requested_account,state,created_at) "
-                        "VALUES(?,?,?,?, 'PREPARED',?)",
-                        (job_id, tenant_id, principal_id, requested_account, created),
-                    )
+                    aid = "sca_" + uuid.uuid4().hex
+                    conn.execute("INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
+                                 (aid, job_id, created))
+                    conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
+                                 (aid, job_id, tenant_id, principal_id, requested_account, created))
+                    conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
         if existing_payload is not None:
             if existing_job_id is not None:
                 try:
@@ -2630,8 +2713,8 @@ class ChatGPTDirectClient:
                 with self._connect() as conn:
                     create_receipt = conn.execute(
                         "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=?",
-                        (job_id,),
+                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                        (job_id, row["active_attempt_id"]),
                     ).fetchone()
                 if (
                     create_receipt
@@ -2657,16 +2740,17 @@ class ChatGPTDirectClient:
                     raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
             else:
                 with self._db_lock, self._connect() as conn:
-                    conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+                    conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id, row["active_attempt_id"]))
         except SessionOpsError as exc:
             self._record_job_failure(
                 job_id,
                 exc.code,
                 unknown=(exc.code == "OUTCOME_UNKNOWN"),
                 retryable=exc.retryable,
+                attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None,
             )
         except Exception:
-            self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
+            self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
         finally:
             with self._connect() as conn:
                 row = conn.execute(
@@ -2676,7 +2760,7 @@ class ChatGPTDirectClient:
                     "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
                     "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
                     "ON r.job_id=j.job_id LEFT JOIN chatgpt_session_create_receipts c "
-                    "ON c.job_id=j.job_id WHERE j.job_id=?",
+                    "ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id WHERE j.job_id=?",
                     (job_id,),
                 ).fetchone()
             accepted_recovery_pending = bool(
@@ -2710,30 +2794,31 @@ class ChatGPTDirectClient:
                         (job_id, row["prompt_path"]),
                     )
 
-    def _record_job_failure(self, job_id, code, *, unknown, retryable=False):
+    def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
-                "SELECT operation,status FROM chatgpt_jobs WHERE job_id=?",
+                "SELECT operation,status,active_attempt_id FROM chatgpt_jobs WHERE job_id=?",
                 (job_id,),
             ).fetchone()
-            if job is None or job["status"] != "running":
+            if job is None or job["status"] != "running" or (job["operation"] == "session.create" and attempt_id is not None and job["active_attempt_id"] != attempt_id):
                 conn.execute("COMMIT")
                 return
+            expected_attempt = attempt_id or job["active_attempt_id"]
             outcome_unknown = bool(unknown)
             final_code = code
             final_retryable = bool(retryable)
             if job["operation"] == "session.create":
                 receipt = conn.execute(
-                    "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=?",
-                    (job_id,),
+                    "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                    (job_id, expected_attempt),
                 ).fetchone()
                 state = receipt["state"] if receipt else None
                 if state == "PREPARED":
                     conn.execute(
-                        "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND state='PREPARED'",
-                        (job_id,),
+                        "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
+                        (job_id, expected_attempt),
                     )
                     final_code = "NOT_SUBMITTED" if final_code == "OUTCOME_UNKNOWN" else final_code
                     outcome_unknown = False
@@ -2743,8 +2828,8 @@ class ChatGPTDirectClient:
                 elif state in ("POST_STARTED", "SUBMITTED", "OUTCOME_UNKNOWN"):
                     conn.execute(
                         "UPDATE chatgpt_session_create_receipts SET state='OUTCOME_UNKNOWN' "
-                        "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED')",
-                        (job_id,),
+                        "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','SUBMITTED')",
+                        (job_id, expected_attempt),
                     )
                     final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
@@ -3078,8 +3163,8 @@ class ChatGPTDirectClient:
         with self._connect() as conn:
             receipt = conn.execute(
                 "SELECT account,state,user_message_id,submitted_at,http_status "
-                "FROM chatgpt_session_create_receipts WHERE job_id=?",
-                (row["job_id"],),
+                "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                (row["job_id"], row["active_attempt_id"]),
             ).fetchone()
         if (
             not receipt or receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
@@ -3107,10 +3192,10 @@ class ChatGPTDirectClient:
                 updated = conn.execute(
                     "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,"
                     "archive_path=?,archive_sha256=?,archive_size=? "
-                    "WHERE job_id=? AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
+                    "WHERE job_id=? AND attempt_id=? AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
                     "AND account=? AND user_message_id=? AND http_status=200",
                     (result["conversation_id"], result["archive_path"], result["archive_sha256"],
-                     result["archive_size"], row["job_id"], receipt["account"], receipt["user_message_id"]),
+                     result["archive_size"], row["job_id"], row["active_attempt_id"], receipt["account"], receipt["user_message_id"]),
                 )
                 if updated.rowcount != 1:
                     raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed during finalization")
@@ -3128,7 +3213,7 @@ class ChatGPTDirectClient:
             if callable(close):
                 close()
 
-    def mark_session_create_post_started(self, job_id, account, user_message_id, *, allowed_accounts=None):
+    def mark_session_create_post_started(self, job_id, account, user_message_id, *, allowed_accounts=None, attempt_id=None):
         """Persist the no-replay boundary and exact message identity before POST."""
         self._canonical_uuid4(user_message_id, "user_message_id")
         if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
@@ -3140,11 +3225,14 @@ class ChatGPTDirectClient:
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             job = conn.execute(
-                "SELECT status,operation FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+                "SELECT status,operation,active_attempt_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)
             ).fetchone()
+            expected_attempt = attempt_id or (job["active_attempt_id"] if job else None)
+            if not job or job["active_attempt_id"] != expected_attempt:
+                raise SessionOpsError("CONFLICT", "session.create Attempt is no longer active")
             receipt = conn.execute(
-                "SELECT state,requested_account FROM chatgpt_session_create_receipts WHERE job_id=?",
-                (job_id,),
+                "SELECT state,requested_account FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                (job_id, expected_attempt),
             ).fetchone()
             if not job or job["operation"] != "session.create" or job["status"] != "running" or not receipt:
                 raise SessionOpsError("CONFLICT", "session.create receipt is not running")
@@ -3154,12 +3242,12 @@ class ChatGPTDirectClient:
                 raise SessionOpsError("CONFLICT", "session.create account differs from admitted request")
             conn.execute(
                 "UPDATE chatgpt_session_create_receipts SET state='POST_STARTED',account=?,user_message_id=? "
-                "WHERE job_id=? AND state='PREPARED'",
-                (account, user_message_id, job_id),
+                "WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
+                (account, user_message_id, job_id, expected_attempt),
             )
             conn.execute("COMMIT")
 
-    def mark_session_create_submitted(self, job_id, account, user_message_id, http_status):
+    def mark_session_create_submitted(self, job_id, account, user_message_id, http_status, *, attempt_id=None):
         """Persist accepted HTTP response headers; recovery after this is GET-only."""
         if http_status != 200:
             raise SessionOpsError("CONFLICT", "only HTTP 200 is an accepted create checkpoint")
@@ -3167,9 +3255,9 @@ class ChatGPTDirectClient:
             conn.execute("BEGIN IMMEDIATE")
             receipt = conn.execute(
                 "SELECT r.state,r.account,r.user_message_id,r.submitted_at,r.http_status,j.status AS job_status "
-                "FROM chatgpt_session_create_receipts r JOIN chatgpt_jobs j ON j.job_id=r.job_id "
-                "WHERE r.job_id=? AND j.operation='session.create'",
-                (job_id,),
+                "FROM chatgpt_session_create_receipts r JOIN chatgpt_jobs j ON j.job_id=r.job_id AND r.attempt_id=j.active_attempt_id "
+                "WHERE r.job_id=? AND j.operation='session.create' AND r.attempt_id=COALESCE(?,j.active_attempt_id)",
+                (job_id, attempt_id),
             ).fetchone()
             if not receipt or receipt["job_status"] != "running" or receipt["state"] != "POST_STARTED":
                 raise SessionOpsError("CONFLICT", "session.create is not awaiting acceptance")
@@ -3181,8 +3269,8 @@ class ChatGPTDirectClient:
             else:
                 conn.execute(
                     "UPDATE chatgpt_session_create_receipts SET state='SUBMITTED',submitted_at=?,http_status=? "
-                    "WHERE job_id=? AND state='POST_STARTED' AND submitted_at IS NULL",
-                    (_now(), http_status, job_id),
+                    "WHERE job_id=? AND attempt_id=COALESCE(?,(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)) AND state='POST_STARTED' AND submitted_at IS NULL",
+                    (_now(), http_status, job_id, attempt_id, job_id),
                 )
             conn.execute("COMMIT")
 
@@ -3215,10 +3303,10 @@ class ChatGPTDirectClient:
                             "tenant_id": tenant_id,
                             "principal_id": principal_id,
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=active
+                                job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
                             ),
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
-                                job_id, account, message_id, status
+                                job_id, account, message_id, status, attempt_id=row["active_attempt_id"]
                             ),
                         },
                         account=None if requested == "auto" else requested,

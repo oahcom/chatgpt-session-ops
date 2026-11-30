@@ -3103,3 +3103,89 @@ def test_process_lock_cleanup_does_not_hide_non_oserror_after_oserror(monkeypatc
     with pytest.raises(ValueError, match="invalid close state"):
         direct_client_module._release_process_lock_files((lock_file,), suppress_errors=True)
     assert lock_file.did_close is True
+
+
+def test_session_create_not_submitted_same_key_retry_appends_attempt_and_receipt(tmp_path):
+    client = make_client(tmp_path)
+    args = {"account": "acct1", "prompt": "safe retry"}
+    with patch.object(client._executor, "submit") as submit:
+        first = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments=args, idempotency_key="same-key-not-submitted-retry")
+        submit.reset_mock()
+        with client._connect() as conn:
+            old = conn.execute("SELECT attempt_id FROM chatgpt_session_create_receipts WHERE job_id=?", (first["job_id"],)).fetchone()["attempt_id"]
+            conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0 WHERE job_id=?", (json.dumps({"code": "NOT_SUBMITTED", "retryable": True}), first["job_id"]))
+            conn.execute("UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE attempt_id=?", (old,))
+        retry = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments=args, idempotency_key="same-key-not-submitted-retry")
+    assert retry["job_id"] == first["job_id"] and retry["status"] == "queued"
+    submit.assert_called_once()
+    with client._connect() as conn:
+        rows = conn.execute("SELECT attempt_id,state FROM chatgpt_session_create_receipts WHERE job_id=? ORDER BY created_at,attempt_id", (first["job_id"],)).fetchall()
+        job = conn.execute("SELECT active_attempt_id,prompt_path FROM chatgpt_jobs WHERE job_id=?", (first["job_id"],)).fetchone()
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    by_attempt = {row["attempt_id"]: row["state"] for row in rows}
+    assert len(rows) == 2 and by_attempt[old] == "NOT_SUBMITTED"
+    assert job["active_attempt_id"] != old and by_attempt[job["active_attempt_id"]] == "PREPARED"
+    assert job["prompt_path"]
+    with pytest.raises(SessionOpsError) as stale_attempt:
+        client.mark_session_create_post_started(first["job_id"], "acct1", "123e4567-e89b-42d3-a456-426614174099", allowed_accounts=("acct1",), attempt_id=old)
+    assert stale_attempt.value.code == "CONFLICT"
+    client.stop()
+
+
+@pytest.mark.parametrize("blocked_state", ["POST_STARTED", "OUTCOME_UNKNOWN"])
+def test_session_create_post_started_or_unknown_same_key_never_appends_retry(tmp_path, blocked_state):
+    client = make_client(tmp_path)
+    args = {"account": "acct1", "prompt": "never duplicate post"}
+    with patch.object(client._executor, "submit"):
+        first = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments=args, idempotency_key=f"no-replay-{blocked_state}")
+        with client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1,error_json=? WHERE job_id=?", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), first["job_id"]))
+            if blocked_state == "OUTCOME_UNKNOWN":
+                conn.execute("UPDATE chatgpt_session_create_receipts SET state='POST_STARTED' WHERE job_id=?", (first["job_id"],))
+            conn.execute("UPDATE chatgpt_session_create_receipts SET state=? WHERE job_id=?", (blocked_state, first["job_id"]))
+        replay = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments=args, idempotency_key=f"no-replay-{blocked_state}")
+    assert replay["job_id"] == first["job_id"] and replay["status"] == "failed"
+    with client._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id=?", (first["job_id"],)).fetchone()[0] == 1
+    with patch.object(client, "_run_operation", side_effect=AssertionError("duplicate upstream POST")) as run_operation:
+        client._execute_job(first["job_id"])
+    run_operation.assert_not_called()
+    client.stop()
+
+
+def test_session_create_attempt_schema_enforces_job_binding_and_append_only_history(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client._executor, "submit"):
+        one = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments={"account": "acct1"}, idempotency_key="attempt-schema-one")
+        two = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments={"account": "acct1"}, idempotency_key="attempt-schema-two")
+    with client._connect() as conn:
+        a1 = conn.execute("SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?", (one["job_id"],)).fetchone()[0]
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (a1, two["job_id"]))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("UPDATE chatgpt_session_create_attempts SET created_at='changed' WHERE attempt_id=?", (a1,))
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("DELETE FROM chatgpt_session_create_attempts WHERE attempt_id=?", (a1,))
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    client.stop()
+
+
+def test_session_create_v0_migration_preserves_legacy_receipt_and_sets_active_attempt(tmp_path):
+    db_path = tmp_path / "mcp.sqlite3"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,operation TEXT NOT NULL,idempotency_key TEXT NOT NULL,status TEXT NOT NULL,conversation_id TEXT,requested_account TEXT,resolved_account TEXT,prompt_path TEXT,created_at TEXT NOT NULL,started_at TEXT,completed_at TEXT,result_json TEXT,error_json TEXT,outcome_unknown INTEGER NOT NULL DEFAULT 0,payload_hash TEXT,UNIQUE(tenant_id,principal_id,operation,idempotency_key))")
+        conn.execute("CREATE TABLE chatgpt_session_create_receipts(job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,requested_account TEXT NOT NULL,account TEXT,state TEXT NOT NULL,user_message_id TEXT,submitted_at TEXT,http_status INTEGER,conversation_id TEXT,archive_path TEXT,archive_sha256 TEXT,archive_size INTEGER,created_at TEXT NOT NULL)")
+        conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,requested_account,created_at) VALUES('cgj_legacy','t1','p1','session.create','legacy-key','failed','acct1','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_legacy','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z')")
+    client = make_client(tmp_path)
+    with client._connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        job = conn.execute("SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id='cgj_legacy'").fetchone()
+        receipt = conn.execute("SELECT job_id,tenant_id,principal_id,requested_account,state,created_at FROM chatgpt_session_create_receipts WHERE attempt_id=?", (job["active_attempt_id"],)).fetchone()
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id='cgj_legacy'").fetchone()[0] == 1
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert tuple(receipt) == ("cgj_legacy", "t1", "p1", "acct1", "NOT_SUBMITTED", "2026-01-01T00:00:00Z")
+    client.stop()
