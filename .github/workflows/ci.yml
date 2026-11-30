@@ -122,13 +122,106 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m pip install --disable-pip-version-check -r requirements-mcp.txt
+          python -m pip install --disable-pip-version-check -r requirements-mcp.txt "pytest>=8,<9"
 
       - name: Run unit tests
         shell: bash
         run: |
           set -o pipefail
           python -m unittest discover -s tests -v 2>&1 | tee unit.log
+
+      - name: Run deployment contract pytest tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -q tests/test_deploy_paths.py 2>&1 | tee deploy-paths-pytest.log
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          summary = next(
+              (line.strip() for line in reversed(
+                  Path("deploy-paths-pytest.log").read_text().splitlines()
+              ) if line.strip()),
+              "",
+          )
+          passed_match = re.search(r"\b(\d+) passed\b", summary)
+          passed = int(passed_match.group(1)) if passed_match else 0
+          if passed < 6:
+              sys.exit(
+                  "deployment contract suite ran %d tests; expected at least 6"
+                  % passed
+              )
+          if re.search(r"\b\d+ (?:failed|error|skipped|xfailed|xpassed)\b", summary):
+              sys.exit("deployment contract suite failed or skipped tests")
+          print("PASS: deployment contract suite ran %d tests" % passed)
+          PY
+
+      - name: Run direct-client pytest contract tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest --collect-only -q tests/test_chatgpt_direct_client.py 2>&1 | tee direct-client-collect.log
+          python -m pytest -q tests/test_chatgpt_direct_client.py 2>&1 | tee direct-client-pytest.log
+          python - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          # Guard the guard: prevent over-escaped patterns from silently
+          # matching literal backslashes instead of pytest's numeric summary.
+          samples = (
+              (r"(\d+) tests? collected", "31 tests collected", "31"),
+              (r"(\d+) passed", "31 passed in 1.2s", "31"),
+          )
+          for pattern, sample, expected in samples:
+              match = re.search(pattern, sample)
+              if not match or match.group(1) != expected:
+                  sys.exit("pytest summary parser self-check failed: %r" % pattern)
+          if not re.search(r"\d+ (?:failed|error|skipped|xfailed|xpassed)", "1 skipped"):
+              sys.exit("pytest skip/failure parser self-check failed")
+          def final_summary_line(text):
+              return next(
+                  (line.strip() for line in reversed(text.splitlines()) if line.strip()),
+                  "",
+              )
+          if final_summary_line(
+              "captured 99 tests collected\n31 tests collected in 1.2s"
+          ) != "31 tests collected in 1.2s":
+              sys.exit("pytest collection summary-line self-check failed")
+          if final_summary_line(
+              "captured 99 skipped\n31 passed in 1.2s"
+          ) != "31 passed in 1.2s":
+              sys.exit("pytest execution summary-line self-check failed")
+
+          # Parse only pytest's terminal summary. Searching the full output can
+          # mistake captured test text or diagnostic output for the run result.
+          collected = Path("direct-client-collect.log").read_text()
+          collection_summary = final_summary_line(collected)
+          collection = re.search(r"^(\d+) tests? collected\b", collection_summary)
+          if not collection:
+              sys.exit("pytest collection produced no terminal test-count summary")
+          expected = int(collection.group(1))
+          if expected < 31:
+              sys.exit(
+                  "direct client suite collected %d tests; expected at least 31"
+                  % expected
+              )
+
+          output = Path("direct-client-pytest.log").read_text()
+          summary = final_summary_line(output)
+          passed_match = re.search(r"\b(\d+) passed\b", summary)
+          passed = int(passed_match.group(1)) if passed_match else 0
+          if passed != expected:
+              sys.exit(
+                  "direct client pytest suite ran %d tests; pytest collected %d"
+                  % (passed, expected)
+              )
+          if re.search(r"\b\d+ (?:failed|error|skipped|xfailed|xpassed)\b", summary):
+              sys.exit("direct client pytest suite failed, skipped, or xfailed tests")
+          print("PASS: direct client pytest ran all %d collected tests" % passed)
+          PY
 
       - name: Assert the unit run is real and did not lose tests
         shell: bash
@@ -137,14 +230,32 @@ jobs:
           import os, re, sys
 
           text = open("unit.log", encoding="utf-8", errors="replace").read()
+          unittest_hidden_failure = (
+              r"\b(?:expected failures|unexpected successes)=\s*[1-9]\d*\b"
+          )
+          for sample in (
+              "OK (expected failures=1)",
+              "FAILED (unexpected successes=1)",
+          ):
+              if not re.search(unittest_hidden_failure, sample):
+                  sys.exit("unit unittest hidden-failure guard self-check failed")
+          if re.search(unittest_hidden_failure, "OK (skipped=1)"):
+              sys.exit("unit unittest hidden-failure guard rejected a legitimate skip")
 
           ran = re.search(r"^Ran (\d+) tests?", text, re.M)
           if not ran or int(ran.group(1)) == 0:
               sys.exit("unit run executed no tests; see unit.log")
           ran = int(ran.group(1))
+          # Independent floor: deriving the expected count from the same tree
+          # catches discovery drift but cannot detect deleted tests. Raise this
+          # baseline only as part of a reviewed test-inventory change.
+          if ran < 1493:
+              sys.exit("unit run executed %d tests; expected at least 1493" % ran)
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("unit run did not report OK; see unit.log")
+          if re.search(unittest_hidden_failure, text):
+              sys.exit("unit run reported expected failures or unexpected successes")
 
           # Expected skips are derived from the tree, not from a magic number.
           # On a base without the E2E suite the only legitimate skip is the
@@ -225,7 +336,7 @@ jobs:
       # not test health). Naming the three modules turns a rename into an
       # ImportError instead of a silent zero, and works whether or not the
       # packages are importable. tools/tests/__init__.py now also carries a
-      # load_tests shim so the loader form reports 58 rather than 0.
+      # load_tests shim so the loader form reports 59 rather than 0.
       - name: Run tools/tests guards
         shell: bash
         run: |
@@ -235,11 +346,10 @@ jobs:
             tools.tests.test_gen_manifest_validation \
             tools.tests.test_verify_deploy 2>&1 | tee tools-tests.log
 
-      # Same discipline as the unit job's audit: a run that executed nothing is
-      # green in a log and a wrong number is not. The expected count is derived
-      # from the test modules, not hardcoded, so adding a test is not a failure
-      # and losing one is. No skip is expected here; a skip would mean a guard
-      # silently stopped guarding.
+      # The dynamic count checks discovery parity. The independent floor catches
+      # accidental test deletion, which a count derived from the same source
+      # tree cannot detect. Raise the floor only with a reviewed inventory edit.
+      # No skip is expected here; a skip would mean a guard stopped guarding.
       - name: Assert the tools run is real and did not lose tests
         shell: bash
         run: |
@@ -247,6 +357,17 @@ jobs:
           import glob, re, sys
 
           text = open("tools-tests.log", encoding="utf-8", errors="replace").read()
+          unittest_hidden_failure = (
+              r"\b(?:expected failures|unexpected successes)=\s*[1-9]\d*\b"
+          )
+          for sample in (
+              "OK (expected failures=1)",
+              "FAILED (unexpected successes=1)",
+          ):
+              if not re.search(unittest_hidden_failure, sample):
+                  sys.exit("tools unittest hidden-failure guard self-check failed")
+          if re.search(unittest_hidden_failure, "OK"):
+              sys.exit("tools unittest hidden-failure guard rejected a clean run")
 
           ran = re.search(r"^Ran (\d+) tests?", text, re.M)
           if not ran:
@@ -254,14 +375,23 @@ jobs:
           ran = int(ran.group(1))
           if ran == 0:
               sys.exit("tools run executed no tests; see tools-tests.log")
+          if ran < 59:
+              sys.exit("tools run executed %d tests; expected at least 59" % ran)
 
           if not re.search(r"^OK", text, re.M):
               sys.exit("tools run did not report OK; see tools-tests.log")
+          if re.search(unittest_hidden_failure, text):
+              sys.exit("tools run reported expected failures or unexpected successes")
 
           expected = 0
           for path in sorted(glob.glob("tools/tests/test_*.py")):
               body = open(path, encoding="utf-8", errors="replace").read()
               expected += len(re.findall(r"^\s+def test_", body, re.M))
+          if expected < 59:
+              sys.exit(
+                  "tools test inventory has %d tests; expected at least 59"
+                  % expected
+              )
 
           print("ran=%d expected=%d" % (ran, expected))
           if ran != expected:
@@ -332,23 +462,35 @@ jobs:
               match = re.search(r"(\d+)\s+" + label, summary)
               return int(match.group(1)) if match else 0
 
+          for sample, expected in (
+              ("6 passed, 1 xfailed", 1),
+              ("6 passed, 1 xpassed", 1),
+              ("6 passed", 0),
+          ):
+              match = re.search(r"(\d+)\s+(?:xfailed|xpassed)", sample)
+              observed = int(match.group(1)) if match else 0
+              if observed != expected:
+                  sys.exit("SDK pytest xfail/xpass guard self-check failed")
+
           passed = count("passed")
           skipped = count("skipped")
           failed = count("failed")
           errors = count("error")
-          print("sdk integration: passed=%d skipped=%d failed=%d errors=%d"
-                % (passed, skipped, failed, errors))
+          xfailed = count("xfailed")
+          xpassed = count("xpassed")
+          print("sdk integration: passed=%d skipped=%d failed=%d errors=%d xfailed=%d xpassed=%d"
+                % (passed, skipped, failed, errors, xfailed, xpassed))
 
           if skipped:
               sys.exit(
                   "SDK is installed but the integration tests were skipped; "
                   "dependency install or import path is broken"
               )
-          if failed or errors:
-              sys.exit("SDK integration tests failed; see sdk.log")
-          if passed < 4:
+          if failed or errors or xfailed or xpassed:
+              sys.exit("SDK integration tests failed or were xfailed/xpassed; see sdk.log")
+          if passed < 6:
               sys.exit(
-                  "expected at least 4 SDK integration cases, %d ran" % passed
+                  "expected at least 6 SDK integration cases, %d ran" % passed
               )
           print("PASS: the pinned SDK was exercised, not skipped")
           PY
@@ -433,6 +575,12 @@ jobs:
           set -o pipefail
           python -m unittest discover -s tests -p 'test_memory_adapter_e2e.py' -v 2>&1 | tee e2e.log
 
+          if ! printf '%s\n' 'OK (expected failures=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' || \
+             ! printf '%s\n' 'FAILED (unexpected successes=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*'; then
+            echo "::error::e2e hidden-failure guard self-check failed"
+            exit 1
+          fi
+
           # Fail closed: a skip here means the real binary never ran.
           if grep -q "skipped=" e2e.log; then
             echo "::error::e2e job reported skips; the gate must fail instead"
@@ -442,12 +590,22 @@ jobs:
             echo "::error::e2e run did not report OK; see e2e.log"
             exit 1
           fi
-          RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
-          if [ -z "${RAN}" ] || [ "${RAN}" -lt 4 ]; then
-            echo "::error::e2e run executed ${RAN:-0} tests, expected at least 4"
+          if grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' e2e.log; then
+            echo "::error::e2e run reported expected failures or unexpected successes"
             exit 1
           fi
-          echo "e2e ran ${RAN} tests against $(command -v memory-stdio)"
+          RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
+          if [ -z "${RAN}" ] || [ "${RAN}" -lt 5 ]; then
+            echo "::error::e2e run executed ${RAN:-0} tests, expected at least 5"
+            exit 1
+          fi
+          RESOLVED_BIN="$(command -v memory-stdio)"
+          EXPECTED_BIN="${GITHUB_WORKSPACE}/ma/target/release/memory-stdio"
+          if [ "${RESOLVED_BIN}" != "${EXPECTED_BIN}" ]; then
+            echo "::error::PATH resolved memory-stdio to ${RESOLVED_BIN:-<missing>}, expected ${EXPECTED_BIN}"
+            exit 1
+          fi
+          echo "e2e ran ${RAN} tests against ${RESOLVED_BIN}"
 
   windows-memory-adapter-client:
     name: Windows Memory Adapter client

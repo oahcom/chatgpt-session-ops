@@ -10,6 +10,8 @@ or real Memory Adapter subprocess is used.
 
 import importlib
 import tempfile
+import threading
+import time
 import uuid
 import unittest
 from pathlib import Path
@@ -34,10 +36,11 @@ from src.session_ops.mcp_server import (
     MAX_QUERY_CHARS,
     MAX_STRUCTURED_CONTENT_BYTES,
     MCPToolService,
-    TOOL_SCHEMAS,
     _error,
     _exception_code,
+    _request_scoped_idempotency_key,
     _validate_arguments,
+    TOOL_SCHEMAS,
 )
 from src.session_ops.chatgpt_direct_client import SessionOpsError
 
@@ -48,6 +51,7 @@ OTHER = "realm-b:other"
 
 WORK_ITEM_ID = "wi_12345678-1234-4234-8234-123456789abc"
 SESSION_ID = "12345678-1234-4234-8234-123456789abc"
+IDEMPOTENCY_KEY = "123e4567-e89b-42d3-a456-426614174000"
 LINK_ID = "sl_12345678-1234-4234-8234-123456789abc"
 
 ALL_SCOPES = (
@@ -57,6 +61,8 @@ ALL_SCOPES = (
     "session_ops.session.read",
     "session_ops.session.write",
     "session_ops.context.read",
+    "session_ops.chatgpt.session.read",
+    "session_ops.chatgpt.session.write",
 )
 
 
@@ -78,6 +84,18 @@ def make_auth(
     )
 
 
+class ToolScopeContractTests(unittest.TestCase):
+    def test_every_tool_schema_has_exactly_one_required_scope_mapping(self):
+        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+
+    def test_chatgpt_tools_keep_their_dedicated_scope_contract(self):
+        from src.session_ops.scopes import CHATGPT_SESSION_READ_SCOPE, CHATGPT_SESSION_WRITE_SCOPE
+        self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.create"], (CHATGPT_SESSION_WRITE_SCOPE,))
+        self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.send"], (CHATGPT_SESSION_WRITE_SCOPE,))
+        for name in ("chatgpt.session.list", "chatgpt.session.read", "chatgpt.job.get"):
+            self.assertEqual(TOOL_REQUIRED_SCOPES[name], (CHATGPT_SESSION_READ_SCOPE,))
+
+
 class FakeStore:
     """Deterministic authority double for dispatch contract tests."""
 
@@ -85,7 +103,7 @@ class FakeStore:
         self.calls = []
         self.created = []
 
-    def create_work_item(self, principal):
+    def create_work_item(self, principal, request_id=None, idempotency_key=None):
         self.calls.append(("create", principal))
         item = {
             "work_item_id": WORK_ITEM_ID,
@@ -116,7 +134,7 @@ class FakeStore:
 
     def set_status(
         self, principal, work_item_id, status,
-        expected_updated_at=None, request_id=None,
+        expected_updated_at=None, request_id=None, idempotency_key=None,
     ):
         self.calls.append(
             ("update", principal, work_item_id, status)
@@ -126,17 +144,33 @@ class FakeStore:
             "status": status,
         }
 
+    def finish_work_item(self, principal, work_item_id, status, request_id=None, idempotency_key=None):
+        self.calls.append(("finish", principal, work_item_id, status))
+        return {"work_item_id": work_item_id, "status": status}
+
     def grant(
         self, principal, work_item_id, target_principal_id,
-        scope, request_id=None,
+        scope, request_id=None, idempotency_key=None,
     ):
         self.calls.append(("grant", principal, target_principal_id, scope))
+        return {
+            "work_item_id": work_item_id,
+            "target_principal_id": target_principal_id,
+            "scope": scope,
+            "granted": True,
+        }
 
     def revoke(
         self, principal, work_item_id, target_principal_id,
-        scope, request_id=None,
+        scope, request_id=None, idempotency_key=None,
     ):
         self.calls.append(("revoke", principal, target_principal_id, scope))
+        return {
+            "work_item_id": work_item_id,
+            "target_principal_id": target_principal_id,
+            "scope": scope,
+            "revoked": True,
+        }
 
     def link_session(
         self,
@@ -146,6 +180,7 @@ class FakeStore:
         attempt_id,
         evidence=None,
         request_id=None,
+        idempotency_key=None,
     ):
         self.calls.append(
             ("link", principal, session_id, work_item_id, attempt_id)
@@ -157,8 +192,8 @@ class FakeStore:
         }
 
     def unlink_session(
-        self, principal, session_id,
-        expected_link_id=None, request_id=None,
+        self, principal, session_id, expected_link_id,
+        request_id=None, idempotency_key=None,
     ):
         self.calls.append(("unlink", principal, session_id))
         return SimpleNamespace(
@@ -195,6 +230,35 @@ class FakeStore:
         )
 
 
+class FakeSessionOps:
+    def __init__(self):
+        self.calls = []
+
+    def enqueue(self, **_kwargs):
+        raise AssertionError("unexpected generic enqueue")
+
+    def get_job(self, **_kwargs):
+        raise AssertionError("unexpected job lookup")
+
+    def list_sessions(self, **_kwargs):
+        raise AssertionError("unexpected session list")
+
+    def read_session(self, **_kwargs):
+        raise AssertionError("unexpected session read")
+
+    def prepare_work_item_submit_intent(self, **kwargs):
+        self.calls.append(kwargs)
+        return {
+            "attempt_id": "att_11111111-1111-4111-8111-111111111111",
+            "job_id": "cgj_11111111-1111-4111-8111-111111111111",
+            "operation": "work_item.submit.v1",
+            "status": "queued",
+            "created_at": "2026-11-29T12:00:00Z",
+            "conversation_id": kwargs["conversation_id"],
+            "scheduled": True,
+        }
+
+
 class FakeMemoryAdapterClient:
     """In-process replacement: no executable or subprocess is started."""
 
@@ -210,6 +274,7 @@ class FakeMemoryAdapterClient:
             entries=[
                 SimpleNamespace(
                     memory_id="memory-1",
+                    work_item_id=work_item_id,
                     session_id=session_id,
                     content="test memory",
                     provenance={"source": "test"},
@@ -224,13 +289,19 @@ class MCPContractTests(unittest.TestCase):
 
     def setUp(self):
         self.store = FakeStore()
-        self.service = MCPToolService(self.store)
+        self.service = MCPToolService(self.store, work_item_submit_enabled=True)
         self.auth = make_auth()
 
     def dispatch(self, name, arguments=None, service=None):
+        payload = dict(arguments or {})
+        if name in {
+            "work_item.create", "work_item.update", "work_item.finish",
+            "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
+        }:
+            payload.setdefault("idempotency_key", str(uuid.uuid4()))
         return (service or self.service).dispatch(
             name,
-            arguments or {},
+            payload,
             self.auth,
             request_id="test-request",
         )
@@ -248,12 +319,144 @@ class MCPContractTests(unittest.TestCase):
         self.assertIn("retryable", result["error"])
         self.assertIn("details", result["error"])
 
-    def test_every_exposed_tool_has_an_explicit_required_scope_mapping(self):
-        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+    # --------------------------------------------------------------
+    # WorkItem, Session, and ChatGPT tools: one successful dispatch each
+    # --------------------------------------------------------------
 
-    # --------------------------------------------------------------
-    # Ten tools: one successful dispatch each
-    # --------------------------------------------------------------
+    def test_work_item_submit_is_hidden_and_denied_by_default(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=False)
+        self.assertNotIn("work_item.submit", service.list_tool_names())
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="disabled-submit-request",
+        )
+        self.assert_error(result, "NOT_FOUND")
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_is_exposed_only_with_explicit_server_flag(self):
+        service = MCPToolService(
+            self.store, session_ops=FakeSessionOps(), work_item_submit_enabled=True
+        )
+        self.assertIn("work_item.submit", service.list_tool_names())
+
+    def test_work_item_submit_dispatches_owner_context_to_private_worker(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="test-request",
+        )
+        self.assert_success(result)
+        self.assertEqual(
+            session_ops.calls,
+            [{
+                "tenant_id": TENANT,
+                "principal_id": OWNER,
+                "work_item_id": WORK_ITEM_ID,
+                "conversation_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+                "account": "auto",
+            }],
+        )
+        self.assertEqual(result["data"]["attempt_id"], "att_11111111-1111-4111-8111-111111111111")
+        self.assertEqual(result["data"]["job_id"], "cgj_11111111-1111-4111-8111-111111111111")
+        self.assertEqual(result["data"]["operation"], "work_item.submit.v1")
+        self.assertTrue(result["data"]["scheduled"])
+        self.assertNotIn("prompt", result["data"])
+
+    def test_work_item_submit_requires_both_work_item_and_session_write_scopes(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(scopes=("session_ops.work_item.write",)),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "PERMISSION_DENIED")
+        self.assertEqual(
+            result["error"]["details"]["required_scopes"],
+            ["session_ops.work_item.write", "session_ops.chatgpt.session.write"],
+        )
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_does_not_accept_legacy_session_write_scope(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(scopes=(
+                "session_ops.work_item.write",
+                "session_ops.session.write",
+            )),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "PERMISSION_DENIED")
+        self.assertEqual(
+            result["error"]["details"]["required_scopes"],
+            ["session_ops.work_item.write", "session_ops.chatgpt.session.write"],
+        )
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_rejects_caller_supplied_identity_fields(self):
+        session_ops = FakeSessionOps()
+        service = MCPToolService(self.store, session_ops=session_ops, work_item_submit_enabled=True)
+        result = service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+                "tenant_id": "attacker-tenant",
+                "principal_id": "attacker-principal",
+            },
+            make_auth(),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "INVALID_ARGUMENT")
+        self.assertEqual(session_ops.calls, [])
+
+    def test_work_item_submit_without_private_worker_is_dependency_unavailable(self):
+        result = self.service.dispatch(
+            "work_item.submit",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "prompt": "run the requested task",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+            request_id="submit-request",
+        )
+        self.assert_error(result, "DEPENDENCY_UNAVAILABLE")
 
     def test_work_item_create(self):
         result = self.dispatch("work_item.create")
@@ -279,6 +482,22 @@ class MCPContractTests(unittest.TestCase):
         )
         self.assert_success(result)
         self.assertEqual(result["data"]["status"], "paused")
+
+    def test_work_item_finish_uses_explicit_terminal_owner_operation(self):
+        store = FakeStore()
+        service = MCPToolService(store)
+        result = service.dispatch(
+            "work_item.finish",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "status": "completed",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+        )
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["data"]["status"], "completed")
+        self.assertEqual(store.calls[-1][0], "finish")
 
     def test_work_item_update_rejects_terminal_status(self):
         result = self.dispatch(
@@ -372,6 +591,7 @@ class MCPContractTests(unittest.TestCase):
             {
                 "session_id": SESSION_ID,
                 "work_item_id": WORK_ITEM_ID,
+                "attempt_id": "att_11111111-1111-4111-8111-111111111111",
             },
         )
         self.assert_success(result)
@@ -379,7 +599,10 @@ class MCPContractTests(unittest.TestCase):
 
     def test_session_unlink(self):
         result = self.dispatch(
-            "session.unlink", {"session_id": SESSION_ID}
+            "session.unlink", {
+                "session_id": SESSION_ID,
+                "expected_link_id": "sl_11111111-1111-4111-8111-111111111111",
+            }
         )
         self.assert_success(result)
         self.assertTrue(result["data"]["unlinked"])
@@ -400,15 +623,12 @@ class MCPContractTests(unittest.TestCase):
             }),
             ("chatgpt.session.list", {}),
             ("chatgpt.session.read", {"conversation_id": SESSION_ID}),
-            ("chatgpt.job.get", {
-                "job_id": "cgj_12345678-1234-4234-8234-123456789abc",
-            }),
         )
         for tool_name, arguments in cases:
             with self.subTest(tool=tool_name):
                 result = self.dispatch(tool_name, arguments)
                 # The test service deliberately has no DirectClient. Reaching
-                # this dependency error proves authorization scope lookup
+                # this dependency error proves the provisioned scope lookup
                 # succeeded; a missing scope-map entry regresses to
                 # INVALID_ARGUMENT before this point.
                 self.assert_error(result, "DEPENDENCY_UNAVAILABLE")
@@ -445,6 +665,40 @@ class MCPContractTests(unittest.TestCase):
             "untrusted_historical_context",
         )
         self.assertEqual(len(FakeMemoryAdapterClient.instances), 1)
+
+    def test_session_context_rejects_adapter_entries_outside_session_scope(self):
+        adapter_module = importlib.import_module(
+            "src.session_ops.memory_adapter_client"
+        )
+
+        class WrongSessionMemoryAdapterClient(FakeMemoryAdapterClient):
+            def retrieve(self, *, work_item_id, session_id, query, limit):
+                return SimpleNamespace(entries=[SimpleNamespace(
+                    memory_id="memory-other-session",
+                    work_item_id=work_item_id,
+                    session_id="session-not-requested",
+                    content="must not be exposed",
+                    provenance={},
+                    created_at="2026-01-01T00:00:00Z",
+                    score=0.9,
+                )])
+
+        with patch.object(
+            adapter_module,
+            "MemoryAdapterClient",
+            WrongSessionMemoryAdapterClient,
+        ):
+            configured = MCPToolService(
+                self.store,
+                memory_adapter=["python", "-m", "memory_adapter"],
+            )
+            result = self.dispatch(
+                "session.context",
+                {"session_id": SESSION_ID, "query": "scope test", "limit": 1},
+                service=configured,
+            )
+
+        self.assert_error(result, "INTERNAL")
 
     def test_oversized_session_context_becomes_resource_exhausted(self):
         adapter_module = importlib.import_module(
@@ -497,6 +751,7 @@ class MCPContractTests(unittest.TestCase):
                     entries=[
                         SimpleNamespace(
                             memory_id=f"memory-{index}",
+                            work_item_id=work_item_id,
                             session_id=session_id,
                             content="😀" * 2048,
                             provenance={"source": "test"},
@@ -544,6 +799,7 @@ class MCPContractTests(unittest.TestCase):
                     entries=[
                         SimpleNamespace(
                             memory_id=f"memory-{index}",
+                            work_item_id=work_item_id,
                             session_id=session_id,
                             content="small entry",
                             provenance={"source": "test"},
@@ -705,9 +961,20 @@ class MCPContractTests(unittest.TestCase):
             _validate_arguments(tool, arguments)
         self.assertIn(fragment, str(caught.exception))
 
+    def test_all_database_mutations_advertise_required_idempotency_key(self):
+        for name in (
+            "work_item.create", "work_item.update", "work_item.finish",
+            "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
+        ):
+            with self.subTest(tool=name):
+                self.assertIn("idempotency_key", TOOL_SCHEMAS[name]["required"])
+
     def test_required_argument_missing_is_rejected(self):
         self.assert_argument_rejected(
             "work_item.get", {}, "required argument missing"
+        )
+        self.assert_argument_rejected(
+            "session.unlink", {"session_id": SESSION_ID}, "required argument missing"
         )
 
     def test_string_argument_required_is_rejected(self):
@@ -724,6 +991,7 @@ class MCPContractTests(unittest.TestCase):
                 "work_item_id": WORK_ITEM_ID,
                 "target_principal_id": "",
                 "scope": "read",
+                "idempotency_key": "123e4567-e89b-42d3-a456-426614174000",
             },
             "string argument too short",
         )
@@ -751,6 +1019,7 @@ class MCPContractTests(unittest.TestCase):
                 "session_id": SESSION_ID,
                 "work_item_id": WORK_ITEM_ID,
                 "attempt_id": "att_not-a-uuid",
+                "idempotency_key": "123e4567-e89b-42d3-a456-426614174000",
             },
             "string argument has invalid format",
         )
@@ -782,6 +1051,186 @@ class MCPContractTests(unittest.TestCase):
                     },
                     "boolean argument required",
                 )
+
+    # --------------------------------------------------------------
+    # DB timeout certainty and bounded admission (#205)
+    # --------------------------------------------------------------
+
+    def test_running_mutation_timeout_is_indeterminate_and_can_commit_later(self):
+        from src.session_ops import mcp_server
+
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        with tempfile.TemporaryDirectory() as directory:
+            store = SecureWorkItemStore(Path(directory) / "authority.sqlite3")
+            store.initialize()
+            original_create = store.create_work_item
+
+            operation_key = str(uuid.uuid4())
+            mutation_args = {"idempotency_key": operation_key}
+
+            def delayed_create(principal, request_id=None, idempotency_key=None):
+                started.set()
+                if not release.wait(2):
+                    raise AssertionError("test did not release delayed mutation")
+                try:
+                    return original_create(
+                        principal, request_id=request_id, idempotency_key=idempotency_key
+                    )
+                finally:
+                    finished.set()
+
+            store.create_work_item = delayed_create
+            service = MCPToolService(store)
+            try:
+                with patch.object(mcp_server, "DB_DEADLINE_SECONDS", 0.05):
+                    result = service.dispatch(
+                        "work_item.create", mutation_args, self.auth,
+                        request_id="late-commit", request_session_id="session-before-timeout"
+                    )
+                self.assertTrue(started.wait(1), "DB mutation never started")
+                self.assert_error(result, "INDETERMINATE")
+                self.assertFalse(result["error"]["retryable"])
+                self.assertEqual(
+                    result["error"]["details"],
+                    {
+                        "outcome": "indeterminate",
+                        "retry_with_same_idempotency_key": True,
+                    },
+                )
+            finally:
+                release.set()
+
+            self.assertTrue(finished.wait(2), "late DB mutation did not finish")
+            restarted_store = SecureWorkItemStore(
+                Path(directory) / "authority.sqlite3"
+            )
+            restarted_store.initialize()
+            replay = MCPToolService(restarted_store).dispatch(
+                "work_item.create", mutation_args, self.auth,
+                request_id="new-jsonrpc-id", request_session_id="new-mcp-session"
+            )
+            self.assertTrue(replay["ok"], replay)
+            page = restarted_store.list_work_items(Principal(TENANT, OWNER))
+            self.assertEqual(len(page), 1)
+            self.assertEqual(
+                replay["data"]["work_item_id"], page[0].work_item_id
+            )
+
+    def test_remote_session_idempotency_key_is_optional_for_legacy_compatibility(self):
+        for name in ("chatgpt.session.create", "chatgpt.session.send"):
+            with self.subTest(tool=name):
+                self.assertNotIn("idempotency_key", TOOL_SCHEMAS[name]["required"])
+                self.assertIn("idempotency_key", TOOL_SCHEMAS[name]["properties"])
+
+    def test_legacy_chatgpt_key_is_stable_for_exact_session_request_replay(self):
+        principal = Principal(TENANT, OWNER)
+        create_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        replay_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        reconnect_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-7", "mcp-session-b"
+        )
+        next_request_key = _request_scoped_idempotency_key(
+            "chatgpt.session.create", principal, "jsonrpc-8", "mcp-session-a"
+        )
+        send_key = _request_scoped_idempotency_key(
+            "chatgpt.session.send", principal, "jsonrpc-7", "mcp-session-a"
+        )
+        self.assertEqual(create_key, replay_key)
+        self.assertNotEqual(create_key, reconnect_key)
+        self.assertNotEqual(create_key, next_request_key)
+        self.assertNotEqual(create_key, send_key)
+
+    def test_db_mutation_rejects_missing_caller_idempotency_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SecureWorkItemStore(Path(directory) / "authority.sqlite3")
+            store.initialize()
+            service = MCPToolService(store)
+            result = service.dispatch(
+                "work_item.create", {}, self.auth, request_id="reusable-jsonrpc-id"
+            )
+            self.assert_error(result, "INVALID_ARGUMENT")
+            self.assertEqual(
+                len(store.list_work_items(Principal(TENANT, OWNER))), 0
+            )
+
+    def test_explicit_idempotency_key_replays_across_mcp_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SecureWorkItemStore(Path(directory) / "authority.sqlite3")
+            store.initialize()
+            service = MCPToolService(store)
+            key = str(uuid.uuid4())
+            first = service.dispatch(
+                "work_item.create", {"idempotency_key": key}, self.auth,
+                request_id="rpc-first", request_session_id="mcp-session-first",
+            )
+            replay = service.dispatch(
+                "work_item.create", {"idempotency_key": key}, self.auth,
+                request_id="rpc-after-reconnect",
+                request_session_id="mcp-session-after-reconnect",
+            )
+            self.assertTrue(first["ok"], first)
+            self.assertEqual(replay["data"], first["data"])
+            self.assertEqual(
+                len(store.list_work_items(Principal(TENANT, OWNER))), 1
+            )
+
+    def test_explicit_idempotency_key_rejects_changed_arguments_across_sessions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = SecureWorkItemStore(Path(directory) / "authority.sqlite3")
+            store.initialize()
+            service = MCPToolService(store)
+            created = service.dispatch(
+                "work_item.create", {"idempotency_key": str(uuid.uuid4())},
+                self.auth, request_id="create-rpc", request_session_id="session-a",
+            )
+            work_item_id = created["data"]["work_item_id"]
+            key = str(uuid.uuid4())
+            first = service.dispatch(
+                "work_item.update",
+                {"work_item_id": work_item_id, "status": "paused", "idempotency_key": key},
+                self.auth, request_id="update-rpc-a", request_session_id="session-a",
+            )
+            self.assertTrue(first["ok"], first)
+            changed = service.dispatch(
+                "work_item.update",
+                {"work_item_id": work_item_id, "status": "active", "idempotency_key": key},
+                self.auth, request_id="update-rpc-b", request_session_id="session-b",
+            )
+            self.assert_error(changed, "CONFLICT")
+            self.assertEqual(
+                store.get_work_item(Principal(TENANT, OWNER), work_item_id).status,
+                "paused",
+            )
+
+    def test_queued_mutation_timeout_is_cancelled_before_execution(self):
+        from concurrent.futures import Future
+        from src.session_ops import mcp_server
+
+        pending = Future()
+
+        class PendingExecutor:
+            def submit(self, function):
+                return pending
+
+        with patch.object(mcp_server, "_DB_EXECUTOR", PendingExecutor()):
+            with patch.object(mcp_server, "DB_DEADLINE_SECONDS", 0.01):
+                with self.assertRaises(mcp_server._DeadlineExceeded):
+                    MCPToolService._run_db(lambda: None, mutation=True)
+        self.assertTrue(pending.cancelled())
+
+    def test_db_executor_rejects_work_when_all_admission_slots_are_occupied(self):
+        from src.session_ops import mcp_server
+
+        with patch.object(mcp_server, "_DB_SLOTS", threading.BoundedSemaphore(0)):
+            result = self.dispatch("work_item.create")
+        self.assert_error(result, "RESOURCE_EXHAUSTED")
+        self.assertEqual(self.store.created, [])
 
     # --------------------------------------------------------------
     # Non-disclosure and trusted evidence
@@ -841,6 +1290,7 @@ class MCPContractTests(unittest.TestCase):
                     "session_id": SESSION_ID,
                     "work_item_id": item.work_item_id,
                     "attempt_id": "att_" + str(uuid.uuid4()),
+                    "idempotency_key": str(uuid.uuid4()),
                 },
                 self.auth,
                 request_id="test-request",
@@ -956,13 +1406,13 @@ class MCPContractTests(unittest.TestCase):
 
     def test_oversized_response_becomes_resource_exhausted(self):
         class OversizedStore(FakeStore):
-            def create_work_item(self, principal):
+            def create_work_item(self, principal, request_id=None, idempotency_key=None):
                 return {"content": "x" * MAX_STRUCTURED_CONTENT_BYTES}
 
         service = MCPToolService(OversizedStore())
         result = service.dispatch(
             "work_item.create",
-            {},
+            {"idempotency_key": IDEMPOTENCY_KEY},
             self.auth,
             request_id="test-request",
         )
@@ -1157,6 +1607,30 @@ class ChatGPTSessionArgumentContractTests(unittest.TestCase):
                     "idempotency_key": str(uuid.uuid4()),
                 },
             )
+
+    def test_chatgpt_account_schema_accepts_dynamic_account_ids(self):
+        for account in ("acct7", "acct10", "acct123"):
+            with self.subTest(account=account):
+                args = _validate_arguments(
+                    "chatgpt.session.create",
+                    {"account": account, "idempotency_key": str(uuid.uuid4())},
+                )
+                self.assertEqual(args["account"], account)
+                send_args = _validate_arguments(
+                    "chatgpt.session.send",
+                    {"conversation_id": SESSION_ID, "prompt": "probe", "account": account,
+                     "idempotency_key": str(uuid.uuid4())},
+                )
+                self.assertEqual(send_args["account"], account)
+
+    def test_chatgpt_account_schema_rejects_noncanonical_ids(self):
+        for account in ("acct0", "acct01", "acctx", "nologin", "auto1"):
+            with self.subTest(account=account):
+                with self.assertRaisesRegex(ValueError, "invalid format"):
+                    _validate_arguments(
+                        "chatgpt.session.create",
+                        {"account": account, "idempotency_key": str(uuid.uuid4())},
+                    )
 
     def test_session_send_accepts_valid_conversation_id(self):
         args = _validate_arguments(

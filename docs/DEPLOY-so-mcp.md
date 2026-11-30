@@ -107,6 +107,14 @@ were installed from that commit. Section 8 states what is.
 
 ## 1. Deployment authority
 
+`oahcom/chatgpt-session-ops` is the sole source repository for the MCP server
+and its ChatGPT runtime. `/srv/chatgpt-session-ops` is the immutable production
+deployment artifact built from that repository; it is not a second source tree
+and must not be edited independently. `/srv/chatgpt-session-ops-source` is a
+separate operator checkout, not the running deployment. The retired
+`/opt/so-mcp` path is not a deployment target; its preserved copy is migration
+rollback material only. The Gateway/sidecar path is not part of this deployment.
+
 The only deployment authority is a full Git commit SHA from
 `oahcom/chatgpt-session-ops`'s GitHub `main` history.
 
@@ -154,6 +162,10 @@ test -f "$TMP/scripts/run_mcp_server.py"
 test -f "$TMP/src/session_ops/authority.py"
 test -f "$TMP/src/session_ops/mcp_auth.py"
 test -f "$TMP/src/session_ops/mcp_server.py"
+test -f "$TMP/src/session_ops/scopes.py"
+test -f "$TMP/src/session_ops/chatgpt_direct_client.py"
+test -f "$TMP/src/session_ops/mcp_events.py"
+test -f "$TMP/src/session_ops/mcp_event_dispatcher.py"
 test -f "$TMP/src/session_ops/memory_adapter_client.py"
 test -f "$TMP/src/session_ops/work_items.py"
 test -f "$TMP/src/session_ops/__init__.py"
@@ -186,6 +198,73 @@ archive makes the application tree one immutable Git snapshot.
 ## 2. Production directory layout
 
 The active tree is `/srv/chatgpt-session-ops`.
+
+The application tree is immutable at runtime. The service unit sets:
+
+- `CHATGPT_SESSION_OPS_ACCOUNTS_DIR=/var/lib/chatgpt-session-ops/accounts` for the credential vault. Credentials remain in the existing account directories and are not copied into the application tree.
+- `CHATGPT_SESSION_OPS_RUNTIME_DIR=/var/lib/so-mcp/chatgpt-session-ops` for mutable CLI state, prompt files, logs, and per-account runtime state.
+
+At startup and before each account preflight, `ChatGPTDirectClient` discovers
+all valid `acctN` directories in the vault (natural numeric order) and mirrors
+new account credentials into the runtime tree. Credential files begin as
+symlinks to the read-only vault; atomic cookie warm-up replaces only the
+runtime symlink with a writable runtime overlay, never the vault file. If an
+operator replaces vault credentials after a runtime overlay exists, remove that
+account's runtime overlay files before restarting so the new vault credentials
+are mirrored.
+
+The service runs as `User=ubuntu`, `Group=chatgpt-sender`. Keep the existing
+credential vault owned by `chatgpt-sender:chatgpt-sender` with least-privilege
+modes:
+
+- `/var/lib/chatgpt-session-ops`: `0710` (the service group may traverse, but
+  cannot list or write the parent directory).
+- `accounts/` and each `acctN/` directory: `0750` (group read/traverse).
+- `cookies.json` and `access_token.txt`: `0640` (group read only; no group
+  write).
+
+The service needs read/traverse access, not write access. The runtime directory
+is owned by `ubuntu:ubuntu` with mode `0700`. Do not recursively chown the
+existing vault to `ubuntu`, and do not grant the service group write access to
+credential files. The account-provisioning workflow must apply these modes to
+new accounts as well as existing ones.
+
+```bash
+sudo install -d -o ubuntu -g ubuntu -m 0700 \
+  /var/lib/so-mcp/chatgpt-session-ops
+# Credentials and account directories are provisioned by the existing
+# account-management workflow. Do not recreate, chown, or chmod the vault here.
+# Verify using the exact service identity; this reads metadata only, not secrets.
+sudo -u ubuntu -g chatgpt-sender test -x /var/lib/chatgpt-session-ops
+sudo -u ubuntu -g chatgpt-sender test -r /var/lib/chatgpt-session-ops/accounts
+sudo -u ubuntu -g chatgpt-sender test -x /var/lib/chatgpt-session-ops/accounts
+sudo -u ubuntu -g chatgpt-sender python - <<'PY'
+import os
+import re
+import sys
+from pathlib import Path
+
+root = Path("/var/lib/chatgpt-session-ops/accounts")
+for account in sorted(root.iterdir()):
+    if not re.fullmatch(r"acct[1-9][0-9]*", account.name):
+        continue
+    if not account.is_dir() or not os.access(account, os.R_OK | os.X_OK):
+        sys.exit("account directory is not readable/traversable: " + account.name)
+    for name in ("cookies.json", "access_token.txt"):
+        path = account / name
+        if not path.is_file() or not os.access(path, os.R_OK):
+            sys.exit("credential is not readable: " + account.name + "/" + name)
+        if os.access(path, os.W_OK):
+            sys.exit("credential must not be writable: " + account.name + "/" + name)
+print("PASS: account vault is readable and not writable by ubuntu:chatgpt-sender")
+PY
+```
+
+Do not put mutable rotation/ownership/proxy files or live credentials under
+`/srv/chatgpt-session-ops`. `ChatGPTDirectClient` redirects the CLI's mutable state into
+`/var/lib/so-mcp/chatgpt-session-ops`; account credentials remain in the
+separate `/var/lib/chatgpt-session-ops/accounts` vault. File-based proxy
+configuration, when used, is stored as `proxy.json` under the runtime path.
 
 The immediately previous tree is retained as:
 
@@ -428,9 +507,21 @@ only the message and the traceback frame differ.
 
 `SO_MCP_DB` is only checked against the literal `:memory:`, not for being
 absolute; a relative path resolves against `WorkingDirectory=/srv/chatgpt-session-ops`. The
-unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp`, so the
-database must live under `/var/lib/so-mcp` or SQLite fails to create its WAL
-files at runtime. Use the path shown above. The same file is also what
+unit is `ProtectSystem=strict` with `ReadWritePaths=/var/lib/so-mcp` and
+`ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts`. The database must live
+under `/var/lib/so-mcp` or SQLite fails to create its WAL files at runtime.
+The service's `chatgpt-sender` primary group grants read-only access to the
+existing credential vault; do not grant the MCP process write access to
+credentials. Account preflight requires only read access to `cookies.json` and
+`access_token.txt`; cookie warm-up writes are best-effort and may be skipped on
+the read-only vault. Writable CLI state and prompt files stay under the runtime
+directory. The WorkItem database is also the Events outbox database; a separate
+Events database is rejected to preserve atomic terminal-state publication.
+
+`CHATGPT_SESSION_OPS_ACCOUNTS_DIR` and `CHATGPT_SESSION_OPS_RUNTIME_DIR` are the
+only runtime path settings for the in-process direct client. Do not override
+them to point into `/srv/chatgpt-session-ops`: the application tree is
+intentionally read-only. The same `SO_MCP_DB` file is also what
 `scripts/chatgpt_send.py` opens for trusted WorkItem delivery (`--db`, or the
 `SO_MCP_DB` environment variable in that process), so both must name one path.
 
@@ -438,6 +529,148 @@ files at runtime. Use the path shown above. The same file is also what
 (`logging.basicConfig`). It is not validated, has no failure mode, and is not
 required; it is not part of the set above because `load_config()` does not
 read it.
+
+## 2c. Enabling MCP Events (explicit opt-in)
+
+MCP Events are disabled when `SO_MCP_EVENTS_KEY_FILE` is unset. Do not set
+`SO_MCP_EVENTS_DB` on its own: startup rejects that combination. The default
+is intentional — once the key is configured, the event outbox is created in
+the same SQLite file named by `SO_MCP_DB`, so a terminal WorkItem transition
+and its completion event remain one transaction.
+
+Provision the key once, as the service account, without overwriting an
+existing key:
+
+```bash
+sudo -u ubuntu sh -c '
+  set -eu
+  test ! -e /var/lib/so-mcp/events.key
+  umask 077
+  openssl rand -out /var/lib/so-mcp/events.key 32
+  chmod 0600 /var/lib/so-mcp/events.key
+'
+sudo stat -c '%U:%G %a %s %n' /var/lib/so-mcp/events.key
+```
+
+The required result is `ubuntu:ubuntu 600 32 /var/lib/so-mcp/events.key`.
+Never print or copy the key into a ticket, shell transcript, deployment
+manifest, or chat. Add this line to `/etc/so-mcp/so-mcp.env`:
+
+```ini
+SO_MCP_EVENTS_KEY_FILE=/var/lib/so-mcp/events.key
+```
+
+Leave `SO_MCP_EVENTS_DB` unset unless there is a specific operational reason
+to set it; if set, it must resolve to exactly the `SO_MCP_DB` file. The
+service accepts only a regular, non-symlink key file owned by the service
+user, with exact mode `0400` or `0600` and exactly 32 raw bytes. It opens the
+file without following a final-component symlink and reads no more than 33
+bytes. The systemd unit already grants the service read/write access to
+`/var/lib/so-mcp`.
+
+Treat this key as immutable for the lifetime of the WorkItem/Events database;
+do not replace it during routine deployment. Back up the SQLite database with
+SQLite's online backup API (the database uses WAL mode; copying only the main
+file can omit committed WAL contents) and back up the matching key separately
+in an encrypted secret manager. Restore both as a pair. If the key is lost,
+restore its matching backup or follow the explicit subscription-reset recovery
+procedure in `docs/mcp-events-poc.md`; never start with a new key while leaving
+old encrypted subscriptions active.
+
+### Event readiness and bounded health snapshot
+
+`/healthz` reports HTTP process liveness only. When Events are enabled,
+`/readyz` separately reports whether the in-process dispatcher thread is
+running and returns bounded aggregate data: pending/sending/delivered/failed
+counts, oldest pending age, retry exhaustion, attempt totals, active/expired
+subscriptions, subscription refreshes, callback challenge-verification
+failures, `events_without_subscribers` (completion outbox rows with no
+matching delivery row), last delivery status classes, callback latency/status
+counters for the current process, SQLite busy errors, secret-decryption
+failures, and database/WAL byte sizes. Dispatcher logs record exception categories only;
+they deliberately omit exception text because network errors can contain
+callback URLs. The endpoint never returns event IDs, WorkItem IDs, principal
+IDs, callback URLs, signing secrets, or payload contents. When Events are
+disabled, `/readyz` returns `events.enabled=false` and HTTP 200.
+
+Check readiness from the host:
+
+```bash
+curl --fail --silent --show-error http://127.0.0.1:8791/readyz
+systemctl is-active so-mcp.service
+journalctl -u so-mcp.service --since -15min --no-pager
+```
+
+Investigate when `dispatcher.running=false` while pending deliveries exist,
+`oldest_pending_age_seconds` remains above 120, `retry_exhausted` is nonzero,
+or callback 4xx/5xx, 410, 413, SQLite-busy, or secret-decryption counters
+increase. Check callback reachability and subscription expiry first.
+
+If `events_without_subscribers` increases while the product flow expects a
+completion notification in the initiating Work conversation, verify that the
+subscription was created and is still active before the WorkItem transition.
+Treat this as a fan-out/registration gap, not a failed delivery: there is no
+delivery row to retry. Do not replay the event cursor or manufacture a
+delivery. Restore the authorized subscription for future events, record the
+missed completion for operator reconciliation, and keep the aggregate metric
+free of event, WorkItem, principal, and callback identifiers.
+
+Do not replay the historical legacy Sender Outbox. Do not manually edit delivery
+leases or encrypted subscription rows. For a dispatcher crash, preserve the
+database/key pair, inspect the secret-free `/readyz` snapshot and journal,
+then restart the single MCP service in the approved window; leases recover
+automatically after expiry. If the key/database pair is suspect, follow the
+immutable-key recovery procedure above rather than generating a replacement
+key in place.
+
+`TimeoutStopSec=1900` covers the full in-process shutdown, not just the
+event dispatcher. The dispatcher waits at most 30 seconds for an in-flight
+callback/SQLite operation and 3 seconds for its thread to exit. The ChatGPT CLI
+socket timeout can be 420 seconds in normal mode or 1800 seconds in thinking
+mode. On ASGI shutdown, `ChatGPTDirectClient.stop()` cancels queued executor
+futures (their durable DB rows remain `queued` for restart recovery) and waits
+for the single active remote operation to finish. The additional budget covers
+the 5-second Uvicorn graceful-shutdown window and margin. Do not lower this
+below 1900 seconds unless the CLI maximum is reduced and the shutdown path is
+retested.
+
+`/healthz` remains a liveness check; a 200 there does not imply event
+delivery readiness. Keep the dispatcher in-process; this endpoint adds no
+worker, scheduler, queue, or external metrics dependency.
+
+### OAuth scope issuance is a separate gate
+
+The MCP resource metadata advertises the existing scopes
+`session_ops.chatgpt.session.read` and `session_ops.chatgpt.session.write`.
+Events do not introduce a separate OAuth scope: `events/list` requires the
+read scope, while `events/subscribe` and `events/unsubscribe` require the
+write scope. All five `chatgpt.*` tools use the dedicated ChatGPT session
+scopes: `chatgpt.session.create/send` require
+`session_ops.chatgpt.session.write`; `chatgpt.session.list/read` and
+`chatgpt.job.get` require `session_ops.chatgpt.session.read`. The private
+`work_item.submit` admission requires both `session_ops.work_item.write`
+and `session_ops.chatgpt.session.write`. `work_item.finish` requires
+`session_ops.work_item.write` and is additionally restricted to the immutable
+WorkItem owner. This is only the resource-server contract; it does not prove
+that the configured authorization server/client actually issues those scopes.
+
+Before enabling Events, obtain a token through the real ChatGPT OAuth flow
+and verify (without logging the token) that its verified `scope` claim
+contains both scopes. Also verify that the authorization server's client
+configuration permits them. A metadata `scopes_supported` response or a
+successful OAuth discovery response alone is not evidence of scope issuance.
+If either scope is absent, fix the authorization-server/client grant first;
+do not weaken the MCP checks or infer a grant from this repository's code.
+
+After provisioning, restart only in the approved deployment window and
+verify startup, the configured database identity, and callback HTTPS egress.
+Do not provision the key or enable production delivery until the real ChatGPT Work acceptance test has passed in a controlled deployment window.
+That test must subscribe one destination conversation without `job_id`,
+complete multiple owner WorkItems (including one without a source session
+link), verify callbacks arrive in that same conversation, verify a different
+principal receives none, and verify unsubscribe. The service has no
+`SO_MCP_CHATGPT_MAINTENANCE` environment switch; production enablement is
+controlled solely by whether `SO_MCP_EVENTS_KEY_FILE` is configured.
 
 ### Deriving the realm namespace
 
@@ -509,7 +742,50 @@ whole value when writing it into the file by hand. Arguments whose flag names
 look secret (`--token`, `--password`, `--api-key`, …) are redacted in the
 startup log; they are not redacted in the file.
 
-## 3. Database backup and migration accounting
+## 2d. Direct ChatGPT queue process ownership
+
+The durable direct-send queue is a **single-process resource**. Run one
+`so-mcp.service` process for each `work-items.sqlite3` database; do not start a
+second MCP process, replica, or ad-hoc worker against the same database.
+
+`ChatGPTDirectClient` holds an advisory POSIX lock on
+`/var/lib/so-mcp/work-items.sqlite3.lock` for its lifetime. The lock file is
+created mode `0600` inside the service's writable `/var/lib/so-mcp` directory.
+A second process fails startup before database recovery can mark a live
+`running` job as `OUTCOME_UNKNOWN`. The lock is released only after the active
+send has drained during shutdown; the systemd stop timeout must therefore remain
+longer than the maximum supported send duration.
+
+Each job is also claimed with a SQLite `BEGIN IMMEDIATE` transaction and a
+conditional `queued` to `running` update. This is a second line of defence, not
+permission to run multiple service processes. The one consumer and the bounded
+capacity of one active plus eight waiting jobs remain the production contract.
+
+The `.lock` file contains no application data and is not a backup artifact.
+Do not delete it while the service is running; `flock` state is held by the
+process file descriptor, not by the lock file's contents.
+
+## 3. SQLite confidentiality invariant
+
+All SO-owned file-backed SQLite databases (the WorkItem/authority/Events
+store) and their `-wal`, `-shm`, and rollback-journal sidecars must live in a
+directory owned by the SO service UID with mode `0700` or stricter. The
+application enforces this before opening SQLite; it fails closed if the
+parent is not a real service-owned private directory. The DB and any existing
+sidecars are forced to `0600` or stricter on connect and again after Events
+transactions, because WAL/SHM files can be created after the initial open.
+This does not inspect or log database contents.
+
+The systemd `UMask=0077` remains defense in depth, not the sole control. Manual
+or alternate launches under a looser umask must still create private
+artifacts. Backups must be written inside a `0700` directory and tightened to
+`0600` immediately after SQLite's online backup operation; restore files must
+be checked the same way before startup. The deploy verifier checks directory,
+DB, and present sidecar modes read-only when a database is declared in its
+manifest. Run it after deployment and after a restore; a permission failure
+is a hard failure, not a warning.
+
+## 4. Database backup and migration accounting
 
 The production authority data is in:
 
@@ -526,6 +802,7 @@ STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
 install -d -o root -g root -m 0700 "$BACKUP_DIR"
 sqlite3 "$DB" ".backup '$BACKUP_DIR/work-items-$STAMP.sqlite3'"
+chmod 0600 "$BACKUP_DIR/work-items-$STAMP.sqlite3"
 test -s "$BACKUP_DIR/work-items-$STAMP.sqlite3"
 sqlite3 "$BACKUP_DIR/work-items-$STAMP.sqlite3" "PRAGMA integrity_check;"
 ```
@@ -750,6 +1027,7 @@ for ROOT in /srv/chatgpt-session-ops.stage /srv/chatgpt-session-ops.ab; do
 
     # SQLite's .backup API produces a consistent database snapshot.
     sudo sqlite3 "$DB" ".backup '$OUT'"
+    sudo chmod 0600 "$OUT"
 
     # Require a real, non-empty backup before running integrity_check.
     sudo test -s "$OUT"
@@ -829,12 +1107,36 @@ sudo python3 tools/gen_manifest.py \
   --allow-unmanaged 'bin/**' \
   --allow-unmanaged '*.pyc' \
   --allow-unmanaged '**/*.pyc' \
+  --allow-unmanaged '.deploy-revision' \
+  --allow-unmanaged 'scripts/.gitignore' \
+  --allow-unmanaged 'scripts/.kc-*' \
+  --allow-unmanaged 'scripts/accounts/**' \
+  --allow-unmanaged 'scripts/logs/**' \
+  --allow-unmanaged 'scripts/continue_full.py' \
+  --allow-unmanaged 'scripts/extract_auth.py' \
+  --allow-unmanaged 'scripts/install_export.py' \
+  --allow-unmanaged 'scripts/install_mcp.py' \
+  --allow-unmanaged 'scripts/mcp_connector.py' \
+  --allow-unmanaged 'scripts/migrate_legacy_session_state.py' \
+  --allow-unmanaged 'scripts/proxy.json' \
   --out /etc/so-mcp/manifest.json
 ```
 
 The command needs permission to read the environment file and the database and
 to write `/etc/so-mcp/manifest.json`. The manifest records hashes and metadata
 for the external objects; it does not copy the environment file's contents.
+
+The extra allowlist entries are compatibility guards for files that may exist
+in a retired legacy deployment tree. In particular, `scripts/accounts/**`
+contains legacy credential material, `scripts/logs/**` contains conversation
+logs, and `scripts/proxy.json` / `scripts/.kc-*` are local configuration/auth
+artifacts. They are intentionally excluded from the new release artifact.
+The retired `/opt/so-mcp` tree is preserved only in the migration backup under
+`/var/backups/so-mcp/migration-20261129/legacy-opt-so-mcp/`; do not copy these
+legacy files into the active `/srv/chatgpt-session-ops` deployment. Do not
+replace these patterns with a broad `scripts/**` wildcard, and do not delete
+or move the matched files from rollback material. Before any retirement
+cleanup, verify that the root-only rollback snapshot covers every matched file.
 
 The generator rejects a database path that is not absolute or does not name an
 existing file. That catches a mistyped path or an unmounted volume at
@@ -1372,3 +1674,9 @@ observed values for that deployment.
 verifier that did not yet report the field. Do not back-fill a value that was
 never measured, and do not omit the line: a reader must be able to tell
 "not applicable" from "not recorded".
+
+## WorkItem Submit public-surface gate
+
+The `work_item.submit` schema and worker implementation may exist in source while remaining unavailable to MCP clients. The server-side flag `SO_MCP_WORK_ITEM_SUBMIT_ENABLED` defaults to `false`. With the flag unset or false, `tools/list` omits `work_item.submit` and direct dispatch returns `NOT_FOUND`; callers cannot bypass the list filter by guessing the tool name.
+
+Do not set this flag in production until the ADR #209 release gates have independently passed: real ChatGPT Work OAuth scope issuance, subscription/handshake, same-conversation idle-to-terminal-event processing and auto-resume, observability, release provenance, and rehearsed rollback. A successful CI run or local staging smoke test is not authorization to enable the public tool. Invalid flag values fail startup rather than implicitly enabling the feature.

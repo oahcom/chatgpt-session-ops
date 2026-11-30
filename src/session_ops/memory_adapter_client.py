@@ -95,10 +95,10 @@ def _valid_nonempty_text(value: Any, limit: int) -> bool:
     if not isinstance(value, str) or not value:
         return False
     try:
-        _utf8_size_bounded(value, limit)
+        size = _utf8_size_bounded(value, limit)
     except ValueError:
         return False
-    return not _is_blank_text(value)
+    return size <= limit and not _is_blank_text(value)
 
 
 def _is_blank_text(value: str) -> bool:
@@ -824,27 +824,42 @@ class MemoryAdapterClient:
                     "work item scope",
                 )
             entry_session_id = raw.get("session_id")
-            if not _valid_nonempty_text(entry_session_id, MAX_REQUEST_BYTES):
+            if (
+                not _valid_nonempty_text(entry_session_id, MAX_REQUEST_BYTES)
+                or entry_session_id.strip() != entry_session_id
+            ):
                 raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR", request_id,
-                    "memory adapter returned an entry without a valid session_id",
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "memory adapter returned an entry with a missing or invalid "
+                    "session_id",
                 )
             if session_id is not None and entry_session_id != session_id:
                 raise MemoryAdapterError(
-                    "SCOPE_VIOLATION", request_id,
-                    "memory adapter returned an entry outside the requested session scope",
+                    "SCOPE_VIOLATION",
+                    request_id,
+                    "memory adapter returned an entry outside the requested "
+                    "session scope",
                 )
             memory_id = raw.get("memory_id")
             if not _valid_nonempty_text(memory_id, MAX_REQUEST_ID_BYTES):
-                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "entry is malformed: invalid memory_id")
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR", request_id,
+                    "entry is malformed: invalid memory_id",
+                )
             raw_content = raw.get("content")
             try:
-                raw_content_bytes = _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES) if isinstance(raw_content, str) else MAX_CONTENT_BYTES + 1
+                raw_content_bytes = (
+                    _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES)
+                    if isinstance(raw_content, str)
+                    else MAX_CONTENT_BYTES + 1
+                )
             except ValueError:
                 raw_content_bytes = MAX_CONTENT_BYTES + 1
             if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or _is_blank_text(raw_content):
                 raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR", request_id,
+                    "SERIALIZATION_ERROR",
+                    request_id,
                     "memory adapter returned content exceeding the 8192-byte UTF-8 limit",
                 )
             provenance = raw.get("provenance")

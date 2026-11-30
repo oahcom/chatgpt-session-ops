@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -69,8 +70,49 @@ def verify_database(
         "tables": {},
     }
 
-    if not db_path.is_file():
-        add_issue(issues, "DB_MISSING", str(db_path), "database file is missing")
+    parent_type_violation = False
+    try:
+        parent_metadata = db_path.parent.lstat()
+        if not stat.S_ISDIR(parent_metadata.st_mode):
+            add_issue(issues, "DB_DIRECTORY_TYPE", str(db_path.parent),
+                      "database parent must be a real directory")
+            parent_type_violation = True
+        elif stat.S_IMODE(parent_metadata.st_mode) & 0o077:
+            add_issue(issues, "DB_DIRECTORY_PERMISSIONS", str(db_path.parent),
+                      "database directory must be mode 0700 or stricter")
+    except OSError as exc:
+        add_issue(issues, "DB_DIRECTORY_ERROR", str(db_path.parent), str(exc))
+        parent_type_violation = True
+
+    if parent_type_violation:
+        return result
+
+    artifact_type_violation = False
+    for suffix, label in (("", "database"), ("-wal", "WAL sidecar"),
+                          ("-shm", "SHM sidecar"), ("-journal", "rollback journal")):
+        artifact = Path(str(db_path) + suffix)
+        try:
+            metadata = artifact.lstat()
+        except FileNotFoundError:
+            if suffix == "":
+                add_issue(issues, "DB_MISSING", str(db_path), "database file is missing")
+            continue
+        except OSError as exc:
+            add_issue(issues, "DB_ARTIFACT_ERROR", str(artifact), str(exc))
+            continue
+        if not stat.S_ISREG(metadata.st_mode):
+            add_issue(issues, "DB_ARTIFACT_TYPE", str(artifact),
+                      "%s must be a regular non-symlink file" % label)
+            artifact_type_violation = True
+        elif stat.S_IMODE(metadata.st_mode) & 0o077:
+            code = "DB_FILE_PERMISSIONS" if suffix == "" else "DB_SIDECAR_PERMISSIONS"
+            add_issue(issues, code, str(artifact),
+                      "%s must be mode 0600 or stricter" % label)
+
+    # Do not call Path.is_file() here: it follows symlinks. A type violation
+    # on the DB or any sidecar terminates this database path before SQLite can
+    # inspect or open any of the artifacts.
+    if artifact_type_violation or not db_path.is_file():
         return result
 
     # URI read-only mode prevents verification from creating or modifying DB.

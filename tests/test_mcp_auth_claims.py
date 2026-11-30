@@ -46,6 +46,11 @@ from src.session_ops.mcp_auth import (
     select_jwk,
     validate_registered_claims,
 )
+from src.session_ops.mcp_server import TOOL_SCHEMAS
+from src.session_ops.scopes import (
+    CHATGPT_SESSION_READ_SCOPE,
+    CHATGPT_SESSION_WRITE_SCOPE,
+)
 
 
 def _context(*scopes):
@@ -73,27 +78,24 @@ class TestRequiredScopesForTool(unittest.TestCase):
                 self.assertEqual(required_scopes_for_tool(name), expected)
         self.assertIsInstance(required_scopes_for_tool("work_item.get"), tuple)
 
-    def test_chatgpt_tools_have_explicit_least_privilege_scopes(self):
-        self.assertEqual(
-            required_scopes_for_tool("chatgpt.session.create"),
-            ("session_ops.session.write",),
-        )
-        self.assertEqual(
-            required_scopes_for_tool("chatgpt.session.send"),
-            ("session_ops.session.write",),
-        )
-        self.assertEqual(
-            required_scopes_for_tool("chatgpt.session.list"),
-            ("session_ops.session.read",),
-        )
-        self.assertEqual(
-            required_scopes_for_tool("chatgpt.session.read"),
-            ("session_ops.session.read",),
-        )
-        self.assertEqual(
-            required_scopes_for_tool("chatgpt.job.get"),
-            ("session_ops.session.read",),
-        )
+    def test_every_registered_tool_has_an_explicit_scope_mapping(self):
+        self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
+
+    def test_chatgpt_tools_use_provisioned_session_scopes_and_submit_uses_dedicated_scope(self):
+        expected = {
+            "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
+            "work_item.submit": (
+                "session_ops.work_item.write",
+                CHATGPT_SESSION_WRITE_SCOPE,
+            ),
+        }
+        for name, scopes in expected.items():
+            with self.subTest(tool=name):
+                self.assertEqual(required_scopes_for_tool(name), scopes)
 
     def test_unknown_tool_raises(self):
         for name in ("work_item.delete", "", "WORK_ITEM.GET"):

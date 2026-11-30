@@ -561,6 +561,7 @@ class VerifyDeployTests(unittest.TestCase):
             conn.commit()
         finally:
             conn.close()
+        os.chmod(db_path, 0o600)
 
         manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
         manifest["database"] = {
@@ -599,6 +600,34 @@ class VerifyDeployTests(unittest.TestCase):
             2,
             result["issues"],
         )
+
+    def test_database_permissions_and_sidecars_must_be_private(self) -> None:
+        db_path = Path(self.tmp.name) / "permissions.sqlite3"
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE work_items (id TEXT)")
+        conn.commit()
+        conn.close()
+        os.chmod(db_path, 0o644)
+        os.chmod(db_path.parent, 0o755)
+
+        manifest = json.loads(self.manifest_path.read_text(encoding="utf-8"))
+        manifest["database"] = {
+            "path": str(db_path),
+            "schema_version": 1,
+            "required_columns": {"work_items": ["id"]},
+        }
+        self.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        result = verify(self.root, self.manifest_path)
+        self.assert_code(result, "DB_DIRECTORY_PERMISSIONS", str(db_path.parent))
+        self.assert_code(result, "DB_FILE_PERMISSIONS", str(db_path))
+
+        os.chmod(db_path.parent, 0o700)
+        os.chmod(db_path, 0o600)
+        sidecar = Path(str(db_path) + "-wal")
+        sidecar.write_bytes(b"sidecar metadata only")
+        os.chmod(sidecar, 0o644)
+        result = verify(self.root, self.manifest_path)
+        self.assert_code(result, "DB_SIDECAR_PERMISSIONS", str(sidecar))
 
     def test_missing_database_fails(self) -> None:
         db_path = Path(self.tmp.name) / "does-not-exist.sqlite3"

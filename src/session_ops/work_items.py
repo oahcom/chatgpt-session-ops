@@ -7,12 +7,15 @@ uses only the Python standard library and a local SQLite database.
 from __future__ import annotations
 
 import re
+import os
 import sqlite3
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
+
+from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 
 WorkItemStatus = Literal["active", "paused", "completed", "cancelled"]
 
@@ -202,18 +205,29 @@ def validate_session_id(session_id: str) -> str:
 
 class WorkItemStore:
     def __init__(self, database_path: Path) -> None:
-        self.database_path = Path(database_path)
+        raw_path = str(database_path)
+        self.database_path = (
+            Path(":memory:")
+            if raw_path == ":memory:"
+            else Path(os.path.abspath(os.path.expanduser(raw_path)))
+        )
 
     def _connect(self) -> sqlite3.Connection:
-        self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        prepare_private_sqlite_path(self.database_path)
         conn = sqlite3.connect(
             str(self.database_path), isolation_level=None, timeout=5.0
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            # WAL/SHM can be created by the journal-mode transition above.
+            secure_sqlite_artifacts(self.database_path)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def initialize(self) -> None:
         conn = self._connect()

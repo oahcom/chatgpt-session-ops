@@ -1,20 +1,53 @@
 import json
+import gc
+import subprocess
+import sys
 import os
 import sqlite3
 import threading
 import time
+
+import pytest
+
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+import src.session_ops.chatgpt_direct_client as direct_client_module
+from src.session_ops.chatgpt_direct_client import (
+    _ACTIVE_DIRECT_CLIENTS,
+    CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+    ChatGPTDirectClient,
+    SessionOpsError,
+)
+
+
+@pytest.fixture(autouse=True)
+def _stop_direct_clients_after_each_test():
+    yield
+    for client in list(_ACTIVE_DIRECT_CLIENTS):
+        if hasattr(getattr(client, "_executor", None), "shutdown"):
+            client.stop()
+        else:
+            # Some claim-race tests replace the already-shutdown executor with
+            # a lightweight recorder; release only the lifecycle locks there.
+            client._closed = True
+            client._release_process_lock()
+            client._release_process_cli_owner()
+            _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
 def make_client(tmp_path):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    os.chmod(tmp_path, 0o700)
     accounts = tmp_path / "accounts"
     for account in ("acct1", "acct2", "acct4"):
         root = accounts / account
         root.mkdir(parents=True)
-        (root / "cookies.json").write_text("{}", encoding="utf-8")
+        (root / "cookies.json").write_text(
+            json.dumps([{"name": "session", "value": "test-cookie", "domain": ".chatgpt.com"}]),
+            encoding="utf-8",
+        )
         (root / "access_token.txt").write_text("test-token", encoding="utf-8")
     client = ChatGPTDirectClient(
         tmp_path / "mcp.sqlite3",
@@ -35,20 +68,283 @@ def test_active_accounts_excludes_disabled_accounts(tmp_path):
     assert client._active_accounts() == ("acct1", "acct2")
 
 
-def test_active_accounts_accepts_read_only_credentials(tmp_path):
+def test_read_only_credential_vault_remains_eligible_for_account_preflight(tmp_path):
     client = make_client(tmp_path)
     real_access = os.access
 
-    def read_only_access(path, mode, *args, **kwargs):
-        if Path(path).name in {"cookies.json", "access_token.txt"} and mode & os.W_OK:
+    def read_only_access(path, mode):
+        if mode & os.W_OK:
             return False
-        return real_access(path, mode, *args, **kwargs)
+        return real_access(path, mode)
 
-    with patch(
-        "src.session_ops.chatgpt_direct_client.os.access",
-        side_effect=read_only_access,
-    ):
+    with patch("src.session_ops.chatgpt_direct_client.os.access", side_effect=read_only_access):
         assert client._active_accounts() == ("acct1", "acct2")
+    client.stop()
+
+
+def test_session_create_does_not_mutate_process_environment(tmp_path):
+    client = make_client(tmp_path)
+    client._validate_create_account = lambda _requested: ("acct1",)
+    row = {
+        "tenant_id": "t1",
+        "principal_id": "p1",
+        "requested_account": "acct1",
+        "prompt_path": str(tmp_path / "prompt.txt"),
+        "operation": "session.create",
+        "job_id": "env-restore-job",
+    }
+    previous = {"last": {"conv_id": "old"}}
+    conversation_id = "12345678-1234-4234-8234-123456789abc"
+
+    def fake_create(*args, **kwargs):
+        assert client._cli.ROTATION_PRIMARY == ("acct1",)
+        assert kwargs["account"] == "acct1"
+        kwargs["result_out"].update({
+            "terminal_cause": "SUCCESS", "conversation_id": conversation_id,
+            "account": "acct1", "outcomes": {"acct1": 200},
+        })
+        return 3
+
+    with patch.dict(os.environ, {
+        "CHATGPT_ANON_FALLBACK": "1",
+        "CHATGPT_ALLOWED_ACCOUNTS": "acct2",
+    }):
+        with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+            client._cli, "create_chat_rotating", side_effect=fake_create
+        ), patch.object(client, "_store_owner"):
+            result = client._run_operation(row)
+        assert result["conversation_id"] == conversation_id
+        assert os.environ["CHATGPT_ANON_FALLBACK"] == "1"
+        assert os.environ["CHATGPT_ALLOWED_ACCOUNTS"] == "acct2"
+        assert client._cli.ROTATION_PRIMARY is None
+    client.stop()
+
+
+
+def test_stop_cancels_waiting_futures_and_restart_recovers_durable_queue(tmp_path):
+    client = make_client(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_run(_row):
+        started.set()
+        assert release.wait(2)
+        return {"conversation_id": "created", "account": "acct1", "receipt_durable": True}
+
+    client._run_operation = slow_run
+    first = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key="stop-active",
+    )
+    assert started.wait(1)
+    second = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key="stop-queued",
+    )
+
+    stopper = threading.Thread(target=client.stop)
+    stopper.start()
+    shutdown_deadline = time.time() + 1
+    while not client._executor._shutdown and time.time() < shutdown_deadline:
+        time.sleep(0.001)
+    assert client._executor._shutdown is True
+    release.set()
+    stopper.join(2)
+    assert not stopper.is_alive()
+
+    conn = client._connect()
+    try:
+        statuses = {
+            row["job_id"]: row["status"]
+            for row in conn.execute(
+                "SELECT job_id,status FROM chatgpt_jobs WHERE job_id IN (?,?)",
+                (first["job_id"], second["job_id"]),
+            )
+        }
+    finally:
+        conn.close()  # sqlite3.Connection.__exit__ commits but does not close.
+    assert statuses[first["job_id"]] == "succeeded"
+    assert statuses[second["job_id"]] == "queued"
+
+    try:
+        client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto"}, idempotency_key="after-stop",
+        )
+    except SessionOpsError as exc:
+        assert exc.code == "SERVICE_UNAVAILABLE"
+    else:
+        raise AssertionError("closed executor accepted a new ChatGPT job")
+
+    recovered_started = threading.Event()
+
+    def recovered_run(_row):
+        recovered_started.set()
+        return {"conversation_id": "recovered", "account": "acct1", "receipt_durable": True}
+
+    # Recovery is submitted asynchronously in __init__; keep the static stub
+    # patched until the worker has completed the recovered job.
+    with patch.object(ChatGPTDirectClient, "_run_operation", staticmethod(recovered_run)):
+        restarted = ChatGPTDirectClient(
+            client.database_path,
+            repository_root=client.repository_root,
+            accounts_dir=client.accounts_dir,
+            runtime_dir=client.runtime_dir,
+        )
+        try:
+            assert recovered_started.wait(1), "restart did not dispatch the durable queued job"
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                recovered = restarted.get_job(
+                    principal_id="p1", tenant_id="t1", job_id=second["job_id"]
+                )
+                if recovered["status"] == "succeeded":
+                    break
+                time.sleep(0.01)
+            assert recovered["status"] == "succeeded"
+        finally:
+            restarted.stop()
+
+
+def test_direct_queue_rejects_a_second_process_until_shutdown(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        with client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,started_at
+                   ) VALUES(?,?,?,?,?,'running',?,?)""",
+                ("cgj_live-lock", "t1", "p1", "session.create", "live-lock-key", "2026-11-29T00:00:00Z", "2026-11-29T00:00:01Z"),
+            )
+        lock_path = tmp_path / "runtime" / ".chatgpt-direct-client.lock"
+        database_lock_path = tmp_path / "mcp.sqlite3.lock"
+        assert lock_path.exists() and database_lock_path.exists()
+        assert lock_path.stat().st_mode & 0o777 == 0o600
+        assert database_lock_path.stat().st_mode & 0o777 == 0o600
+        alias = tmp_path / "queue-alias.sqlite3"
+        alias.symlink_to(tmp_path / "mcp.sqlite3")
+        child = """import sys
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+try:
+    client = ChatGPTDirectClient(
+        sys.argv[1],
+        repository_root=Path(sys.argv[2]),
+        accounts_dir=Path(sys.argv[3]),
+        runtime_dir=Path(sys.argv[4]),
+    )
+except Exception as exc:
+    code = getattr(exc, "code", None)
+    observed = code or type(exc).__name__
+    print(observed)
+    raise SystemExit(0 if observed == sys.argv[5] else 2)
+else:
+    client.stop()
+    print("UNEXPECTED_LOCK_ACQUIRED")
+    raise SystemExit(3)
+"""
+        repo_root = Path(__file__).resolve().parents[1]
+        for database_path, runtime_dir, expected in (
+            (tmp_path / "other.sqlite3", tmp_path / "runtime", "SERVICE_UNAVAILABLE"),
+            (tmp_path / "mcp.sqlite3", tmp_path / "other-runtime", "SERVICE_UNAVAILABLE"),
+            (alias, tmp_path / "runtime", "PermissionError"),
+        ):
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    child,
+                    str(database_path),
+                    str(repo_root),
+                    str(tmp_path / "accounts"),
+                    str(runtime_dir),
+                    expected,
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            assert result.returncode == 0, result.stderr or result.stdout
+            assert result.stdout.strip() == expected
+
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                tmp_path / "mcp.sqlite3",
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(PermissionError, match="must not contain symlinks"):
+            ChatGPTDirectClient(
+                alias,
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+            )
+        with client._connect() as conn:
+            row = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id='cgj_live-lock'").fetchone()
+        assert row["status"] == "running"
+        assert row["outcome_unknown"] == 0
+    finally:
+        client.stop()
+
+    replacement = ChatGPTDirectClient(
+        tmp_path / "mcp.sqlite3",
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    try:
+        with replacement._connect() as conn:
+            row = conn.execute("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id='cgj_live-lock'").fetchone()
+        assert row["status"] == "failed"
+        assert row["outcome_unknown"] == 1
+    finally:
+        replacement.stop()
+
+
+def test_sqlite_job_claim_is_atomic_across_client_instances(tmp_path):
+    client = make_client(tmp_path)
+    job_id = "cgj_atomic-claim"
+    with client._connect() as conn:
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(
+                   job_id,tenant_id,principal_id,operation,idempotency_key,status,created_at,payload_hash
+               ) VALUES(?,?,?,?,?,'queued',?,?)""",
+            (job_id, "t1", "p1", "session.create", "claim-key", "2026-11-29T00:00:00Z", "hash"),
+        )
+    competitor = object.__new__(ChatGPTDirectClient)
+    competitor.database_path = client.database_path
+    competitor._db_lock = threading.RLock()
+    barrier = threading.Barrier(2)
+    results = []
+    result_lock = threading.Lock()
+
+    def claim(adapter):
+        barrier.wait(timeout=2)
+        result = adapter._claim_job(job_id)
+        with result_lock:
+            results.append(result)
+
+    first = threading.Thread(target=claim, args=(client,))
+    second = threading.Thread(target=claim, args=(competitor,))
+    try:
+        first.start()
+        second.start()
+        first.join(timeout=5)
+        second.join(timeout=5)
+        assert not first.is_alive()
+        assert not second.is_alive()
+        assert sum(result is not None for result in results) == 1
+        assert sum(result is None for result in results) == 1
+        with client._connect() as conn:
+            row = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+        assert row["status"] == "running"
+    finally:
+        client.stop()
 
 
 def test_default_send_queue_is_one_active_plus_eight_waiting(tmp_path):
@@ -57,6 +353,36 @@ def test_default_send_queue_is_one_active_plus_eight_waiting(tmp_path):
     assert client._executor._max_workers == 1
     # Capacity includes the active job, leaving eight durable waiting slots.
     assert client.max_queue_size == 9
+
+
+def test_direct_send_queue_rejects_capacity_above_nine(tmp_path):
+    try:
+        ChatGPTDirectClient(
+            tmp_path / "mcp.sqlite3",
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=tmp_path / "accounts",
+            runtime_dir=tmp_path / "runtime",
+            max_queue_size=10,
+        )
+    except ValueError as exc:
+        assert "at most nine outstanding jobs" in str(exc)
+    else:
+        raise AssertionError("direct send queue accepted capacity above nine")
+
+
+def test_direct_send_queue_rejects_non_integer_capacity_and_worker_values(tmp_path):
+    for kwargs in ({"max_queue_size": 1.5}, {"max_queue_size": True}, {"max_workers": 1.0}, {"max_workers": True}):
+        try:
+            ChatGPTDirectClient(
+                tmp_path / "mcp.sqlite3",
+                repository_root=Path(__file__).resolve().parents[1],
+                accounts_dir=tmp_path / "accounts",
+                runtime_dir=tmp_path / "runtime",
+                **kwargs,
+            )
+        except ValueError:
+            continue
+        raise AssertionError(f"direct send queue accepted invalid configuration: {kwargs!r}")
 
 
 def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
@@ -84,129 +410,86 @@ def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
     assert retry["job_id"] == first["job_id"]
     assert retry["status"] == "succeeded"
 
-
-def test_create_requirements_failure_is_retryable_and_not_outcome_unknown(tmp_path):
-    client = make_client(tmp_path)
-
-    class DeferredExecutor:
-        def submit(self, function, *args):
-            return None
-
-    client._executor.shutdown(wait=True)
-    client._executor = DeferredExecutor()
-
-    class FakeApi:
-        account = "acct1"
-        last_send_certainty = "NOT_SUBMITTED"
-        last_send_stage = "requirements"
-
-    api = FakeApi()
-    client._cli = type("FakeCli", (), {
-        "ChatGPTAPI": staticmethod(lambda account: api),
-        "send_prompt": staticmethod(lambda *args, **kwargs: (0, None, None)),
-    })()
-
-    queued = client.enqueue(
-        principal_id="p1", tenant_id="t1", operation="session.create",
-        arguments={"account": "acct1"}, idempotency_key="pre-post-create",
+    # Simulate the MCP process exiting after enqueue success but before the
+    # caller can rely on the response. A restarted client must replay the
+    # durable create receipt rather than create another remote session.
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
     )
-    with patch.dict(os.environ, {}, clear=False):
-        client._execute_job(queued["job_id"])
-    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
-    assert job["status"] == "failed"
-    assert job["outcome_unknown"] is False
-    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+    restarted._run_operation = fake_run
+    try:
+        replay_after_restart = restarted.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "auto"}, idempotency_key="key-1",
+        )
+        assert replay_after_restart["job_id"] == first["job_id"]
+        assert replay_after_restart["status"] == "succeeded"
+        try:
+            restarted.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.create",
+                arguments={"account": "acct1"}, idempotency_key="key-1",
+            )
+        except SessionOpsError as exc:
+            assert exc.code == "CONFLICT"
+        else:
+            raise AssertionError("create retry with changed payload was accepted")
 
+        # Repeat the same lost-response/restart scenario for send.
+        restarted._store_owner("c1", "t1", "p1", "acct1")
+        send_first = restarted.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.send",
+            arguments={"conversation_id": "c1", "prompt": "probe", "account": "auto"},
+            idempotency_key="send-key-1",
+        )
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            send_job = restarted.get_job(
+                principal_id="p1", tenant_id="t1", job_id=send_first["job_id"]
+            )
+            if send_job["status"] == "succeeded":
+                break
+            time.sleep(0.01)
+        assert send_job["status"] == "succeeded"
+    finally:
+        restarted.stop()
 
-def test_send_requirements_exception_is_retryable_and_not_outcome_unknown(tmp_path):
-    client = make_client(tmp_path)
-
-    class DeferredExecutor:
-        def submit(self, function, *args):
-            return None
-
-    client._executor.shutdown(wait=True)
-    client._executor = DeferredExecutor()
-    client._store_owner("conv-1", "t1", "p1", "acct1")
-
-    class FakeApi:
-        account = "acct1"
-        last_send_certainty = "NOT_SUBMITTED"
-        last_send_stage = "requirements"
-
-    api = FakeApi()
-
-    def fail_before_post(*args, **kwargs):
-        raise RuntimeError("requirements token unavailable")
-
-    client._cli = type("FakeCli", (), {
-        "ChatGPTAPI": staticmethod(lambda account: api),
-        "send_prompt": staticmethod(fail_before_post),
-    })()
-    queued = client.enqueue(
-        principal_id="p1", tenant_id="t1", operation="session.send",
-        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
-        idempotency_key="pre-post-send",
+    restarted_again = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
     )
-    with patch.dict(os.environ, {}, clear=False):
-        client._execute_job(queued["job_id"])
-    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
-    assert job["status"] == "failed"
-    assert job["outcome_unknown"] is False
-    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
-
-
-def test_send_failure_after_post_may_have_started_remains_outcome_unknown(tmp_path):
-    client = make_client(tmp_path)
-
-    class DeferredExecutor:
-        def submit(self, function, *args):
-            return None
-
-    client._executor.shutdown(wait=True)
-    client._executor = DeferredExecutor()
-    client._store_owner("conv-1", "t1", "p1", "acct1")
-
-    class FakeApi:
-        account = "acct1"
-        last_send_certainty = "UNKNOWN"
-        last_send_stage = "conversation_post"
-
-    api = FakeApi()
-    client._cli = type("FakeCli", (), {
-        "ChatGPTAPI": staticmethod(lambda account: api),
-        "send_prompt": staticmethod(lambda *args, **kwargs: (0, None, None)),
-    })()
-    queued = client.enqueue(
-        principal_id="p1", tenant_id="t1", operation="session.send",
-        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
-        idempotency_key="post-uncertain-send",
-    )
-    with patch.dict(os.environ, {}, clear=False):
-        client._execute_job(queued["job_id"])
-    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
-    assert job["status"] == "failed"
-    assert job["outcome_unknown"] is True
-    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+    try:
+        send_retry_after_restart = restarted_again.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.send",
+            arguments={"conversation_id": "c1", "prompt": "probe", "account": "auto"},
+            idempotency_key="send-key-1",
+        )
+        assert send_retry_after_restart["job_id"] == send_first["job_id"]
+        assert send_retry_after_restart["status"] == "succeeded"
+    finally:
+        restarted_again.stop()
 
 
 def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
     client1 = make_client(tmp_path)
-    client2 = ChatGPTDirectClient(
-        tmp_path / "mcp.sqlite3",
-        repository_root=Path(__file__).resolve().parents[1],
-        accounts_dir=tmp_path / "accounts",
-        runtime_dir=tmp_path / "runtime",
-    )
+    # Bypass the production singleton flock deliberately: this test models
+    # two independently initialized client instances contending on the same
+    # SQLite file, which is the DB-level invariant under test.
+    client2 = object.__new__(ChatGPTDirectClient)
+    client2.database_path = client1.database_path
+    client2._db_lock = threading.RLock()
 
     class DeferredExecutor:
         def submit(self, function, *args):
             return None
 
     client1._executor.shutdown(wait=True)
-    client2._executor.shutdown(wait=True)
     client1._executor = DeferredExecutor()
-    client2._executor = DeferredExecutor()
 
     queued = client1.enqueue(
         principal_id="p1",
@@ -287,6 +570,119 @@ def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
     assert calls == [job_id]
     result = client1.get_job(principal_id="p1", tenant_id="t1", job_id=job_id)
     assert result["status"] == "succeeded"
+
+
+
+def test_process_lock_blocks_second_os_process_and_releases_on_stop(tmp_path):
+    client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = Path(__file__).resolve().parents[1]
+    child = r"""
+import sys
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
+
+database_path, repository_root, accounts_dir, runtime_dir = map(Path, sys.argv[1:])
+try:
+    other = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+except SessionOpsError as exc:
+    if exc.code != "SERVICE_UNAVAILABLE":
+        raise
+    print("LOCKED")
+else:
+    other.stop()
+    raise SystemExit("second process unexpectedly acquired the queue lock")
+"""
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repository_root), env.get("PYTHONPATH", "")) if part
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            child,
+            str(tmp_path / "second.sqlite3"),
+            str(repository_root),
+            str(tmp_path / "accounts"),
+            str(tmp_path / "runtime"),
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "LOCKED"
+
+    client.stop()
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    restarted.stop()
+
+
+def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
+    client = make_client(tmp_path)
+
+    class RecordingExecutor:
+        def __init__(self):
+            self.submissions = []
+
+        def submit(self, function, *args):
+            self.submissions.append((function, args))
+
+        def shutdown(self, wait=True, cancel_futures=True):
+            return None
+
+    client._executor.shutdown(wait=True)
+    executor = RecordingExecutor()
+    client._executor = executor
+    both_passed_first_lookup = threading.Barrier(2)
+    client._validate_create_account = lambda _account: both_passed_first_lookup.wait(timeout=5)
+    results = []
+    errors = []
+
+    def enqueue_same_job():
+        try:
+            results.append(client.enqueue(
+                principal_id="p1",
+                tenant_id="t1",
+                operation="session.create",
+                arguments={"account": "auto"},
+                idempotency_key="concurrent-second-lookup",
+            ))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=enqueue_same_job) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    try:
+        assert all(not thread.is_alive() for thread in threads)
+        assert errors == []
+        assert len(results) == 2
+        job_ids = {result["job_id"] for result in results}
+        assert len(job_ids) == 1
+        job_id = next(iter(job_ids))
+        assert all(result["status"] == "queued" for result in results)
+        assert executor.submissions == [
+            (client._execute_job, (job_id,)),
+            (client._execute_job, (job_id,)),
+        ]
+    finally:
+        client.stop()
 
 
 def test_busy_job_claim_is_retried_and_idempotent_replay_reschedules(tmp_path):
@@ -393,8 +789,11 @@ def test_read_session_after_message_id_and_response_contract(tmp_path):
     client._store_owner("conv-1", "tenant-a", "principal-a", "acct1")
 
     class FakeAPI:
-        def live_tail(self, conversation_id, tries=2):
-            return "tail", "mapping"
+        calls = []
+
+        def live_tail_once(self, conversation_id, timeout):
+            self.calls.append((conversation_id, timeout))
+            return None, "mapping", 200, None
 
     with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()), patch.object(
         client._cli, "_scan_mapping",
@@ -410,9 +809,1066 @@ def test_read_session_after_message_id_and_response_contract(tmp_path):
     }]
     assert result["complete"] is True
     assert result["next_after_message_id"] is None
+    assert FakeAPI.calls == [("conv-1", CHATGPT_READ_HTTP_TIMEOUT_SECONDS)]
 
 
-def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcomes=None):
+def test_read_session_preserves_upstream_failure_categories(tmp_path):
+    cases = [
+        (401, "unauthorized", "UNAUTHENTICATED"),
+        (429, "rate limited", "RESOURCE_EXHAUSTED"),
+        (404, "missing", "NOT_FOUND"),
+        (0, "TIMEOUT: total response deadline exceeded", "TIMEOUT"),
+        (503, "unavailable", "DEPENDENCY_UNAVAILABLE"),
+    ]
+    for index, (status, body, expected_code) in enumerate(cases):
+        case_dir = tmp_path / str(index)
+        case_dir.mkdir()
+        client = make_client(case_dir)
+        client._store_owner("conv-1", "tenant-a", "principal-a", "acct1")
+
+        class FakeAPI:
+            def live_tail_once(self, conversation_id, timeout):
+                return None, None, status, body
+
+        with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()):
+            with pytest.raises(SessionOpsError) as caught:
+                client.read_session(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    conversation_id="conv-1", limit=10,
+                )
+        assert caught.value.code == expected_code
+        client.stop()
+
+
+def test_live_tail_once_uses_one_request_and_total_timeout(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    cli = client._load_cli()
+    api_class = cli.ChatGPTAPI
+    api = api_class.__new__(api_class)
+    calls = []
+
+    def fake_req(method, url, timeout, total_timeout):
+        calls.append((method, url, timeout, total_timeout))
+        return 200, "mapping"
+
+    api.req = fake_req
+    monkeypatch.setattr(cli, "SEND_TIMEOUT", None)
+    result = api.live_tail_once("conv-1", timeout=7)
+    assert result == (None, "mapping", 200, None)
+    assert len(calls) == 1
+    assert calls[0][0] == "GET"
+    assert calls[0][2:] == (7, 7)
+
+
+def test_read_stream_enforces_total_deadline_between_chunks(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    cli = client._load_cli()
+    api_class = cli.ChatGPTAPI
+
+    class FakeSocket:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+    class FakeResponse:
+        def __init__(self):
+            self.sock = FakeSocket()
+            self.fp = SimpleNamespace(raw=SimpleNamespace(_sock=self.sock))
+            self.chunks = iter((b"one", b"two", b""))
+
+        def read1(self, size):
+            return next(self.chunks)
+
+    response = FakeResponse()
+    sink = []
+    ticks = iter((10.0, 10.25, 10.5))
+    monkeypatch.setattr(cli, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+    api_class._read_stream(response, sink, deadline=11.0)
+    assert sink == [b"one", b"two"]
+    assert response.sock.timeouts == [1.0, 0.75, 0.5]
+
+
+def test_adapter_respects_persistent_cli_operator_disable(tmp_path):
+    client = make_client(tmp_path)
+    with patch.object(client._cli, "load_rotation", return_value={"operator_disabled": ["acct2"]}):
+        assert client._active_accounts() == ("acct1",)
+        try:
+            client._validate_create_account("acct2")
+        except SessionOpsError as exc:
+            assert exc.code == "RESOURCE_EXHAUSTED"
+            assert "operator-disabled" in str(exc)
+        else:
+            raise AssertionError("adapter ignored the persistent CLI operator disable")
+
+
+def test_adapter_pins_cli_auth_root_to_runtime_despite_legacy_env(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    legacy = tmp_path / "legacy-auth"
+    legacy.mkdir()
+    monkeypatch.setenv("CHATGPT_AUTH_DIR", str(legacy))
+    cli = client._load_cli()
+    assert cli._auth_base() == str(client.runtime_dir)
+
+
+def test_read_only_vault_credentials_are_accepted_and_new_accounts_are_discovered(tmp_path):
+    client = make_client(tmp_path)
+    # The vault is intentionally not writable by SO-MCP; runtime state is.
+    for account in ("acct1", "acct2", "acct4"):
+        root = client.accounts_dir / account
+        (root / "cookies.json").chmod(0o440)
+        (root / "access_token.txt").chmod(0o440)
+    assert client._active_accounts() == ("acct1", "acct2")
+
+    new = client.accounts_dir / "acct10"
+    new.mkdir()
+    (new / "cookies.json").write_text(
+        json.dumps([{"name": "session", "value": "new-cookie", "domain": ".chatgpt.com"}]),
+        encoding="utf-8",
+    )
+    (new / "access_token.txt").write_text("new-token", encoding="utf-8")
+    (new / "cookies.json").chmod(0o440)
+    (new / "access_token.txt").chmod(0o440)
+
+    assert client._active_accounts() == ("acct1", "acct2", "acct10")
+    runtime_cookie = client.runtime_dir / "accounts" / "acct10" / "cookies.json"
+    assert runtime_cookie.is_symlink()
+    assert runtime_cookie.resolve() == (new / "cookies.json").resolve()
+
+
+def test_legacy_root_acct1_credentials_are_mirrored_when_canonical_dir_is_absent(tmp_path):
+    client = make_client(tmp_path)
+    acct1 = client.accounts_dir / "acct1"
+    legacy_cookie = client.accounts_dir.parent / "cookies.json"
+    legacy_token = client.accounts_dir.parent / "access_token.txt"
+    (acct1 / "cookies.json").replace(legacy_cookie)
+    (acct1 / "access_token.txt").replace(legacy_token)
+    acct1.rmdir()
+
+    client._sync_runtime_accounts()
+    runtime_cookie = client.runtime_dir / "accounts" / "acct1" / "cookies.json"
+    runtime_token = client.runtime_dir / "accounts" / "acct1" / "access_token.txt"
+    assert runtime_cookie.is_symlink() and runtime_cookie.resolve() == legacy_cookie.resolve()
+    assert runtime_token.is_symlink() and runtime_token.resolve() == legacy_token.resolve()
+    assert "acct1" in client._active_accounts()
+
+
+def test_runtime_account_directory_symlink_is_rejected(tmp_path):
+    client = make_client(tmp_path)
+    external = tmp_path / "external-account"
+    external.mkdir()
+    vault_account = client.accounts_dir / "acct10"
+    vault_account.mkdir()
+    (vault_account / "cookies.json").write_text(
+        json.dumps([{"name": "session", "value": "x", "domain": ".chatgpt.com"}]),
+        encoding="utf-8",
+    )
+    (vault_account / "access_token.txt").write_text("token", encoding="utf-8")
+    runtime_account = client.runtime_dir / "accounts" / "acct10"
+    runtime_account.symlink_to(external, target_is_directory=True)
+    try:
+        client._sync_runtime_accounts()
+    except SessionOpsError as exc:
+        assert "must not be a symlink" in str(exc)
+    else:
+        raise AssertionError("runtime account directory symlink was accepted")
+
+
+def test_cookie_warmup_atomic_replace_keeps_vault_read_only(tmp_path):
+    client = make_client(tmp_path)
+    vault_cookie = client.accounts_dir / "acct1" / "cookies.json"
+    runtime_cookie = client.runtime_dir / "accounts" / "acct1" / "cookies.json"
+    assert runtime_cookie.is_symlink()
+    original = vault_cookie.read_text(encoding="utf-8")
+    updated = [{"name": "session", "value": "warmed-cookie", "domain": ".chatgpt.com"}]
+    client._cli._save_json(str(runtime_cookie), updated)
+    assert not runtime_cookie.is_symlink()
+    assert vault_cookie.read_text(encoding="utf-8") == original
+    client._sync_runtime_accounts()
+    assert json.loads(runtime_cookie.read_text(encoding="utf-8")) == updated
+
+
+def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    conversation_id = "12345678-1234-4234-8234-123456789abd"
+    def fake_create(*args, **kwargs):
+        assert client._cli.ROTATION_PRIMARY == ("acct1", "acct2")
+        assert kwargs["account"] == "acct2"
+        kwargs["result_out"].update({
+            "terminal_cause": "SUCCESS", "conversation_id": conversation_id,
+            "account": "acct2", "outcomes": {"acct2": 200},
+        })
+        return 3
+
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fake_create
+    ) as create, patch.object(client, "_store_owner"):
+        result = client._run_operation({
+            "operation": "session.create",
+            "requested_account": "acct2",
+            "prompt_path": str(tmp_path / "prompt.txt"),
+            "tenant_id": "tenant",
+            "principal_id": "principal",
+            "job_id": "job-1",
+        })
+    assert result["conversation_id"] == conversation_id
+    assert result["account"] == "acct2"
+    kwargs = create.call_args.kwargs
+    assert kwargs["account"] == "acct2"
+    assert kwargs["work_item_context"]["job_id"] == "job-1"
+    assert client._cli.ROTATION_PRIMARY is None
+
+
+def test_auto_create_all_429_returns_known_rate_limit_failure(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    def fail_all_429(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED",
+            "outcomes": {"acct1": 429, "acct2": 429},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_all_429
+    ) as create:
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "auto",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-auto-429",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "RESOURCE_EXHAUSTED"
+            assert "all eligible ChatGPT accounts" in str(exc)
+        else:
+            raise AssertionError("all-account 429 was incorrectly reported as an unknown outcome")
+    assert create.call_args.kwargs["account"] is None
+    assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-auto-429"
+
+
+def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    def fail_pinned_429(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct2": 429},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_pinned_429
+    ) as create:
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-2",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "RESOURCE_EXHAUSTED"
+        else:
+            raise AssertionError("explicit-account 429 was not surfaced as a known rate-limit failure")
+    assert create.call_args.kwargs["account"] == "acct2"
+    assert create.call_args.kwargs["work_item_context"]["job_id"] == "job-2"
+
+
+def test_explicit_create_requirements_503_is_dependency_unavailable_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    previous = {"last": {"conv_id": "old"}}
+    def fail_pinned_503(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct2": 503},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_pinned_503
+    ):
+        try:
+            client._run_operation({
+                "operation": "session.create",
+                "requested_account": "acct2",
+                "prompt_path": str(tmp_path / "prompt.txt"),
+                "tenant_id": "tenant",
+                "principal_id": "principal",
+                "job_id": "job-requirements-503",
+            })
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert "before conversation POST" in str(exc)
+        else:
+            raise AssertionError("requirements 503 was not classified as a pre-POST dependency failure")
+
+
+@pytest.mark.parametrize("reply_complete", [False, None])
+def test_incomplete_send_reply_is_unknown_and_idempotent_replay_never_posts_again(
+    tmp_path, reply_complete
+):
+    client = make_client(tmp_path)
+    client._store_owner("c1", "t1", "p1", "acct1")
+    api = SimpleNamespace(_last_reply_text="partial reply")
+    conv = SimpleNamespace(send_truncated=False, reply_complete=reply_complete)
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 200, str(tmp_path / "reply.md"), conv
+
+    arguments = {
+        "conversation_id": "c1",
+        "prompt": "return a complete answer",
+        "account": "auto",
+    }
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.send",
+                arguments=arguments, idempotency_key="incomplete-reply-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="p1", tenant_id="t1", job_id=first["job_id"]
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is True
+            assert result["error"]["code"] == "OUTCOME_UNKNOWN"
+
+            replay = client.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.send",
+                arguments=arguments, idempotency_key="incomplete-reply-key",
+            )
+            assert replay["job_id"] == first["job_id"]
+            assert replay["status"] == "failed"
+            assert replay["outcome_unknown"] is True
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
+
+
+def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="NOT_SUBMITTED")
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 429, None, None
+
+    arguments = {
+        "conversation_id": "c429",
+        "prompt": "send once",
+        "account": "auto",
+    }
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is False
+            assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
+            assert cooldown["reason"] == "HTTP 429 限速冷却"
+            assert cooldown["ttl"] == client._cli.COOLDOWN_429
+
+            replay = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-key",
+            )
+            assert replay["job_id"] == first["job_id"]
+            assert replay["error"]["code"] == "RESOURCE_EXHAUSTED"
+
+            second_attempt = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send", arguments=arguments,
+                idempotency_key="known-429-new-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                second_result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=second_attempt["job_id"],
+                )
+                if second_result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+            assert second_result["status"] == "failed"
+            assert second_result["outcome_unknown"] is False
+            assert second_result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
+
+
+def test_429_with_unknown_send_certainty_does_not_mark_account_cooldown(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429-unknown", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="UNKNOWN")
+
+    def fake_send(_api, conversation_id, prompt_path):
+        return 429, None, None
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "c429-unknown", "prompt": "send once", "account": "auto"},
+                idempotency_key="unknown-429-key",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is True
+            assert result["error"]["code"] == "OUTCOME_UNKNOWN"
+            assert "acct1" not in client._cli.load_rotation()["unavailable"]
+    finally:
+        client.stop()
+
+def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_account(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("creq-429", "tenant-a", "principal-a", "acct1")
+
+    class Requirements429API:
+        account = "acct1"
+        is_anon = False
+        last_status = 429
+        last_body = '{"message":"rate limited"}'
+        last_send_certainty = None
+
+        def __init__(self):
+            self.requirements_calls = 0
+            self.send_calls = 0
+
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
+
+        def requirements(self):
+            self.requirements_calls += 1
+            self.last_status = 429
+            return None, None
+
+        def classify_failure(self, status, body):
+            return "rate_limit"
+
+        def _retry_after(self, fallback, body):
+            return 0
+
+        def send(self, *args, **kwargs):
+            self.send_calls += 1
+            raise AssertionError("conversation POST must not run without requirements")
+
+    api = Requirements429API()
+
+    def actual_preflight(_api, conversation_id, prompt_path):
+        return client._cli._send_prompt_impl(
+            _api,
+            conversation_id,
+            prompt_path,
+            new_chat=False,
+            thinking=False,
+            text="send once",
+        )
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=actual_preflight
+        ), patch("builtins.print"):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "creq-429", "prompt": "send once", "account": "auto"},
+                idempotency_key="existing-requirements-429",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+        assert result["status"] == "failed"
+        assert result["outcome_unknown"] is False
+        assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+        assert api.requirements_calls == 2
+        assert api.send_calls == 0
+        cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
+        assert cooldown["reason"] == "HTTP 429 限速冷却"
+        assert cooldown["ttl"] == client._cli.COOLDOWN_429
+    finally:
+        client.stop()
+
+
+def test_existing_session_requirements_503_is_dependency_failure_not_unknown(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("creq-503", "tenant-a", "principal-a", "acct1")
+
+    class Requirements503API:
+        account = "acct1"
+        is_anon = False
+        last_status = 503
+        last_body = "upstream unavailable"
+        last_send_certainty = None
+
+        def __init__(self):
+            self.requirements_calls = 0
+            self.send_calls = 0
+
+        def live_tail(self, conversation_id, tries=2):
+            return None, ""
+
+        def cached_tail(self, conversation_id):
+            return None
+
+        def requirements(self):
+            self.requirements_calls += 1
+            self.last_status = 503
+            return None, None
+
+        def classify_failure(self, status, body):
+            return "upstream"
+
+        def _retry_after(self, fallback, body):
+            return 0
+
+        def send(self, *args, **kwargs):
+            self.send_calls += 1
+            raise AssertionError("conversation POST must not run after failed requirements")
+
+    api = Requirements503API()
+
+    def actual_preflight(_api, conversation_id, prompt_path):
+        return client._cli._send_prompt_impl(
+            _api,
+            conversation_id,
+            prompt_path,
+            new_chat=False,
+            thinking=False,
+            text="send once",
+        )
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=actual_preflight
+        ), patch("builtins.print"):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={"conversation_id": "creq-503", "prompt": "send once", "account": "auto"},
+                idempotency_key="existing-requirements-503",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+        assert result["status"] == "failed"
+        assert result["outcome_unknown"] is False
+        assert result["error"]["code"] == "DEPENDENCY_UNAVAILABLE"
+        assert api.requirements_calls == 2
+        assert api.send_calls == 0
+    finally:
+        client.stop()
+
+
+def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
+    client = make_client(tmp_path)
+    client._store_owner("c429-persist-failure", "tenant-a", "principal-a", "acct1")
+    api = SimpleNamespace(last_send_certainty="NOT_SUBMITTED")
+    send_calls = []
+
+    def fake_send(_api, conversation_id, prompt_path):
+        send_calls.append((conversation_id, prompt_path))
+        return 429, None, None
+
+    try:
+        with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            client._cli, "send_prompt", side_effect=fake_send
+        ), patch.object(client._cli, "mutate_rotation", side_effect=OSError("disk unavailable")):
+            first = client.enqueue(
+                principal_id="principal-a", tenant_id="tenant-a",
+                operation="session.send",
+                arguments={
+                    "conversation_id": "c429-persist-failure",
+                    "prompt": "send once",
+                    "account": "auto",
+                },
+                idempotency_key="known-429-persist-failure",
+            )
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                result = client.get_job(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    job_id=first["job_id"],
+                )
+                if result["status"] in ("succeeded", "failed"):
+                    break
+                time.sleep(0.01)
+
+            assert result["status"] == "failed"
+            assert result["outcome_unknown"] is False
+            assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            try:
+                client.enqueue(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    operation="session.send",
+                    arguments={
+                        "conversation_id": "c429-persist-failure",
+                        "prompt": "must not send while quarantined",
+                        "account": "auto",
+                    },
+                    idempotency_key="known-429-after-persist-failure",
+                )
+                raise AssertionError("account should remain quarantined")
+            except SessionOpsError as exc:
+                assert exc.code == "RESOURCE_EXHAUSTED"
+            assert len(send_calls) == 1
+    finally:
+        client.stop()
+
+
+
+def test_emergency_quarantine_survives_restart_when_sqlite_fallback_fails(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")):
+            client._quarantine_account("acct1", "429 cooldown persistence failed")
+        assert (client.runtime_dir / "account-quarantine.json").is_file()
+        assert "acct1" not in client._active_accounts()
+        database_path = client.database_path
+        repository_root = client.repository_root
+        accounts_dir = client.accounts_dir
+        runtime_dir = client.runtime_dir
+    finally:
+        client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+        assert restarted._active_accounts() == ("acct2",)
+    finally:
+        restarted.stop()
+
+
+def test_rotation_state_corruption_fails_closed_before_account_admission(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).write_text("{broken", encoding="utf-8")
+        with patch.object(client._cli, "send_prompt") as send_prompt:
+            try:
+                client._active_accounts()
+            except SessionOpsError as exc:
+                assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            else:
+                raise AssertionError("corrupt rotation state must not become an empty healthy state")
+            send_prompt.assert_not_called()
+    finally:
+        client.stop()
+
+
+def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
+    client = make_client(tmp_path)
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    try:
+        with patch.object(client, "_connect", side_effect=OSError("sqlite unavailable")), patch.object(
+            client._cli, "_atomic_write", side_effect=OSError("marker filesystem unavailable")
+        ):
+            client._quarantine_account("acct1", "429 cooldown persistence failed")
+        try:
+            client._active_accounts()
+        except SessionOpsError as exc:
+            assert exc.code == "DEPENDENCY_UNAVAILABLE"
+            assert "all ChatGPT sends are disabled" in str(exc)
+        else:
+            raise AssertionError("unpersistable quarantine must disable all account admission")
+        assert (runtime_dir / ".account-quarantine-fatal").is_file()
+    finally:
+        client.stop()
+
+    try:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    except SessionOpsError as exc:
+        assert exc.code == "DEPENDENCY_UNAVAILABLE"
+        assert "operator recovery is required" in str(exc)
+    else:
+        raise AssertionError("startup must remain interlocked after unpersistable quarantine")
+
+
+@pytest.mark.parametrize(
+    "deadline",
+    ["NaN", "Infinity", "-Infinity", "\"NaN\"", "1" + "0" * 400],
+)
+def test_emergency_quarantine_rejects_non_finite_or_non_numeric_deadlines(tmp_path, deadline):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").write_text(
+        '{"version":1,"accounts":{"acct1":{"until":%s}}}' % deadline,
+        encoding="utf-8",
+    )
+    os.chmod(runtime_dir / "account-quarantine.json", 0o600)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_dangling_symlink(tmp_path):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").symlink_to(runtime_dir / "missing-target")
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_insecure_marker_permissions(tmp_path):
+    client = make_client(tmp_path)
+    client._quarantine_account("acct1", "429 cooldown persistence failed")
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir / "account-quarantine.json", 0o644)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_rotation_state_rejects_dangling_symlink(tmp_path):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).symlink_to(tmp_path / "missing-rotation-target")
+        with pytest.raises(SessionOpsError) as exc:
+            client._active_accounts()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+@pytest.mark.parametrize(
+    "rotation_json",
+    [
+        '{"operator_disabled":"acct1"}',
+        '{"operator_disabled":["acct1"],"unavailable":"acct2"}',
+        '{"unavailable":{"acct1":{"epoch":NaN,"ttl":180}}}',
+        '{"unavailable":{"acct1":{"epoch":1,"ttl":Infinity}}}',
+        '{"unavailable":{"acct1":{"epoch":1,"ttl":0}}}',
+    ],
+)
+def test_rotation_state_rejects_malformed_account_admission_fields(tmp_path, rotation_json):
+    client = make_client(tmp_path)
+    try:
+        Path(client._cli.ROTATION_FILE).write_text(rotation_json, encoding="utf-8")
+        with pytest.raises(SessionOpsError) as exc:
+            client._active_accounts()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+def test_gc_finalizer_keeps_owner_lock_until_both_flocks_are_released(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    database_path = tmp_path / "replacement.sqlite3"
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    holder = [client]
+    del client
+
+    entered_release = threading.Event()
+    allow_release = threading.Event()
+    original_release = direct_client_module._release_process_lock_files
+
+    def blocked_release(lock_files):
+        entered_release.set()
+        if not allow_release.wait(5):
+            raise AssertionError("finalizer did not receive permission to release its locks")
+        original_release(lock_files)
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", blocked_release
+    )
+
+    def collect_owner():
+        holder.clear()
+        gc.collect()
+
+    collector = threading.Thread(target=collect_owner)
+    collector.start()
+    try:
+        assert entered_release.wait(3), "GC finalizer did not begin lock release"
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+    finally:
+        allow_release.set()
+        collector.join(timeout=5)
+    assert not collector.is_alive()
+
+    monkeypatch.setattr(
+        direct_client_module, "_release_process_lock_files", original_release
+    )
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    replacement.stop()
+
+
+@pytest.mark.parametrize(
+    "marker_json",
+    [
+        '{"version":2,"accounts":{}}',
+        '{"version":1,"accounts":[]}',
+        '{"version":1,"accounts":{"invalid":{"until":9999999999}}}',
+        '{"version":1,"accounts":{"acct1":{"until":true}}}',
+        '{"version":1,"accounts":{"acct1":{"until":9999999999,"reason":7}}}',
+    ],
+)
+def test_emergency_quarantine_rejects_invalid_schema_and_entries(tmp_path, marker_json):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    (runtime_dir / "account-quarantine.json").write_text(marker_json, encoding="utf-8")
+    os.chmod(runtime_dir / "account-quarantine.json", 0o600)
+    with pytest.raises(SessionOpsError) as exc:
+        ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+    assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+
+
+def test_emergency_quarantine_rejects_wrong_owner(tmp_path):
+    client = make_client(tmp_path)
+    client._quarantine_account("acct1", "429 cooldown persistence failed")
+    expected_uid = os.geteuid()
+    try:
+        with patch("src.session_ops.chatgpt_direct_client.os.geteuid", return_value=expected_uid + 1):
+            with pytest.raises(SessionOpsError) as exc:
+                client._read_emergency_quarantine()
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        client.stop()
+
+
+def test_runtime_directory_is_tightened_before_cli_locking(tmp_path):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir, 0o755)
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    try:
+        assert runtime_dir.stat().st_mode & 0o777 == 0o700
+    finally:
+        replacement.stop()
+
+
+def test_runtime_directory_tightening_cannot_follow_a_replaced_path(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    client.stop()
+    os.chmod(runtime_dir, 0o755)
+    external = tmp_path / "external-runtime"
+    external.mkdir(mode=0o755)
+    pinned = tmp_path / "runtime-pinned"
+    original_fchmod = os.fchmod
+    swapped = False
+
+    def race_path_fchmod(fd, mode):
+        nonlocal swapped
+        result = original_fchmod(fd, mode)
+        if mode == 0o700 and not swapped:
+            # Replace the path after the runtime directory is pinned/open.
+            # The implementation must chmod the held directory fd and reject
+            # the changed pathname, never follow the new symlink target.
+            runtime_dir.rename(pinned)
+            runtime_dir.symlink_to(external, target_is_directory=True)
+            swapped = True
+        return result
+
+    monkeypatch.setattr(os, "fchmod", race_path_fchmod)
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                database_path,
+                repository_root=repository_root,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+            )
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE"
+        assert swapped
+        assert runtime_dir.is_symlink()
+        assert external.stat().st_mode & 0o777 == 0o755
+        assert pinned.stat().st_mode & 0o777 == 0o700
+    finally:
+        if runtime_dir.is_symlink():
+            runtime_dir.unlink()
+        if pinned.exists():
+            pinned.rename(runtime_dir)
+
+
+def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
+    first = make_client(tmp_path)
+    second_database = tmp_path / "second.sqlite3"
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            ChatGPTDirectClient(
+                second_database,
+                repository_root=first.repository_root,
+                accounts_dir=first.accounts_dir,
+                runtime_dir=first.runtime_dir,
+            )
+        assert exc.value.code == "SERVICE_UNAVAILABLE"
+        with pytest.raises(SessionOpsError) as different_runtime:
+            ChatGPTDirectClient(
+                tmp_path / "third.sqlite3",
+                repository_root=first.repository_root,
+                accounts_dir=first.accounts_dir,
+                runtime_dir=tmp_path / "other-runtime",
+            )
+        assert different_runtime.value.code == "SERVICE_UNAVAILABLE"
+    finally:
+        first.stop()
+
+    # The process-global CLI owner is released only after stop completes.
+    second = ChatGPTDirectClient(
+        second_database,
+        repository_root=Path(__file__).resolve().parents[1],
+        accounts_dir=tmp_path / "accounts",
+        runtime_dir=tmp_path / "runtime",
+    )
+    second.stop()
+
+
+# Mainline regressions retained while preserving the PR-specific test suite.
+
+def test_active_accounts_accepts_read_only_credentials(tmp_path):
+    client = make_client(tmp_path)
+    real_access = os.access
+
+    def read_only_access(path, mode, *args, **kwargs):
+        if Path(path).name in {"cookies.json", "access_token.txt"} and mode & os.W_OK:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    with patch(
+        "src.session_ops.chatgpt_direct_client.os.access",
+        side_effect=read_only_access,
+    ):
+        assert client._active_accounts() == ("acct1", "acct2")
+
+
+def test_create_requirements_failure_is_retryable_and_not_outcome_unknown(tmp_path):
     client = make_client(tmp_path)
 
     class DeferredExecutor:
@@ -421,28 +1877,135 @@ def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcom
 
     client._executor.shutdown(wait=True)
     client._executor = DeferredExecutor()
+    client._validate_create_account = lambda _requested: ("acct1",)
 
     class FakeCli:
-        ROTATION_PRIMARY = ()
+        ROTATION_PRIMARY = ("acct1",)
 
         @staticmethod
         def load_rotation():
             return {"last": None}
 
         @staticmethod
-        def create_chat_rotating(prompt_path, result_out=None):
-            if result_out is not None:
-                result_out.update({"terminal_cause": terminal_cause, "outcomes": outcomes or {}})
-            return exit_code
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 503}})
+            return 1
 
     client._cli = FakeCli()
     queued = client.enqueue(
         principal_id="p1", tenant_id="t1", operation="session.create",
-        arguments={"account": "auto"}, idempotency_key=f"auto-create-{terminal_cause}",
+        arguments={"account": "acct1"}, idempotency_key="pre-post-create",
     )
     with patch.dict(os.environ, {}, clear=False):
         client._execute_job(queued["job_id"])
-    return client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_requirements_exception_is_retryable_and_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+    client._active_accounts = lambda: ("acct1",)
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+        last_status = 0
+
+    api = FakeApi()
+
+    def fail_before_post(*args, **kwargs):
+        raise RuntimeError("requirements token unavailable")
+
+    class FakeCli:
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            return fail_before_post(*args, **kwargs)
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="pre-post-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_failure_after_post_may_have_started_remains_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+    client._active_accounts = lambda: ("acct1",)
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "UNKNOWN"
+        last_send_stage = "conversation_post"
+
+    api = FakeApi()
+
+    class FakeCli:
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            return 0, None, None
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="post-uncertain-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
 
 
 def test_auto_create_all_pre_submit_failures_are_retryable(tmp_path):
@@ -475,18 +2038,21 @@ def test_create_requirements_429_is_retryable_resource_exhausted(tmp_path):
 
     client._executor.shutdown(wait=True)
     client._executor = DeferredExecutor()
+    client._validate_create_account = lambda _requested: ("acct1",)
 
-    class FakeApi:
-        account = "acct1"
-        last_send_certainty = "NOT_SUBMITTED"
-        last_send_stage = "requirements"
-        last_status = 429
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
 
-    api = FakeApi()
-    client._cli = type("FakeCli", (), {
-        "ChatGPTAPI": staticmethod(lambda account: api),
-        "send_prompt": staticmethod(lambda *args, **kwargs: (429, None, None)),
-    })()
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 429}})
+            return 1
+
+    client._cli = FakeCli()
     queued = client.enqueue(
         principal_id="p1", tenant_id="t1", operation="session.create",
         arguments={"account": "acct1"}, idempotency_key="requirements-429-create",
@@ -543,22 +2109,57 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
             def submit(self, function, *args):
                 return None
 
+        client._executor.shutdown(wait=True)
         client._executor = DeferredExecutor()
-
-        class FakeApi:
-            account = "acct1"
-            last_send_certainty = None
-            last_status = 401
-
-        api = FakeApi()
-        client._cli = type("FakeCli", (), {
-            "ChatGPTAPI": staticmethod(lambda account: api),
-            "send_prompt": staticmethod(lambda *args, **kwargs: (401, None, None)),
-        })()
         arguments = {"account": "acct1"}
-        if operation == "session.send":
+        if operation == "session.create":
+            client._validate_create_account = lambda _requested: ("acct1",)
+
+            class FakeCli:
+                ROTATION_PRIMARY = ("acct1",)
+
+                @staticmethod
+                def load_rotation():
+                    return {"last": None}
+
+                @staticmethod
+                def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                    result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 401}})
+                    return 1
+
+            client._cli = FakeCli()
+        else:
+            client._active_accounts = lambda: ("acct1",)
             client._store_owner("conv-1", "t1", "p1", "acct1")
             arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+
+            class FakeApi:
+                account = "acct1"
+                last_send_certainty = None
+                last_send_stage = "requirements"
+                last_status = 401
+
+            api = FakeApi()
+
+            class FakeCli:
+                @staticmethod
+                def load_rotation():
+                    return {"unavailable": {}}
+
+                @staticmethod
+                def is_unavailable(rotation, account):
+                    return False
+
+                @staticmethod
+                def ChatGPTAPI(account):
+                    return api
+
+                @staticmethod
+                def send_prompt(*args, **kwargs):
+                    return 401, None, None
+
+            client._cli = FakeCli()
+
         queued = client.enqueue(
             principal_id="p1", tenant_id="t1", operation=operation,
             arguments=arguments, idempotency_key=f"requirements-401-{operation}",
@@ -569,11 +2170,16 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
         assert job["status"] == "failed"
         assert job["outcome_unknown"] is False
         assert job["error"] == {"code": "UNAUTHENTICATED", "retryable": False}
+        client._closed = True
+        client._release_process_lock()
+        client._release_process_cli_owner()
+        _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
 def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path):
     client = make_client(tmp_path)
     conversation_id = "12345678-1234-4234-8234-123456789abc"
+    client._validate_create_account = lambda _requested: ("acct1",)
 
     class DeferredExecutor:
         def submit(self, function, *args):
@@ -590,7 +2196,7 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
             return {"last": None}
 
         @staticmethod
-        def create_chat_rotating(prompt_path, result_out=None):
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
             result_out.update({
                 "terminal_cause": "SUCCESS",
                 "conversation_id": conversation_id,
@@ -616,13 +2222,13 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
 
 
 def test_direct_clients_share_process_wide_cli_state_lock(tmp_path):
-    first = make_client(tmp_path / "first")
-    second = make_client(tmp_path / "second")
+    # The production singleton permits one DirectClient per process; verify
+    # that its rotation critical section is the module-wide CLI state lock.
+    client = make_client(tmp_path)
     try:
-        assert first._rotation_lock is second._rotation_lock
+        assert client._rotation_lock is direct_client_module._CLI_GLOBAL_STATE_LOCK
     finally:
-        first._executor.shutdown(wait=True)
-        second._executor.shutdown(wait=True)
+        client.stop()
 
 
 def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tmp_path):
@@ -642,26 +2248,70 @@ def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tm
             def submit(self, function, *args):
                 return None
 
+        client._executor.shutdown(wait=True)
         client._executor = DeferredExecutor()
-
-        class FakeApi:
-            account = "acct1"
-            last_send_certainty = "NOT_SUBMITTED"
-            last_send_stage = "conversation_post"
-            last_status = status
-
-        api = FakeApi()
-        class FakeCli:
-            ROTATION_PRIMARY = ("acct1",)
-            ChatGPTAPI = staticmethod(lambda account: api)
-            send_prompt = staticmethod(lambda *args, **kwargs: (status, None, None))
-            record_conv = staticmethod(lambda *args, **kwargs: None)
-
-        client._cli = FakeCli()
         arguments = {"account": "acct1"}
-        if operation == "session.send":
+        if operation == "session.create":
+            client._validate_create_account = lambda _requested: ("acct1",)
+
+            class FakeCli:
+                ROTATION_PRIMARY = ("acct1",)
+
+                @staticmethod
+                def load_rotation():
+                    return {"last": None}
+
+                @staticmethod
+                def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                    cause = "HTTP_413" if status == 413 else "ANON_FALLBACK_BLOCKED"
+                    result_out.update({"terminal_cause": cause, "outcomes": {"acct1": status}})
+                    return 1
+
+            client._cli = FakeCli()
+        else:
+            client._active_accounts = lambda: ("acct1",)
             client._store_owner("conv-1", "t1", "p1", "acct1")
             arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+
+            class FakeApi:
+                account = "acct1"
+                last_send_certainty = "NOT_SUBMITTED"
+                last_send_stage = "conversation_post"
+                last_status = status
+
+            api = FakeApi()
+
+            class FakeCli:
+                COOLDOWN_429 = 60
+
+                @staticmethod
+                def load_rotation():
+                    return {"unavailable": {}, "failures": {}}
+
+                @staticmethod
+                def is_unavailable(rotation, account):
+                    return False
+
+                @staticmethod
+                def ChatGPTAPI(account):
+                    return api
+
+                @staticmethod
+                def send_prompt(*args, **kwargs):
+                    return status, None, None
+
+                @staticmethod
+                def mutate_rotation(mutator):
+                    state = {"unavailable": {}, "failures": {}}
+                    mutator(state)
+                    return state
+
+                @staticmethod
+                def mark_unavailable(state, account, reason, ttl):
+                    state.setdefault("unavailable", {})[account] = {"reason": reason}
+
+            client._cli = FakeCli()
+
         queued = client.enqueue(
             principal_id="p1", tenant_id="t1", operation=operation,
             arguments=arguments, idempotency_key=f"post-reject-{operation}-{status}",
@@ -673,6 +2323,10 @@ def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tm
         assert job["outcome_unknown"] is False, (operation, status, job)
         assert job["error"]["code"] == expected_code, (operation, status, job)
         assert job["error"]["retryable"] is (status == 429), (operation, status, job)
+        client._closed = True
+        client._release_process_lock()
+        client._release_process_cli_owner()
+        _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
 def test_legacy_adapter_status_zero_is_not_known_not_submitted():
@@ -695,17 +2349,24 @@ def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown
 
     client._executor.shutdown(wait=True)
     client._executor = DeferredExecutor()
+    client._active_accounts = lambda: ("acct1",)
+    client._store_owner("conv-legacy", "t1", "p1", "acct1")
 
     class LegacyApi:
         account = "acct1"
         last_status = 0
-        # Deliberately no last_send_certainty attribute: this models an older
-        # adapter whose POST may have been written before the transport error.
+        # Deliberately no last_send_certainty attribute: the POST may have begun.
 
     api = LegacyApi()
 
     class FakeCli:
-        ROTATION_PRIMARY = ()
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
 
         @staticmethod
         def ChatGPTAPI(account):
@@ -717,18 +2378,57 @@ def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown
 
     client._cli = FakeCli()
     queued = client.enqueue(
-        principal_id="p1", tenant_id="t1", operation="session.create",
-        arguments={"account": "acct1", "prompt": "test"},
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-legacy", "prompt": "test"},
         idempotency_key="legacy-status-zero-after-post",
     )
     client._execute_job(queued["job_id"])
-    job = client.get_job(
-        principal_id="p1", tenant_id="t1", job_id=queued["job_id"]
-    )
-
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
     assert job["status"] == "failed"
     assert job["outcome_unknown"] is True
     assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def test_pinned_session_create_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.create")
+
+
+def test_pinned_session_send_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.send")
+
+
+def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcomes=None):
+    client = make_client(tmp_path)
+    client._validate_create_account = lambda _requested: ("acct1", "acct2")
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ()
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            if result_out is not None:
+                result_out.update({"terminal_cause": terminal_cause, "outcomes": outcomes or {}})
+            return exit_code
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key=f"auto-create-{terminal_cause}",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    return client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
 
 
 def _assert_requirements_403_is_permission_denied(tmp_path, operation):
@@ -748,21 +2448,42 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
         last_send_stage = "requirements"
 
     api = FakeApi()
-
-    class FakeCli:
-        ROTATION_PRIMARY = ("acct1",)
-
-        @staticmethod
-        def ChatGPTAPI(account):
-            return api
-
-        @staticmethod
-        def send_prompt(*args, **kwargs):
-            return 403, None, None
-
-    client._cli = FakeCli()
     arguments = {"account": "acct1"}
-    if operation == "session.send":
+    if operation == "session.create":
+        class FakeCli:
+            ROTATION_PRIMARY = ("acct1",)
+
+            @staticmethod
+            def load_rotation():
+                return {"last": None}
+
+            @staticmethod
+            def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 403}})
+                return 1
+
+        client._cli = FakeCli()
+        client._validate_create_account = lambda _requested: ("acct1",)
+    else:
+        class FakeCli:
+            @staticmethod
+            def load_rotation():
+                return {"unavailable": {}}
+
+            @staticmethod
+            def is_unavailable(rotation, account):
+                return False
+
+            @staticmethod
+            def ChatGPTAPI(account):
+                return api
+
+            @staticmethod
+            def send_prompt(*args, **kwargs):
+                return 403, None, None
+
+        client._cli = FakeCli()
+        client._active_accounts = lambda: ("acct1",)
         client._store_owner("conv-403", "t1", "p1", "acct1")
         arguments.update({"conversation_id": "conv-403", "prompt": "test"})
 
@@ -773,18 +2494,8 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
     with patch.dict(os.environ, {}, clear=False):
         client._execute_job(queued["job_id"])
 
-    job = client.get_job(
-        principal_id="p1", tenant_id="t1", job_id=queued["job_id"]
-    )
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
     assert job["status"] == "failed"
     assert job["error"]["code"] == "PERMISSION_DENIED"
     assert job["outcome_unknown"] is False
     assert job["error"]["retryable"] is False
-
-
-def test_pinned_session_create_requirements_http_403_is_permission_denied(tmp_path):
-    _assert_requirements_403_is_permission_denied(tmp_path, "session.create")
-
-
-def test_pinned_session_send_requirements_http_403_is_permission_denied(tmp_path):
-    _assert_requirements_403_is_permission_denied(tmp_path, "session.send")

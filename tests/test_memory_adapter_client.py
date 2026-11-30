@@ -172,6 +172,16 @@ elif scenario == "child_stdout_flood":
     sys.stdout.write("x" * 70000)
     sys.stdout.flush()
     time.sleep(30)
+elif scenario == "retrieve_oversized_memory_id":
+    emit(ok({"entries": [{
+        "memory_id": "m" * 129,
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-001",
+        "content": "valid content",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
 elif scenario == "retrieve_one":
     emit(ok({"entries": [{
         "memory_id": "mem-1",
@@ -186,6 +196,55 @@ elif scenario == "retrieve_one":
         "created_at": "2026-11-21T10:00:00Z",
         "score": 0.85,
     }], "entries_included": 1, "entries_omitted": 0}))
+elif scenario == "retrieve_session_id_missing":
+    emit(ok({"entries": [{
+        "memory_id": "mem-no-session",
+        "work_item_id": payload.get("work_item_id"),
+        "content": "missing session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
+elif scenario == "retrieve_session_id_null":
+    emit(ok({"entries": [{
+        "memory_id": "mem-null-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": None,
+        "content": "null session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
+elif scenario == "retrieve_session_id_malformed":
+    emit(ok({"entries": [{
+        "memory_id": "mem-malformed-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": 42,
+        "content": "malformed session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
+elif scenario == "retrieve_session_id_whitespace":
+    emit(ok({"entries": [{
+        "memory_id": "mem-whitespace-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": " session-001 ",
+        "content": "whitespace-padded session id",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
+elif scenario == "retrieve_session_scope_violation":
+    emit(ok({"entries": [{
+        "memory_id": "mem-other-session",
+        "work_item_id": payload.get("work_item_id"),
+        "session_id": "session-elsewhere",
+        "content": "outside requested session",
+        "provenance": {},
+        "created_at": "2026-11-21T10:00:00Z",
+        "score": 0.9,
+    }]}))
 elif scenario == "retrieve_scope_violation":
     emit(ok({"entries": [
         {
@@ -539,11 +598,12 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
                     )
                 self.assertEqual(ctx.exception.code, expected)
 
-    def test_every_retrieved_work_item_id_is_checked(self) -> None:
+    def test_every_retrieved_work_item_and_session_id_is_checked(self) -> None:
         # Assertion 19
         clean = self.client("retrieve_one")
         result = clean.retrieve(
-            work_item_id=self.work_item_id, query="migration"
+            work_item_id=self.work_item_id, session_id="session-001",
+            query="migration"
         )
         self.assertEqual(len(result.entries), 1)
         entry = result.entries[0]
@@ -557,9 +617,49 @@ class ResponseParsingTestCase(MemoryAdapterClientTestCase):
         violating = self.client("retrieve_scope_violation")
         with self.assertRaises(MemoryAdapterError) as ctx:
             violating.retrieve(
-                work_item_id=self.work_item_id, query="migration"
+                work_item_id=self.work_item_id, session_id="session-001",
+                query="migration"
             )
         self.assertEqual(ctx.exception.code, "SCOPE_VIOLATION")
+
+        session_violating = self.client("retrieve_session_scope_violation")
+        with self.assertRaises(MemoryAdapterError) as session_ctx:
+            session_violating.retrieve(
+                work_item_id=self.work_item_id,
+                session_id="session-requested",
+                query="migration",
+            )
+        self.assertEqual(session_ctx.exception.code, "SCOPE_VIOLATION")
+        self.assertIn("session scope", session_ctx.exception.message)
+
+        # Omitting the Session filter retains WorkItem-scoped retrieval.
+        unscoped = self.client("retrieve_session_scope_violation").retrieve(
+            work_item_id=self.work_item_id,
+            query="migration",
+        )
+        self.assertEqual(unscoped.entries[0].session_id, "session-elsewhere")
+
+        for scenario in (
+            "retrieve_session_id_missing",
+            "retrieve_session_id_null",
+            "retrieve_session_id_malformed",
+            "retrieve_session_id_whitespace",
+        ):
+            with self.subTest(scenario=scenario):
+                with self.assertRaises(MemoryAdapterError) as malformed_ctx:
+                    self.client(scenario).retrieve(
+                        work_item_id=self.work_item_id,
+                        session_id="session-requested",
+                        query="migration",
+                    )
+                self.assertEqual(malformed_ctx.exception.code, "SERIALIZATION_ERROR")
+
+        with self.assertRaises(MemoryAdapterError) as unfiltered_malformed:
+            self.client("retrieve_session_id_whitespace").retrieve(
+                work_item_id=self.work_item_id,
+                query="migration",
+            )
+        self.assertEqual(unfiltered_malformed.exception.code, "SERIALIZATION_ERROR")
 
     def test_zero_match_retrieval_is_successful_empty_result(self) -> None:
         # Assertion 24
@@ -740,7 +840,7 @@ class DegradationTestCase(MemoryAdapterClientTestCase):
         from src.session_ops.work_items import WorkItemStore
 
         db_dir = Path(self.tmpdir) / "so-db"
-        db_dir.mkdir()
+        db_dir.mkdir(mode=0o700)
         store = WorkItemStore(db_dir / "work-items.sqlite3")
         store.initialize()
         item = store.create_work_item()
@@ -1025,6 +1125,13 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             content="ok", provenance=self.provenance(), metadata=metadata,
         )
         self.assertTrue(stored.memory_id)
+
+    def test_retrieved_memory_id_is_bounded_by_utf8_bytes(self) -> None:
+        with self.assertRaises(MemoryAdapterError) as caught:
+            self.client("retrieve_oversized_memory_id").retrieve(
+                work_item_id=self.work_item_id, query="q"
+            )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
 
     def test_retrieved_content_is_bounded_by_utf8_bytes(self) -> None:
         with self.assertRaises(MemoryAdapterError) as caught:

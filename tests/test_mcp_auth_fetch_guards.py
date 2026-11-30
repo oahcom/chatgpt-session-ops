@@ -2,9 +2,11 @@
 
 Covers every ``raise`` in these functions of ``src/session_ops/mcp_auth.py``:
 
-    _resolve_validated_address       5  (no host / OSError / bad record /
-                                         empty answer / non-global answer)
-    _PinnedHTTPSConnection.connect   2  (proxy tunnel refused / wrap re-raised)
+    _resolve_validated_address       6  (no host / OSError / bad record /
+                                         empty answer / non-global answer /
+                                         request-wide DNS deadline)
+    _PinnedHTTPSConnection.connect   3  (proxy tunnel / wrap failure /
+                                         deadline interruption)
     _default_json_fetcher            5  (cross-origin redirect / auth re-raise /
                                          transport error x2 / oversize body)
     JWKSProvider.__init__            3  (path mismatch / timeout / cache) plus
@@ -17,8 +19,9 @@ Covers every ``raise`` in these functions of ``src/session_ops/mcp_auth.py``:
 ``JWTVerifier.__init__`` is a different class with the same method name and is
 owned by another worker; it is not touched here.
 
-No real network: DNS is replaced via ``patch(socket.getaddrinfo)`` and the
-socket/opener layer is faked. Every rejection asserts the FULL message with
+DNS and HTTP are patched for deterministic unit coverage. One Linux TCP
+regression uses a real kernel socket against TEST-NET-3 and skips only when the
+route rejects immediately instead of blackholing. Every rejection asserts the FULL message with
 ``assertEqual(str(exc), ...)`` or an anchored regex, never a substring, because
 this module has message pairs where one is a strict prefix of another and a
 loose match manufactures a false KILL.
@@ -29,6 +32,8 @@ Run with:
 
 import socket
 import ssl
+import time
+import threading
 import unittest
 import urllib.request
 from unittest.mock import patch
@@ -78,11 +83,131 @@ class _FakeTLSContext:
         self.server_hostnames = []
         self._raise_on_wrap = raise_on_wrap
 
-    def wrap_socket(self, sock, *, server_hostname):
+    def wrap_socket(self, sock, *, server_hostname, do_handshake_on_connect=True):
         self.server_hostnames.append(server_hostname)
         if self._raise_on_wrap is not None:
             raise self._raise_on_wrap
         return sock
+
+
+class _DeadlineInterruptedHandshake(Exception):
+    """Raised only when the production deadline closes the blocked socket."""
+
+
+class _BlockingTLSWrappedSocket:
+    """A controllable SSLSocket stand-in whose handshake blocks until closed."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.closed = threading.Event()
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def do_handshake(self):
+        if self.closed.wait(1):
+            raise _DeadlineInterruptedHandshake("deadline closed TLS socket")
+        raise TimeoutError("test fixture's own handshake wait expired")
+
+    def shutdown(self, how):
+        try:
+            self.sock.shutdown(how)
+        except OSError:
+            pass
+
+    def close(self):
+        self.closed.set()
+        self.sock.close()
+
+
+class _BlockingHandshakeTLSContext(_FakeTLSContext):
+    def __init__(self):
+        super().__init__()
+        self.wrapped_socket = None
+
+    def wrap_socket(self, sock, *, server_hostname, do_handshake_on_connect=True):
+        self.server_hostnames.append(server_hostname)
+        self.wrapped_socket = _BlockingTLSWrappedSocket(sock)
+        return self.wrapped_socket
+
+
+class _SocketPairAdapter:
+    """Give a socketpair endpoint the small client-socket interface we use."""
+
+    def __init__(self, sock):
+        self.sock = sock
+        self.connected_to = None
+
+    def settimeout(self, timeout):
+        self.sock.settimeout(timeout)
+
+    def bind(self, address):
+        self.sock.bind(address)
+
+    def connect(self, address):
+        self.connected_to = address
+
+    def makefile(self, *args, **kwargs):
+        return self.sock.makefile(*args, **kwargs)
+
+    def shutdown(self, how):
+        self.sock.shutdown(how)
+
+    def close(self):
+        self.sock.close()
+
+
+class _BlockingConnectSocket:
+    """A raw socket stand-in that only exits connect when watchdog closes it."""
+
+    def __init__(self):
+        self.connect_started = threading.Event()
+        self.closed = threading.Event()
+        self.timeout = None
+        self.connected_to = None
+        self.shutdown_called = False
+        self.close_called = threading.Event()
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def connect(self, address):
+        self.connected_to = address
+        self.connect_started.set()
+        if not self.closed.wait(timeout=1):
+            raise TimeoutError("watchdog did not interrupt TCP connect")
+        raise OSError("TCP socket closed by deadline watchdog")
+
+    def shutdown(self, _how):
+        self.shutdown_called = True
+        self.closed.set()
+
+    def close(self):
+        self.close_called.set()
+        self.closed.set()
+
+
+class _RecordingConnectSocket:
+    def __init__(self):
+        self.timeout = None
+        self.bound_to = None
+        self.connected_to = None
+        self.closed = False
+
+    def settimeout(self, timeout):
+        self.timeout = timeout
+
+    def bind(self, address):
+        self.bound_to = address
+
+    def connect(self, address):
+        self.connected_to = address
+
+    def shutdown(self, _how):
+        self.closed = True
+
+    def close(self):
+        self.closed = True
 
 
 class TestResolveValidatedAddress(unittest.TestCase):
@@ -111,6 +236,98 @@ class TestResolveValidatedAddress(unittest.TestCase):
                     "https://issuer.example.test/keys", "JWKS"
                 )
         self.assertEqual(str(ctx.exception), "JWKS hostname could not be resolved")
+
+    def test_getaddrinfo_timeout_is_bounded_and_resolver_thread_is_released(self):
+        from src.session_ops import mcp_auth
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_resolver(*_args, **_kwargs):
+            started.set()
+            release.wait(1.0)
+            finished.set()
+            return public_record("93.184.216.34")
+
+        started_at = time.monotonic()
+        try:
+            with (
+                patch("src.session_ops.mcp_auth.socket.getaddrinfo", side_effect=slow_resolver),
+                patch("src.session_ops.mcp_auth.DNS_RESOLUTION_TIMEOUT_SECONDS", 0.02),
+            ):
+                with self.assertRaisesRegex(AuthenticationError, "DNS hostname resolution timed out"):
+                    _resolve_validated_address("https://issuer.example.test/keys", "JWKS")
+            self.assertTrue(started.is_set())
+            self.assertLess(time.monotonic() - started_at, 0.2)
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(1.0))
+        self.assertTrue(mcp_auth._DNS_RESOLVER_SLOTS.acquire(timeout=1.0))
+        mcp_auth._DNS_RESOLVER_SLOTS.release()
+
+    def test_callback_deadline_also_bounds_dns_resolution(self):
+        from src.session_ops import mcp_auth
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+
+        def slow_resolver(*_args, **_kwargs):
+            started.set()
+            release.wait(1.0)
+            finished.set()
+            return public_record("93.184.216.34")
+
+        deadline = time.monotonic() + 0.05
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.getaddrinfo",
+                side_effect=slow_resolver,
+            ):
+                with self.assertRaisesRegex(
+                    TimeoutError, "request deadline expired during DNS resolution"
+                ):
+                    _resolve_validated_address(
+                        "https://callback.example.test/events",
+                        "MCP Events callback",
+                        deadline=deadline,
+                    )
+            self.assertTrue(started.is_set())
+            self.assertLess(time.monotonic(), deadline + 0.5)
+        finally:
+            release.set()
+        self.assertTrue(finished.wait(1.0))
+        self.assertTrue(mcp_auth._DNS_RESOLVER_SLOTS.acquire(timeout=0.1))
+        mcp_auth._DNS_RESOLVER_SLOTS.release()
+
+    def test_expired_deadline_releases_resolver_slot_without_starting_worker(self):
+        from src.session_ops import mcp_auth
+
+        class SlowSlot:
+            def __init__(self):
+                self.released = 0
+
+            def acquire(self, timeout):
+                time.sleep(0.02)
+                return True
+
+            def release(self):
+                self.released += 1
+
+        slot = SlowSlot()
+        with (
+            patch("src.session_ops.mcp_auth._DNS_RESOLVER_SLOTS", slot),
+            patch(
+                "src.session_ops.mcp_auth.socket.getaddrinfo",
+                side_effect=AssertionError("expired request must not start DNS"),
+            ),
+        ):
+            with self.assertRaisesRegex(TimeoutError, "before DNS worker startup"):
+                mcp_auth._getaddrinfo_bounded(
+                    "callback.example.test",
+                    443,
+                    deadline=time.monotonic() + 0.005,
+                )
+        self.assertEqual(slot.released, 1)
 
     def test_unparseable_address_record_rejected(self):
         bad = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("999.1.1.1", 443))]
@@ -207,6 +424,20 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             context=context,
         )
 
+    def test_connection_without_total_deadline_does_not_retain_watchdog_socket(self):
+        local, peer = socket.socketpair()
+        connection = self.make_connection(_FakeTLSContext())
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.create_connection",
+                return_value=local,
+            ):
+                connection.connect()
+            self.assertIsNone(connection._watchdog_sock)
+        finally:
+            connection.close()
+            peer.close()
+
     def test_proxy_tunnel_refused_before_dial(self):
         dialled = []
         connection = self.make_connection(_FakeTLSContext())
@@ -221,6 +452,342 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
 
         self.assertEqual(str(ctx.exception), "HTTPS proxy tunnels are not supported")
         self.assertEqual(dialled, [], "a tunnel must be refused before any dial")
+
+    def test_total_deadline_closes_socket_even_when_peer_keeps_sending(self):
+        local, peer = socket.socketpair()
+        pinned_socket = _SocketPairAdapter(local)
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=1.0,
+            total_timeout=0.15,
+            context=_FakeTLSContext(),
+        )
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ):
+                connection.connect()
+            # http.client clears HTTPSConnection.sock after handing a
+            # close-delimited body to HTTPResponse. Keep a body reader active
+            # to prove the watchdog retains an independent socket reference.
+            body_reader = pinned_socket.makefile("rb")
+            connection.sock = None
+            peer.settimeout(0.2)
+            sent = []
+            stop = threading.Event()
+            reader_finished = threading.Event()
+
+            def read_response_body():
+                try:
+                    while body_reader.read(1):
+                        pass
+                finally:
+                    reader_finished.set()
+
+            def slow_peer():
+                while not stop.is_set():
+                    try:
+                        peer.send(b"x")
+                        sent.append(1)
+                    except OSError:
+                        return
+                    time.sleep(0.01)
+
+            sender = threading.Thread(target=slow_peer, daemon=True)
+            reader = threading.Thread(target=read_response_body, daemon=True)
+            reader.start()
+            sender.start()
+            time.sleep(0.04)
+            self.assertGreater(len(sent), 0)
+            self.assertTrue(
+                self._wait_for_deadline(connection, 0.5),
+                "the absolute deadline did not close a continuously active socket",
+            )
+            self.assertTrue(
+                reader_finished.wait(timeout=0.5),
+                "the absolute deadline did not interrupt the response-body reader",
+            )
+            stop.set()
+            sender.join(timeout=0.5)
+            reader.join(timeout=0.5)
+            body_reader.close()
+            self.assertIsNone(connection.sock)
+            self.assertTrue(connection._deadline_expired)
+            self.assertGreater(len(sent), 0)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            peer.close()
+
+    def test_total_deadline_interrupts_tls_handshake(self):
+        local, peer = socket.socketpair()
+        pinned_socket = _SocketPairAdapter(local)
+        tls_context = _BlockingHandshakeTLSContext()
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=1.0,
+            total_timeout=0.1,
+            context=tls_context,
+        )
+        started = time.monotonic()
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ):
+                with self.assertRaises(_DeadlineInterruptedHandshake):
+                    connection.connect()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.8, "fixture's own 1s timeout fired instead of the deadline")
+            self.assertIsNotNone(tls_context.wrapped_socket)
+            self.assertTrue(tls_context.wrapped_socket.closed.is_set(), "deadline did not close the blocked TLS socket")
+            self.assertTrue(connection._deadline_expired)
+            self.assertIsNone(connection.sock)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            peer.close()
+
+    def test_real_openssl_handshake_is_interrupted_by_absolute_deadline(self):
+        """Use a real SSLContext/SSLSocket; the peer withholds its TLS flight."""
+        class SocketPairClientSocket(socket.socket):
+            def connect(self, address):
+                self.connected_to = address
+
+        left, peer = socket.socketpair()
+        client_socket = SocketPairClientSocket(
+            family=socket.AF_UNIX,
+            type=socket.SOCK_STREAM,
+            fileno=left.detach(),
+        )
+        context = ssl.create_default_context()
+        handshake_started = threading.Event()
+        handshake_sockets = []
+        original_handshake = ssl.SSLSocket.do_handshake
+        errors = []
+        deadline = time.monotonic() + 0.3
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=5.0,
+            deadline=deadline,
+            context=context,
+        )
+
+        def observed_handshake(sock, *args, **kwargs):
+            handshake_sockets.append(sock)
+            handshake_started.set()
+            return original_handshake(sock, *args, **kwargs)
+
+        def connect():
+            try:
+                connection.connect()
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=connect, name="real-openssl-deadline-test")
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=client_socket,
+            ), patch.object(
+                ssl.SSLSocket,
+                "do_handshake",
+                observed_handshake,
+            ):
+                worker.start()
+                self.assertTrue(
+                    handshake_started.wait(timeout=1.0),
+                    "the real OpenSSL handshake did not start",
+                )
+                worker.join(timeout=1.0)
+
+            self.assertFalse(worker.is_alive(), "real OpenSSL handshake remained blocked past deadline")
+            self.assertTrue(connection._deadline_expired, "deadline watchdog did not fire")
+            self.assertEqual(len(errors), 1)
+            self.assertNotIsInstance(errors[0], TimeoutError, "socket's own timeout caused the exit")
+            self.assertIsInstance(context, ssl.SSLContext)
+            self.assertEqual(len(handshake_sockets), 1)
+            self.assertIsInstance(handshake_sockets[0], ssl.SSLSocket)
+            self.assertIsNone(connection.sock)
+            self.assertEqual(client_socket.fileno(), -1, "deadline did not close the TLS socket")
+            peer.settimeout(0.5)
+            self.assertTrue(peer.recv(4096).startswith(b"\x16"), "OpenSSL did not emit a TLS ClientHello")
+            self.assertEqual(peer.recv(1), b"", "peer did not observe TLS socket closure")
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            client_socket.close()
+            peer.close()
+            if worker.is_alive():
+                worker.join(timeout=1.0)
+            self.assertFalse(worker.is_alive(), "TLS worker leaked after cleanup")
+
+    def test_total_deadline_interrupts_tcp_connect(self):
+        pinned_socket = _BlockingConnectSocket()
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="93.184.216.34",
+            port=443,
+            timeout=1.0,
+            total_timeout=0.1,
+            context=_FakeTLSContext(),
+        )
+        errors = []
+
+        def connect():
+            try:
+                connection.connect()
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=connect)
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ):
+                worker.start()
+                self.assertTrue(pinned_socket.connect_started.wait(timeout=1))
+                worker.join(timeout=0.5)
+            self.assertFalse(worker.is_alive(), "TCP connect was not interrupted at deadline")
+            self.assertTrue(connection._deadline_expired)
+            self.assertTrue(pinned_socket.closed.is_set())
+            self.assertTrue(pinned_socket.shutdown_called)
+            self.assertTrue(pinned_socket.close_called.wait(timeout=0.5))
+            self.assertEqual(pinned_socket.connected_to, ("93.184.216.34", 443))
+            self.assertGreater(pinned_socket.timeout, 0)
+            self.assertLessEqual(pinned_socket.timeout, 0.1)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], OSError)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+            if worker.is_alive():
+                pinned_socket.close()
+                worker.join(timeout=1)
+
+    def test_real_os_tcp_connect_is_interrupted_when_test_net_route_blackholes(self):
+        """Exercise watchdog shutdown against a real kernel TCP connect.
+
+        TEST-NET-3 is reserved for documentation. Some CI networks reject it
+        immediately; those environments skip rather than making this test flaky.
+        Where packets are blackholed, the watchdog must close the real socket.
+        """
+        real_socket = socket.socket
+        deadline_seconds = 0.2
+        started_at = time.monotonic()
+        deadline = started_at + deadline_seconds
+        connect_finished_at = []
+        outcome = []
+
+        class RealSocketWithoutInactivityTimeout:
+            def __init__(self, *args):
+                self.inner = real_socket(*args)
+
+            def settimeout(self, _timeout):
+                # Force the absolute watchdog, not the per-operation timeout,
+                # to interrupt the actual kernel connect syscall.
+                return None
+
+            def connect(self, address):
+                try:
+                    return self.inner.connect(address)
+                finally:
+                    connect_finished_at.append(time.monotonic())
+
+            def shutdown(self, how):
+                return self.inner.shutdown(how)
+
+            def close(self):
+                return self.inner.close()
+
+            def bind(self, address):
+                return self.inner.bind(address)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        connection = _PinnedHTTPSConnection(
+            "callback.example.test",
+            pinned_ip="203.0.113.1",
+            deadline=deadline,
+            port=443,
+        )
+
+        def connect():
+            try:
+                connection.connect()
+                outcome.append("connected")
+            except OSError as exc:
+                outcome.append(type(exc).__name__)
+
+        worker = threading.Thread(target=connect, daemon=True)
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                side_effect=RealSocketWithoutInactivityTimeout,
+            ):
+                worker.start()
+                worker.join(timeout=1.0)
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+
+        self.assertFalse(worker.is_alive(), "watchdog did not interrupt the kernel connect")
+        if not connect_finished_at or connect_finished_at[0] < deadline - 0.03:
+            self.skipTest("TEST-NET route was rejected immediately instead of blackholed")
+        self.assertTrue(connection._deadline_expired)
+        self.assertIn(outcome[0], {"OSError", "ConnectionResetError", "TimeoutError"})
+        self.assertLess(connect_finished_at[0] - started_at, 1.0)
+
+    def test_total_deadline_uses_ipv6_literal_and_source_address(self):
+        pinned_socket = _RecordingConnectSocket()
+        connection = _PinnedHTTPSConnection(
+            "issuer.example.test",
+            pinned_ip="2606:4700:4700::1111",
+            port=443,
+            source_address=("2001:db8::10", 0, 0, 0),
+            timeout=1.0,
+            total_timeout=1.0,
+            context=_FakeTLSContext(),
+        )
+        try:
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ) as socket_factory:
+                connection.connect()
+            self.assertEqual(
+                socket_factory.call_args.args,
+                (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP),
+            )
+            self.assertEqual(
+                pinned_socket.bound_to,
+                ("2001:db8::10", 0, 0, 0),
+            )
+            self.assertEqual(
+                pinned_socket.connected_to,
+                ("2606:4700:4700::1111", 443, 0, 0),
+            )
+        finally:
+            connection.cancel_deadline()
+            connection.close()
+
+    @staticmethod
+    def _wait_for_deadline(connection, timeout):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if connection._deadline_expired:
+                return True
+            time.sleep(0.005)
+        return connection._deadline_expired
 
     def test_wrap_failure_is_reraised_and_socket_closed(self):
         """The bare raise at L633: a TLS failure must escape, not be swallowed."""
@@ -326,6 +893,68 @@ class TestDefaultJsonFetcher(unittest.TestCase):
             str(ctx.exception),
             "identity endpoint response is too large",
         )
+
+    def test_production_fetcher_shares_one_deadline_and_cleans_watchdog(self):
+        class RecordingHandler:
+            def __init__(self):
+                self.cancelled = False
+
+            def cancel_deadlines(self):
+                self.cancelled = True
+
+        for outcome in ("success", "exception", "timeout"):
+            with self.subTest(outcome=outcome):
+                handler = RecordingHandler()
+                deadlines = []
+
+                def resolve(_url, _description, *, deadline=None):
+                    deadlines.append(deadline)
+                    return "93.184.216.34"
+
+                if outcome == "success":
+                    opener = _FakeOpener(
+                        response=_FakeResponse(
+                            "https://issuer.example.test/jwks",
+                            body=b'{"keys": []}',
+                        )
+                    )
+                elif outcome == "timeout":
+                    opener = _FakeOpener(exc=TimeoutError("absolute deadline elapsed"))
+                else:
+                    opener = _FakeOpener(exc=OSError("connection failed"))
+
+                with patch(
+                    "src.session_ops.mcp_auth._resolve_validated_address",
+                    side_effect=resolve,
+                ), patch(
+                    "src.session_ops.mcp_auth._PinnedHTTPSHandler",
+                    return_value=handler,
+                ) as handler_factory, patch(
+                    "src.session_ops.mcp_auth.urllib.request.build_opener",
+                    return_value=opener,
+                ):
+                    if outcome == "success":
+                        self.assertEqual(
+                            _default_json_fetcher(
+                                "https://issuer.example.test/jwks", 0.8, 1024
+                            ),
+                            {"keys": []},
+                        )
+                    else:
+                        with self.assertRaises(JWKSFetchError) as caught:
+                            _default_json_fetcher(
+                                "https://issuer.example.test/jwks", 0.8, 1024
+                            )
+                        if outcome == "timeout":
+                            self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+
+                self.assertEqual(len(deadlines), 2 if outcome == "success" else 1)
+                deadline = deadlines[0]
+                self.assertIsNotNone(deadline)
+                self.assertTrue(all(value == deadline for value in deadlines))
+                self.assertEqual(handler_factory.call_args.kwargs["deadline"], deadline)
+                self.assertEqual(handler_factory.call_args.args, ("93.184.216.34",))
+                self.assertTrue(handler.cancelled)
 
 
 class TestJWKSProviderInit(unittest.TestCase):

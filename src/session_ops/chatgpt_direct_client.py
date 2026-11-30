@@ -6,20 +6,29 @@ queued jobs are executed by a bounded in-process executor.
 """
 from __future__ import annotations
 
-import importlib
+import fcntl
 import hashlib
+import importlib
 import json
+import math
 import os
 import re
 import sqlite3
+import stat
 import sys
 import threading
+import weakref
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from src.session_ops.sqlite_security import (
+    prepare_private_sqlite_path,
+    secure_sqlite_artifacts,
+)
 
 
 class SessionOpsError(RuntimeError):
@@ -29,7 +38,106 @@ class SessionOpsError(RuntimeError):
         super().__init__(detail or code)
 
 
+def _require_secure_runtime_directory_support() -> None:
+    """Fail closed unless descriptor-relative, no-follow directory I/O is available."""
+    if (
+        not getattr(os, "O_DIRECTORY", 0)
+        or not getattr(os, "O_NOFOLLOW", 0)
+        or not getattr(os, "O_NONBLOCK", 0)
+        or os.open not in getattr(os, "supports_dir_fd", set())
+        or os.mkdir not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_follow_symlinks", set())
+        or not hasattr(os, "fchmod")
+        or not hasattr(os, "geteuid")
+    ):
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "secure runtime directories require O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, dir_fd, lstat-at, fchmod, and effective-UID support",
+        )
+
+
+def _open_private_runtime_directory(parent_fd: int, name: str) -> int:
+    """Create/open one private child directory without following symlinks."""
+    _require_secure_runtime_directory_support()
+    try:
+        try:
+            metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        else:
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must not be a symlink and must be a real directory: " + name,
+                )
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except SessionOpsError:
+        raise
+    except OSError as exc:
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "cannot safely create or open runtime directory " + name,
+        ) from exc
+    try:
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must be owned by the service user: " + name,
+            )
+        os.fchmod(child_fd, 0o700)
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must have mode 0700: " + name,
+            )
+        return child_fd
+    except BaseException:
+        os.close(child_fd)
+        raise
+
+
+# scripts.chatgpt_send exposes process-global configuration. Exactly one
+# DirectClient may own that module in a process, regardless of DB/runtime path.
+_PROCESS_CLI_OWNER_LOCK = threading.Lock()
+_ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet()
 _CLI_GLOBAL_STATE_LOCK = threading.RLock()
+
+
+def _release_process_lock_files(lock_files: Any) -> None:
+    for lock_file in reversed(tuple(lock_files or ())):
+        try:
+            if not lock_file.closed:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except (AttributeError, OSError, ValueError):
+            pass
+        try:
+            lock_file.close()
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> None:
+    """Release DB/runtime flocks before making the process-global CLI owner available."""
+    try:
+        _release_process_lock_files(lock_files)
+    finally:
+        try:
+            owner_lock.release()
+        except RuntimeError:
+            pass
+
+
+CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
 
 _DEFAULT_ACCOUNT_HEALTH = (
@@ -52,24 +160,69 @@ class ChatGPTDirectClient:
         # durable queued jobs. Keep this aligned with the MCP admission bound.
         max_queue_size: int = 9,
     ):
-        self.database_path = Path(database_path)
+        raw_database_path = os.fspath(database_path)
+        if raw_database_path == ":memory:":
+            raise ValueError("the durable ChatGPT job queue requires a file-backed SQLite database")
+        self.database_path = Path(
+            os.path.abspath(os.path.expanduser(raw_database_path))
+        )
+        prepare_private_sqlite_path(self.database_path)
         self.repository_root = Path(repository_root).resolve()
         self.accounts_dir = Path(accounts_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.prompt_dir = self.runtime_dir / "prompts"
         # One in-process queue consumer only. Do not fan out CLI children
         # before durable account reservations and signed receipts exist.
-        if max_workers != 1 or max_queue_size < 1:
-            raise ValueError("the direct ChatGPT queue currently requires exactly one consumer")
+        if (
+            type(max_workers) is not int
+            or max_workers != 1
+            or type(max_queue_size) is not int
+            or not 1 <= max_queue_size <= 9
+        ):
+            raise ValueError("the direct ChatGPT queue requires one consumer and at most nine outstanding jobs")
         self.max_workers = max_workers
         self.max_queue_size = max_queue_size
         self._db_lock = threading.RLock()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
-        self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
-        self._prepare_runtime()
-        self._initialize_database(legacy_database_path)
-        self._cli = self._load_cli()
-        self._recover_queued_jobs()
+        self._lifecycle_lock = threading.Lock()
+        self._closed = False
+        self._emergency_unavailable_accounts = set()
+        self._emergency_quarantine_deadlines = {}
+        self._quarantine_storage_failed = False
+        self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
+        self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
+        self._process_cli_owner_acquired = False
+        self._process_lock_files = ()
+        if not _PROCESS_CLI_OWNER_LOCK.acquire(blocking=False):
+            raise SessionOpsError(
+                "SERVICE_UNAVAILABLE",
+                "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
+            )
+        self._process_cli_owner_acquired = True
+        try:
+            self._process_lock_files = self._acquire_process_lock()
+            self._process_cli_owner_finalizer = weakref.finalize(
+                self,
+                _finalize_process_cli_owner,
+                self._process_lock_files,
+                _PROCESS_CLI_OWNER_LOCK,
+            )
+            self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
+            self._prepare_runtime()
+            self._initialize_database(legacy_database_path)
+            self._cli = self._load_cli()
+            self._load_emergency_quarantine()
+            self._recover_queued_jobs()
+            _ACTIVE_DIRECT_CLIENTS.add(self)
+        except BaseException:
+            try:
+                executor = getattr(self, "_executor", None)
+                if executor is not None:
+                    executor.shutdown(wait=True, cancel_futures=True)
+            finally:
+                self._release_process_lock()
+                self._release_process_cli_owner()
+            raise
 
     @classmethod
     def from_env(cls, database_path: str | Path):
@@ -84,42 +237,327 @@ class ChatGPTDirectClient:
             legacy_database_path=None,
         )
 
+    def start(self) -> None:
+        """ASGI lifespan hook; the durable executor is initialized in __init__."""
+        with self._lifecycle_lock:
+            if self._closed:
+                raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
+
+    def stop(self) -> None:
+        """Drain the active send and cancel queued futures for restart recovery."""
+        with self._lifecycle_lock:
+            if self._closed:
+                return
+            self._closed = True
+        # Queued jobs remain status='queued' in SQLite and are recovered on
+        # the next process start. Only the single active remote operation is
+        # allowed to finish before the service exits.
+        try:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        finally:
+            self._release_process_lock()
+            self._release_process_cli_owner()
+            _ACTIVE_DIRECT_CLIENTS.discard(self)
+
+    def _release_process_cli_owner(self) -> None:
+        if not getattr(self, "_process_cli_owner_acquired", False):
+            return
+        self._process_cli_owner_acquired = False
+        finalizer = getattr(self, "_process_cli_owner_finalizer", None)
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
+        _PROCESS_CLI_OWNER_LOCK.release()
+
+    def _acquire_process_lock(self) -> tuple[Any, ...]:
+        """Enforce one process per DB and one process per account runtime.
+
+        Acquire the durable queue DB lock first, then the shared account/runtime
+        lock. The runtime directory and lock entry stay pinned through openat so
+        a path replacement cannot redirect permission changes or lock creation.
+        """
+        self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        required_dir_flags = ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK")
+        if (
+            any(not hasattr(os, flag) for flag in required_dir_flags)
+            or os.open not in getattr(os, "supports_dir_fd", set())
+            or not hasattr(os, "fchmod")
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "secure runtime locking requires O_DIRECTORY, O_NOFOLLOW, dir_fd, and fchmod support",
+            )
+
+        runtime_dir_fd = None
+        lock_files = []
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+            runtime_info = os.fstat(runtime_dir_fd)
+            if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be a real directory owned by the service user",
+                )
+            if runtime_info.st_mode & 0o077:
+                os.fchmod(runtime_dir_fd, 0o700)
+                runtime_info = os.fstat(runtime_dir_fd)
+            if runtime_info.st_mode & 0o077:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be private (mode 0700)",
+                )
+            self._runtime_dir_identity = (runtime_info.st_dev, runtime_info.st_ino)
+
+            lock_specs = (
+                (
+                    Path(str(self.database_path) + ".lock"),
+                    None,
+                    "another SO MCP process already owns this ChatGPT queue database",
+                ),
+                (
+                    ".chatgpt-direct-client.lock",
+                    runtime_dir_fd,
+                    "another SO MCP process already owns this ChatGPT runtime directory",
+                ),
+            )
+            for lock_path, directory_fd, conflict_detail in lock_specs:
+                fd = None
+                try:
+                    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+                    if directory_fd is None:
+                        fd = os.open(lock_path, flags, 0o600)
+                    else:
+                        fd = os.open(lock_path, flags, 0o600, dir_fd=directory_fd)
+                    info = os.fstat(fd)
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != os.geteuid()
+                        or info.st_nlink != 1
+                    ):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "direct ChatGPT process lock must be a singly-linked regular file owned by the service user",
+                        )
+                    os.fchmod(fd, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as exc:
+                        raise SessionOpsError("SERVICE_UNAVAILABLE", conflict_detail) from exc
+                    lock_file = os.fdopen(fd, "a+")
+                    fd = None
+                    lock_files.append(lock_file)
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+
+            # Confirm the path still names the directory whose fd owns the lock.
+            path_info = os.stat(self.runtime_dir, follow_symlinks=False)
+            if (
+                not stat.S_ISDIR(path_info.st_mode)
+                or (path_info.st_dev, path_info.st_ino) != self._runtime_dir_identity
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed while process locks were being acquired",
+                )
+            return tuple(lock_files)
+        except BaseException:
+            _release_process_lock_files(lock_files)
+            raise
+        finally:
+            if runtime_dir_fd is not None:
+                os.close(runtime_dir_fd)
+
+    def _release_process_lock(self) -> None:
+        lock_files = self._process_lock_files
+        self._process_lock_files = ()
+        _release_process_lock_files(lock_files)
+
     def _connect(self):
+        prepare_private_sqlite_path(self.database_path)
         conn = sqlite3.connect(str(self.database_path), timeout=10)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout=10000")
+            secure_sqlite_artifacts(self.database_path)
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
-        self.prompt_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _require_secure_runtime_directory_support()
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+        except OSError as exc:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime directory must be a real directory") from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            if not stat.S_ISDIR(runtime_info.st_mode) or runtime_info.st_uid != os.geteuid():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be a directory owned by the service user",
+                )
+            expected_identity = getattr(self, "_runtime_dir_identity", None)
+            if expected_identity and (runtime_info.st_dev, runtime_info.st_ino) != expected_identity:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed after process lock acquisition",
+                )
+            if runtime_info.st_mode & 0o077:
+                os.fchmod(runtime_dir_fd, 0o700)
+                runtime_info = os.fstat(runtime_dir_fd)
+            if runtime_info.st_mode & 0o077:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must be private (mode 0700)",
+                )
+            runtime_identity = (runtime_info.st_dev, runtime_info.st_ino)
+        finally:
+            os.close(runtime_dir_fd)
+
+        # Re-open and compare the root identity before any path-based prompt
+        # directory operation, then create logs relative to that pinned root.
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
+        try:
+            reopened_info = os.fstat(runtime_dir_fd)
+            if (
+                not stat.S_ISDIR(reopened_info.st_mode)
+                or (reopened_info.st_dev, reopened_info.st_ino) != runtime_identity
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed while preparing child directories",
+                )
+            logs_fd = _open_private_runtime_directory(runtime_dir_fd, "logs")
+            os.close(logs_fd)
+        finally:
+            os.close(runtime_dir_fd)
+        self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
+        prompt_stat = self.prompt_dir.lstat()
+        if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+        prompt_dir_fd = os.open(
+            self.prompt_dir,
+            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+        )
+        try:
+            if not stat.S_ISDIR(os.fstat(prompt_dir_fd).st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
+            os.fchmod(prompt_dir_fd, 0o700)
+        finally:
+            os.close(prompt_dir_fd)
+        self._sync_runtime_accounts()
+
+    def _sync_runtime_accounts(self):
+        """Mirror newly added read-only vault credentials into writable runtime dirs."""
+        _require_secure_runtime_directory_support()
         accounts_runtime = self.runtime_dir / "accounts"
-        accounts_runtime.mkdir(exist_ok=True, mode=0o700)
-        # Credentials remain in the account vault. Writable CLI state is kept
-        # under the SO-MCP runtime directory, not in the retired Sender tree.
-        for source in self.accounts_dir.iterdir():
-            if not re.fullmatch(r"acct[1-9][0-9]*", source.name) or source.is_symlink() or not source.is_dir():
-                continue
-            target = accounts_runtime / source.name
-            target.mkdir(exist_ok=True, mode=0o700)
-            for filename in ("cookies.json", "access_token.txt"):
-                link, credential = target / filename, source / filename
-                if not credential.is_file():
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            expected_identity = getattr(self, "_runtime_dir_identity", None)
+            if (
+                not stat.S_ISDIR(runtime_info.st_mode)
+                or runtime_info.st_uid != os.geteuid()
+                or runtime_info.st_mode & 0o077
+                or (expected_identity and (runtime_info.st_dev, runtime_info.st_ino) != expected_identity)
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must remain the verified private service directory",
+                )
+            accounts_runtime_fd = _open_private_runtime_directory(runtime_dir_fd, "accounts")
+        finally:
+            os.close(runtime_dir_fd)
+        try:
+            entries = list(self.accounts_dir.iterdir())
+        except FileNotFoundError:
+            entries = []
+        except OSError as exc:
+            os.close(accounts_runtime_fd)
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "cannot enumerate the ChatGPT account vault") from exc
+        sources = [
+            (entry.name, entry) for entry in entries
+            if re.fullmatch(r"acct[1-9][0-9]*", entry.name)
+        ]
+        # Backward compatibility: when no canonical accounts/acct1 directory
+        # exists, accept the legacy credential pair at the vault root.
+        if not (self.accounts_dir / "acct1").is_dir():
+            legacy_root = self.accounts_dir.parent
+            if (legacy_root / "cookies.json").is_file() and (legacy_root / "access_token.txt").is_file():
+                sources.append(("acct1", legacy_root))
+        sources.sort(key=lambda item: int(item[0][4:]))
+        try:
+            for account_name, source in sources:
+                if source.is_symlink() or not source.is_dir():
                     continue
-                if link.is_symlink():
-                    if link.resolve() != credential.resolve():
-                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
-                elif not link.exists():
-                    link.symlink_to(credential)
-            for dirname in ("replies", "conv-api", "timeouts"):
-                (target / dirname).mkdir(exist_ok=True, mode=0o700)
+                target = accounts_runtime / account_name
+                target_fd = _open_private_runtime_directory(accounts_runtime_fd, account_name)
+                try:
+                    for filename in ("cookies.json", "access_token.txt"):
+                        link, credential = target / filename, source / filename
+                        if credential.is_symlink():
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
+                        if not credential.is_file() or not os.access(credential, os.R_OK):
+                            continue
+                        if link.is_symlink():
+                            try:
+                                current_target = link.resolve(strict=True)
+                            except FileNotFoundError:
+                                # The canonical acct1 directory may have been removed
+                                # when migrating back to the legacy root credential pair.
+                                link.unlink()
+                                link.symlink_to(credential)
+                            else:
+                                if current_target != credential.resolve(strict=True):
+                                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
+                        elif link.exists():
+                            if not link.is_file():
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
+                            # Atomic cookie refresh replaces the symlink itself with a
+                            # writable runtime overlay; preserve it across later syncs.
+                        else:
+                            link.symlink_to(credential)
+                    for dirname in ("replies", "conv-api", "timeouts"):
+                        child_fd = _open_private_runtime_directory(target_fd, dirname)
+                        os.close(child_fd)
+                finally:
+                    os.close(target_fd)
+        finally:
+            os.close(accounts_runtime_fd)
 
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         with self._db_lock, self._connect() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            secure_sqlite_artifacts(self.database_path)
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS chatgpt_session_owners (
                     conversation_id TEXT PRIMARY KEY,
@@ -210,6 +648,7 @@ class ChatGPTDirectClient:
         sys.path.insert(0, str(self.repository_root))
         cli = importlib.import_module("scripts.chatgpt_send")
         cli.BASE = str(self.runtime_dir)
+        cli.AUTH_BASE = str(self.runtime_dir)
         cli.ROTATION_FILE = str(self.runtime_dir / "account-rotation.json")
         cli.CONV_MAP_FILE = str(self.runtime_dir / "conv-accounts.json")
         cli.ANON_SESSIONS_FILE = str(self.runtime_dir / "anon-sessions.json")
@@ -219,6 +658,153 @@ class ChatGPTDirectClient:
         # constructor already resolves runtime_dir/accounts/acctN correctly.
         return cli
 
+    def _read_emergency_quarantine(self):
+        """Read and validate the private marker; return only unexpired deadlines."""
+        path = self._emergency_quarantine_path
+        try:
+            info = path.lstat()
+        except FileNotFoundError as exc:
+            if os.path.lexists(path):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine is a dangling link; refusing startup",
+                ) from exc
+            return {}
+        except OSError as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine cannot be inspected; refusing startup",
+            ) from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine has unsafe type/owner/mode; refusing startup",
+            )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine is unreadable; refusing startup",
+            ) from exc
+        if (
+            not isinstance(raw, dict)
+            or type(raw.get("version")) is not int
+            or raw.get("version") != 1
+            or not isinstance(raw.get("accounts"), dict)
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "emergency account quarantine has an invalid schema; refusing startup",
+            )
+        now = time.time()
+        max_deadline = now + float(self._cli.COOLDOWN_429) + 5.0
+        deadlines = {}
+        for account, item in raw["accounts"].items():
+            if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account) or not isinstance(item, dict):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid entry; refusing startup",
+                )
+            value = item.get("until")
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has a non-numeric deadline; refusing startup",
+                )
+            try:
+                deadline = float(value)
+            except OverflowError as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an out-of-range deadline; refusing startup",
+                ) from exc
+            if not math.isfinite(deadline) or deadline < 0 or deadline > max_deadline:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid deadline; refusing startup",
+                )
+            if "reason" in item and not isinstance(item["reason"], str):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "emergency account quarantine has an invalid reason; refusing startup",
+                )
+            if deadline > now:
+                deadlines[account] = deadline
+        return deadlines
+
+    def _refresh_emergency_quarantine(self):
+        marker = str(self._emergency_quarantine_path)
+        with self._cli._file_lock(marker):
+            deadlines = self._read_emergency_quarantine()
+        self._emergency_quarantine_deadlines = deadlines
+        self._emergency_unavailable_accounts = set(deadlines)
+
+    def _load_emergency_quarantine(self):
+        """Load emergency state and refuse startup after an unpersistable quarantine."""
+        if os.path.lexists(self._quarantine_fatal_path):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            )
+        self._refresh_emergency_quarantine()
+
+    def _persist_emergency_quarantine(self):
+        marker = str(self._emergency_quarantine_path)
+        with self._cli._file_lock(marker):
+            merged = self._read_emergency_quarantine()
+            now = time.time()
+            for account, deadline in self._emergency_quarantine_deadlines.items():
+                if deadline > now:
+                    merged[account] = deadline
+            self._emergency_quarantine_deadlines = merged
+            self._emergency_unavailable_accounts = set(merged)
+            payload = {
+                "version": 1,
+                "accounts": {
+                    account: {
+                        "until": deadline,
+                        "reason": "cooldown persistence failed",
+                    }
+                    for account, deadline in merged.items()
+                },
+            }
+            self._cli._atomic_write(
+                marker,
+                json.dumps(payload, ensure_ascii=False, sort_keys=True),
+            )
+
+    def _persist_quarantine_fatal_marker(self, account: str, reason: str):
+        """Best-effort independent startup interlock when both normal stores fail."""
+        payload = json.dumps({
+            "account": account,
+            "reason": reason,
+            "created_at": _now(),
+        }, ensure_ascii=False).encode("utf-8")
+        fd = os.open(
+            self._quarantine_fatal_path,
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            directory_fd = os.open(self.runtime_dir, os.O_RDONLY)
+        except OSError:
+            directory_fd = None
+        if directory_fd is not None:
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+
     def _account_health(self, account: str) -> tuple[str, str]:
         with self._connect() as conn:
             row = conn.execute(
@@ -227,25 +813,89 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _quarantine_account(self, account: str, reason: str):
+        """Persist an emergency cooldown independently of rotation and SQLite state."""
+        deadline = time.time() + float(self._cli.COOLDOWN_429)
+        self._emergency_unavailable_accounts.add(account)
+        self._emergency_quarantine_deadlines[account] = deadline
+        marker_persisted = False
+        try:
+            self._persist_emergency_quarantine()
+            marker_persisted = True
+        except Exception:
+            pass
+        database_persisted = False
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'cooldown_persistence_failed', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=excluded.state, reason=excluded.reason,
+                           updated_at=excluded.updated_at""",
+                    (account, reason, _now()),
+                )
+            database_persisted = True
+        except Exception:
+            pass
+        if not marker_persisted and not database_persisted:
+            # Neither durable fallback accepted the quarantine. Disable every
+            # subsequent account admission in this process rather than risk a
+            # second send. The definitive upstream 429 remains RESOURCE_EXHAUSTED.
+            self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(account, reason)
+            except Exception:
+                # No persistence channel is available. Keep this process
+                # disabled and emit a critical operator-visible error; a later
+                # restart will also fail if the fatal marker was written.
+                pass
+            print(
+                "CRITICAL: account quarantine could not be persisted; "
+                "all subsequent ChatGPT sends are disabled and startup is "
+                "interlocked when the fatal marker can be written",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _load_rotation_state(self):
+        """Read account rotation state before any send; failures are pre-submit."""
+        try:
+            return self._cli.load_rotation()
+        except Exception as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account rotation state cannot be read; send was not attempted",
+            ) from exc
+
     def _active_accounts(self):
-        accounts = []
-        if not self.accounts_dir.is_dir():
-            return ()
-        for entry in sorted(self.accounts_dir.iterdir()):
-            if not re.fullmatch(r"acct[1-9][0-9]*", entry.name) or entry.is_symlink() or not entry.is_dir():
-                continue
-            cookies, token = entry / "cookies.json", entry / "access_token.txt"
-            # The account vault is intentionally mounted read-only by systemd.
-            # The CLI may attempt a best-effort cookie refresh, but it catches
-            # read-only write failures; sending requires readable credentials only.
-            if (cookies.is_symlink() or token.is_symlink() or not cookies.is_file()
-                    or not token.is_file() or not os.access(cookies, os.R_OK)
-                    or not os.access(token, os.R_OK)):
-                continue
-            accounts.append(entry.name)
+        # The vault is intentionally read-only. Validate cookie/token structure
+        # from the runtime mirror; writable state remains under runtime_dir.
+        self._sync_runtime_accounts()
+        # Validate the canonical vault paths, not the runtime mirror: runtime
+        # credential links intentionally point back to the vault, while the
+        # vault itself must contain real directories and regular files.
+        accounts = self._cli.discover_configured_accounts(str(self.accounts_dir.parent))
+        rotation = self._load_rotation_state()
+        operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
-        return tuple(a for a in accounts if health.get(a, "active") == "active")
+        if getattr(self, "_quarantine_storage_failed", False):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account quarantine persistence failed; all ChatGPT sends are disabled",
+            )
+        if hasattr(self, "_emergency_quarantine_path"):
+            self._refresh_emergency_quarantine()
+        emergency_unavailable = set(
+            getattr(self, "_emergency_unavailable_accounts", set())
+        )
+        return tuple(
+            account for account in accounts
+            if health.get(account, "active") == "active"
+            and account not in operator_disabled
+            and account not in emergency_unavailable
+        )
 
     def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
         """Fail before enqueue when a pinned account is unhealthy or unavailable."""
@@ -258,7 +908,10 @@ class ChatGPTDirectClient:
             raise SessionOpsError("INVALID_ARGUMENT", "invalid account")
         if requested_account not in active:
             state, reason = self._account_health(requested_account)
-            if requested_account not in self._available_credential_accounts():
+            operator_disabled = set(self._load_rotation_state().get("operator_disabled", []))
+            if requested_account in operator_disabled:
+                detail = f"account {requested_account} is operator-disabled"
+            elif requested_account not in self._available_credential_accounts():
                 detail = f"account {requested_account} has no complete credential set"
             else:
                 detail = f"account {requested_account} is unavailable ({state})"
@@ -268,19 +921,8 @@ class ChatGPTDirectClient:
         return active
 
     def _available_credential_accounts(self):
-        if not self.accounts_dir.is_dir():
-            return ()
-        return tuple(
-            entry.name for entry in sorted(self.accounts_dir.iterdir())
-            if re.fullmatch(r"acct[1-9][0-9]*", entry.name)
-            and not entry.is_symlink() and entry.is_dir()
-            and not (entry / "cookies.json").is_symlink()
-            and not (entry / "access_token.txt").is_symlink()
-            and (entry / "cookies.json").is_file()
-            and (entry / "access_token.txt").is_file()
-            and os.access(entry / "cookies.json", os.R_OK)
-            and os.access(entry / "access_token.txt", os.R_OK)
-        )
+        self._sync_runtime_accounts()
+        return tuple(self._cli.discover_configured_accounts(str(self.accounts_dir.parent)))
 
     def _write_prompt(self, prompt: str):
         if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
@@ -301,6 +943,8 @@ class ChatGPTDirectClient:
             self._executor.submit(self._execute_job, row["job_id"])
 
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
+        if getattr(self, "_closed", False):
+            raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
         if operation not in ("session.create", "session.send"):
             raise SessionOpsError("INVALID_ARGUMENT", "unsupported ChatGPT operation")
         args = dict(arguments or {})
@@ -342,6 +986,8 @@ class ChatGPTDirectClient:
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
+        existing_payload = None
+        existing_job_id = None
         with self._db_lock, self._connect() as conn:
             # Serialize capacity check + insert across concurrent MCP requests.
             conn.execute("BEGIN IMMEDIATE")
@@ -351,20 +997,35 @@ class ChatGPTDirectClient:
                     Path(prompt_path).unlink(missing_ok=True)
                 if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                     raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                return self._job_payload(existing)
-            outstanding = conn.execute(
-                "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
-            ).fetchone()[0]
-            if outstanding >= self.max_queue_size:
-                if prompt_path:
-                    Path(prompt_path).unlink(missing_ok=True)
-                raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
-                    f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
-                )
-            conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
-                VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
-        self._executor.submit(self._execute_job, job_id)
+                existing_payload = self._job_payload(existing)
+                if existing["status"] == "queued":
+                    existing_job_id = existing["job_id"]
+            else:
+                outstanding = conn.execute(
+                    "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+                ).fetchone()[0]
+                if outstanding >= self.max_queue_size:
+                    if prompt_path:
+                        Path(prompt_path).unlink(missing_ok=True)
+                    raise SessionOpsError(
+                        "RESOURCE_EXHAUSTED",
+                        f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
+                    )
+                conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
+                    VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
+        if existing_payload is not None:
+            if existing_job_id is not None:
+                try:
+                    self._executor.submit(self._execute_job, existing_job_id)
+                except RuntimeError:
+                    pass
+            return existing_payload
+        try:
+            self._executor.submit(self._execute_job, job_id)
+        except RuntimeError:
+            # Shutdown raced with admission after the durable insert. Leave the
+            # job queued for restart recovery rather than dropping or replaying it.
+            pass
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
     def _claim_job(self, job_id):
@@ -422,13 +1083,13 @@ class ChatGPTDirectClient:
         try:
             result = self._run_operation(row)
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=?", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=?", (json.dumps({"code": exc.code, "retryable": exc.retryable}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": exc.retryable}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
         except Exception:
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=?", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
         finally:
             with self._connect() as conn:
                 row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
@@ -498,28 +1159,19 @@ class ChatGPTDirectClient:
             # Re-check at execution: health can change after enqueue preflight.
             active = self._validate_create_account(requested)
             with self._rotation_lock:
+                previous_pool = self._cli.ROTATION_PRIMARY
                 self._cli.ROTATION_PRIMARY = active
-                os.environ["CHATGPT_ANON_FALLBACK"] = "0"
-                os.environ.pop("CHATGPT_ALLOWED_ACCOUNTS", None)
-                if requested != "auto":
-                    api = self._cli.ChatGPTAPI(account=requested)
-                    try:
-                        status, path, conv = self._cli.send_prompt(api, None, prompt_path, new_chat=True)
-                    except Exception as exc:
-                        if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
-                            raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
-                        raise
-                    conversation_id = str(getattr(conv, "id", None) or conv or "")
-                    if status != 200 or not re.fullmatch(r"[0-9a-f-]{36}", conversation_id):
-                        if self._is_known_not_submitted(api, status):
-                            raise self._known_send_failure(api, status)
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but no valid conversation ID was confirmed; do not retry")
-                    self._cli.record_conv(conversation_id, api.account, prompt_path)
-                    account = api.account
-                else:
+                try:
+                    # WorkItem context disables anonymous fallback locally; do
+                    # not mutate process-global environment for other callers.
                     previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
                     create_result = {}
-                    exit_code = self._cli.create_chat_rotating(prompt_path, result_out=create_result)
+                    exit_code = self._cli.create_chat_rotating(
+                        prompt_path,
+                        result_out=create_result,
+                        work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
+                        account=None if requested == "auto" else requested,
+                    )
                     conversation_id = create_result.get("conversation_id")
                     account = create_result.get("account")
                     terminal_cause = create_result.get("terminal_cause")
@@ -530,33 +1182,48 @@ class ChatGPTDirectClient:
                             or account not in active
                         ):
                             raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
-                        # Conversation creation is confirmed even if the reply stream was truncated.
-                        # Preserve ownership and report the reply as unverified instead of losing the landing.
-                        self._store_owner(conversation_id, tenant_id, principal_id, account)
-                        return {"conversation_id": conversation_id, "account": account, "reply_state": "unverified", "receipt_durable": False}
-                    if exit_code != 0:
-                        terminal_cause = create_result.get("terminal_cause") if isinstance(create_result, dict) else None
-                        if exit_code == 1 and terminal_cause == "HTTP_413":
-                            raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
-                        if exit_code == 1 and terminal_cause == "THINKING_MODEL_UNAVAILABLE":
-                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no eligible account provided the required thinking model")
-                        if exit_code == 1 and terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED"):
-                            outcomes = create_result.get("outcomes", {}) if isinstance(create_result, dict) else {}
-                            attempted_statuses = [outcomes.get(account) for account in active]
-                            if attempted_statuses and all(status == 429 for status in attempted_statuses):
-                                raise SessionOpsError(
-                                    "RESOURCE_EXHAUSTED",
-                                    "all eligible ChatGPT accounts were rate-limited before conversation POST",
-                                    retryable=True,
-                                )
+                    elif terminal_cause == "HTTP_413":
+                        raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
+                    elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":
+                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no eligible account provided the required thinking model")
+                    elif terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED"):
+                        outcomes = create_result.get("outcomes", {})
+                        attempted_statuses = [outcomes.get(name) for name in active]
+                        if requested != "auto":
+                            status = outcomes.get(requested)
+                            if status == 429:
+                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
+                            if status == 401:
+                                raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
+                            if status == 403:
+                                raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
+                            if isinstance(status, int) and status >= 500:
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                        if attempted_statuses and all(status == 429 for status in attempted_statuses):
                             raise SessionOpsError(
-                                "DEPENDENCY_UNAVAILABLE",
-                                "all account attempts failed before an accepted conversation POST; safe to retry after recovery",
+                                "RESOURCE_EXHAUSTED",
+                                "all eligible ChatGPT accounts were rate-limited before conversation POST",
                                 retryable=True,
                             )
+                        if attempted_statuses and all(status == 401 for status in attempted_statuses):
+                            raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                        if any(status == 403 for status in attempted_statuses):
+                            raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                        if any(isinstance(status, int) and status >= 500 for status in attempted_statuses):
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "all account attempts failed before an accepted conversation POST; safe to retry after recovery",
+                            retryable=True,
+                        )
+                    elif terminal_cause == "OUTCOME_UNKNOWN" or exit_code == 2:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
+                    else:
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified result; do not retry")
                     if not conversation_id or conversation_id == previous or account not in active:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified new conversation; do not retry")
+                finally:
+                    self._cli.ROTATION_PRIMARY = previous_pool
             self._store_owner(conversation_id, tenant_id, principal_id, account)
             return {"conversation_id": conversation_id, "account": account, "reply_state": "unverified", "receipt_durable": False}
 
@@ -567,6 +1234,13 @@ class ChatGPTDirectClient:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
+        rotation = self._load_rotation_state()
+        if self._cli.is_unavailable(rotation, account):
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "recorded session account is rate limited and cooling down; "
+                "conversation ownership prevents account rotation",
+            )
         api = self._cli.ChatGPTAPI(account=account)
         try:
             status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
@@ -574,9 +1248,52 @@ class ChatGPTDirectClient:
             if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
                 raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
             raise
-        if status != 200 or getattr(conv, "send_truncated", False):
-            if self._is_known_not_submitted(api, status):
-                raise self._known_send_failure(api, status)
+        if status == 429 and self._is_known_not_submitted(api, status):
+            # A definitive 429 from requirements preflight or the conversation
+            # POST is known not-submitted. Preserve that outcome, cool down only
+            # the bound account, and never rotate an existing conversation.
+            reason = "HTTP 429 限速冷却"
+
+            def record_rate_limit(state):
+                failures = state.setdefault("failures", {})
+                failures[account] = int(failures.get(account, 0) or 0) + 1
+                self._cli.mark_unavailable(
+                    state, account, reason, self._cli.COOLDOWN_429
+                )
+
+            cooldown_persisted = False
+            try:
+                rotation = self._cli.mutate_rotation(record_rate_limit)
+                cooldown = rotation.get("unavailable", {}).get(account)
+                cooldown_persisted = bool(
+                    cooldown and cooldown.get("reason") == reason
+                )
+            except Exception:
+                # The upstream 429 is already authoritative. A local state-file
+                # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
+                cooldown_persisted = False
+            if not cooldown_persisted:
+                self._quarantine_account(
+                    account,
+                    "HTTP 429 received but rotation cooldown persistence failed; "
+                    "manual account recovery required",
+                )
+            detail = (
+                "upstream rejected send with HTTP 429; account cooldown recorded"
+                if cooldown_persisted
+                else "upstream rejected send with HTTP 429; account quarantined "
+                     "because cooldown persistence failed"
+            )
+            raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=True)
+        if self._is_known_not_submitted(api, status):
+            # Preserve the shared certainty/stage classification for both
+            # modern adapters and legacy adapters with authoritative HTTP codes.
+            raise self._known_send_failure(api, status)
+        if (
+            status != 200
+            or getattr(conv, "send_truncated", False)
+            or getattr(conv, "reply_complete", None) is not True
+        ):
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)
         import hashlib
@@ -635,7 +1352,24 @@ class ChatGPTDirectClient:
         if owner["account"] not in self._active_accounts():
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         api = self._cli.ChatGPTAPI(account=owner["account"])
-        tail, raw = api.live_tail(conversation_id, tries=2)
+        _tail, raw, status, upstream_error = api.live_tail_once(
+            conversation_id,
+            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+        )
+        if status != 200:
+            detail = f"upstream conversation read returned HTTP {status}"
+            if status == 401:
+                raise SessionOpsError("UNAUTHENTICATED", detail)
+            if status == 429:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+            if status == 404:
+                raise SessionOpsError("NOT_FOUND", detail)
+            if status in (408, 504) or (
+                status == 0
+                and any(token in str(upstream_error).lower() for token in ("timeout", "timed out"))
+            ):
+                raise SessionOpsError("TIMEOUT", "upstream conversation read timed out")
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", detail)
         if not raw:
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "conversation read returned no mapping")
         rows, complete = self._cli._scan_mapping(raw)
