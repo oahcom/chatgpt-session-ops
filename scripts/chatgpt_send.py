@@ -1468,40 +1468,55 @@ def _load_json(path, default, *, fail_closed=False):
     JSON 但不是预期形状，如手改成 `[]`/`"x"`）。两者同等隔离重建——否则
     同一份不可信输入两种待遇：conv_owner 对非 dict 有守卫，record_conv 没有。
     """
+    state_fd = None
     if fail_closed:
+        if os.name != "posix" or not hasattr(os, "O_NOFOLLOW"):
+            raise RuntimeError("security-sensitive state requires POSIX O_NOFOLLOW and permission semantics")
         try:
-            info = os.lstat(path)
+            state_fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError as e:
-            # lexists distinguishes a genuinely absent first-run path from a
-            # dangling symlink, whose target also raises FileNotFoundError.
             if os.path.lexists(path):
-                raise RuntimeError(
-                    "security-sensitive state path is a dangling link: %s" % path
-                ) from e
+                raise RuntimeError("security-sensitive state path is a dangling or replaced link: %s" % path) from e
             return copy.deepcopy(default)
         except OSError as e:
-            raise RuntimeError(
-                "security-sensitive state path cannot be inspected: %s" % path
-            ) from e
-        expected_uid = getattr(os, "geteuid", lambda: info.st_uid)()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid:
-            raise RuntimeError(
-                "security-sensitive state file has unsafe type/owner/mode: %s" % path
-            )
+            raise RuntimeError("security-sensitive state path cannot be opened safely: %s" % path) from e
+        try:
+            info = os.fstat(state_fd)
+        except OSError as e:
+            os.close(state_fd)
+            state_fd = None
+            raise RuntimeError("security-sensitive state file cannot be inspected: %s" % path) from e
+        expected_uid = os.geteuid()
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != expected_uid
+                or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+            os.close(state_fd)
+            state_fd = None
+            raise RuntimeError("security-sensitive state file has unsafe type/owner/mode: %s" % path)
     try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
+        if state_fd is not None:
+            with os.fdopen(state_fd, "r", encoding="utf-8") as f:
+                state_fd = None
+                data = json.load(f)
+        else:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
         if type(data) is not type(default):
             raise ValueError("顶层类型不符：期望 %s，实际 %s"
                              % (type(default).__name__, type(data).__name__))
         return data
     except FileNotFoundError as e:
+        if state_fd is not None:
+            os.close(state_fd)
+            state_fd = None
         if fail_closed and os.path.lexists(path):
             raise RuntimeError(
                 "security-sensitive state path disappeared during read: %s" % path
             ) from e
         return copy.deepcopy(default)
     except (OSError, ValueError) as e:   # JSONDecodeError 是 ValueError 子类
+        if state_fd is not None:
+            os.close(state_fd)
+            state_fd = None
         if fail_closed:
             # Security-sensitive state (account rotation/disable/cooldown) must
             # never degrade to an empty healthy state. Keep the original file
@@ -3808,27 +3823,77 @@ def _account_credentials_dir(account, root=None):
     if account in ("default", "acct1"):
         # The unified vault stores acct1 with the other accounts. Keep the
         # historical root-level layout only as a local compatibility fallback.
-        return acct1_dir if os.path.isdir(acct1_dir) else root
+        return acct1_dir if os.path.lexists(acct1_dir) else root
     return os.path.join(root, "accounts", account)
 
 
 def _account_credentials_valid(account, root=None):
     if not _is_account_identity(account):
         return False
-    directory = _account_credentials_dir(account, root)
+    required = ("O_NOFOLLOW", "O_DIRECTORY")
+    if (os.name != "posix" or any(not hasattr(os, name) for name in required)
+            or os.open not in os.supports_dir_fd
+            or os.stat not in os.supports_dir_fd
+            or os.stat not in os.supports_follow_symlinks):
+        return False
+
+    root_fd = accounts_fd = account_fd = None
+    directory_fd = None
     try:
-        with open(os.path.join(directory, "cookies.json"), encoding="utf-8") as handle:
-            cookies = json.load(handle)
-        with open(os.path.join(directory, "access_token.txt"), encoding="utf-8") as handle:
-            token = handle.read().strip()
+        root = _auth_root(root)
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        account_name = "acct1" if account == "default" else account
+
+        try:
+            accounts_info = os.stat("accounts", dir_fd=root_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if account_name != "acct1":
+                return False
+            directory_fd = root_fd  # legacy root-level acct1 layout
+        else:
+            if not stat.S_ISDIR(accounts_info.st_mode):
+                return False
+            accounts_fd = os.open("accounts", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                account_info = os.stat(account_name, dir_fd=accounts_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                if account_name != "acct1":
+                    return False
+                directory_fd = root_fd  # legacy root-level acct1 layout
+            else:
+                if not stat.S_ISDIR(account_info.st_mode):
+                    return False
+                account_fd = os.open(account_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=accounts_fd)
+                directory_fd = account_fd
+
+        values = {}
+        for filename in ("cookies.json", "access_token.txt"):
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                    fd = -1
+                    values[filename] = json.load(handle) if filename == "cookies.json" else handle.read().strip()
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        cookies = values["cookies.json"]
+        token = values["access_token.txt"]
     except FileNotFoundError:
         return False
     except PermissionError as exc:
-        raise PermissionError(
-            "cannot read account credentials for %s" % account
-        ) from exc
+        raise PermissionError("cannot read account credentials for %s" % account) from exc
     except (OSError, ValueError, TypeError):
         return False
+    finally:
+        if account_fd is not None:
+            os.close(account_fd)
+        if accounts_fd is not None:
+            os.close(accounts_fd)
+        if root_fd is not None:
+            os.close(root_fd)
     if not isinstance(cookies, list) or not token:
         return False
     return any(
@@ -5140,6 +5205,8 @@ class ChatGPTAPI:
         """
         if status == 0:
             return "proxy"
+        if status == 401:
+            return "auth"
         b = body or ""
         if b.startswith("EXC"):
             return "proxy"
@@ -7524,6 +7591,12 @@ def _send_prompt_impl(
     不改模型选择。
     text 已给定时**不再读文件**——保证发送内容与日志留存内容是同一份。
     """
+    # Until ChatGPTAPI.send begins the conversation POST, no remote
+    # conversation side effect can have occurred. send() upgrades this to
+    # UNKNOWN immediately before writing the request, then to SUBMITTED or
+    # NOT_SUBMITTED once an authoritative response is available.
+    api.last_send_certainty = "NOT_SUBMITTED"
+    api.last_send_stage = "preflight"
     if conv_id:
         conv_id = safe_id(conv_id, "conv_id")
     if text is None:
@@ -7583,6 +7656,7 @@ def _send_prompt_impl(
             )
 
     st, resp = 0, ""
+    api.last_send_stage = "requirements"
     for attempt in (1, 2):
         req_token, proof = api.requirements()
         if (
@@ -7607,31 +7681,65 @@ def _send_prompt_impl(
                 getattr(api, "last_body", ""),
             )
             print("requirements 失败，定性=%s" % kind, flush=True)
-            if kind == "proxy":
-                api.repair_proxy()
-                time.sleep(3)
-                req_token, proof = api.requirements()
-
-            if (
-                not isinstance(req_token, str) or not req_token.strip()
-                or not isinstance(proof, str) or not proof.strip()
-            ):
-                api.last_send_certainty = "NOT_SUBMITTED"
+            def return_preflight_failure(status_override=None):
                 failure = getattr(api, "last_requirements_failure", None) or {}
-                failure_status = failure.get("status", getattr(api, "last_status", 0))
+                failure_status = (
+                    status_override
+                    if status_override is not None
+                    else failure.get("status", getattr(api, "last_status", 0))
+                )
                 if not isinstance(failure_status, int) or isinstance(failure_status, bool):
                     failure_status = 0
                 if failure_status == 200:
                     failure_status = 502
+                api.last_send_certainty = "NOT_SUBMITTED"
                 api.last_failure_stage = "requirements"
                 api.last_failure_submitted = False
                 api.last_failure_status = failure_status
                 print(
-                    "FAIL: no requirements token/proof (status=%s; POST not submitted; no blocking backoff)"
+                    "FAIL: no requirements token/proof (status=%s; POST not submitted; durable preflight failure)"
                     % failure_status,
                     flush=True,
                 )
                 return failure_status, None, None
+
+            if kind == "auth":
+                # A 401 is definitive for this account; do not retry the same
+                # invalid identity before account rotation.
+                return return_preflight_failure(401)
+            if kind == "proxy":
+                # Proxy repair is a local recovery action, not upstream
+                # Retry-After. Retry requirements once after repair.
+                api.repair_proxy()
+                time.sleep(3)
+                req_token, proof = api.requirements()
+                if (
+                    not isinstance(req_token, str) or not req_token.strip()
+                    or not isinstance(proof, str) or not proof.strip()
+                ):
+                    return return_preflight_failure()
+            elif kind == "ratelimit" and not conv_id:
+                # New-session create has no existing conversation binding;
+                # rotate immediately instead of waiting on this account.
+                print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
+                return return_preflight_failure(429)
+            elif kind == "ratelimit":
+                # Existing conversations stay pinned. Persist the upstream
+                # Retry-After as account cooldown and return to the durable
+                # worker; never rotate or issue an immediate second preflight.
+                try:
+                    retry_after = float(
+                        api._retry_after(60, getattr(api, "last_body", ""))
+                    )
+                except (AttributeError, TypeError, ValueError, OverflowError):
+                    retry_after = None
+                api.last_failure_retry_after = retry_after if retry_after and retry_after > 0 else None
+                return return_preflight_failure(429)
+            else:
+                # Requirements failures are durable, known pre-POST outcomes.
+                # The worker owns retry scheduling; do not block it on an
+                # upstream delay or repeat a failed requirements request.
+                return return_preflight_failure()
 
         t0 = time.time()
         # A16：思考模式单条实测可达 19 分钟，7 分钟会误杀；分档超时按是否思考给
@@ -7645,11 +7753,16 @@ def _send_prompt_impl(
             send_timeout = override
             print("timeout: %ss (source=%s)"
                   % (send_timeout, SEND_TIMEOUT_SOURCE or "env"), flush=True)
+        api.last_send_stage = "conversation_post"
         if _before_post_callback is not None:
             if _user_message_id is None:
                 _before_post_callback()
             else:
                 _before_post_callback(_user_message_id)
+            # The callback durably commits POST_STARTED. Only after it succeeds
+            # do we cross the API certainty boundary immediately before send().
+            # A callback exception therefore cannot initiate a network POST.
+            api.last_send_certainty = "UNKNOWN"
         send_kwargs = {"model": model, "timeout": send_timeout}
         if _user_message_id is not None:
             send_kwargs["user_message_id"] = _user_message_id
@@ -8690,6 +8803,10 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None):
     回复落盘失败无法撤销已发生的交互，因此不阻断返回；但该轮只有 begin 没有 end，
     读取端（iter_turns）会把它显示成未完成（reply_state=unrecorded），不是成功。
     """
+    # log_begin and requirements/PoW are pre-POST operations. Keep their
+    # failures distinguishable from a socket failure after POST may be sent.
+    api.last_send_certainty = "NOT_SUBMITTED"
+    api.last_send_stage = "prompt_prepare"
     # R373-07：一次读取、整轮复用，绝不在发送后重读文件补写日志
     text = load_prompt_text(prompt_file)
 
@@ -8789,6 +8906,20 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         return status, None
 
     except Exception as e:
+        if getattr(api, "last_send_certainty", None) == "NOT_SUBMITTED":
+            stage = getattr(api, "last_send_stage", None) or "preflight"
+            attempts.append({
+                "account": name,
+                "status": 0,
+                "stage": stage,
+                "detail": "failed before conversation POST; request was not submitted",
+            })
+            print(
+                "rotate: %s 阶段 %s 失败，conversation POST 未提交；安全轮转（%s）"
+                % (name, stage, type(e).__name__),
+                flush=True,
+            )
+            return 0, None
         # An exception after entering send_prompt does not prove that the
         # remote POST was never accepted. Stop account rotation: another
         # account could create a duplicate remote session for this intent.
@@ -8936,7 +9067,7 @@ LAST_CREATE_FAILURE = None
 
 
 def create_chat_rotating(
-    prompt_file, thinking=None, *, work_item_context=None, account=None
+    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None
 ):
     """登录态优先建会话：动态发现的 acctN 均分轮转；
     仅当全部都 429 才用匿名兜底。
@@ -8962,6 +9093,26 @@ def create_chat_rotating(
         st = mutate_rotation(purge_expired)
 
     outcomes, attempts, skipped = {}, [], {}
+    result = {
+        "outcomes": outcomes,
+        "attempts": attempts,
+        "skipped": skipped,
+        "terminal_cause": None,
+        "conversation_id": None,
+        "account": None,
+        "send_truncated": False,
+    }
+
+    def finish(exit_code, terminal_cause=None, conv=None, account=None):
+        result["terminal_cause"] = terminal_cause
+        result["conversation_id"] = str(getattr(conv, "id", None) or conv or "") or None
+        result["account"] = account
+        result["send_truncated"] = bool(getattr(conv, "send_truncated", False))
+        if result_out is not None:
+            result_out.clear()
+            result_out.update(result)
+        return exit_code
+
     primary = _rotation_primary()
     operator_disabled = set(_as_seq(st.get("operator_disabled")))
 
@@ -9015,7 +9166,7 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 5
+            return finish(5, "COOLDOWN_PERSISTENCE_FAILED", account=name)
 
         if status == "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE":
             print(
@@ -9031,7 +9182,7 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 4
+            return finish(4, "REQUIREMENTS_UNAVAILABLE", account=name)
 
         if status == "OUTCOME_UNKNOWN":
             print(
@@ -9047,7 +9198,7 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 2
+            return finish(2, "OUTCOME_UNKNOWN", account=name)
 
         # Terminal failure: stop immediately.
         # Never attempt another account or anonymous fallback.
@@ -9066,11 +9217,11 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 1
+            return finish(1, "HTTP_413", account=name)
 
         if conv:
             _mark_success(st, name, conv, prompt_file, attempts)
-            return _send_exit_code(status, conv)
+            return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
 
         if status == 200:
             print(
@@ -9089,7 +9240,7 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 0
+            return finish(0, "OUTCOME_UNKNOWN", account=name)
 
     # 强制思考模式：四个登录态都不能提供 -t- 模型时，
     # 必须明确失败，不允许匿名兜底，也不允许 auto 降级。
@@ -9123,7 +9274,7 @@ def create_chat_rotating(
             ),
             flush=True,
         )
-        return 1
+        return finish(1, "THINKING_MODEL_UNAVAILABLE")
 
     block = (
         "explicit account pin forbids fallback"
@@ -9151,7 +9302,7 @@ def create_chat_rotating(
                 "勿用于需留存的长任务",
                 flush=True,
             )
-            return _send_exit_code(status, conv)
+            return finish(_send_exit_code(status, conv), "SUCCESS", conv, "nologin")
 
         if status == 200:
             print(
@@ -9170,7 +9321,24 @@ def create_chat_rotating(
                 ),
                 flush=True,
             )
-            return 0
+            return finish(0, "OUTCOME_UNKNOWN", account="nologin")
+
+        if status == 413:
+            print(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "terminal": True,
+                        "terminal_cause": "HTTP_413",
+                        "account": "nologin",
+                        "outcomes": outcomes,
+                        "attempts": attempts,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            return finish(1, "HTTP_413", account="nologin")
 
         outcomes["nologin"] = status
 
@@ -9188,7 +9356,7 @@ def create_chat_rotating(
         ),
         flush=True,
     )
-    return 1
+    return finish(1, "ANON_FALLBACK_BLOCKED" if block is not None else "ALL_ACCOUNTS_FAILED")
 
 def rotation_summary():
     st = load_rotation()
