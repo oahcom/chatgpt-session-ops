@@ -29,6 +29,8 @@ from src.session_ops.network_security import is_public_destination
 from src.session_ops.scopes import (
     CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
+    EVENTS_READ_SCOPE,
+    EVENTS_WRITE_SCOPE,
 )
 
 
@@ -146,6 +148,8 @@ TOOL_REQUIRED_SCOPES = {
     "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.job.wait": (CHATGPT_SESSION_READ_SCOPE,),
+    "chatgpt.events.list": (EVENTS_READ_SCOPE,),
+    "chatgpt.events.ack": (EVENTS_WRITE_SCOPE,),
 }
 
 

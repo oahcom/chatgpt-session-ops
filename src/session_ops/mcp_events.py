@@ -13,6 +13,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -44,7 +45,7 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 5
+EVENT_SCHEMA_VERSION = 6
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
@@ -113,6 +114,64 @@ class CallbackEndpointError(Exception):
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+def _encode_events_cursor(payload: Mapping[str, Any]) -> str:
+    raw = _canonical_json(payload).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_events_cursor(value: str) -> dict[str, Any]:
+    if (
+        not isinstance(value, str)
+        or not 1 <= len(value) <= 2048
+        or re.fullmatch(r"[A-Za-z0-9_-]+", value) is None
+    ):
+        raise ValueError("events cursor is malformed")
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("events cursor is malformed") from exc
+    if not isinstance(payload, dict) or _canonical_json(payload).encode("utf-8") != raw:
+        raise ValueError("events cursor is not canonical")
+    return payload
+
+
+class EventStoreError(Exception):
+    """An event-store error carrying a stable MCP error code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+def assert_terminal_version_monotonic(
+    previous: int,
+    current: int,
+    *,
+    job_id: str,
+) -> None:
+    """Require the next observed terminal version to be exactly previous + 1."""
+    if (
+        isinstance(previous, bool)
+        or not isinstance(previous, int)
+        or previous < 0
+        or isinstance(current, bool)
+        or not isinstance(current, int)
+        or current < 1
+        or not isinstance(job_id, str)
+        or not job_id
+    ):
+        raise ValueError("terminal version inputs are malformed")
+    if current <= previous:
+        raise EventStoreError(
+            "TERMINAL_VERSION_REGRESSION",
+            "Job %s terminal_version did not advance" % job_id,
+        )
+    if current != previous + 1:
+        raise EventStoreError(
+            "TERMINAL_VERSION_GAP",
+            "Job %s terminal_version has a gap" % job_id,
+        )
 
 
 def _secret_key(secret: str) -> bytes:
@@ -320,6 +379,21 @@ class MCPEventsStore:
             delivery_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_deliveries)")}
             if "generation" not in delivery_columns:
                 db.execute("ALTER TABLE event_deliveries ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
+            if "ack_idempotency_key" not in delivery_columns:
+                db.execute(
+                    "ALTER TABLE event_deliveries "
+                    "ADD COLUMN ack_idempotency_key TEXT"
+                )
+            if "ack_outcome" not in delivery_columns:
+                db.execute(
+                    "ALTER TABLE event_deliveries "
+                    "ADD COLUMN ack_outcome TEXT"
+                )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_deliveries_ack_key "
+                "ON event_deliveries(ack_idempotency_key) "
+                "WHERE ack_idempotency_key IS NOT NULL"
+            )
             key_metadata = db.execute(
                 "SELECT key_check FROM event_key_metadata WHERE singleton=1"
             ).fetchone()
@@ -559,6 +633,7 @@ class MCPEventsStore:
                 "sending": delivery_counts.get("sending", 0),
                 "delivered": delivery_counts.get("delivered", 0),
                 "failed": delivery_counts.get("failed", 0),
+                "dead_letter": delivery_counts.get("failed", 0),
                 "retry_exhausted": int(exhausted),
                 "attempts": int(attempts),
                 "oldest_pending_age_seconds": (
@@ -1113,6 +1188,359 @@ class MCPEventsStore:
             )
         return event_id
 
+    def list_events(
+        self,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        page_size: int = 25,
+        cursor: str | None = None,
+        name: str | None = None,
+        job_id: str | None = None,
+        work_item_id: str | None = None,
+        status: str | None = None,
+        after_created_at: float | None = None,
+        authorize: Any = None,
+    ) -> dict[str, Any]:
+        """List caller-owned outbox events and delivery snapshots, read-only."""
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id is required")
+        if not isinstance(principal_id, str) or not principal_id:
+            raise ValueError("principal_id is required")
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 50:
+            raise ValueError("page_size must be in 1..50")
+        if name is not None and (
+            not isinstance(name, str) or not name or len(name) > 128
+        ):
+            raise ValueError("name is invalid")
+        if job_id is not None and (
+            not isinstance(job_id, str) or not job_id or len(job_id) > 128
+        ):
+            raise ValueError("job_id is invalid")
+        if work_item_id is not None and (
+            not isinstance(work_item_id, str)
+            or not work_item_id
+            or len(work_item_id) > 128
+        ):
+            raise ValueError("work_item_id is invalid")
+        if status is not None and status not in (
+            "pending", "sending", "delivered", "failed"
+        ):
+            raise ValueError("status is invalid")
+        if after_created_at is not None and (
+            isinstance(after_created_at, bool)
+            or not isinstance(after_created_at, (int, float))
+            or after_created_at < 0
+        ):
+            raise ValueError("after_created_at must be a non-negative Unix timestamp")
+        if not callable(authorize):
+            raise PermissionError("event listing requires resource authorization")
+
+        filters = {
+            "name": name,
+            "job_id": job_id,
+            "work_item_id": work_item_id,
+            "status": status,
+            "after_created_at": (
+                float(after_created_at) if after_created_at is not None else None
+            ),
+        }
+        last: tuple[float, str, str] | None = None
+        if cursor is not None:
+            payload = _decode_events_cursor(cursor)
+            if (
+                payload.get("v") != 1
+                or payload.get("tenant_id") != tenant_id
+                or payload.get("principal_id") != principal_id
+                or payload.get("filters") != filters
+            ):
+                raise ValueError("events cursor does not match caller or filters")
+            try:
+                last = (
+                    float(payload["last_created_at"]),
+                    str(payload["last_event_id"]),
+                    str(payload["last_subscription_id"]),
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ValueError("events cursor position is malformed") from exc
+            if (
+                not last[1]
+                or not isinstance(payload.get("last_created_at"), (int, float))
+                or isinstance(payload.get("last_created_at"), bool)
+            ):
+                raise ValueError("events cursor position is malformed")
+
+        where = [
+            "e.tenant_id=?",
+            "e.principal_id=?",
+        ]
+        parameters: list[Any] = [tenant_id, principal_id]
+        if name is not None:
+            where.append("e.name=?")
+            parameters.append(name)
+        if job_id is not None:
+            where.append("json_extract(e.data_json,'$.job_id')=?")
+            parameters.append(job_id)
+        if work_item_id is not None:
+            where.append("json_extract(e.data_json,'$.work_item_id')=?")
+            parameters.append(work_item_id)
+        if status is not None:
+            where.append("d.status=?")
+            parameters.append(status)
+        if after_created_at is not None:
+            where.append("e.created_at>=?")
+            parameters.append(float(after_created_at))
+        if last is not None:
+            where.append(
+                "(e.created_at,e.event_id,COALESCE(d.subscription_id,''))>(?,?,?)"
+            )
+            parameters.extend(last)
+
+        query = (
+            "SELECT e.event_id,e.event_key,e.name,e.data_json,e.created_at,"
+            "d.subscription_id,d.status AS delivery_status,d.attempts,"
+            "d.last_status,d.next_attempt_at,d.lease_until,d.lease_token,"
+            "d.generation "
+            "FROM event_outbox e "
+            "LEFT JOIN event_deliveries d ON d.event_id=e.event_id "
+            "WHERE " + " AND ".join(where) +
+            " ORDER BY e.created_at,e.event_id,COALESCE(d.subscription_id,'') "
+            "LIMIT ?"
+        )
+        parameters.append(page_size + 1)
+
+        with self._db() as db:
+            rows = db.execute(query, parameters).fetchall()
+
+        has_more = len(rows) > page_size
+        visible = rows[:page_size]
+        items: list[dict[str, Any]] = []
+        for row in visible:
+            try:
+                event_data = json.loads(row["data_json"])
+            except (TypeError, ValueError) as exc:
+                raise EventStoreError(
+                    "INTERNAL", "stored event payload is malformed"
+                ) from exc
+            if not isinstance(event_data, dict):
+                raise EventStoreError("INTERNAL", "stored event payload is malformed")
+            if authorize(
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                event_name=row["name"],
+                job_id=event_data.get("job_id"),
+                work_item_id=event_data.get("work_item_id"),
+                event_data=event_data,
+            ) is not True:
+                raise PermissionError("event resource is no longer accessible")
+
+            version = event_data.get("terminal_version")
+            if isinstance(version, bool) or not isinstance(version, int):
+                version = None
+            delivery_status = row["delivery_status"]
+            items.append({
+                "event_id": row["event_id"],
+                "event_key": row["event_key"],
+                "name": row["name"],
+                "created_at": float(row["created_at"]),
+                "terminal_version": version,
+                "delivery_status": delivery_status,
+                "attempts": int(row["attempts"] or 0),
+                "last_status": row["last_status"],
+                "next_attempt_at": (
+                    int(row["next_attempt_at"])
+                    if row["next_attempt_at"] is not None else None
+                ),
+                "lease_until": (
+                    int(row["lease_until"])
+                    if row["lease_until"] is not None else None
+                ),
+                "is_dead_letter": delivery_status == "failed",
+                "subscription_id": row["subscription_id"],
+                "generation": (
+                    int(row["generation"])
+                    if row["generation"] is not None else None
+                ),
+                "lease_token": row["lease_token"],
+            })
+
+        next_cursor = None
+        if has_more and visible:
+            row = visible[-1]
+            next_cursor = _encode_events_cursor({
+                "v": 1,
+                "tenant_id": tenant_id,
+                "principal_id": principal_id,
+                "filters": filters,
+                "last_created_at": float(row["created_at"]),
+                "last_event_id": row["event_id"],
+                "last_subscription_id": row["subscription_id"] or "",
+            })
+
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "has_more": has_more,
+        }
+
+    def ack_event_deliveries(
+        self,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        event_id: str,
+        subscription_id: str | None,
+        outcome: str,
+        idempotency_key: str,
+        authorize: Any = None,
+    ) -> dict[str, Any]:
+        """Acknowledge existing deliveries without publishing or redelivering."""
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id is required")
+        if not isinstance(principal_id, str) or not principal_id:
+            raise ValueError("principal_id is required")
+        if not isinstance(event_id, str) or not event_id or len(event_id) > 128:
+            raise ValueError("event_id is invalid")
+        if subscription_id is not None and (
+            not isinstance(subscription_id, str)
+            or not subscription_id
+            or len(subscription_id) > 128
+        ):
+            raise ValueError("subscription_id is invalid")
+        if outcome not in ("delivered", "failed"):
+            raise ValueError("outcome must be delivered or failed")
+        try:
+            parsed_key = uuid.UUID(idempotency_key)
+        except (TypeError, ValueError, AttributeError) as exc:
+            raise ValueError("idempotency_key must be UUIDv4") from exc
+        if parsed_key.version != 4 or str(parsed_key) != idempotency_key:
+            raise ValueError("idempotency_key must be canonical UUIDv4")
+        if not callable(authorize):
+            raise PermissionError("event acknowledgement requires resource authorization")
+
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            event = db.execute(
+                "SELECT event_id,name,data_json FROM event_outbox "
+                "WHERE event_id=? AND tenant_id=? AND principal_id=?",
+                (event_id, tenant_id, principal_id),
+            ).fetchone()
+            if event is None:
+                raise EventStoreError("NOT_FOUND", "event is not available")
+            event_data = json.loads(event["data_json"])
+            if authorize(
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                event_name=event["name"],
+                job_id=event_data.get("job_id"),
+                work_item_id=event_data.get("work_item_id"),
+                event_data=event_data,
+            ) is not True:
+                raise EventStoreError("NOT_FOUND", "event is not available")
+
+            query = (
+                "SELECT d.event_id,d.subscription_id,d.status,d.generation,"
+                "d.lease_token,d.ack_idempotency_key,d.ack_outcome,"
+                "s.active AS subscription_active,s.generation AS subscription_generation "
+                "FROM event_deliveries d "
+                "JOIN event_subscriptions s ON s.id=d.subscription_id "
+                "WHERE d.event_id=?"
+            )
+            parameters: list[Any] = [event_id]
+            if subscription_id is not None:
+                query += " AND d.subscription_id=?"
+                parameters.append(subscription_id)
+            query += " ORDER BY d.subscription_id"
+            rows = db.execute(query, parameters).fetchall()
+
+            if subscription_id is not None and not rows:
+                raise EventStoreError("NOT_FOUND", "delivery is not available")
+
+            if rows and all(
+                row["ack_idempotency_key"] == idempotency_key
+                and row["ack_outcome"] == outcome
+                for row in rows
+            ):
+                return {
+                    "event_id": event_id,
+                    "outcome": outcome,
+                    "acknowledged_count": len(rows),
+                    "idempotent_replay": True,
+                }
+
+            for row in rows:
+                if row["ack_idempotency_key"] is not None:
+                    raise EventStoreError(
+                        "CONFLICT", "delivery was acknowledged by another request"
+                    )
+                if row["status"] not in ("pending", "sending"):
+                    raise EventStoreError(
+                        "CONFLICT", "delivery is already terminal"
+                    )
+                if (
+                    row["subscription_active"] != 1
+                    or row["subscription_generation"] != row["generation"]
+                ):
+                    raise EventStoreError(
+                        "CONFLICT", "delivery generation is no longer active"
+                    )
+
+                version = event_data.get("terminal_version")
+                job_id_value = event_data.get("job_id")
+                if (
+                    isinstance(version, int)
+                    and not isinstance(version, bool)
+                    and isinstance(job_id_value, str)
+                ):
+                    previous_row = db.execute(
+                        """SELECT MAX(CAST(json_extract(e2.data_json,'$.terminal_version') AS INTEGER))
+                           FROM event_deliveries d2
+                           JOIN event_outbox e2 ON e2.event_id=d2.event_id
+                           WHERE d2.subscription_id=?
+                             AND d2.status='delivered'
+                             AND e2.event_id<>?
+                             AND json_extract(e2.data_json,'$.job_id')=?
+                             AND json_type(e2.data_json,'$.terminal_version')='integer'""",
+                        (row["subscription_id"], event_id, job_id_value),
+                    ).fetchone()
+                    previous_version = previous_row[0] if previous_row else None
+                    if previous_version is not None:
+                        assert_terminal_version_monotonic(
+                            int(previous_version), version, job_id=job_id_value
+                        )
+
+            acknowledged = 0
+            for row in rows:
+                updated = db.execute(
+                    """UPDATE event_deliveries
+                       SET status=?,next_attempt_at=0,lease_until=NULL,lease_token=NULL,
+                           ack_idempotency_key=?,ack_outcome=?
+                       WHERE event_id=? AND subscription_id=? AND generation=?
+                         AND status=? AND lease_token IS ?
+                         AND ack_idempotency_key IS NULL""",
+                    (
+                        outcome,
+                        idempotency_key,
+                        outcome,
+                        event_id,
+                        row["subscription_id"],
+                        row["generation"],
+                        row["status"],
+                        row["lease_token"],
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise EventStoreError(
+                        "CONFLICT", "delivery lease or generation changed during acknowledgement"
+                    )
+                acknowledged += 1
+
+        return {
+            "event_id": event_id,
+            "outcome": outcome,
+            "acknowledged_count": acknowledged,
+            "idempotent_replay": False,
+        }
     def cleanup_expired(self, *, retention_seconds: int = 30 * 24 * 60 * 60) -> dict[str, int]:
         """Expire subscriptions and prune terminal delivery history safely."""
         if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or not 86400 <= retention_seconds <= 365 * 24 * 60 * 60:

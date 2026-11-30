@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from src.session_ops.authority import (
     AuthorityError,
+    authorize_event_resources,
     InvalidIdentifier,
     InvalidPrincipal,
     InvalidTransition,
@@ -392,10 +393,6 @@ TOOL_SCHEMAS = {
         },
         ("session_id", "query"),
     ),
-
-    # The caller owns the stable key and must reuse it when recovering a
-    # lost enqueue acknowledgement. Legacy clients are normalized from their
-    # MCP request id before this schema is validated.
     "chatgpt.session.create": _object_schema(
         {"account": _ACCOUNT, "idempotency_key": _IDEMPOTENCY_KEY},
     ),
@@ -463,6 +460,38 @@ TOOL_SCHEMAS = {
         },
         ("conversation_id",),
     ),
+    "chatgpt.events.list": _object_schema(
+        {
+            "page_size": _PAGE_SIZE,
+            "cursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 2048,
+                "pattern": "^[A-Za-z0-9_-]+$",
+            },
+            "name": {"type": "string", "minLength": 1, "maxLength": 128},
+            "job_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "work_item_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "status": {
+                "type": "string",
+                "enum": ["pending", "sending", "delivered", "failed"],
+            },
+            "after_created_at": {"type": "number", "minimum": 0},
+        },
+    ),
+    "chatgpt.events.ack": _object_schema(
+        {
+            "event_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "subscription_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+            },
+            "outcome": {"type": "string", "enum": ["delivered", "failed"]},
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        ("event_id", "outcome", "idempotency_key"),
+    ),
 }
 
 
@@ -514,6 +543,25 @@ TOOL_DESCRIPTIONS = {
         "Read harvested messages from a remote ChatGPT session owned by the "
         "authenticated principal."
     ),
+    "chatgpt.events.list": (
+        "Read the authenticated principal's event outbox and per-subscription delivery "
+        "snapshots. Supports page_size 1..50, an opaque tenant/principal-bound cursor, "
+        "and optional name, job_id, work_item_id, status, and after_created_at filters. "
+        "The cursor is valid only with the same caller and filters. is_dead_letter is "
+        "true exactly when delivery_status is failed. Events without subscriptions are "
+        "returned with subscription_id and delivery_status null. This tool is read-only."
+    ),
+    "chatgpt.events.ack": (
+        "Acknowledge an existing event delivery as delivered or failed. subscription_id "
+        "selects one delivery; when omitted, all current deliveries for the event are "
+        "acknowledged atomically. Reuse the same UUIDv4 idempotency_key for retries of "
+        "the same event, subscription selection, and outcome. Idempotency is recorded per "
+        "event delivery. A conflicting acknowledgement, stale dispatcher lease, or "
+        "generation change returns CONFLICT. Acknowledgement only changes event_deliveries "
+        "to delivered or failed; it never changes event_outbox, deletes events, or resends "
+        "callbacks. No create, update, delete, redeliver, or subscription-management tools "
+        "are exposed through this interface."
+    ),
 }
 
 
@@ -530,6 +578,8 @@ _ERROR_MESSAGES = {
     "DEPENDENCY_UNAVAILABLE": "required dependency is unavailable",
     "SERVICE_UNAVAILABLE": "service is temporarily unavailable",
     "TIMEOUT": "operation timed out",
+    "TERMINAL_VERSION_REGRESSION": "an older Job terminal event cannot be acknowledged",
+    "TERMINAL_VERSION_GAP": "Job terminal event versions are not contiguous",
     "INTERNAL": "internal error",
     "OWNERSHIP_PERSIST_FAILED": "session owner could not be persisted",
 }
@@ -1397,11 +1447,13 @@ class MCPToolService:
         memory_adapter: Optional[Sequence[str]] = None,
         session_ops: Any = None,
         work_item_submit_enabled: Optional[bool] = None,
+        events_store: Any = None,
     ):
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
 
         self.store = store
+        self.events_store = events_store
 
         if memory_adapter is None:
             self.memory_adapter_command = None
@@ -1436,10 +1488,15 @@ class MCPToolService:
             self._validate_session_ops(self.session_ops)
 
     def list_tool_names(self) -> Tuple[str, ...]:
-        """Return the externally visible tools for this service instance."""
+        """Return only tools whose optional backing dependencies are configured."""
         return tuple(
-            name for name in TOOL_SCHEMAS
-            if name != "work_item.submit" or self.work_item_submit_enabled
+            name
+            for name in TOOL_SCHEMAS
+            if (name != "work_item.submit" or self.work_item_submit_enabled)
+            and (
+                name not in ("chatgpt.events.list", "chatgpt.events.ack")
+                or self.events_store is not None
+            )
         )
 
     @staticmethod
@@ -1503,6 +1560,8 @@ class MCPToolService:
 
             if name == "work_item.submit" and not self.work_item_submit_enabled:
                 raise SessionOpsError("NOT_FOUND", "tool is not available")
+            if name in ("chatgpt.events.list", "chatgpt.events.ack") and self.events_store is None:
+                raise SessionOpsError("NOT_FOUND", "tool is not available")
 
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError(
@@ -1523,9 +1582,6 @@ class MCPToolService:
                             name, principal, request_id, request_session_id
                         ),
                     )
-            # WorkItem and SessionLink mutations never synthesize a durable key
-            # from JSON-RPC request_id. JSON-RPC ids are response-correlation
-            # values and may be reused; callers must provide a stable UUIDv4.
             args = _validate_arguments(name, normalized_arguments)
 
             if name == "work_item.submit":
@@ -1552,7 +1608,7 @@ class MCPToolService:
                 )
                 scheduled = result.get("scheduled", False)
                 if not isinstance(scheduled, bool):
-                    raise _ProtocolError("WorkItem submit scheduling status is malformed")
+                    raise _ProtocolError("dependency WorkItem submit scheduling status is malformed")
                 data = {
                     "attempt_id": _require_text(result, "attempt_id", max_chars=64),
                     "job_id": _require_text(result, "job_id", max_chars=64),
@@ -1672,7 +1728,6 @@ class MCPToolService:
                     ),
                     mutation=True,
                 )
-
                 data = {
                     "unlinked": result is not None,
                     "link": _record_dict(result),
@@ -1705,9 +1760,7 @@ class MCPToolService:
                         principal_id=principal.principal_id,
                         tenant_id=principal.tenant_id,
                         operation="session.create",
-                        arguments={
-                            "account": args["account"],
-                        },
+                        arguments={"account": args["account"]},
                         idempotency_key=args["idempotency_key"],
                     ),
                     "session.create",
@@ -1728,12 +1781,8 @@ class MCPToolService:
                     "account": args["account"],
                     "prompt": args["prompt"],
                 }
-
                 if args.get("conversation_id") is not None:
-                    send_arguments["conversation_id"] = (
-                        args["conversation_id"]
-                    )
-
+                    send_arguments["conversation_id"] = args["conversation_id"]
                 data = _project_job_submission(
                     self._session_ops().enqueue(
                         principal_id=principal.principal_id,
@@ -1753,11 +1802,15 @@ class MCPToolService:
                         job_id=args["job_id"],
                     )
                 )
+
             elif name == "chatgpt.job.wait":
                 job_ids = [args["job_id"]] if "job_id" in args else args["job_ids"]
                 wait_method = getattr(self._session_ops(), "wait_jobs", None)
                 if not callable(wait_method):
-                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT job waiting is not supported by this client")
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "ChatGPT job waiting is not supported by this client",
+                    )
                 result = wait_method(
                     principal_id=principal.principal_id,
                     tenant_id=principal.tenant_id,
@@ -1821,14 +1874,48 @@ class MCPToolService:
                     )
                 )
 
+            elif name == "chatgpt.events.list":
+                authorize = lambda **event: authorize_event_resources(
+                    self.store, **event
+                )
+                data = self._run_db(
+                    lambda: self.events_store.list_events(
+                        tenant_id=principal.tenant_id,
+                        principal_id=principal.principal_id,
+                        page_size=args["page_size"],
+                        cursor=args.get("cursor"),
+                        name=args.get("name"),
+                        job_id=args.get("job_id"),
+                        work_item_id=args.get("work_item_id"),
+                        status=args.get("status"),
+                        after_created_at=args.get("after_created_at"),
+                        authorize=authorize,
+                    )
+                )
+
+            elif name == "chatgpt.events.ack":
+                authorize = lambda **event: authorize_event_resources(
+                    self.store, **event
+                )
+                data = self._run_db(
+                    lambda: self.events_store.ack_event_deliveries(
+                        tenant_id=principal.tenant_id,
+                        principal_id=principal.principal_id,
+                        event_id=args["event_id"],
+                        subscription_id=args.get("subscription_id"),
+                        outcome=args["outcome"],
+                        idempotency_key=args["idempotency_key"],
+                        authorize=authorize,
+                    ),
+                    mutation=True,
+                )
+
             else:
                 raise ValueError("unknown tool")
 
             envelope = _success(data, request_id)
-
             if len(_json_bytes(envelope)) > MAX_STRUCTURED_CONTENT_BYTES:
                 return _error("RESOURCE_EXHAUSTED", request_id)
-
             return envelope
 
         except BaseException as exc:
