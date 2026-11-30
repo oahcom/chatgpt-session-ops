@@ -2041,15 +2041,7 @@ class MCPToolService:
                         principal_id=principal.principal_id,
                         tenant_id=principal.tenant_id,
                         operation="session.create",
-<<<<<<< HEAD
-                        arguments={"account": args["account"]},
-=======
-                        arguments={
-                            "account": args["account"],
-                            "prompt": create_prompt,
-                            "work_item_id": work_item_id,
-                        },
->>>>>>> 82be1c6 (feat(memory): implement v0.2 cross-session retrieve and idempotent harvest store)
+                        arguments={"account": args["account"], "prompt": create_prompt, "work_item_id": work_item_id},
                         idempotency_key=args["idempotency_key"],
                     ),
                     "session.create",

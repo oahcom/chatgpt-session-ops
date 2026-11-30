@@ -67,17 +67,19 @@ class MemoryAdapterV02E2E(unittest.TestCase):
                                  provenance=self.prov, idempotency_key=self.key, payload_digest=self.digest)
         self.assertEqual(first.memory_id, second.memory_id)
 
-    def test_e2e_5_get_store_status_persisted_and_scope_isolated(self):
+    def test_e2e_5_store_receipt_replay_and_scope_isolated(self):
         stored = self.store()
-        state = self.client.get_store_status(work_item_id=self.wid, session_id=self.sid,
-                                             idempotency_key=self.key, payload_digest=self.digest)
-        self.assertEqual(state.status, 'PERSISTED')
-        self.assertEqual(state.memory_id, stored.memory_id)
+        self.assertEqual(self.store().memory_id, stored.memory_id)
         other = 'wi_' + str(uuid.uuid4())
-        hidden = self.client.get_store_status(work_item_id=other, session_id=self.sid,
-                                              idempotency_key=self.key, payload_digest=self.digest)
-        self.assertEqual(hidden.status, 'NOT_FOUND')
-        self.assertIsNone(hidden.memory_id)
+        hidden = self.client.retrieve(work_item_id=other, query=self.content)
+        self.assertFalse(any(e.content == self.content for e in hidden.entries))
+        hidden_session = self.client.retrieve(work_item_id=self.wid, session_id='other-session',
+                                              query=self.content)
+        self.assertFalse(any(e.content == self.content for e in hidden_session.entries))
+        changed = dict(self.payload, content=self.content + '-conflict')
+        changed_digest = hashlib.sha256(_encode_json_bounded(changed, 65536)).hexdigest()
+        with self.assertRaises(MemoryAdapterError):
+            self.store(content=changed['content'], payload_digest=changed_digest)
 
     def test_e2e_6_concurrent_same_key_is_atomic(self):
         results, errors = [], []
@@ -184,8 +186,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         def lost(**kwargs):
             real_store(MemoryAdapterClient(self.command), **kwargs)
             raise MemoryAdapterError('ADAPTER_TIMEOUT', kwargs.get('request_id'), 'response lost')
-        with patch.object(MemoryAdapterClient, 'store', side_effect=lost), \
-             patch.object(MemoryAdapterClient, 'get_store_status', side_effect=MemoryAdapterError('ADAPTER_TIMEOUT', None, 'status unavailable')):
+        with patch.object(MemoryAdapterClient, 'store', side_effect=lost):
             ChatGPTDirectClient._harvest_one(client,row)
         with client._connect() as conn:
             job = conn.execute('SELECT status FROM chatgpt_jobs WHERE job_id=?',(jid,)).fetchone()

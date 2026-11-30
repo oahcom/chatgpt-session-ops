@@ -802,7 +802,8 @@ class MemoryAdapterClient:
                 "INVALID_PROVENANCE", None,
                 "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
             )
-        request_id = request_id or str(uuid.uuid4())
+        if request_id is None:
+            request_id = idempotency_key or str(uuid.uuid4())
         payload = {
             "work_item_id": work_item_id,
             "session_id": session_id,

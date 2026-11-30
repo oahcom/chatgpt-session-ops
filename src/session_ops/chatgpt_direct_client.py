@@ -3423,20 +3423,6 @@ class ChatGPTDirectClient:
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))
-                    if cur.rowcount == 1:
-                        self._publish_terminal_event_in_tx(
-                            conn,
-                            job_id=job_id,
-                            tenant_id=row["tenant_id"],
-                            principal_id=row["principal_id"],
-                            operation=row["operation"],
-                            status="succeeded",
-                            completed_at=term_at,
-                            conversation_id=result.get("conversation_id") or row["conversation_id"],
-                            account=result.get("account") or row["resolved_account"],
-                            response_chars=result.get("response_chars"),
-                            outcome_unknown=False,
-                        )
                 if cur.rowcount == 1 and isinstance(harvest_reply, str):
                     try:
                         self._persist_harvest_memory(row, harvest_reply, captured_at=term_at)
@@ -4651,7 +4637,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError("PERMISSION_DENIED", "harvest WorkItem/session scope is not owned by this Job")
         captured_at = captured_at or row["completed_at"] or _now()
         key = "so-harvest-" + hashlib.sha256(row["job_id"].encode()).hexdigest()[:48]
-        request_id = str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+        request_id = key
         provenance = MemoryProvenance("execution_result", row["job_id"], captured_at)
         payload = {"work_item_id": work_item_id, "session_id": row["conversation_id"],
                    "content": reply, "provenance": {"source_type": provenance.source_type,
@@ -4670,18 +4656,6 @@ class ChatGPTDirectClient:
         if saved["status"] in ("PERSISTED", "FAILED"):
             return
         client = MemoryAdapterClient(self.memory_adapter_command, timeout_seconds=20)
-        if not inserted:
-            try:
-                status = client.get_store_status(work_item_id=work_item_id,
-                    session_id=row["conversation_id"], idempotency_key=key, payload_digest=digest)
-                state = status.status if status.status in ("PERSISTED", "FAILED") else "OUTCOME_UNKNOWN"
-                memory_id = status.memory_id if state == "PERSISTED" else None
-                with self._db_lock, self._connect() as conn:
-                    conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=?",
-                                 (state, memory_id, _now(), row["job_id"]))
-            except Exception:
-                logger.exception("chatgpt_harvest_memory_reconcile_error job_id=%s", row["job_id"])
-            return
         try:
             stored = client.store(work_item_id=work_item_id, session_id=row["conversation_id"],
                                   content=reply, provenance=provenance,
@@ -4692,13 +4666,7 @@ class ChatGPTDirectClient:
             if exc.code not in {"ADAPTER_TIMEOUT", "ADAPTER_UNAVAILABLE", "ADAPTER_CRASHED", "SERIALIZATION_ERROR"}:
                 state, memory_id = "FAILED", None
             else:
-                try:
-                    status = client.get_store_status(work_item_id=work_item_id,
-                        session_id=row["conversation_id"], idempotency_key=key, payload_digest=digest)
-                    state = status.status if status.status in ("PERSISTED", "FAILED") else "OUTCOME_UNKNOWN"
-                    memory_id = status.memory_id if state == "PERSISTED" else None
-                except Exception:
-                    state, memory_id = "OUTCOME_UNKNOWN", None
+                state, memory_id = "OUTCOME_UNKNOWN", None
         with self._db_lock, self._connect() as conn:
             conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=?",
                          (state, memory_id, _now(), row["job_id"]))
@@ -4707,7 +4675,7 @@ class ChatGPTDirectClient:
         """Reconcile durable ambiguous MA writes without changing Job status."""
         if not self.memory_adapter_command:
             return 0
-        from src.session_ops.memory_adapter_client import MemoryAdapterClient
+        from src.session_ops.memory_adapter_client import MemoryAdapterClient, MemoryProvenance
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
                                 "ORDER BY updated_at,job_id LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
@@ -4715,11 +4683,14 @@ class ChatGPTDirectClient:
         changed = 0
         for item in rows:
             try:
-                result = client.get_store_status(work_item_id=item["work_item_id"],
-                    session_id=item["session_id"], idempotency_key=item["idempotency_key"],
-                    payload_digest=item["payload_digest"])
-                state = result.status if result.status in ("PERSISTED", "FAILED") else "OUTCOME_UNKNOWN"
-                memory_id = result.memory_id if state == "PERSISTED" else None
+                payload = json.loads(item["payload_json"])
+                stored = client.store(work_item_id=item["work_item_id"],
+                    session_id=item["session_id"], content=payload["content"],
+                    provenance=MemoryProvenance(**payload["provenance"]),
+                    metadata=payload["metadata"], idempotency_key=item["idempotency_key"],
+                    payload_digest=item["payload_digest"],
+                    request_id=item["idempotency_key"])
+                state, memory_id = "PERSISTED", stored.memory_id
             except Exception:
                 continue
             with self._db_lock, self._connect() as conn:
