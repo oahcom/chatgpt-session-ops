@@ -985,6 +985,10 @@ class SecureWorkItemStore:
             conn.close()
             raise
 
+    def connection_factory(self):
+        """Return a callable that opens a configured connection for background workers."""
+        return self._connect
+
     def audit_orphans(self) -> OrphanReport:
         """Report pre-existing WorkItems with no owner; never deletes or repairs."""
         conn = self._connect()

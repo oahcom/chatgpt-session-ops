@@ -423,6 +423,143 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_sweeper_start_is_idempotent_and_stop_joins_thread(self) -> None:
+        from src.session_ops.terminal_predicate import ExecutionReconcileSweeper
+
+        class FakeReconciler:
+            def sweep(self, now: int, limit: int) -> int:
+                return 0
+
+        sweeper = ExecutionReconcileSweeper(
+            FakeReconciler(),
+            poll_seconds=1,
+        )
+        try:
+            sweeper.start()
+            first_thread = sweeper._thread
+            sweeper.start()
+            self.assertIs(sweeper._thread, first_thread)
+        finally:
+            sweeper.stop()
+
+        self.assertFalse(sweeper.health_snapshot()["running"])
+        sweeper.stop()
+
+    def test_sweeper_sweeps_deadline_expired_attempt_to_failed(self) -> None:
+        import threading
+        import time
+
+        from src.session_ops.terminal_predicate import (
+            ExecutionReconcileSweeper,
+            ExecutionUnknownReconciler,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "terminal.db"
+
+            def connection_factory() -> sqlite3.Connection:
+                return sqlite3.connect(
+                    str(database_path),
+                    isolation_level=None,
+                    timeout=3,
+                )
+
+            conn = connection_factory()
+            try:
+                initialize_terminal_schema(conn)
+                now = int(time.time())
+                conn.execute(
+                    """
+                    INSERT INTO execution_attempts (
+                        attempt_id, work_item_id, operation, state,
+                        lease_token, attempt_count, unknown_since,
+                        next_reconcile_at, deadline_at, created_at,
+                        updated_at, resolution
+                    ) VALUES (?, ?, ?, 'unknown', 0, 0, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    (
+                        "sweeper-expired-attempt",
+                        "work-item-sweeper",
+                        "execution.start",
+                        now - 300,
+                        now - 1,
+                        now - 1,
+                        now - 300,
+                        now - 300,
+                    ),
+                )
+            finally:
+                conn.close()
+
+            reconciler = ExecutionUnknownReconciler(connection_factory)
+            sweeper = ExecutionReconcileSweeper(
+                reconciler,
+                poll_seconds=1,
+                batch_size=10,
+            )
+            try:
+                sweeper.start()
+                deadline = time.monotonic() + 2
+                while (
+                    sweeper.health_snapshot()["swept_total"] < 1
+                    and time.monotonic() < deadline
+                ):
+                    threading.Event().wait(0.01)
+
+                self.assertGreaterEqual(
+                    sweeper.health_snapshot()["swept_total"],
+                    1,
+                )
+                check = connection_factory()
+                try:
+                    row = check.execute(
+                        """
+                        SELECT state, resolution
+                        FROM execution_attempts
+                        WHERE attempt_id = ?
+                        """,
+                        ("sweeper-expired-attempt",),
+                    ).fetchone()
+                finally:
+                    check.close()
+
+                self.assertEqual(
+                    row,
+                    ("failed", "unobservable_deadline_exceeded"),
+                )
+            finally:
+                sweeper.stop()
+
+    def test_sweeper_survives_sweep_exception(self) -> None:
+        import threading
+        import time
+
+        from src.session_ops.terminal_predicate import ExecutionReconcileSweeper
+
+        class FailingReconciler:
+            def sweep(self, now: int, limit: int) -> int:
+                raise RuntimeError("failure details must not be logged")
+
+        sweeper = ExecutionReconcileSweeper(
+            FailingReconciler(),
+            poll_seconds=1,
+        )
+        try:
+            sweeper.start()
+            deadline = time.monotonic() + 2
+            while (
+                sweeper.health_snapshot()["consecutive_errors"] < 1
+                and time.monotonic() < deadline
+            ):
+                threading.Event().wait(0.01)
+
+            snapshot = sweeper.health_snapshot()
+            self.assertTrue(snapshot["running"])
+            self.assertGreaterEqual(snapshot["consecutive_errors"], 1)
+            self.assertEqual(snapshot["last_error_category"], "RuntimeError")
+        finally:
+            sweeper.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

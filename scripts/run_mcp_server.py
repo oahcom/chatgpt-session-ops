@@ -36,6 +36,10 @@ from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.mcp_events import MCPEventsStore
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
+from src.session_ops.terminal_predicate import (
+    ExecutionReconcileSweeper,
+    ExecutionUnknownReconciler,
+)
 
 
 MEMORY_STDIO_ENV = "SO_MCP_MEMORY_STDIO"
@@ -819,6 +823,11 @@ def create_application(
     background_tasks: list[Any] = []
     if isinstance(session_ops, ChatGPTDirectClient):
         background_tasks.append(session_ops)
+
+    reconciler = ExecutionUnknownReconciler(store.connection_factory())
+    reconcile_sweeper = ExecutionReconcileSweeper(reconciler)
+    background_tasks.append(reconcile_sweeper)
+
     readiness_snapshot = None
     if events_store is not None:
         def authorize_event(
@@ -838,6 +847,7 @@ def create_application(
             return {
                 "store": events_store.health_snapshot(),
                 "dispatcher": dispatcher.health_snapshot(),
+                "reconcile_sweeper": reconcile_sweeper.health_snapshot(),
             }
 
     mcp_app = build_mcp_server(service, verifier, events_store=events_store)

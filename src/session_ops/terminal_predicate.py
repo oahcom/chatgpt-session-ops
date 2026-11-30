@@ -995,3 +995,111 @@ def terminal_evidence_digest(evidence: TerminalEvidence) -> str:
         ensure_ascii=True,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+class ExecutionReconcileSweeper:
+    """Continuously sweep deadline-expired execution attempts in the background."""
+
+    def __init__(
+        self,
+        reconciler,
+        *,
+        poll_seconds: int = 30,
+        batch_size: int = 100,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        if (
+            isinstance(poll_seconds, bool)
+            or not isinstance(poll_seconds, int)
+            or poll_seconds <= 0
+        ):
+            raise ValueError("poll_seconds must be a positive integer")
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or batch_size <= 0
+        ):
+            raise ValueError("batch_size must be a positive integer")
+
+        import logging
+        import threading
+        import time
+
+        self._reconciler = reconciler
+        self._poll_seconds = poll_seconds
+        self._batch_size = batch_size
+        self._clock = clock or time.time
+        self._logging = logging
+        self._threading = threading
+        self._lock = threading.Lock()
+        self._stop_event = None
+        self._thread = None
+        self._last_loop_at = None
+        self._consecutive_errors = 0
+        self._swept_total = 0
+        self._last_error_category = None
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            stop_event = self._threading.Event()
+            thread = self._threading.Thread(
+                target=self._run,
+                args=(stop_event,),
+                name="execution-reconcile",
+                daemon=False,
+            )
+            self._stop_event = stop_event
+            self._thread = thread
+            thread.start()
+
+    def _run(self, stop_event) -> None:
+        while not stop_event.is_set():
+            try:
+                now = int(self._clock())
+                swept = self._reconciler.sweep(now, self._batch_size)
+                with self._lock:
+                    self._last_loop_at = now
+                    self._swept_total += swept
+                    self._consecutive_errors = 0
+                    self._last_error_category = None
+            except Exception as exc:
+                category = type(exc).__name__
+                with self._lock:
+                    self._consecutive_errors += 1
+                    self._last_error_category = category
+                self._logging.error(
+                    "Execution reconcile sweep failed (%s)",
+                    category,
+                )
+            if stop_event.wait(self._poll_seconds):
+                break
+
+    def stop(self) -> None:
+        with self._lock:
+            stop_event = self._stop_event
+            thread = self._thread
+            if stop_event is None or thread is None:
+                return
+            stop_event.set()
+
+        thread.join(timeout=30)
+        if thread.is_alive():
+            raise RuntimeError("execution reconcile sweeper did not stop")
+
+        with self._lock:
+            if self._thread is thread:
+                self._thread = None
+                self._stop_event = None
+
+    def health_snapshot(self) -> dict:
+        with self._lock:
+            thread = self._thread
+            return {
+                "running": bool(thread is not None and thread.is_alive()),
+                "last_loop_at": self._last_loop_at,
+                "consecutive_errors": self._consecutive_errors,
+                "swept_total": self._swept_total,
+                "last_error_category": self._last_error_category,
+            }
