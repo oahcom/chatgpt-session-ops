@@ -24,15 +24,179 @@ class Store:
 
 
 class MCPEventDispatcherTests(unittest.TestCase):
+    def test_default_batch_and_global_concurrency_are_bounded(self):
+        class ConcurrentStore:
+            def __init__(self):
+                self.active = self.maximum = self.completed = 0
+                self.lock = threading.Lock()
+                self.finished = threading.Event()
+
+            def cleanup_expired(self):
+                return {}
+
+            def deliver_pending(self, *, limit, authorize=None):
+                self.asserted_limit = limit
+                with self.lock:
+                    if self.completed >= 32:
+                        self.finished.set()
+                        return 0
+                    self.active += 1
+                    self.maximum = max(self.maximum, self.active)
+                time.sleep(0.01)
+                with self.lock:
+                    self.completed += 1
+                    self.active -= 1
+                    if self.completed >= 32:
+                        self.finished.set()
+                return 1
+
+        store = ConcurrentStore()
+        dispatcher = MCPEventDispatcher(store, cleanup_interval_seconds=3600)
+        self.assertEqual(dispatcher.delivery_batch_size, 32)
+        self.assertEqual(dispatcher.poll_seconds, 5.0)
+        dispatcher.start()
+        try:
+            self.assertTrue(store.finished.wait(3))
+            self.assertGreater(store.maximum, 1)
+            self.assertLessEqual(store.maximum, 8)
+            self.assertEqual(store.completed, 32)
+        finally:
+            dispatcher.stop()
+
+    def test_batch_upper_bound_is_128(self):
+        with self.assertRaises(ValueError):
+            MCPEventDispatcher(Store(), delivery_batch_size=129)
+        self.assertEqual(MCPEventDispatcher(Store(), delivery_batch_size=128).delivery_batch_size, 128)
+
+    def test_wakeup_hint_triggers_immediate_scan(self):
+        class WakeStore(Store):
+            def set_dispatcher_wakeup(self, callback):
+                self.wakeup = callback
+
+        store = WakeStore()
+        dispatcher = MCPEventDispatcher(store, poll_seconds=5, cleanup_interval_seconds=3600)
+        dispatcher.start()
+        try:
+            deadline = time.monotonic() + 1
+            while not hasattr(store, "wakeup") and time.monotonic() < deadline:
+                time.sleep(0.005)
+            before = len(store.delivery_calls)
+            store.wakeup()
+            deadline = time.monotonic() + 1
+            while len(store.delivery_calls) == before and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreater(len(store.delivery_calls), before)
+        finally:
+            dispatcher.stop()
+
+    def test_condition_generation_closes_scan_to_wait_notification_race(self):
+        """A commit+notify at the wait boundary must cause an immediate rescan."""
+        about_to_wait = threading.Event()
+        allow_wait = threading.Event()
+        producer_started = threading.Event()
+        second_scan = threading.Event()
+
+        class GatedCondition(threading.Condition):
+            def wait(self, timeout=None):
+                # Dispatcher owns the condition lock after checking the
+                # generation predicate but before Condition.wait releases it.
+                about_to_wait.set()
+                if not allow_wait.wait(2):
+                    raise AssertionError("test did not release condition wait gate")
+                return super().wait(timeout)
+
+        class TransactionalStore(Store):
+            def __init__(self):
+                super().__init__()
+                self.wakeup = None
+                self.calls = 0
+                self.persisted = False
+
+            def set_dispatcher_wakeup(self, callback):
+                self.wakeup = callback
+
+            def deliver_pending(self, *, limit, authorize=None):
+                self.calls += 1
+                if self.calls == 1:
+                    return 0
+                if self.persisted:
+                    second_scan.set()
+                    self.persisted = False
+                    return 1
+                return 0
+
+            def commit_then_notify(self):
+                # Model durable visibility before invoking the post-commit hook.
+                self.persisted = True
+                self.wakeup()
+
+        store = TransactionalStore()
+        dispatcher = MCPEventDispatcher(
+            store, poll_seconds=5, delivery_batch_size=1,
+            cleanup_interval_seconds=3600,
+        )
+        dispatcher._wakeup_condition = GatedCondition()
+        dispatcher.start()
+        try:
+            self.assertTrue(about_to_wait.wait(1), "dispatcher did not reach wait boundary")
+
+            def producer():
+                producer_started.set()
+                store.commit_then_notify()
+
+            producer_thread = threading.Thread(target=producer)
+            producer_thread.start()
+            self.assertTrue(producer_started.wait(1))
+            # Condition.wait atomically releases the lock; producer can then
+            # increment generation and notify without a check/wait gap.
+            allow_wait.set()
+            self.assertTrue(second_scan.wait(1), "committed event was not scanned immediately")
+            producer_thread.join(timeout=1)
+            self.assertFalse(producer_thread.is_alive())
+            self.assertGreaterEqual(store.calls, 2)
+        finally:
+            allow_wait.set()
+            dispatcher.stop()
+
+    def test_lost_wakeup_recovers_on_periodic_scan(self):
+        class DelayedStore(Store):
+            def __init__(self):
+                super().__init__()
+                self.calls = 0
+
+            def deliver_pending(self, *, limit, authorize=None):
+                self.calls += 1
+                if self.calls >= 2:
+                    self.delivered.set()
+                return 0
+
+        store = DelayedStore()
+        dispatcher = MCPEventDispatcher(store, poll_seconds=0.05, cleanup_interval_seconds=3600)
+        dispatcher.start()
+        try:
+            self.assertTrue(store.delivered.wait(1))
+            self.assertGreaterEqual(store.calls, 2)
+        finally:
+            dispatcher.stop()
+
     def test_dispatcher_logs_exception_categories_without_callback_urls(self):
         sensitive_url = "https://events.example.test/callback/opaque-secret-token"
 
         class FailingStore:
+            def __init__(self):
+                self.delivery_calls = 0
+                self.lock = threading.Lock()
+
             def cleanup_expired(self):
                 raise RuntimeError(sensitive_url)
 
             def deliver_pending(self, *, limit, authorize=None):
-                raise OSError(sensitive_url)
+                with self.lock:
+                    self.delivery_calls += 1
+                    first = self.delivery_calls == 1
+                if first:
+                    raise OSError(sensitive_url)
+                return 0
 
         class OneIterationStopEvent:
             def __init__(self):
@@ -40,7 +204,7 @@ class MCPEventDispatcherTests(unittest.TestCase):
 
             def is_set(self):
                 self.calls += 1
-                return self.calls > 4
+                return self.calls > 5
 
             def wait(self, _timeout):
                 return None
