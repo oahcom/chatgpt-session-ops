@@ -120,6 +120,10 @@ class TestEventsEncryptionKey(unittest.TestCase):
         return self.path
 
     def test_accepts_only_the_two_documented_owner_modes(self):
+        if not getattr(os, "O_NOFOLLOW", 0):
+            with self.assertRaisesRegex(RuntimeError, "lacks O_NOFOLLOW support"):
+                _load_events_encryption_key(str(self.write_key(0o400)))
+            return
         for mode in (0o400, 0o600):
             with self.subTest(mode=oct(mode)):
                 self.write_key(mode)
@@ -145,6 +149,87 @@ class TestEventsEncryptionKey(unittest.TestCase):
         link.symlink_to(self.path)
         with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):
             _load_events_encryption_key(str(link))
+
+    def test_missing_o_nofollow_fails_before_open(self):
+        self.write_key(0o400)
+        with mock.patch("scripts.run_mcp_server.os.O_NOFOLLOW", None), mock.patch(
+            "scripts.run_mcp_server.os.open"
+        ) as open_file:
+            with self.assertRaisesRegex(RuntimeError, "lacks O_NOFOLLOW support"):
+                _load_events_encryption_key(str(self.path))
+        open_file.assert_not_called()
+
+    def test_missing_or_zero_o_nonblock_fails_before_open(self):
+        self.write_key(0o400)
+
+        with mock.patch("scripts.run_mcp_server.os.open") as open_file:
+            original = os.O_NONBLOCK
+            delattr(os, "O_NONBLOCK")
+            try:
+                with self.assertRaisesRegex(RuntimeError, "lacks O_NONBLOCK support"):
+                    _load_events_encryption_key(str(self.path))
+            finally:
+                os.O_NONBLOCK = original
+        open_file.assert_not_called()
+
+        with mock.patch("scripts.run_mcp_server.os.O_NONBLOCK", 0), mock.patch(
+            "scripts.run_mcp_server.os.open"
+        ) as open_file:
+            with self.assertRaisesRegex(RuntimeError, "lacks O_NONBLOCK support"):
+                _load_events_encryption_key(str(self.path))
+        open_file.assert_not_called()
+
+    def test_fifo_replacement_after_lstat_is_nonblocking_and_rejected(self):
+        self.write_key(0o400)
+        real_lstat = Path.lstat
+        real_open = os.open
+        observed = {}
+
+        def replace_with_fifo_after_lstat(path, *args, **kwargs):
+            metadata = real_lstat(path, *args, **kwargs)
+            if path == self.path:
+                self.path.unlink()
+                os.mkfifo(self.path, 0o600)
+            return metadata
+
+        def tracked_open(path, flags, *args, **kwargs):
+            observed["flags"] = flags
+            return real_open(path, flags, *args, **kwargs)
+
+        started = time.monotonic()
+        with mock.patch(
+            "scripts.run_mcp_server.Path.lstat",
+            autospec=True,
+            side_effect=replace_with_fifo_after_lstat,
+        ), mock.patch("scripts.run_mcp_server.os.open", side_effect=tracked_open):
+            with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):
+                _load_events_encryption_key(str(self.path))
+        elapsed = time.monotonic() - started
+
+        self.assertIn("flags", observed)
+        self.assertTrue(observed["flags"] & os.O_NONBLOCK)
+        self.assertLess(elapsed, 1.0, "FIFO replacement must be rejected without blocking")
+
+    def test_rejects_regular_file_replaced_after_lstat(self):
+        self.write_key(0o400)
+        replacement = self.tmp / "replacement.key"
+        replacement.write_bytes(self.key)
+        replacement.chmod(0o400)
+        real_lstat = Path.lstat
+
+        def replace_regular_file_after_lstat(path):
+            metadata = real_lstat(path)
+            if path == self.path:
+                os.replace(replacement, self.path)
+            return metadata
+
+        with mock.patch(
+            "scripts.run_mcp_server.Path.lstat",
+            autospec=True,
+            side_effect=replace_regular_file_after_lstat,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):
+                _load_events_encryption_key(str(self.path))
 
     def test_rejects_directory(self):
         with self.assertRaisesRegex(RuntimeError, "regular non-symlink"):

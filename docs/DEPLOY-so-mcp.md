@@ -584,13 +584,24 @@ old encrypted subscriptions active.
 running and returns bounded aggregate data: pending/sending/delivered/failed
 counts, oldest pending age, retry exhaustion, attempt totals, active/expired
 subscriptions, subscription refreshes, callback challenge-verification
-failures, last delivery status classes, callback latency/status counters for
-the current process, SQLite busy errors, secret-decryption failures, and
-database/WAL byte sizes. Dispatcher logs record exception categories only;
+failures, `events_without_subscribers` (completion outbox rows with no
+matching delivery row), last delivery status classes, callback latency/status
+counters for the current process, SQLite busy errors, secret-decryption
+failures, and database/WAL byte sizes. Dispatcher logs record exception categories only;
 they deliberately omit exception text because network errors can contain
 callback URLs. The endpoint never returns event IDs, WorkItem IDs, principal
 IDs, callback URLs, signing secrets, or payload contents. When Events are
 disabled, `/readyz` returns `events.enabled=false` and HTTP 200.
+
+Outbound callback URL validation checks every A/AAAA answer, inspects
+embedded IPv4 locators in 6to4, Teredo, ISATAP, the RFC 6052 NAT64 well-known
+prefix and IPv4-mapped IPv6 addresses (while rejecting the RFC 8215 local-use
+NAT64 prefix), pins the validated destination while retaining TLS hostname verification,
+and refuses HTTP redirects. This generic validator cannot infer arbitrary
+network-specific RFC 6052 prefixes; if the deployment uses one, explicitly
+block it at egress or add it to a configured destination policy before
+exposing callback delivery. Do not weaken these checks or add an alternate
+callback transport without a separate SSRF review.
 
 Check readiness from the host:
 
@@ -603,8 +614,18 @@ journalctl -u so-mcp.service --since -15min --no-pager
 Investigate when `dispatcher.running=false` while pending deliveries exist,
 `oldest_pending_age_seconds` remains above 120, `retry_exhausted` is nonzero,
 or callback 4xx/5xx, 410, 413, SQLite-busy, or secret-decryption counters
-increase. Check callback reachability and subscription expiry first. Do not
-replay the historical legacy Sender Outbox. Do not manually edit delivery
+increase. Check callback reachability and subscription expiry first.
+
+If `events_without_subscribers` increases while the product flow expects a
+completion notification in the initiating Work conversation, verify that the
+subscription was created and is still active before the WorkItem transition.
+Treat this as a fan-out/registration gap, not a failed delivery: there is no
+delivery row to retry. Do not replay the event cursor or manufacture a
+delivery. Restore the authorized subscription for future events, record the
+missed completion for operator reconciliation, and keep the aggregate metric
+free of event, WorkItem, principal, and callback identifiers.
+
+Do not replay the historical legacy Sender Outbox. Do not manually edit delivery
 leases or encrypted subscription rows. For a dispatcher crash, preserve the
 database/key pair, inspect the secret-free `/readyz` snapshot and journal,
 then restart the single MCP service in the approved window; leases recover
@@ -631,18 +652,19 @@ worker, scheduler, queue, or external metrics dependency.
 
 The MCP resource metadata advertises the existing scopes
 `session_ops.chatgpt.session.read` and `session_ops.chatgpt.session.write`.
-The ChatGPT session tools use this dedicated scope pair: create/send require
-`session_ops.chatgpt.session.write`; list/job.get/read require
-`session_ops.chatgpt.session.read`. Events reuse the same authorization
-contract and do not introduce a separate OAuth scope: `events/list` requires
-the read scope, while `events/subscribe` and `events/unsubscribe` require the
-write scope. The private `work_item.submit` admission tool separately requires
-both `session_ops.work_item.write` and `session_ops.chatgpt.session.write`, and is
-restricted to the authenticated WorkItem owner and an existing owner-bound
-SessionLink. `work_item.finish` requires `session_ops.work_item.write` and is
-additionally restricted to the immutable WorkItem owner. This is only the
-resource-server contract; it does not prove that the configured authorization
-server/client actually issues those scopes.
+Events do not introduce a separate OAuth scope: `events/list` requires the
+read scope, while `events/subscribe` and `events/unsubscribe` require the
+write scope. The ChatGPT-facing tools use the dedicated ChatGPT session
+scopes: `chatgpt.session.create/send` require
+`session_ops.chatgpt.session.write`; `chatgpt.session.list/read` and
+`chatgpt.job.get` require `session_ops.chatgpt.session.read`. The private
+`work_item.submit` admission requires both `session_ops.work_item.write`
+and `session_ops.chatgpt.session.write`, and is restricted to the
+authenticated WorkItem owner and an existing owner-bound SessionLink.
+`work_item.finish` requires `session_ops.work_item.write` and is additionally
+restricted to the immutable WorkItem owner. This is only the resource-server
+contract; it does not prove that the configured authorization server/client
+actually issues those scopes.
 
 Before enabling Events, obtain a token through the real ChatGPT OAuth flow
 and verify (without logging the token) that its verified `scope` claim
