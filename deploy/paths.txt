@@ -21,6 +21,7 @@ src/session_ops/event_consumer.py
 src/session_ops/memory_adapter_client.py
 src/session_ops/work_items.py
 src/session_ops/session_retirement.py
+src/session_ops/session_rotation.py
 src/session_ops/sqlite_security.py
 src/session_ops/wakeup.py
 
