@@ -142,6 +142,14 @@ TOOL_REQUIRED_SCOPES = {
     ),
     "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
+    "session.deliverability": (
+        "session_ops.session.read",
+        "session_ops.work_item.read",
+    ),
+    "session.rotation.get": (
+        "session_ops.session.read",
+        "session_ops.work_item.read",
+    ),
     "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
@@ -897,7 +905,6 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
             PinnedConnection,
             request,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 

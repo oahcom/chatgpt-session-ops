@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -249,6 +248,7 @@ def classify_send_failure(stdout, returncode, verdict=None):
 
 def _run_session_transport(
     transport_input, *, runner=subprocess.run, reply_reader=None,
+    artifact_dir: str | Path | None = None,
 ):
     """Send one prompt through the real CLI and read its archived assistant reply."""
     root = Path(__file__).resolve().parents[2]
@@ -260,9 +260,16 @@ def _run_session_transport(
     if not message.endswith("\n"):
         message += "\n"
 
-    with tempfile.TemporaryDirectory(prefix="session-wakeup-") as temp_dir:
-        prompt = Path(temp_dir) / ("wakeup-" + uuid.uuid4().hex + ".txt")
-        log = Path(temp_dir) / "send.log"
+    if artifact_dir is None:
+        temp_context = tempfile.TemporaryDirectory(prefix="session-wakeup-")
+        temp_dir = Path(temp_context.name)
+    else:
+        temp_dir = Path(artifact_dir)
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        temp_context = None
+    try:
+        prompt = temp_dir / "wakeup.txt"
+        log = temp_dir / "send.log"
         prompt.write_bytes(message.encode("utf-8"))
 
         command = [
@@ -352,12 +359,16 @@ def _run_session_transport(
             ) from exc
 
         return conversation_id, reply
+    finally:
+        if temp_context is not None:
+            temp_context.cleanup()
 
 
 def send_session_wakeup(
     payload, *, work_item_id, account, target_role,
     transport: Callable[[Mapping[str, Any]], Any] | None = None,
     runner=subprocess.run, reply_reader=None,
+    artifact_dir: str | Path | None = None,
 ):
     state = validate_wakeup_state(dict(payload))
     request = build_transport_input(
@@ -370,6 +381,7 @@ def send_session_wakeup(
     else:
         _conversation_id, response = _run_session_transport(
             request, runner=runner, reply_reader=reply_reader,
+            artifact_dir=artifact_dir,
         )
 
     try:

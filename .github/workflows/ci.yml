@@ -9,6 +9,12 @@ permissions:
   contents: read
 
 env:
+  # Intentionally pinned to the adjudicated legacy v0.1 baseline.
+  # This job verifies SO client store/retrieve and WorkItem/session isolation only.
+  # It does NOT exercise MA capability verification: the SO client command below
+  # does not pass --capability-key-file or --require-capability, and the SO client
+  # does not attach a capability to requests.
+  # Capability interoperability is tested by "cross-repository contract (pinned MA)".
   # Pin the paired MA follow-up so this E2E gate exercises the exact JSON-depth
   # and UTC timestamp implementation reviewed in ai-memory-adapter PR #45.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
@@ -511,7 +517,7 @@ jobs:
             tests.test_mcp_events_poc
 
   e2e:
-    name: e2e against real memory-stdio
+    name: e2e against real memory-stdio (legacy v0.1; no capability coverage)
     needs: unit
     runs-on: ubuntu-latest
     steps:

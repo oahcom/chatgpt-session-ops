@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sqlite3
 import stat
@@ -227,6 +228,11 @@ class ChatGPTDirectClient:
         allow_multi_worker: bool = False,
         enable_async_harvest: bool = False,
         submitting_timeout_seconds: float = 180.0,
+        pre_submit_transient_retries: int = 2,
+        pre_submit_retry_base_delay: float = 0.25,
+        pre_submit_retry_max_delay: float = 1.5,
+        sleep_fn=None,
+        jitter_fn=None,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -263,6 +269,25 @@ class ChatGPTDirectClient:
         self.submitting_timeout_seconds = max(1.0, float(submitting_timeout_seconds))
         self._active_job_workers = set()
         self._active_job_workers_lock = threading.RLock()
+        self._pre_submit_transient_retries = max(
+            0, int(pre_submit_transient_retries)
+        )
+        try:
+            retry_base_delay = float(pre_submit_retry_base_delay)
+            if not math.isfinite(retry_base_delay):
+                retry_base_delay = 0.25
+        except (TypeError, ValueError, OverflowError):
+            retry_base_delay = 0.25
+        self._pre_submit_retry_base_delay = max(0.0, retry_base_delay)
+        try:
+            retry_max_delay = float(pre_submit_retry_max_delay)
+            if not math.isfinite(retry_max_delay):
+                retry_max_delay = 1.5
+        except (TypeError, ValueError, OverflowError):
+            retry_max_delay = 1.5
+        self._pre_submit_retry_max_delay = max(0.0, retry_max_delay)
+        self._sleep_fn = sleep_fn or time.sleep
+        self._jitter_fn = jitter_fn or random.uniform
         self._db_lock = threading.RLock()
         self._job_waiters = threading.Condition()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
@@ -1524,6 +1549,91 @@ class ChatGPTDirectClient:
                 cooldown_seconds=requested_cooldown,
             )
         return cooldown_persisted
+
+    def _pre_submit_retry_delay(self, retry_number: int) -> float:
+        ceiling = min(
+            self._pre_submit_retry_max_delay,
+            self._pre_submit_retry_base_delay * (2 ** max(0, retry_number - 1)),
+        )
+        if ceiling <= 0:
+            return 0.0
+        try:
+            delay = float(self._jitter_fn(0.0, ceiling))
+        except (TypeError, ValueError, OverflowError):
+            delay = ceiling
+        if not math.isfinite(delay):
+            delay = ceiling
+        return max(0.0, min(delay, ceiling))
+
+    def _pre_submit_retry_state_allows(
+        self,
+        job_id: str,
+        *,
+        attempt_id: str | None = None,
+        require_prepared_receipt: bool = False,
+    ) -> bool:
+        """Re-read durable state before a pre-submit retry.
+
+        A lower-level NOT_SUBMITTED signal is insufficient on its own:
+        a previous attempt may already have crossed the durable POST boundary.
+        """
+        try:
+            with self._db_lock, self._connect() as conn:
+                job = conn.execute(
+                    """
+                    SELECT status, submitted_at, outcome_unknown,
+                           active_attempt_id
+                    FROM chatgpt_jobs
+                    WHERE job_id=?
+                    """,
+                    (job_id,),
+                ).fetchone()
+                if job is None:
+                    return False
+                if (
+                    job["status"] != "running"
+                    or job["submitted_at"] is not None
+                    or bool(job["outcome_unknown"])
+                ):
+                    return False
+                if attempt_id is not None and job["active_attempt_id"] != attempt_id:
+                    return False
+                if require_prepared_receipt:
+                    if not attempt_id:
+                        return False
+                    receipt = conn.execute(
+                        """
+                        SELECT state
+                        FROM chatgpt_session_create_receipts
+                        WHERE job_id=? AND attempt_id=?
+                        """,
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if receipt is None or receipt["state"] != "PREPARED":
+                        return False
+                return True
+        except (sqlite3.Error, KeyError, TypeError):
+            # Fail closed: a failed durable-state check must never authorize replay.
+            return False
+
+    @staticmethod
+    def _is_pre_submit_transient_requirements_failure(api, status) -> bool:
+        stage = getattr(api, "last_send_stage", None)
+        if stage != "requirements":
+            return False
+        certainty = getattr(api, "last_send_certainty", None)
+        if certainty != "NOT_SUBMITTED":
+            return False
+        failure_status = getattr(api, "last_failure_status", None)
+        if failure_status is not None:
+            status = failure_status
+        return (
+            status == 0
+            or (
+                type(status) is int
+                and status >= 500
+            )
+        )
 
     def _load_rotation_state(self):
         """Read account rotation state before any send; failures are pre-submit."""
@@ -4100,17 +4210,67 @@ class ChatGPTDirectClient:
                         },
                         "account": None if requested == "auto" else requested,
                     }
-                    if "primary_pool" in inspect.signature(self._cli.create_chat_rotating).parameters:
-                        create_kwargs["primary_pool"] = active
-                        exit_code = self._cli.create_chat_rotating(prompt_path, **create_kwargs)
-                    else:
-                        with self._rotation_lock:
-                            previous_pool = self._cli.ROTATION_PRIMARY
-                            self._cli.ROTATION_PRIMARY = active
-                            try:
-                                exit_code = self._cli.create_chat_rotating(prompt_path, **create_kwargs)
-                            finally:
-                                self._cli.ROTATION_PRIMARY = previous_pool
+                    supports_primary_pool = (
+                        "primary_pool"
+                        in inspect.signature(
+                            self._cli.create_chat_rotating
+                        ).parameters
+                    )
+                    retry_number = 0
+                    while True:
+                        # For auto, rotate the candidate priority without
+                        # changing the durable attempt identity or allowed set.
+                        candidate_pool = active
+                        if requested == "auto" and active and retry_number:
+                            offset = retry_number % len(active)
+                            candidate_pool = active[offset:] + active[:offset]
+
+                        if supports_primary_pool:
+                            create_kwargs["primary_pool"] = candidate_pool
+                            exit_code = self._cli.create_chat_rotating(
+                                prompt_path, **create_kwargs
+                            )
+                        else:
+                            with self._rotation_lock:
+                                previous_pool = self._cli.ROTATION_PRIMARY
+                                self._cli.ROTATION_PRIMARY = candidate_pool
+                                try:
+                                    exit_code = self._cli.create_chat_rotating(
+                                        prompt_path, **create_kwargs
+                                    )
+                                finally:
+                                    self._cli.ROTATION_PRIMARY = previous_pool
+
+                        if exit_code != 4:
+                            break
+                        attempts = create_result.get("attempts") or []
+                        last_attempt = attempts[-1] if attempts else {}
+                        failure_status = last_attempt.get("status")
+                        transient = (
+                            last_attempt.get("stage") == "requirements"
+                            and last_attempt.get("submitted") is False
+                            and (
+                                failure_status == 0
+                                or (
+                                    type(failure_status) is int
+                                    and failure_status >= 500
+                                )
+                            )
+                        )
+                        if (
+                            not transient
+                            or retry_number >= self._pre_submit_transient_retries
+                            or not self._pre_submit_retry_state_allows(
+                                job_id,
+                                attempt_id=row["active_attempt_id"],
+                                require_prepared_receipt=True,
+                            )
+                        ):
+                            break
+                        retry_number += 1
+                        delay = self._pre_submit_retry_delay(retry_number)
+                        if delay:
+                            self._sleep_fn(delay)
                     if exit_code == 5:
                         failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
                         failed_account = failure.get("account")
@@ -4304,15 +4464,50 @@ class ChatGPTDirectClient:
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
         with conv_lock, acct_lock:
-            try:
-                status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
-            except Exception as exc:
+            retry_number = 0
+            while True:
+                if retry_number > 0:
+                    api = self._cli.ChatGPTAPI(account=account)
+                    if self.enable_async_harvest:
+                        api.fast_submit = True
+                        api.last_fast_submit_acked = False
+                send_exception = None
+                try:
+                    status, path, conv = self._cli.send_prompt(
+                        api, conversation_id, prompt_path
+                    )
+                except Exception as exc:
+                    send_exception = exc
+                    failure_status = getattr(api, "last_failure_status", None)
+                    if failure_status is None:
+                        failure_status = getattr(api, "last_status", 0)
+                    status = failure_status
+
                 failure_status = getattr(api, "last_failure_status", None)
-                if failure_status is None:
-                    failure_status = getattr(api, "last_status", 0)
-                if self._is_known_not_submitted(api, failure_status):
-                    raise self._known_send_failure(api, failure_status) from exc
-                raise
+                effective_status = status if failure_status is None else failure_status
+                transient = (
+                    self._is_pre_submit_transient_requirements_failure(
+                        api, status
+                    )
+                    and effective_status == 0
+                )
+                may_retry = (
+                    transient
+                    and retry_number < self._pre_submit_transient_retries
+                    and self._is_known_not_submitted(api, status)
+                    and self._pre_submit_retry_state_allows(row["job_id"])
+                )
+                if not may_retry:
+                    if send_exception is not None:
+                        if self._is_known_not_submitted(api, status):
+                            raise self._known_send_failure(api, status) from send_exception
+                        raise send_exception
+                    break
+
+                retry_number += 1
+                delay = self._pre_submit_retry_delay(retry_number)
+                if delay:
+                    self._sleep_fn(delay)
         if (
             self.enable_async_harvest
             and status == 200
