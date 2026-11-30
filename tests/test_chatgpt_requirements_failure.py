@@ -156,6 +156,124 @@ def test_requirements_failures_are_known_pre_post_failures():
             sleep.assert_not_called()
 
 
+def test_attempt_create_persists_create_callbacks_with_pinned_account_and_message_id():
+    api = RequirementsFailureAPI(200)
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+    events = []
+
+    def fake_send_prompt(_api, *_args, **kwargs):
+        message_id = _api.last_user_message_id
+        assert kwargs["before_post"] is not None
+        assert kwargs["on_submitted"] is not None
+        kwargs["before_post"](message_id)
+        kwargs["on_submitted"](message_id, 200, {"x-test": "accepted"})
+        return 200, "reply.md", "conversation-id"
+
+    context = {
+        "before_post": lambda account, message_id: events.append(("before", account, message_id)),
+        "on_submitted": lambda account, message_id, status, headers: events.append(
+            ("submitted", account, message_id, status, headers)
+        ),
+    }
+    with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+            mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt):
+        status, conv = sender._attempt_create(
+            state, "acct1", "prompt.md", attempts, work_item_context=context
+        )
+
+    assert status == 200
+    assert conv == "conversation-id"
+    assert len(events) == 2
+    assert events[0][0:2] == ("before", "acct1")
+    assert events[1][0:2] == ("submitted", "acct1")
+    assert events[0][2] == events[1][2]
+    assert sender.uuid.UUID(events[0][2]).version == 4
+    assert events[1][3:] == (200, {"x-test": "accepted"})
+
+
+def test_reconcile_session_create_is_get_only_and_binds_exact_prompt_and_terminal_child(tmp_path):
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    user_message_id = "123e4567-e89b-42d3-a456-426614174000"
+    assistant_message_id = "123e4567-e89b-42d3-a456-426614174002"
+    submitted_at = "2026-11-29T17:31:00Z"
+    submitted_epoch = sender.datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
+    mapping = {
+        "conversation_id": conversation_id,
+        "mapping": {
+            "root": {"id": "root", "parent": None, "message": None},
+            "user": {
+                "id": user_message_id, "parent": "root",
+                "message": {
+                    "id": user_message_id, "author": {"role": "user"},
+                    "content": {"content_type": "text", "parts": ["ping"]},
+                    "create_time": submitted_epoch + 1,
+                },
+            },
+            "assistant": {
+                "id": assistant_message_id, "parent": user_message_id,
+                "message": {
+                    "id": assistant_message_id, "author": {"role": "assistant"},
+                    "content": {"content_type": "text", "parts": ["pong"]},
+                    "create_time": submitted_epoch + 2,
+                    "status": "finished_successfully", "end_turn": True, "recipient": "all",
+                },
+            },
+        },
+    }
+
+    class FakeAPI:
+        account = "acct1"
+
+        def __init__(self):
+            self.gets = []
+            self.saved = []
+            self._last_reply_text = None
+
+        def list_conversations(self, page_size, max_pages):
+            assert page_size == 100 and max_pages == 100
+            return ([{"id": conversation_id, "updated": submitted_epoch + 3}], 200, "")
+
+        def req(self, method, url, timeout):
+            self.gets.append((method, url))
+            return 200, sender.json.dumps(mapping)
+
+        def harvest_mapping_checked(self, raw_body):
+            return "pong", True
+
+        def save_reply(self, conv_id, prompt_label, reply):
+            self.saved.append((conv_id, prompt_label, reply))
+            return str(tmp_path / "reply.md")
+
+    api = FakeAPI()
+    prompt_file = tmp_path / "prompt.md"
+    with mock.patch.object(
+        sender, "_read_work_item_reply_archive",
+        return_value={"archive_path": str(tmp_path / "reply.md"), "archive_sha256": "a" * 64, "archive_size": 10},
+    ):
+        result = sender.reconcile_session_create(
+            api, prompt_file, "ping", user_message_id, submitted_at
+        )
+    assert result["conversation_id"] == conversation_id
+    assert result["account"] == "acct1"
+    assert api.gets == [("GET", sender.API_BASE + "/backend-api/conversation/" + conversation_id)]
+    assert api.saved == [(conversation_id, "prompt.md", "pong")]
+
+    try:
+        with mock.patch.object(
+            sender, "_read_work_item_reply_archive",
+            return_value={"archive_path": str(tmp_path / "reply.md"), "archive_sha256": "a" * 64, "archive_size": 10},
+        ):
+            sender.reconcile_session_create(
+                FakeAPI(), prompt_file, "different prompt", user_message_id, submitted_at,
+                conversation_id=conversation_id,
+            )
+    except sender.WorkItemSubmitEvidenceError as exc:
+        assert exc.code == "OUTCOME_UNKNOWN"
+    else:
+        raise AssertionError("mismatched prompt was incorrectly reconciled")
+
+
 def test_attempt_create_cools_account_for_requirements_429():
     api = RequirementsFailureAPI(429, "rate limited")
     state = {"failures": {}, "unavailable": {}}
