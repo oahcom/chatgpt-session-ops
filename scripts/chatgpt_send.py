@@ -3088,10 +3088,10 @@ def purge_expired(st):
     return changed
 
 
-def rotation_plan(st):
+def rotation_plan(st, primary_pool=None):
     """轮转当前凭证根目录中有效的 acctN；冷却账号排到末尾。"""
     st = _as_dict(st)
-    primary = _rotation_primary()
+    primary = _rotation_primary(primary_pool=primary_pool)
     if not primary:
         return []
     cur = _as_int(st.get("cursor"), 0) % len(primary)
@@ -4252,6 +4252,24 @@ PROXY_AUTODETECT_PORTS = (7890, 7897, 10809, 1080, 8888)
 PROXY_BYPASS_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _PROXY_CACHE = {}
+_PROXY_CACHE_FILE_SIGNATURE = object()
+_UNSET = object()
+
+
+def _proxy_file_signature():
+    try:
+        stat = os.stat(PROXY_FILE)
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+def _invalidate_proxy_cache(signature=_UNSET):
+    global _PROXY_CACHE_FILE_SIGNATURE
+    _PROXY_CACHE.clear()
+    if signature is _UNSET:
+        signature = _proxy_file_signature()
+    _PROXY_CACHE_FILE_SIGNATURE = signature
 
 
 def normalize_proxy(url):
@@ -4336,8 +4354,11 @@ def _proxy_alive(url, host="chatgpt.com", port=443, timeout=6):
 
 def resolve_proxy_info(refresh=False):
     """返回 {url, source}；url 为空表示没有可用出口。结果进程内缓存。"""
+    signature = _proxy_file_signature()
+    if refresh or signature != _PROXY_CACHE_FILE_SIGNATURE:
+        _invalidate_proxy_cache(signature)
     if _PROXY_CACHE and not refresh:
-        return _PROXY_CACHE
+        return dict(_PROXY_CACHE)
     cfg = load_proxy_config()
     url, source = "", ""
     for key in ("CHATGPT_PROXY", "CHATGPT_PROXY_URL"):
@@ -9336,6 +9357,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         return "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE", None
 
     if failure_stage == "requirements" and status == 403:
+        _invalidate_proxy_cache()
         # L1 decision B: a requirements preflight 403 is an attempted
         # account for this create only. Record the pre-POST failure and let
         # the already-materialized rotation plan advance to its next distinct
@@ -9528,7 +9550,7 @@ def create_chat_rotating(
             raise ValueError("explicit account is not configured with valid credentials")
         plan = [account] if account not in operator_disabled and not is_unavailable(st, account) else []
     else:
-        plan = [a for a in rotation_plan(st) if a not in skipped]
+        plan = [a for a in rotation_plan(st, primary_pool=primary) if a not in skipped]
 
     print(
         "rotation plan: %s (cursor=%s)%s" % (
