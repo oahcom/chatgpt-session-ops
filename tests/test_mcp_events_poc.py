@@ -9,6 +9,7 @@ import tempfile
 import time
 import threading
 import unittest
+import uuid
 import urllib.error
 import urllib.request
 from contextlib import contextmanager
@@ -220,8 +221,49 @@ class MCPEventsStoreTests(unittest.TestCase):
             "delivery": self.delivery,
         })
 
-    def publish_job_completed(self, *args, **kwargs):
-        return self.store.publish_job_completed(*args, **kwargs)
+    def _insert_job_event_fixture(self, *args, **kwargs):
+        tenant_id, principal_id, job_id, summary = args[:4]
+        event_id = kwargs.get("event_id") or ("evt_test_" + uuid.uuid4().hex)
+        status = kwargs.get("status", "succeeded")
+        event_name = "chatgpt.job.completed"
+        data = {"job_id": job_id, "status": status, "summary": summary,
+                "completed_at": kwargs.get("completed_at", "2026-11-30T00:00:00Z")}
+        for key in ("error_code", "outcome_unknown", "source_conversation_ids"):
+            if kwargs.get(key) is not None:
+                data[key] = kwargs[key]
+        with self.store._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+            canonical_data = json.dumps(data, separators=(",", ":"), sort_keys=True)
+            if existing is not None and (
+                existing["tenant_id"], existing["principal_id"], existing["name"], existing["data_json"]
+            ) != (tenant_id, principal_id, event_name, canonical_data):
+                raise ValueError("event_id was reused with a different event")
+            if existing is None:
+                db.execute(
+                    "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (event_id, "test-fixture:event:" + event_id, tenant_id, principal_id,
+                     event_name, canonical_data,
+                     float(self.store.clock())),
+                )
+                subs = db.execute(
+                    "SELECT id,generation,arguments_json FROM event_subscriptions "
+                    "WHERE tenant_id=? AND principal_id=? AND name=? AND active=1",
+                    (tenant_id, principal_id, event_name),
+                ).fetchall()
+                for sub in subs:
+                    if json.loads(sub["arguments_json"]).get("job_id") not in (None, job_id):
+                        continue
+                    db.execute(
+                        "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                        "VALUES(?,?,'pending',?)", (event_id, sub["id"], sub["generation"]),
+                    )
+        self.store.notify_dispatcher()
+        return event_id
 
     def test_event_catalog_uses_job_filter_and_callback_as_destination(self):
         definition = next(
@@ -235,6 +277,22 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(set(input_properties), {"work_item_id"})
         self.assertNotIn("required", definition["inputSchema"])
         self.assertIn("Work chat that created the subscription", definition["description"])
+
+    def test_legacy_job_publisher_is_disabled_and_cannot_create_legacy_event_keys(self):
+        with self.store._db() as db:
+            before = db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0]
+        with self.assertRaisesRegex(RuntimeError, "legacy Job completion publishing is disabled"):
+            self.store.publish_job_completed(
+                "tenant-a", "issuer:user-a", "legacy-job", "must not publish",
+                event_id="evt_legacy_disabled",
+            )
+        with self.store._db() as db:
+            after = db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0]
+            legacy = db.execute(
+                "SELECT COUNT(*) FROM event_outbox WHERE event_key LIKE 'legacy:event:%'"
+            ).fetchone()[0]
+        self.assertEqual(after, before)
+        self.assertEqual(legacy, 0)
 
     def test_store_instances_share_lifecycle_lock_for_normalized_path_aliases(self):
         database_path = Path(self.db)
@@ -351,7 +409,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_sqlite_backup_restores_subscriptions_and_callback_secrets_with_same_key(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        self.store.publish_job_completed(
+        self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-backup", "Finished",
             event_id="evt_backup_restore",
         )
@@ -387,7 +445,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_lost_key_recovery_discards_subscriptions_but_preserves_workitem_events(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        self.store.publish_job_completed(
+        self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-key-loss", "Finished",
             event_id="evt_key_loss",
         )
@@ -406,7 +464,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id='evt_key_loss'").fetchone()[0], 1)
 
     def test_health_snapshot_counts_events_without_matching_subscribers(self):
-        self.publish_job_completed(
+        self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-no-subscribers", "Finished",
             event_id="evt_no_subscribers_private",
         )
@@ -421,7 +479,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_health_snapshot_reports_aggregate_delivery_metrics_without_identifiers(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        self.publish_job_completed(
+        self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-health", "Finished",
             event_id="evt_health_private",
         )
@@ -609,12 +667,22 @@ class MCPEventsStoreTests(unittest.TestCase):
                     },
                     "ttlMs": None,
                 })
-            event_id = store.publish_job_completed(
-                "tenant-a", "issuer:user-a", "job-cleanup", "Finished",
-                event_id="evt_cleanup_old",
-                completed_at="2027-01-01T00:00:00Z",
-                source_conversation_ids=["12345678-1234-4234-8234-123456789abc"],
-            )
+            event_id = "evt_cleanup_old"
+            with store._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (event_id, "test-fixture:event:" + event_id, "tenant-a", "issuer:user-a",
+                     "chatgpt.job.completed",
+                     json.dumps({"job_id": "job-cleanup", "status": "succeeded", "summary": "Finished",
+                                 "completed_at": "2027-01-01T00:00:00Z",
+                                 "source_conversation_ids": ["12345678-1234-4234-8234-123456789abc"]}),
+                     float(store.clock())),
+                )
+                for sub in db.execute("SELECT id,generation FROM event_subscriptions WHERE active=1"):
+                    db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                               "VALUES(?,?,'pending',?)", (event_id, sub["id"], sub["generation"]))
             self.assertEqual(store.deliver_pending(), 2)
             now[0] += 31 * 24 * 60 * 60
             result = store.cleanup_expired()
@@ -636,7 +704,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_delivery_is_blocked_when_job_access_has_been_revoked(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-revoked")
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-revoked", "Finished",
             event_id="evt_revoked_job",
         )
@@ -648,7 +716,9 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(checks, [{
             "tenant_id": "tenant-a",
             "principal_id": "issuer:user-a",
+            "event_name": "chatgpt.job.completed",
             "job_id": "job-revoked",
+            "work_item_id": None,
         }])
         self.assertEqual(len(self.callback.requests), 1)  # challenge only; event never sent
         with self.store._db() as db:
@@ -669,7 +739,7 @@ class MCPEventsStoreTests(unittest.TestCase):
                 "delivery": self.delivery,
                 "ttlMs": 60_000,
             })
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-expires-during-auth", "Finished",
             event_id="evt_expiry_during_auth",
         )
@@ -689,7 +759,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_transient_authorization_check_failure_retries_without_delivery(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-auth-transient")
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-auth-transient", "Finished",
             event_id="evt_auth_transient",
         )
@@ -710,7 +780,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_failed_terminal_event_is_delivered_with_error_metadata(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-failed")
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-failed", "Job failed with error code OUTCOME_UNKNOWN.",
             event_id="evt_failed_terminal", completed_at="2026-11-27T12:00:00Z",
             status="failed", error_code="OUTCOME_UNKNOWN", outcome_unknown=True,
@@ -729,7 +799,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         original_verify = self.store._verify_callback
         def complete_during_subscribe(*args):
             original_verify(*args)
-            event_ids.append(self.publish_job_completed(
+            event_ids.append(self._insert_job_event_fixture(
                 "tenant-a", "issuer:user-a", "task-fast", "Finished",
                 event_id="evt_fast_job_before_subscribe",
             ))
@@ -750,16 +820,16 @@ class MCPEventsStoreTests(unittest.TestCase):
         original_verify = self.store._verify_callback
         def publish_racing_events(*args):
             original_verify(*args)
-            event_ids.append(self.publish_job_completed(
+            event_ids.append(self._insert_job_event_fixture(
                 "tenant-a", "issuer:user-a", "task-match", "Finished", event_id="evt_own_match"
             ))
-            self.publish_job_completed(
+            self._insert_job_event_fixture(
                 "tenant-a", "issuer:user-a", "task-other", "Finished", event_id="evt_own_other"
             )
-            self.publish_job_completed(
+            self._insert_job_event_fixture(
                 "tenant-b", "issuer:user-a", "task-match", "Finished", event_id="evt_other_tenant"
             )
-            self.publish_job_completed(
+            self._insert_job_event_fixture(
                 "tenant-a", "issuer:other-user", "task-match", "Finished", event_id="evt_other_principal"
             )
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
@@ -771,7 +841,7 @@ class MCPEventsStoreTests(unittest.TestCase):
 
     def test_subscribe_backfill_does_not_replay_events_completed_before_request(self):
         now = int(self.store.clock())
-        old_event = self.publish_job_completed(
+        old_event = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "task-old", "Finished",
             event_id="evt_old_completion",
             completed_at="2026-11-25T00:00:00Z",
@@ -787,7 +857,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_event_is_persisted_then_delivered_with_standard_webhook_signature(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="task-1")
-        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "task-1", "Finished")
+        event_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "task-1", "Finished")
         self.assertEqual(self.store.deliver_pending(), 1)
         _, body, headers = self.callback.requests[-1]
         event = json.loads(body)
@@ -805,7 +875,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_retry_preserves_event_id_and_terminal_statuses_are_not_retried(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "task-2", "Finished")
+        event_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "task-2", "Finished")
         self.callback.fail_statuses = [503, 204]
         self.assertEqual(self.store.deliver_pending(), 0)
         with self.store._db() as db:
@@ -830,7 +900,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(self.store._decrypt_secret(refreshed["id"], row["secret_enc"]), new_secret)
         self.assertEqual(self.store._decrypt_secret(refreshed["id"], row["secret_prev_enc"]), old_secret)
         self.assertGreater(row["secret_prev_until"], int(self.store.clock()))
-        self.publish_job_completed("tenant-a", "issuer:user-a", "rotation-task", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "rotation-task", "Finished")
         self.assertEqual(self.store.deliver_pending(), 1)
         signatures = self.callback.requests[-1][2]["webhook-signature"].split()
         self.assertEqual(len(signatures), 2)
@@ -846,20 +916,20 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_task_filter_only_delivers_matching_task(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="only-this-task")
-        self.publish_job_completed("tenant-a", "issuer:user-a", "another-task", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "another-task", "Finished")
         self.assertEqual(self.store.deliver_pending(), 0)
-        self.publish_job_completed("tenant-a", "issuer:user-a", "only-this-task", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "only-this-task", "Finished")
         self.assertEqual(self.store.deliver_pending(), 1)
 
     def test_replayed_sender_event_is_idempotent_and_owner_bound(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-replay")
         args = ("tenant-a", "issuer:user-a", "job-replay", "Finished")
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             *args, event_id="evt_sender-stable-1", completed_at="2026-11-27T12:00:00Z"
         )
         self.assertEqual(
-            self.publish_job_completed(
+            self._insert_job_event_fixture(
                 *args, event_id="evt_sender-stable-1", completed_at="2026-11-27T12:00:00Z"
             ),
             event_id,
@@ -868,7 +938,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM event_deliveries WHERE event_id=?", (event_id,)).fetchone()[0], 1)
         with self.assertRaisesRegex(ValueError, "different event"):
-            self.publish_job_completed(
+            self._insert_job_event_fixture(
                 "tenant-b", "issuer:user-b", "job-replay", "Finished",
                 event_id=event_id, completed_at="2026-11-27T12:00:00Z",
             )
@@ -876,7 +946,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_committed_outbox_publish_notifies_dispatcher(self):
         wakeup = threading.Event()
         self.store.set_dispatcher_wakeup(wakeup)
-        self.publish_job_completed("tenant-a", "issuer:user-a", "job-wakeup-after-commit", "wake")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-wakeup-after-commit", "wake")
         self.assertTrue(wakeup.is_set())
 
     def test_same_job_events_preserve_outbox_order(self):
@@ -912,7 +982,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.store.subscribe(self.auth, {
                 "name": "chatgpt.job.completed", "arguments": {}, "delivery": other_delivery,
             })
-        self.publish_job_completed("tenant-a", "issuer:user-a", "job-slow-isolation", "isolate")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-slow-isolation", "isolate")
         first_entered = threading.Event()
         second_completed = threading.Event()
         release_first = threading.Event()
@@ -957,7 +1027,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
         for suffix in ("a", "b", "c"):
-            self.publish_job_completed("tenant-a", "issuer:user-a", f"job-parallel-{suffix}", suffix)
+            self._insert_job_event_fixture("tenant-a", "issuer:user-a", f"job-parallel-{suffix}", suffix)
         entered = threading.Condition()
         release = threading.Event()
         active = [0]
@@ -1002,7 +1072,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_delivery_metrics_report_retry_and_expired_lease_counts(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "job-metrics", "metrics")
+        event_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-metrics", "metrics")
         with self.store._db() as db:
             db.execute("UPDATE event_deliveries SET attempts=1, lease_until=0, status='sending' WHERE event_id=?", (event_id,))
         metrics = self.store.delivery_metrics_snapshot()
@@ -1017,7 +1087,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_concurrent_delivery_workers_claim_each_event_once(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        self.publish_job_completed("tenant-a", "issuer:user-a", "task-concurrent", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "task-concurrent", "Finished")
         entered = threading.Event()
         release = threading.Event()
         calls = []
@@ -1066,7 +1136,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_lease_reclaim_between_validation_and_renewal_prevents_callback(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-lease-race")
-        self.publish_job_completed("tenant-a", "issuer:user-a", "job-lease-race", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-lease-race", "Finished")
         self.callback.requests.clear()
         original_db = self.store._db
 
@@ -1133,7 +1203,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_unsubscribe_marks_pending_deliveries_terminal(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-unsubscribe-pending")
-        event_id = self.publish_job_completed(
+        event_id = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-unsubscribe-pending", "Finished"
         )
         self.store.unsubscribe(self.auth, {
@@ -1154,7 +1224,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_gone_callback_deactivates_subscription(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        first_event = self.publish_job_completed("tenant-a", "issuer:user-a", "job-gone", "Finished")
+        first_event = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-gone", "Finished")
         self.callback.fail_statuses = [410]
         self.assertEqual(self.store.deliver_pending(), 0)
         with self.store._db() as db:
@@ -1166,7 +1236,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(row["active"], 0)
         self.assertEqual(delivery["status"], "failed")
         self.assertEqual(delivery["last_status"], 410)
-        self.publish_job_completed("tenant-a", "issuer:user-a", "job-gone-2", "Finished")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-gone-2", "Finished")
         with self.store._db() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM event_deliveries").fetchone()[0], 1)
 
@@ -1182,7 +1252,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_unsubscribe_then_resubscribe_does_not_revive_old_generation(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             first = self.subscribe(job_id="job-generation")
-        old_event = self.publish_job_completed(
+        old_event = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-generation", "old",
             event_id="evt_old_generation",
         )
@@ -1194,7 +1264,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             second = self.subscribe(job_id="job-generation")
         self.assertEqual(first["id"], second["id"])
-        new_event = self.publish_job_completed(
+        new_event = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-generation", "new",
             event_id="evt_new_generation",
         )
@@ -1211,7 +1281,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_unsubscribe_waits_for_inflight_callback_across_store_instances(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        self.publish_job_completed("tenant-a", "issuer:user-a", "job-unsubscribe-race", "done")
+        self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-unsubscribe-race", "done")
         entered = threading.Event()
         release = threading.Event()
         callback_calls = []
@@ -1259,8 +1329,8 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.store.clock = lambda: now[0]
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
-        first_event = self.publish_job_completed("tenant-a", "issuer:user-a", "job-stale-410-a", "A")
-        second_event = self.publish_job_completed("tenant-a", "issuer:user-a", "job-stale-410-b", "B")
+        first_event = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-stale-410-a", "A")
+        second_event = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-stale-410-b", "B")
         entered = threading.Event()
         release = threading.Event()
         calls = []
@@ -1309,7 +1379,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.store.clock = lambda: now[0]
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-backoff-time")
-        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "job-backoff-time", "Finished")
+        event_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-backoff-time", "Finished")
         def slow_failure(_url, _body, _headers):
             now[0] += 10
             return 503, b""
@@ -1323,7 +1393,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_expired_crash_lease_at_attempt_ceiling_is_terminal(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-crash-ceiling")
-        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "job-crash-ceiling", "Finished")
+        event_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-crash-ceiling", "Finished")
         now = int(self.store.clock())
         with self.store._db() as db:
             db.execute(
@@ -1339,7 +1409,7 @@ class MCPEventsStoreTests(unittest.TestCase):
     def test_recent_event_completed_before_subscribe_request_is_not_backfilled(self):
         now = [1_800_000_000.5]
         self.store.clock = lambda: now[0]
-        old_event = self.publish_job_completed(
+        old_event = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-before-request", "Finished",
             event_id="evt_before_request",
             completed_at="2027-01-15T07:59:30Z",
@@ -1433,10 +1503,25 @@ class TestDefaultPinnedTransportLifecycle(unittest.TestCase):
                 "arguments": {},
                 "delivery": delivery,
             })
-            store.publish_job_completed(
-                "tenant-a", "issuer:user-a", "job-pinned-transport", "Finished",
-                event_id="evt_pinned_transport",
-            )
+            with store._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    ("evt_pinned_transport", "test-fixture:event:evt_pinned_transport",
+                     "tenant-a", "issuer:user-a", "chatgpt.job.completed",
+                     json.dumps({"job_id": "job-pinned-transport", "status": "succeeded",
+                                 "summary": "Finished", "completed_at": "2026-11-30T00:00:00Z"}),
+                     float(store.clock())),
+                )
+                subscription = db.execute(
+                    "SELECT id,generation FROM event_subscriptions WHERE name='chatgpt.job.completed'"
+                ).fetchone()
+                db.execute(
+                    "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                    "VALUES(?,?,'pending',?)",
+                    ("evt_pinned_transport", subscription["id"], subscription["generation"]),
+                )
             self.assertEqual(store.deliver_pending(limit=1), 1)
 
         self.assertEqual(len(requests), 2, "one verification POST and one event POST expected")

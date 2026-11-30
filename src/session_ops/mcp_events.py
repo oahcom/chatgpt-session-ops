@@ -841,148 +841,19 @@ class MCPEventsStore:
                 )
         return {}
 
-    def publish_job_completed(
-        self,
-        tenant_id: str,
-        principal_id: str,
-        job_id: str,
-        summary: str,
-        *,
-        event_id: str | None = None,
-        completed_at: str | None = None,
-        source_conversation_ids: list[str] | None = None,
-        status: str = "succeeded",
-        error_code: str | None = None,
-        outcome_unknown: bool | None = None,
-    ) -> str:
-        """Persist one completion event in its own transaction."""
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            event_id = self.publish_job_completed_in_transaction(
-                db,
-                tenant_id,
-                principal_id,
-                job_id,
-                summary,
-                event_id=event_id,
-                completed_at=completed_at,
-                source_conversation_ids=source_conversation_ids,
-                status=status,
-                error_code=error_code,
-                outcome_unknown=outcome_unknown,
-            )
-        self.notify_dispatcher()
-        return event_id
+    def publish_job_completed(self, *args: Any, **kwargs: Any) -> str:
+        """Disabled legacy publisher; Job events require authoritative terminal state."""
+        raise RuntimeError(
+            "legacy Job completion publishing is disabled; use "
+            "publish_job_terminal_in_transaction within the Job state transaction"
+        )
 
-    def publish_job_completed_in_transaction(
-        self,
-        db: sqlite3.Connection,
-        tenant_id: str,
-        principal_id: str,
-        job_id: str,
-        summary: str,
-        *,
-        event_id: str,
-        completed_at: str,
-        source_conversation_ids: list[str] | None = None,
-        status: str = "succeeded",
-        error_code: str | None = None,
-        outcome_unknown: bool | None = None,
-    ) -> str:
-        """Insert an event using the caller's transaction (same SQLite file)."""
-        if not all(isinstance(value, str) and value for value in (tenant_id, principal_id, job_id)):
-            raise ValueError("tenant, principal, and job identifiers are required")
-        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
-            raise ValueError("an active SQLite transaction is required")
-        main_path = next(
-            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"),
-            "",
+    def publish_job_completed_in_transaction(self, *args: Any, **kwargs: Any) -> str:
+        """Disabled legacy publisher; it cannot create noncanonical Job events."""
+        raise RuntimeError(
+            "legacy Job completion publishing is disabled; use "
+            "publish_job_terminal_in_transaction within the Job state transaction"
         )
-        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
-            raise ValueError("completion event and WorkItem must share the same SQLite database")
-        if not isinstance(summary, str):
-            raise ValueError("job summary must be text")
-        if source_conversation_ids is not None:
-            if (
-                not isinstance(source_conversation_ids, list)
-                or any(not isinstance(value, str) or not value for value in source_conversation_ids)
-                or len(set(source_conversation_ids)) != len(source_conversation_ids)
-            ):
-                raise ValueError("source_conversation_ids must be a list of unique nonempty strings")
-            try:
-                source_conversation_ids = [validate_conversation_id(value) for value in source_conversation_ids]
-            except UnconfirmedSession as exc:
-                raise ValueError("source_conversation_ids must contain canonical lowercase UUIDs") from exc
-        if status not in ("succeeded", "failed"):
-            raise ValueError("job status must be succeeded or failed")
-        if error_code is not None and (not isinstance(error_code, str) or not error_code):
-            raise ValueError("error_code must be nonempty text")
-        if outcome_unknown is not None and not isinstance(outcome_unknown, bool):
-            raise ValueError("outcome_unknown must be boolean")
-        now = float(self.clock())
-        event_id = event_id or "evt_" + uuid.uuid4().hex
-        if not isinstance(event_id, str) or not event_id.startswith("evt_") or len(event_id) > 128:
-            raise ValueError("event_id is malformed")
-        if completed_at is None:
-            completed_at = datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z")
-        if not isinstance(completed_at, str):
-            raise ValueError("completed_at must be an ISO timestamp")
-        try:
-            parsed_completed_at = datetime.fromisoformat(completed_at.replace("Z", "+00:00"))
-            if parsed_completed_at.tzinfo is None:
-                raise ValueError("completed_at must include a timezone")
-            # Validate business completion time independently from the
-            # outbox ingestion timestamp used by retention/recovery windows.
-            parsed_completed_at.timestamp()
-        except ValueError as exc:
-            raise ValueError("completed_at must be a valid timezone-aware ISO timestamp") from exc
-        data = {
-            "job_id": job_id,
-            "status": status,
-            "summary": summary[:4000],
-            "completed_at": completed_at,
-        }
-        if source_conversation_ids is not None:
-            data["source_conversation_ids"] = source_conversation_ids
-        if error_code is not None:
-            data["error_code"] = error_code
-        if outcome_unknown is not None:
-            data["outcome_unknown"] = outcome_unknown
-        canonical_data = _canonical_json(data)
-        event_key = "legacy:event:" + event_id
-        existing = db.execute(
-            "SELECT tenant_id, principal_id, name, data_json FROM event_outbox "
-            "WHERE event_id=? OR event_key=?",
-            (event_id, event_key),
-        ).fetchone()
-        if existing is not None:
-            if (existing["tenant_id"], existing["principal_id"], existing["name"], existing["data_json"]) != (
-                tenant_id, principal_id, "chatgpt.job.completed", canonical_data
-            ):
-                raise ValueError("event_id was reused with a different event")
-            return event_id
-        outbox_created_at = float(self.clock())
-        db.execute(
-            "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (event_id, event_key, tenant_id, principal_id, "chatgpt.job.completed", canonical_data, outbox_created_at),
-        )
-        # The callback URL is the ChatGPT-supplied destination bound to the
-        # subscribed Work chat. Subscriptions are owner-scoped; job_id is the
-        # only application filter and may be omitted for owner-wide events.
-        subscriptions = db.execute(
-            "SELECT id, arguments_json, generation FROM event_subscriptions WHERE tenant_id=? AND principal_id=? AND name='chatgpt.job.completed' AND active=1 AND (expires_at IS NULL OR expires_at>?)",
-            (tenant_id, principal_id, now),
-        ).fetchall()
-        for sub in subscriptions:
-            filters = json.loads(sub["arguments_json"])
-            if filters.get("job_id") not in (None, job_id):
-                continue
-            db.execute(
-                "INSERT INTO event_deliveries(event_id, subscription_id, status, generation) VALUES (?, ?, 'pending', ?)",
-                (event_id, sub["id"], sub["generation"]),
-            )
-        return event_id
 
     def publish_job_terminal_in_transaction(
         self,
@@ -1012,6 +883,40 @@ class MCPEventsStore:
             raise ValueError("terminal_version must be a positive integer")
         if not all(isinstance(value, str) and value for value in (tenant_id, principal_id, job_id, completed_at)):
             raise ValueError("Job terminal event identity and timestamp are required")
+        # The caller owns the transaction.  Validate the authoritative row on
+        # this exact connection before looking up idempotency or writing outbox.
+        job_columns = {row["name"] for row in db.execute("PRAGMA table_info(chatgpt_jobs)")}
+        required_job_columns = {
+            "job_id", "tenant_id", "principal_id", "status", "terminal_version", "error_json"
+        }
+        if not required_job_columns.issubset(job_columns):
+            raise ValueError("chatgpt_jobs authority schema is incomplete")
+        job = db.execute(
+            "SELECT job_id,tenant_id,principal_id,status,terminal_version,error_json "
+            "FROM chatgpt_jobs WHERE job_id=?", (job_id,),
+        ).fetchone()
+        if job is None or job["job_id"] != job_id:
+            raise ValueError("authoritative Job row does not exist or identity does not match")
+        if job["tenant_id"] != tenant_id:
+            raise ValueError("Job tenant ownership does not match proposed event")
+        if job["principal_id"] != principal_id:
+            raise ValueError("Job principal ownership does not match proposed event")
+        persisted_version = job["terminal_version"]
+        if type(persisted_version) is not int or persisted_version < 1 or persisted_version != terminal_version:
+            raise ValueError("persisted Job terminal_version does not match proposed event")
+        if job["status"] not in ("succeeded", "failed"):
+            raise ValueError("persisted Job is not in an allowed terminal state")
+        try:
+            persisted_error = json.loads(job["error_json"] or "{}")
+        except (TypeError, ValueError):
+            persisted_error = None
+        persisted_cancelled = (
+            job["status"] == "failed" and isinstance(persisted_error, dict)
+            and persisted_error.get("code") == "CANCELLED"
+        )
+        persisted_status = "cancelled" if persisted_cancelled else job["status"]
+        if status != persisted_status:
+            raise ValueError("proposed Job terminal status does not match persisted Job state")
         event_key = "chatgpt.job.terminal:%s:%d" % (job_id, terminal_version)
         event_name = {
             "succeeded": "chatgpt.job.completed",
@@ -1377,7 +1282,9 @@ class MCPEventsStore:
                 try:
                     if authorize is not None and authorize(
                         tenant_id=row["tenant_id"], principal_id=row["principal_id"],
-                        job_id=event["data"].get("job_id") or event["data"].get("work_item_id"),
+                        event_name=row["name"],
+                        job_id=event["data"].get("job_id"),
+                        work_item_id=event["data"].get("work_item_id"),
                     ) is not True:
                         raise PermissionError("event resource is no longer accessible")
                     current_time = int(self.clock())

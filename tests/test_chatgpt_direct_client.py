@@ -1,4 +1,5 @@
 import json
+import logging
 import gc
 import hashlib
 import subprocess
@@ -21,6 +22,16 @@ from src.session_ops.chatgpt_direct_client import (
     ChatGPTDirectClient,
     SessionOpsError,
 )
+
+
+def test_job_dispatcher_notification_failure_is_diagnostic_and_nonfatal(caplog):
+    client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+    client.events_store = SimpleNamespace(
+        notify_dispatcher=lambda: (_ for _ in ()).throw(RuntimeError("wake failed"))
+    )
+    with caplog.at_level(logging.ERROR, logger="so-mcp.chatgpt-direct"):
+        client._notify_events_dispatcher()
+    assert "dispatcher notification failed after committed Job transition" in caplog.text
 
 
 @pytest.fixture(autouse=True)

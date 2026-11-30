@@ -105,6 +105,27 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.assertEqual(notified, [1])
         self.assertTrue(wakeup.is_set())
 
+    def test_notifier_failure_after_work_item_commit_does_not_fail_operation(self):
+        item = self.store.create_work_item(self.principal)
+        self.store._completion_event_notifier = lambda: (_ for _ in ()).throw(RuntimeError("wake failed"))
+        with self.assertLogs("so-mcp.authority", level="ERROR") as captured:
+            result = self.store.finish_work_item(self.principal, item.work_item_id, "completed")
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(any("dispatcher notification failed after WorkItem commit" in line
+                            for line in captured.output))
+        with self.events._db() as db:
+            row = db.execute(
+                "SELECT name,data_json FROM event_outbox WHERE event_key=?",
+                ("chatgpt.work_item.terminal:" + item.work_item_id,),
+            ).fetchone()
+            count = db.execute(
+                "SELECT COUNT(*) FROM event_outbox WHERE event_key=?",
+                ("chatgpt.work_item.terminal:" + item.work_item_id,),
+            ).fetchone()[0]
+        self.assertIsNotNone(row)
+        self.assertEqual(count, 1)
+        self.assertEqual(row["name"], "chatgpt.work_item.completed")
+
     def test_terminal_transition_atomically_enqueues_one_event_for_work_item(self):
         self._subscribe()
         item, source_session = self._create_linked_item()
@@ -437,15 +458,16 @@ class WorkItemCompletionEventTests(unittest.TestCase):
     def test_completion_event_belongs_to_owner_not_delegated_writer(self):
         from src.session_ops.authority import NotAuthorized
 
-        def authorize_resource(*, tenant_id, principal_id, job_id):
+        def authorize_resource(*, tenant_id, principal_id, event_name, job_id, work_item_id):
+            self.assertEqual(event_name, "chatgpt.work_item.completed")
+            self.assertIsNone(job_id)
+            self.assertEqual(work_item_id, item.work_item_id)
             principal = Principal(tenant_id, principal_id)
-            for scope in ("read", "write"):
-                try:
-                    self.store.get_work_item(principal, job_id)
-                    return True
-                except NotAuthorized:
-                    continue
-            return False
+            try:
+                self.store.get_work_item(principal, work_item_id)
+                return True
+            except NotAuthorized:
+                return False
 
         grantee = Principal("tenant-a", "writer-a")
         item, session_id = self._create_linked_item()

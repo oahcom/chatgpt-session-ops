@@ -27,6 +27,7 @@ from src.session_ops.authority import (
     Principal,
     PrincipalRecord,
     SecureWorkItemStore,
+    authorize_event_resources,
     StaticPrincipalDirectory,
 )
 from src.session_ops.mcp_auth import JWTVerifier
@@ -485,14 +486,14 @@ def _load_events_encryption_key(path_value: str) -> bytes:
 
 
 def _authorize_event_resource(
-    store: SecureWorkItemStore, *, tenant_id: str, principal_id: str, job_id: str
+    store: SecureWorkItemStore, *, tenant_id: str, principal_id: str,
+    event_name: str, job_id: str | None, work_item_id: str | None,
 ) -> bool:
-    """Re-check owner read access immediately before callback I/O."""
-    try:
-        store.get_work_item(Principal(tenant_id, principal_id), job_id)
-        return True
-    except NotAuthorized:
-        return False
+    """Re-check each typed resource independently immediately before callback I/O."""
+    return authorize_event_resources(
+        store, tenant_id=tenant_id, principal_id=principal_id,
+        event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+    )
 
 
 def _without_non_bearer_authorization(scope: dict[str, Any]) -> dict[str, Any]:
@@ -818,9 +819,13 @@ def create_application(
         background_tasks.append(session_ops)
     readiness_snapshot = None
     if events_store is not None:
-        def authorize_event(*, tenant_id: str, principal_id: str, job_id: str) -> bool:
+        def authorize_event(
+            *, tenant_id: str, principal_id: str, event_name: str,
+            job_id: str | None, work_item_id: str | None,
+        ) -> bool:
             return _authorize_event_resource(
-                store, tenant_id=tenant_id, principal_id=principal_id, job_id=job_id
+                store, tenant_id=tenant_id, principal_id=principal_id,
+                event_name=event_name, job_id=job_id, work_item_id=work_item_id,
             )
         dispatcher = MCPEventDispatcher(events_store, authorize=authorize_event)
         background_tasks.append(dispatcher)

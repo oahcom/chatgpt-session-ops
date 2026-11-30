@@ -1,10 +1,13 @@
 import json
+import logging
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from src.session_ops.mcp_events import MCPEventsStore
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
 
 class JobTerminalEventPipelineTests(unittest.TestCase):
@@ -46,6 +49,128 @@ class JobTerminalEventPipelineTests(unittest.TestCase):
             (status, json.dumps(error) if error else None, job_id),
         )
         self.conn.commit()
+
+    def _insert_terminal_job(self, job_id, *, tenant="tenant", principal="owner",
+                             status="succeeded", version=1, error=None):
+        self.conn.execute(
+            "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,status,terminal_version,error_json,completed_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (job_id, tenant, principal, status, version,
+             json.dumps(error) if error is not None else None, "2026-11-30T00:00:00Z"),
+        )
+        self.conn.commit()
+
+    def _publish(self, job_id, *, tenant="tenant", principal="owner", status="succeeded", version=1):
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            event_id = self.events.publish_job_terminal_in_transaction(
+                self.conn, tenant_id=tenant, principal_id=principal, job_id=job_id,
+                terminal_version=version, status=status,
+                completed_at="2026-11-30T00:00:00Z", summary="verified",
+                error_code="CANCELLED" if status == "cancelled" else None,
+            )
+            self.conn.commit()
+            return event_id
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    def _assert_rejected_without_outbox_change(self, job_id, **kwargs):
+        before = [tuple(row) for row in self.conn.execute(
+            "SELECT event_id,event_key,tenant_id,principal_id,name,data_json,created_at "
+            "FROM event_outbox ORDER BY rowid"
+        )]
+        with self.assertRaises(ValueError):
+            self._publish(job_id, **kwargs)
+        after = [tuple(row) for row in self.conn.execute(
+            "SELECT event_id,event_key,tenant_id,principal_id,name,data_json,created_at "
+            "FROM event_outbox ORDER BY rowid"
+        )]
+        self.assertEqual(after, before)
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM event_outbox WHERE event_key LIKE ?",
+            (f"chatgpt.job.terminal:{job_id}:%",),
+        ).fetchone())
+
+    def test_terminal_publisher_rejects_missing_job_without_outbox_write(self):
+        self._assert_rejected_without_outbox_change("missing-job")
+
+    def test_terminal_publisher_rejects_tenant_mismatch_without_outbox_write(self):
+        self._insert_terminal_job("tenant-mismatch")
+        self._assert_rejected_without_outbox_change("tenant-mismatch", tenant="other")
+
+    def test_terminal_publisher_rejects_principal_mismatch_without_outbox_write(self):
+        self._insert_terminal_job("principal-mismatch")
+        self._assert_rejected_without_outbox_change("principal-mismatch", principal="other")
+
+    def test_terminal_publisher_rejects_nonterminal_or_version_mismatch_without_outbox_write(self):
+        self._insert_terminal_job("not-terminal", status="running", version=0)
+        self._insert_terminal_job("wrong-version", status="succeeded", version=2)
+        self._insert_terminal_job("missing-version", status="succeeded", version=0)
+        self._assert_rejected_without_outbox_change("not-terminal")
+        self._assert_rejected_without_outbox_change("wrong-version", version=1)
+        self._assert_rejected_without_outbox_change("missing-version", version=1)
+
+    def test_terminal_publisher_distinguishes_cancelled_from_ordinary_failed(self):
+        self._insert_terminal_job("ordinary-failure", status="failed", error={"code": "REMOTE_ERROR"})
+        self._insert_terminal_job("cancelled-valid", status="failed", error={"code": "CANCELLED"})
+        self._assert_rejected_without_outbox_change("ordinary-failure", status="cancelled")
+        self._assert_rejected_without_outbox_change("ordinary-failure", status="succeeded")
+        self._assert_rejected_without_outbox_change("cancelled-valid", status="failed")
+        event_id = self._publish("cancelled-valid", status="cancelled")
+        row = self.conn.execute("SELECT name,data_json FROM event_outbox WHERE event_id=?", (event_id,)).fetchone()
+        self.assertEqual(row["name"], "chatgpt.job.cancelled")
+        self.assertEqual(json.loads(row["data_json"])["status"], "cancelled")
+
+    def test_terminal_publisher_accepts_all_valid_terminal_statuses_and_is_idempotent(self):
+        self._insert_terminal_job("valid-success", status="succeeded")
+        self._insert_terminal_job("valid-failure", status="failed", error={"code": "REMOTE_ERROR"})
+        self._insert_terminal_job("valid-cancel", status="failed", error={"code": "CANCELLED"})
+        success_id = self._publish("valid-success")
+        failure_id = self._publish("valid-failure", status="failed")
+        cancel_id = self._publish("valid-cancel", status="cancelled")
+        self.assertEqual(self._publish("valid-success"), success_id)
+        self.assertEqual(self._publish("valid-failure", status="failed"), failure_id)
+        self.assertEqual(self._publish("valid-cancel", status="cancelled"), cancel_id)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0], 3)
+
+    def test_legacy_publisher_cannot_add_second_event_for_canonical_job_transition(self):
+        self._insert_terminal_job("canonical-only", status="succeeded")
+        canonical = self._publish("canonical-only")
+        self.conn.execute("BEGIN IMMEDIATE")
+        with self.assertRaisesRegex(RuntimeError, "legacy Job completion publishing is disabled"):
+            self.events.publish_job_completed_in_transaction(
+                self.conn, tenant_id="tenant", principal_id="owner", job_id="canonical-only",
+                summary="duplicate", event_id="evt_legacy_duplicate",
+                completed_at="2026-11-30T00:00:00Z",
+            )
+        self.conn.rollback()
+        rows = self.events_for("canonical-only")
+        self.assertEqual([row["event_id"] for row in rows], [canonical])
+        self.assertEqual(self.conn.execute(
+            "SELECT COUNT(*) FROM event_outbox WHERE event_key LIKE 'legacy:event:%'"
+        ).fetchone()[0], 0)
+
+    def test_job_commit_and_outbox_survive_dispatcher_notification_failure(self):
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.events_store = SimpleNamespace(
+            notify_dispatcher=lambda: (_ for _ in ()).throw(RuntimeError("wake failed"))
+        )
+        self.conn.execute("BEGIN IMMEDIATE")
+        self.conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',error_json=?,completed_at=? WHERE job_id=?",
+            (json.dumps({"code": "REMOTE_ERROR"}), "2026-11-30T00:00:00Z", "job-success"),
+        )
+        self.conn.commit()
+        with self.assertLogs("so-mcp.chatgpt-direct", level=logging.ERROR) as captured:
+            client._notify_events_dispatcher()
+        status = self.conn.execute(
+            "SELECT status,terminal_version FROM chatgpt_jobs WHERE job_id='job-success'"
+        ).fetchone()
+        self.assertEqual((status["status"], status["terminal_version"]), ("failed", 1))
+        self.assertEqual(len(self.events_for("job-success")), 1)
+        self.assertTrue(any("dispatcher notification failed after committed Job transition" in line
+                            for line in captured.output))
 
     def test_succeeded_emits_one_completed_event(self):
         self.transition("job-success", "succeeded")

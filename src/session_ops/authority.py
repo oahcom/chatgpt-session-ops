@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -42,6 +43,7 @@ from src.session_ops.work_items import (
 )
 
 Scope = str
+_LOGGER = logging.getLogger("so-mcp.authority")
 SCOPES = ("read", "write")
 
 PRINCIPAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
@@ -235,6 +237,55 @@ class NotAuthorized(AuthorityError):
         super().__init__(self.MESSAGE)
         self.code = "NOT_FOUND"
         self.details = {}
+
+
+def authorize_event_resources(
+    store: Any, *, tenant_id: str, principal_id: str, event_name: str,
+    job_id: Optional[str], work_item_id: Optional[str],
+) -> bool:
+    """Authorize typed Job and WorkItem identities independently, fail closed."""
+    principal = Principal(tenant_id, principal_id)
+    if event_name.startswith("chatgpt.job."):
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        db = store._connect()
+        try:
+            row = db.execute(
+                "SELECT job_id FROM chatgpt_jobs WHERE job_id=? AND tenant_id=? AND principal_id=?",
+                (job_id, tenant_id, principal_id),
+            ).fetchone()
+        finally:
+            db.close()
+        if row is None or row["job_id"] != job_id:
+            return False
+    elif event_name.startswith("chatgpt.work_item."):
+        if not isinstance(work_item_id, str) or not work_item_id:
+            return False
+        try:
+            store.get_work_item(principal, work_item_id)
+        except NotAuthorized:
+            return False
+        except InvalidIdentifier:
+            return False
+    else:
+        return False
+    if job_id is not None and not event_name.startswith("chatgpt.job."):
+        db = store._connect()
+        try:
+            row = db.execute(
+                "SELECT job_id FROM chatgpt_jobs WHERE job_id=? AND tenant_id=? AND principal_id=?",
+                (job_id, tenant_id, principal_id),
+            ).fetchone()
+        finally:
+            db.close()
+        if row is None or row["job_id"] != job_id:
+            return False
+    if work_item_id is not None and not event_name.startswith("chatgpt.work_item."):
+        try:
+            store.get_work_item(principal, work_item_id)
+        except (NotAuthorized, InvalidIdentifier):
+            return False
+    return True
 
 
 class UnconfirmedSession(AuthorityError):
@@ -1463,7 +1514,10 @@ class SecureWorkItemStore:
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
             if self._completion_event_notifier is not None:
-                self._completion_event_notifier()
+                try:
+                    self._completion_event_notifier()
+                except Exception:
+                    _LOGGER.exception("dispatcher notification failed after WorkItem commit")
             return _row_to_work_item(stored)
         except BaseException:
             if conn.in_transaction:

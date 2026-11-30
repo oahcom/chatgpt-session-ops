@@ -31,6 +31,8 @@ from src.session_ops.sqlite_security import (
     secure_sqlite_artifacts,
 )
 
+_LOGGER = logging.getLogger("so-mcp.chatgpt-direct")
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = "", *, retryable: bool = False):
@@ -487,7 +489,10 @@ class ChatGPTDirectClient:
     def _notify_events_dispatcher(self) -> None:
         events_store = getattr(self, "events_store", None)
         if events_store is not None:
-            events_store.notify_dispatcher()
+            try:
+                events_store.notify_dispatcher()
+            except Exception:
+                _LOGGER.exception("dispatcher notification failed after committed Job transition")
 
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
