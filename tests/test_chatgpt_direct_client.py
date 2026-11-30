@@ -882,6 +882,40 @@ def test_enqueue_is_idempotent_and_job_state_is_persistent(tmp_path):
         assert send_retry_after_restart["status"] == "succeeded"
     finally:
         restarted_again.stop()
+def test_enqueue_returns_while_remote_operation_is_blocked(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    entered_remote = threading.Event()
+    release_remote = threading.Event()
+    remote_finished = threading.Event()
+
+    def blocked_remote_operation(_row):
+        entered_remote.set()
+        try:
+            release_remote.wait(timeout=5)
+            return {"conversation_id": "conv-blocked-enqueue", "account": "acct1"}
+        finally:
+            remote_finished.set()
+
+    monkeypatch.setattr(client, "_run_operation", blocked_remote_operation)
+
+    started = time.monotonic()
+    try:
+        result = client.enqueue(
+            principal_id="principal-enqueue",
+            tenant_id="tenant-enqueue",
+            operation="session.create",
+            arguments={"account": "acct1", "prompt": "blocked remote operation"},
+            idempotency_key="123e4567-e89b-42d3-a456-426614174097",
+        )
+        elapsed = time.monotonic() - started
+
+        assert result["status"] == "queued"
+        assert elapsed < 1.0
+        assert entered_remote.wait(timeout=2)
+        assert not remote_finished.is_set()
+    finally:
+        release_remote.set()
+        remote_finished.wait(timeout=5)
 
 
 def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
