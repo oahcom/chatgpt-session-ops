@@ -135,6 +135,136 @@ class TestChatGPTJobWait(unittest.TestCase):
         self.assertEqual(valid["timeout_seconds"], 180)
         self.assertEqual(valid["wait_mode"], "all")
         self.assertTrue(valid["include_reply"])
+    def test_terminal_version_matches_sqlite_get_and_wait_snapshots(self):
+        jid = self._insert_job(status="running")
+        with self.client._connect() as conn:
+            before = conn.execute(
+                "SELECT terminal_version FROM chatgpt_jobs WHERE job_id=?",
+                (jid,),
+            ).fetchone()["terminal_version"]
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',completed_at=? WHERE job_id=?",
+                ("2026-11-30T12:00:01Z", jid),
+            )
+            sqlite_version = conn.execute(
+                "SELECT terminal_version FROM chatgpt_jobs WHERE job_id=?",
+                (jid,),
+            ).fetchone()["terminal_version"]
+
+        self.assertGreater(sqlite_version, before)
+        fetched = self.client.get_job(
+            principal_id="p1",
+            tenant_id="t1",
+            job_id=jid,
+        )
+        waited = self.client.wait_jobs(
+            principal_id="p1",
+            tenant_id="t1",
+            job_ids=[jid],
+            timeout_seconds=1,
+            wait_mode="all",
+            include_reply=False,
+        )
+        self.assertEqual(fetched["terminal_version"], sqlite_version)
+        self.assertEqual(waited["jobs"][0]["terminal_version"], sqlite_version)
+
+    def test_timeout_cursor_resumes_observation_without_reposting_or_recreating_job(self):
+        jid = self._insert_job(status="running")
+        post_calls = []
+        original_send_prompt = self.client._cli.send_prompt
+
+        def counted_send_prompt(*args, **kwargs):
+            post_calls.append((args, kwargs))
+            return original_send_prompt(*args, **kwargs)
+
+        with patch.object(self.client._cli, "send_prompt", side_effect=counted_send_prompt):
+            with self.client._connect() as conn:
+                before_count = conn.execute(
+                    "SELECT COUNT(*) FROM chatgpt_jobs"
+                ).fetchone()[0]
+
+            first = self.client.wait_jobs(
+                principal_id="p1",
+                tenant_id="t1",
+                job_ids=[jid],
+                timeout_seconds=1,
+                wait_mode="all",
+                include_reply=False,
+            )
+            self.assertTrue(first["timed_out"])
+            self.assertEqual(first["next_poll_after_ms"], 1000)
+            self.assertIsInstance(first["wait_cursor"], str)
+            self.assertTrue(first["wait_cursor"])
+
+            with self.client._db_lock, self.client._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='succeeded',completed_at=? WHERE job_id=?",
+                    ("2026-11-30T12:00:02Z", jid),
+                )
+            self.client._notify_job_waiters()
+
+            second = self.client.wait_jobs(
+                principal_id="p1",
+                tenant_id="t1",
+                job_ids=[jid],
+                timeout_seconds=1,
+                wait_mode="all",
+                include_reply=False,
+                wait_cursor=first["wait_cursor"],
+            )
+
+            with self.client._connect() as conn:
+                after_count = conn.execute(
+                    "SELECT COUNT(*) FROM chatgpt_jobs"
+                ).fetchone()[0]
+                same_job = conn.execute(
+                    "SELECT job_id,status FROM chatgpt_jobs WHERE job_id=?",
+                    (jid,),
+                ).fetchone()
+
+        self.assertFalse(second["timed_out"])
+        self.assertEqual(second["next_poll_after_ms"], 0)
+        self.assertEqual(second["jobs"][0]["job_id"], jid)
+        self.assertEqual(second["jobs"][0]["status"], "succeeded")
+        self.assertIsInstance(second["wait_cursor"], str)
+        self.assertEqual(before_count, after_count)
+        self.assertEqual(tuple(same_job), (jid, "succeeded"))
+        self.assertEqual(post_calls, [])
+
+    def test_wait_cursor_rejects_different_identity_or_job_set(self):
+        first_job = self._insert_job(status="running")
+        second_job = self._insert_job(status="running")
+        first = self.client.wait_jobs(
+            principal_id="p1",
+            tenant_id="t1",
+            job_ids=[first_job],
+            timeout_seconds=1,
+            wait_mode="all",
+            include_reply=False,
+        )
+        with self.assertRaises(SessionOpsError) as identity_error:
+            self.client.wait_jobs(
+                principal_id="p2",
+                tenant_id="t1",
+                job_ids=[first_job],
+                timeout_seconds=1,
+                wait_mode="all",
+                include_reply=False,
+                wait_cursor=first["wait_cursor"],
+            )
+        self.assertEqual(identity_error.exception.code, "INVALID_ARGUMENT")
+
+        with self.assertRaises(SessionOpsError) as jobs_error:
+            self.client.wait_jobs(
+                principal_id="p1",
+                tenant_id="t1",
+                job_ids=[second_job],
+                timeout_seconds=1,
+                wait_mode="all",
+                include_reply=False,
+                wait_cursor=first["wait_cursor"],
+            )
+        self.assertEqual(jobs_error.exception.code, "INVALID_ARGUMENT")
 
 
 if __name__ == "__main__":

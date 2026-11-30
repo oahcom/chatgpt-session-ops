@@ -4167,7 +4167,11 @@ class ChatGPTDirectClient:
         timeout_seconds=180,
         wait_mode="all",
         include_reply=True,
+        wait_cursor=None,
     ):
+        import base64
+        import binascii
+
         started = time.monotonic()
         if (
             isinstance(job_ids, (str, bytes))
@@ -4187,8 +4191,65 @@ class ChatGPTDirectClient:
         if not isinstance(include_reply, bool):
             raise SessionOpsError("INVALID_ARGUMENT", "include_reply must be a boolean")
 
-        for jid in job_ids:
+        canonical_job_ids = sorted(job_ids)
+        cursor_versions = None
+        if wait_cursor is not None:
+            try:
+                if (
+                    not isinstance(wait_cursor, str)
+                    or not 1 <= len(wait_cursor) <= 512
+                    or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
+                ):
+                    raise ValueError("invalid cursor encoding")
+                padded = wait_cursor + ("=" * ((4 - len(wait_cursor) % 4) % 4))
+                decoded = base64.b64decode(
+                    padded.encode("ascii"),
+                    altchars=b"-_",
+                    validate=True,
+                )
+                cursor_payload = json.loads(decoded.decode("utf-8"))
+                if (
+                    not isinstance(cursor_payload, dict)
+                    or set(cursor_payload) != {
+                        "v",
+                        "tenant_id",
+                        "principal_id",
+                        "job_ids",
+                        "terminal_versions",
+                    }
+                    or cursor_payload["v"] != 1
+                    or isinstance(cursor_payload["v"], bool)
+                    or cursor_payload["tenant_id"] != tenant_id
+                    or cursor_payload["principal_id"] != principal_id
+                    or cursor_payload["job_ids"] != canonical_job_ids
+                    or not isinstance(cursor_payload["terminal_versions"], dict)
+                    or set(cursor_payload["terminal_versions"]) != set(canonical_job_ids)
+                ):
+                    raise ValueError("cursor identity or job set mismatch")
+                cursor_versions = cursor_payload["terminal_versions"]
+                if any(
+                    isinstance(version, bool)
+                    or not isinstance(version, int)
+                    or version < 0
+                    for version in cursor_versions.values()
+                ):
+                    raise ValueError("invalid terminal version watermark")
+            except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error):
+                raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor is invalid or does not match this caller and job set")
+
+        initial_snapshots = [
             self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
+            for jid in job_ids
+        ]
+        if cursor_versions is not None:
+            for job in initial_snapshots:
+                current_version = job.get("terminal_version")
+                if (
+                    isinstance(current_version, bool)
+                    or not isinstance(current_version, int)
+                    or current_version < cursor_versions[job["job_id"]]
+                ):
+                    raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor terminal version watermark is ahead of the current job")
 
         deadline = started + timeout_seconds
         terminal_states = frozenset(("succeeded", "failed"))
@@ -4243,12 +4304,39 @@ class ChatGPTDirectClient:
                 except Exception:
                     continue
 
+        terminal_versions = {}
+        for job in snapshots:
+            version = job.get("terminal_version")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "job terminal_version is malformed")
+            terminal_versions[job["job_id"]] = version
+
+        cursor_payload = {
+            "v": 1,
+            "tenant_id": tenant_id,
+            "principal_id": principal_id,
+            "job_ids": canonical_job_ids,
+            "terminal_versions": {
+                job_id: terminal_versions[job_id]
+                for job_id in canonical_job_ids
+            },
+        }
+        cursor_bytes = json.dumps(
+            cursor_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        next_cursor = base64.urlsafe_b64encode(cursor_bytes).decode("ascii").rstrip("=")
+
         elapsed = time.monotonic() - started
         return {
             "timed_out": timed_out,
             "wait_mode": wait_mode,
             "elapsed_seconds": round(elapsed, 3),
             "jobs": snapshots,
+            "wait_cursor": next_cursor,
+            "next_poll_after_ms": 1000 if timed_out else 0,
         }
 
     @staticmethod
