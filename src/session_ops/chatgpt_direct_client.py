@@ -3475,78 +3475,178 @@ class ChatGPTDirectClient:
         )
 
     def _reconcile_session_create(self, row, conversation_id=None):
-        """Recover an accepted create exclusively through GET and exact identity proof."""
+        """Recover an accepted create through GET under the account submit lock."""
+        job_id = row["job_id"]
+        attempt_id = row["active_attempt_id"]
+
+        # Read only enough to select the account lock. Do not hold a DB lock
+        # while acquiring the account lock.
         with self._connect() as conn:
-            receipt = conn.execute(
+            initial_receipt = conn.execute(
                 "SELECT account,state,user_message_id,submitted_at,http_status "
                 "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
-                (row["job_id"], row["active_attempt_id"]),
+                (job_id, attempt_id),
             ).fetchone()
+
         if (
-            not receipt or receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
-            or not receipt["submitted_at"] or receipt["http_status"] != 200
-            or not receipt["user_message_id"] or not receipt["account"]
+            not initial_receipt
+            or initial_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
+            or not initial_receipt["submitted_at"]
+            or initial_receipt["http_status"] != 200
+            or not initial_receipt["user_message_id"]
+            or not initial_receipt["account"]
         ):
-            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create has no durable HTTP-200 recovery checkpoint")
-        prompt_path = row["prompt_path"]
-        if not prompt_path:
-            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create recovery prompt was not retained")
-        api = self._cli.ChatGPTAPI(account=receipt["account"])
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "session.create has no durable HTTP-200 recovery checkpoint",
+            )
+
+        account = initial_receipt["account"]
+        api = None
+
         try:
-            prompt_text = self._cli.load_prompt_text(prompt_path)
-            result = self._cli.reconcile_session_create(
-                api, prompt_path, prompt_text, receipt["user_message_id"],
-                receipt["submitted_at"], conversation_id=conversation_id,
-                archive_key=hashlib.sha256(row["job_id"].encode("utf-8")).hexdigest()[:32],
-            )
-            if result.get("account") != receipt["account"] or not result.get("conversation_id"):
-                raise SessionOpsError("OUTCOME_UNKNOWN", "session.create GET reconciliation identity mismatch")
-            try:
-                existing_owner = self._owner(
-                    result["conversation_id"], row["tenant_id"], row["principal_id"]
+            with self._get_account_submit_lock(account):
+                # Re-read both durable records after acquiring the same lock
+                # used by session.create POST. The initial receipt is only a
+                # lock-selection hint and is never used as recovery authority.
+                with self._connect() as conn:
+                    current_job = conn.execute(
+                        "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                    receipt = conn.execute(
+                        "SELECT account,state,user_message_id,submitted_at,http_status "
+                        "FROM chatgpt_session_create_receipts "
+                        "WHERE job_id=? AND attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+
+                if (
+                    current_job is None
+                    or current_job["active_attempt_id"] != attempt_id
+                    or current_job["status"] != "running"
+                    or receipt is None
+                    or receipt["account"] != account
+                    or receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                    or not receipt["submitted_at"]
+                    or receipt["http_status"] != 200
+                    or not receipt["user_message_id"]
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create recovery checkpoint changed before reconciliation",
+                    )
+
+                prompt_path = current_job["prompt_path"]
+                if not prompt_path:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create recovery prompt was not retained",
+                    )
+
+                api = self._cli.ChatGPTAPI(account=account)
+                prompt_text = self._cli.load_prompt_text(prompt_path)
+                result = self._cli.reconcile_session_create(
+                    api,
+                    prompt_path,
+                    prompt_text,
+                    receipt["user_message_id"],
+                    receipt["submitted_at"],
+                    conversation_id=conversation_id,
+                    archive_key=hashlib.sha256(
+                        job_id.encode("utf-8")
+                    ).hexdigest()[:32],
                 )
-            except SessionOpsError as exc:
-                if exc.code != "NOT_FOUND":
-                    raise
-                existing_owner = None
-            if existing_owner is not None and existing_owner.get("account") != receipt["account"]:
-                raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create conversation ID is already bound to a different account",
+
+                if (
+                    result.get("account") != account
+                    or not result.get("conversation_id")
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create GET reconciliation identity mismatch",
+                    )
+
+                try:
+                    existing_owner = self._owner(
+                        result["conversation_id"],
+                        current_job["tenant_id"],
+                        current_job["principal_id"],
+                    )
+                except SessionOpsError as exc:
+                    if exc.code != "NOT_FOUND":
+                        raise
+                    existing_owner = None
+
+                if (
+                    existing_owner is not None
+                    and existing_owner.get("account") != account
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create conversation ID is already bound to a different account",
+                    )
+
+                self._store_owner(
+                    result["conversation_id"],
+                    current_job["tenant_id"],
+                    current_job["principal_id"],
+                    account,
                 )
-            self._store_owner(
-                result["conversation_id"], row["tenant_id"], row["principal_id"], receipt["account"]
-            )
-            stored_owner = self._owner(
-                result["conversation_id"], row["tenant_id"], row["principal_id"]
-            )
-            if stored_owner.get("account") != receipt["account"]:
-                raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create conversation ID is already bound to a different account",
+                stored_owner = self._owner(
+                    result["conversation_id"],
+                    current_job["tenant_id"],
+                    current_job["principal_id"],
                 )
-            with self._db_lock, self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                updated = conn.execute(
-                    "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,"
-                    "archive_path=?,archive_sha256=?,archive_size=? "
-                    "WHERE job_id=? AND attempt_id=? AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
-                    "AND account=? AND user_message_id=? AND http_status=200",
-                    (result["conversation_id"], result["archive_path"], result["archive_sha256"],
-                     result["archive_size"], row["job_id"], row["active_attempt_id"], receipt["account"], receipt["user_message_id"]),
-                )
-                if updated.rowcount != 1:
-                    raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed during finalization")
-                conn.execute("COMMIT")
-            return result
+                if stored_owner.get("account") != account:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create conversation ID is already bound to a different account",
+                    )
+
+                # Account lock is already held. The only nested lock order
+                # permitted here is acct_lock -> _db_lock.
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    updated = conn.execute(
+                        "UPDATE chatgpt_session_create_receipts "
+                        "SET state='FINALIZED',conversation_id=?,archive_path=?,"
+                        "archive_sha256=?,archive_size=? "
+                        "WHERE job_id=? AND attempt_id=? "
+                        "AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
+                        "AND account=? AND user_message_id=? "
+                        "AND submitted_at=? AND http_status=200",
+                        (
+                            result["conversation_id"],
+                            result["archive_path"],
+                            result["archive_sha256"],
+                            result["archive_size"],
+                            job_id,
+                            attempt_id,
+                            account,
+                            receipt["user_message_id"],
+                            receipt["submitted_at"],
+                        ),
+                    )
+                    if updated.rowcount != 1:
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "session.create receipt changed during finalization",
+                        )
+                    conn.execute("COMMIT")
+
+                return result
+
         except SessionOpsError:
             raise
         except Exception as exc:
             raise SessionOpsError(
-                "OUTCOME_UNKNOWN", "session.create GET-only reconciliation failed", retryable=False
+                "OUTCOME_UNKNOWN",
+                "session.create GET-only reconciliation failed",
+                retryable=False,
             ) from exc
         finally:
-            session = getattr(api, "session", None)
+            session = getattr(api, "session", None) if api is not None else None
             close = getattr(session, "close", None)
             if callable(close):
                 close()
