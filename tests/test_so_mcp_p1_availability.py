@@ -386,6 +386,49 @@ class TestP1CooldownPolicy(unittest.TestCase):
             with self.subTest(status=status):
                 self.assertEqual(compute(status), 0)
 
+    def test_attempt_create_uses_healthy_pool_size_for_5xx_cooldown(self):
+        from unittest.mock import patch
+
+        class StubAPI:
+            last_failure_stage = "conversation"
+            last_failure_submitted = False
+            last_status = 503
+
+        attempts = []
+
+        def run_with_pool(pool):
+            st = {
+                "failures": {},
+                "unavailable": {},
+                "operator_disabled": [],
+            }
+            with (
+                patch.object(self.cli, "ChatGPTAPI", return_value=StubAPI()),
+                patch.object(self.cli, "send_prompt", return_value=(503, None, None)),
+                patch.object(
+                    self.cli,
+                    "mutate_rotation",
+                    side_effect=lambda fn: (fn(st), st)[1],
+                ),
+                patch.object(self.cli, "_rotation_primary", return_value=pool),
+            ):
+                self.cli._attempt_create(
+                    st, "acct1", "prompt.txt", attempts
+                )
+            return st
+
+        small_pool_state = run_with_pool(["acct1", "acct2", "acct3"])
+        self.assertEqual(
+            small_pool_state["unavailable"]["acct1"]["ttl"], 15
+        )
+
+        large_pool_state = run_with_pool(
+            ["acct1", "acct2", "acct3", "acct4"]
+        )
+        self.assertEqual(
+            large_pool_state["unavailable"]["acct1"]["ttl"], 30
+        )
+
 
 class TestPreSubmitRetryHelpers(unittest.TestCase):
     @classmethod

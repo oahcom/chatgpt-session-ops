@@ -243,12 +243,20 @@ class ChatGPTDirectClient:
         self._pre_submit_transient_retries = max(
             0, int(pre_submit_transient_retries)
         )
-        self._pre_submit_retry_base_delay = max(
-            0.0, float(pre_submit_retry_base_delay)
-        )
-        self._pre_submit_retry_max_delay = max(
-            0.0, float(pre_submit_retry_max_delay)
-        )
+        try:
+            retry_base_delay = float(pre_submit_retry_base_delay)
+            if not math.isfinite(retry_base_delay):
+                retry_base_delay = 0.25
+        except (TypeError, ValueError, OverflowError):
+            retry_base_delay = 0.25
+        self._pre_submit_retry_base_delay = max(0.0, retry_base_delay)
+        try:
+            retry_max_delay = float(pre_submit_retry_max_delay)
+            if not math.isfinite(retry_max_delay):
+                retry_max_delay = 1.5
+        except (TypeError, ValueError, OverflowError):
+            retry_max_delay = 1.5
+        self._pre_submit_retry_max_delay = max(0.0, retry_max_delay)
         self._sleep_fn = sleep_fn or time.sleep
         self._jitter_fn = jitter_fn or random.uniform
         self._db_lock = threading.RLock()

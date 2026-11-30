@@ -9435,13 +9435,31 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             reason = "requirements response missing token (HTTP 200); conversation POST not submitted"
         else:
             reason = "requirements transport failure before conversation POST (HTTP status unavailable)"
+        operator_disabled = set(_as_seq(st.get("operator_disabled")))
+        healthy_pool_size = sum(
+            1
+            for acct in _rotation_primary()
+            if acct not in operator_disabled and not is_unavailable(st, acct)
+        )
         ttl = compute_account_cooldown(
-            status, stage=failure_stage
+            status,
+            stage=failure_stage,
+            healthy_pool_size=healthy_pool_size,
         )
     elif type(status) is int and status >= 500:
+        operator_disabled = set(_as_seq(st.get("operator_disabled")))
+        healthy_pool_size = sum(
+            1
+            for acct in _rotation_primary()
+            if acct not in operator_disabled and not is_unavailable(st, acct)
+        )
         reason, ttl = (
             "HTTP %s requirements unavailable before conversation POST" % status,
-            compute_account_cooldown(status, stage=failure_stage),
+            compute_account_cooldown(
+                status,
+                stage=failure_stage,
+                healthy_pool_size=healthy_pool_size,
+            ),
         )
 
     def failed(s):
