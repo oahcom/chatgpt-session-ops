@@ -43,6 +43,7 @@ from src.session_ops.mcp_auth import (
     ScopeError,
     required_scopes_for_tool,
 )
+from src.session_ops.session_retirement import SessionRetirementService
 from src.session_ops.chatgpt_direct_client import SessionOpsError
 from src.session_ops.scopes import (
     EVENTS_READ_SCOPE,
@@ -392,6 +393,18 @@ TOOL_SCHEMAS = {
         },
         ("session_id", "query"),
     ),
+    "session.deliverability": _object_schema(
+        {
+            "session_id": _SESSION_ID,
+        },
+        ("session_id",),
+    ),
+    "session.rotation.get": _object_schema(
+        {
+            "rotation_id": _IDEMPOTENCY_KEY,
+        },
+        ("rotation_id",),
+    ),
 
     # The caller owns the stable key and must reuse it when recovering a
     # lost enqueue acknowledgement. Legacy clients are normalized from their
@@ -490,6 +503,14 @@ TOOL_DESCRIPTIONS = {
     "session.unlink": "Unlink only the exact active link returned by session.list. expected_link_id is mandatory to prevent a stale unlink from removing a newer link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.list": "List sessions linked to a visible WorkItem.",
     "session.context": "Retrieve memory only through the authorized active session link.",
+    "session.deliverability": (
+        "Check whether a session is active, retired, or unknown. "
+        "Unknown results do not disclose another WorkItem's ownership."
+    ),
+    "session.rotation.get": (
+        "Get a session rotation run only when the authenticated principal "
+        "owns its WorkItem."
+    ),
     "chatgpt.session.create": (
         "Queue creation of a remote ChatGPT session. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second operation."
     ),
@@ -1689,6 +1710,24 @@ class MCPToolService:
                     )
                 )
                 data = _page_dict(result)
+
+            elif name == "session.deliverability":
+                retirement_service = SessionRetirementService(self.store)
+                data = self._run_db(
+                    lambda: retirement_service.assert_session_deliverable(
+                        principal,
+                        args["session_id"],
+                    )
+                )
+
+            elif name == "session.rotation.get":
+                retirement_service = SessionRetirementService(self.store)
+                data = self._run_db(
+                    lambda: retirement_service.get_rotation_run(
+                        principal,
+                        args["rotation_id"],
+                    )
+                )
 
             elif name == "session.context":
                 data = self._session_context(

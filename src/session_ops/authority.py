@@ -339,6 +339,10 @@ class UnconfirmedSession(AuthorityError):
     """The session identifier is not in the accepted canonical form."""
 
 
+class SessionRetired(AuthorityError):
+    """The session has been permanently retired by session rotation."""
+
+
 class QuarantineNotCleared(AuthorityError):
     """No valid, complete, unused trusted landing record exists."""
 
@@ -2206,6 +2210,15 @@ class SecureWorkItemStore:
 
             selected_event_id = landing["event_id"]
 
+            # A retired session can never be linked again. The database trigger
+            # remains the race-safe final enforcement.
+            retired = conn.execute(
+                "SELECT 1 FROM session_retirements WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if retired is not None:
+                raise SessionRetired("session has been retired")
+
             # Check the deterministic conflict before consuming the evidence.
             # The unique index remains the race-safe final enforcement.
             active = conn.execute(
@@ -2498,6 +2511,13 @@ class SecureWorkItemStore:
                 "AND w.status NOT IN ('completed', 'cancelled')",
                 (session_id,),
             ).fetchone()
+            retired = conn.execute(
+                "SELECT 1 FROM session_retirements WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if retired is not None:
+                conn.execute("COMMIT")
+                return None
             if row is None:
                 conn.execute("COMMIT")
                 return None

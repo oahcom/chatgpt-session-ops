@@ -158,6 +158,116 @@ ON session_links
 BEGIN
     SELECT RAISE(ABORT, 'session link identity is immutable');
 END;
+
+CREATE TABLE IF NOT EXISTS session_retirements (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    work_item_id TEXT NOT NULL,
+    retired_at TEXT NOT NULL,
+    reason TEXT NOT NULL
+        CHECK (reason = 'session_rotation'),
+    successor_session_id TEXT NOT NULL UNIQUE,
+    state_pack_id TEXT NOT NULL,
+    rotation_id TEXT NOT NULL UNIQUE,
+
+    FOREIGN KEY (work_item_id)
+        REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT,
+
+    CHECK (session_id != successor_session_id)
+);
+
+CREATE INDEX IF NOT EXISTS
+    ix_session_retirements_work_item
+ON session_retirements(work_item_id, retired_at);
+
+CREATE TABLE IF NOT EXISTS session_rotation_runs (
+    rotation_id TEXT PRIMARY KEY NOT NULL
+        CHECK (
+            length(rotation_id) = 36
+            AND substr(rotation_id, 9, 1) = '-'
+            AND substr(rotation_id, 15, 1) = '4'
+            AND substr(rotation_id, 20, 1) GLOB '[89ab]'
+            AND substr(rotation_id, 24, 1) = '-'
+        ),
+
+    work_item_id TEXT NOT NULL,
+    source_session_id TEXT NOT NULL,
+    successor_session_id TEXT,
+
+    state_pack_id TEXT NOT NULL,
+    state_pack_hash TEXT NOT NULL,
+
+    status TEXT NOT NULL
+        CHECK (
+            status IN (
+                'PREPARING',
+                'SESSION_CREATED',
+                'LINKED',
+                'LINKED_RETIRE_PENDING',
+                'COMPLETED',
+                'FAILED'
+            )
+        ),
+
+    error_code TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+
+    FOREIGN KEY (work_item_id)
+        REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT
+        ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+    ux_session_rotation_runs_one_active_per_work_item
+ON session_rotation_runs(work_item_id)
+WHERE status IN (
+    'PREPARING',
+    'SESSION_CREATED',
+    'LINKED',
+    'LINKED_RETIRE_PENDING'
+);
+
+CREATE INDEX IF NOT EXISTS
+    ix_session_rotation_runs_work_item
+ON session_rotation_runs(work_item_id, created_at);
+
+CREATE TRIGGER IF NOT EXISTS
+    trg_session_retirement_immutable
+BEFORE UPDATE ON session_retirements
+BEGIN
+    SELECT RAISE(ABORT, 'session retirement is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+    trg_session_retirement_no_delete
+BEFORE DELETE ON session_retirements
+BEGIN
+    SELECT RAISE(ABORT, 'session retirement cannot be deleted');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+    trg_session_links_reject_retired_insert
+BEFORE INSERT ON session_links
+WHEN EXISTS (
+    SELECT 1
+    FROM session_retirements
+    WHERE session_id = NEW.session_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'SESSION_RETIRED');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+    trg_session_rotation_runs_terminal_status_immutable
+BEFORE UPDATE OF status ON session_rotation_runs
+WHEN OLD.status IN ('COMPLETED', 'FAILED')
+ AND NEW.status != OLD.status
+BEGIN
+    SELECT RAISE(ABORT, 'terminal session rotation status is immutable');
+END;
 """
 
 
