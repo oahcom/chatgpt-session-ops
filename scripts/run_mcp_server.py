@@ -36,6 +36,7 @@ from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.mcp_events import MCPEventsStore
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
+from src.session_ops.event_consumer import DEFAULT_CONSUMER_ID
 
 
 MEMORY_STDIO_ENV = "SO_MCP_MEMORY_STDIO"
@@ -831,7 +832,40 @@ def create_application(
                 event_name=event_name, job_id=job_id, work_item_id=work_item_id,
                 event_data=event_data,
             )
-        dispatcher = MCPEventDispatcher(events_store, authorize=authorize_event)
+
+        consumer = None
+        if isinstance(session_ops, ChatGPTDirectClient):
+            class _WorkItemEnqueueBridge:
+                def __init__(self, client: ChatGPTDirectClient) -> None:
+                    self.client = client
+
+                def enqueue_locked(self, conn, *, created_prompt_paths, **kwargs):
+                    with self.client._db_lock:
+                        return self.client._enqueue_locked(
+                            conn, created_prompt_paths=created_prompt_paths, **kwargs
+                        )
+
+                def on_commit(self, job_ids: list[str]) -> None:
+                    for job_id in job_ids:
+                        try:
+                            self.client._executor.submit(self.client._execute_job, job_id)
+                        except RuntimeError:
+                            # Durable queued jobs are recovered on restart.
+                            pass
+                    if job_ids:
+                        self.client._notify_job_waiters()
+
+                @staticmethod
+                def on_rollback(prompt_paths: list[str]) -> None:
+                    for prompt_path in prompt_paths:
+                        Path(prompt_path).unlink(missing_ok=True)
+
+            events_store.set_enqueue_bridge(_WorkItemEnqueueBridge(session_ops))
+            consumer = events_store.consume_pending
+
+        dispatcher = MCPEventDispatcher(
+            events_store, authorize=authorize_event, consumer=consumer
+        )
         background_tasks.append(dispatcher)
 
         def readiness_snapshot() -> dict[str, Any]:

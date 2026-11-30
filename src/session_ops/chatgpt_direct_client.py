@@ -1746,7 +1746,10 @@ class ChatGPTDirectClient:
             # the terminal-event trigger in its own committed transaction.
             self._notify_events_dispatcher()
 
-    def _retry_not_submitted_create(self, conn, existing, prompt, prompt_path=None):
+    def _retry_not_submitted_create(
+        self, conn, existing, prompt, prompt_path=None, *,
+        created_prompt_paths=None,
+    ):
         """Append a fresh Attempt inside the caller-owned admission transaction."""
         if not conn.in_transaction:
             raise SessionOpsError(
@@ -1768,7 +1771,10 @@ class ChatGPTDirectClient:
         if not prior or prior["state"] != "NOT_SUBMITTED":
             return False
         created = _now()
-        prompt_path = prompt_path or self._write_prompt(prompt)
+        if prompt_path is None:
+            prompt_path = self._write_prompt(prompt)
+            if created_prompt_paths is not None:
+                created_prompt_paths.append(prompt_path)
         attempt_id = "sca_" + uuid.uuid4().hex
         conn.execute(
             "INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
@@ -1790,7 +1796,13 @@ class ChatGPTDirectClient:
             )
         return True
 
-    def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
+    def _enqueue_locked(
+        self, conn, *, principal_id, tenant_id, operation, arguments,
+        idempotency_key, created_prompt_paths, existing_checked=False,
+    ):
+        """Admit one job inside the caller-owned SQLite transaction."""
+        if not conn.in_transaction:
+            raise SessionOpsError("CONFLICT", "locked enqueue requires an active transaction")
         if getattr(self, "_closed", False):
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
         if operation not in ("session.create", "session.send"):
@@ -1808,42 +1820,43 @@ class ChatGPTDirectClient:
         # Idempotent retries return the original job even if account health has
         # changed since it was accepted. New creates are preflighted before a
         # prompt file or queued job is created.
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
-            if existing:
-                if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
-                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
-                    receipt = conn.execute(
-                        "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
+        existing = conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (tenant_id, principal_id, idempotency_key),
+        ).fetchone()
+        if existing:
+            if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
+                raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+            if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
+                receipt = conn.execute(
+                    "SELECT state,submitted_at,http_status,user_message_id "
+                    "FROM chatgpt_session_create_receipts WHERE job_id=? "
+                    "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs "
+                    "WHERE job_id=chatgpt_session_create_receipts.job_id)",
+                    (existing["job_id"],),
+                ).fetchone()
+                if (receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                    and receipt["submitted_at"] and receipt["http_status"] == 200
+                    and receipt["user_message_id"]):
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                        "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
                         (existing["job_id"],),
+                    )
+                    existing = conn.execute(
+                        "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
                     ).fetchone()
-                    if (
-                        receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                        and receipt["submitted_at"] and receipt["http_status"] == 200
-                        and receipt["user_message_id"]
-                    ):
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                            "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                            (existing["job_id"],),
-                        )
-                        existing = conn.execute(
-                            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                        ).fetchone()
-                if self._retry_not_submitted_create(conn, existing, args.get("prompt", "ping")):
-                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
-                conn.commit()
-                if existing["status"] == "queued":
-                    # A prior worker may have exhausted bounded claim retries
-                    # while the database was busy. For accepted creates the
-                    # worker sees the durable HTTP-200 receipt and performs GET only.
-                    self._executor.submit(self._execute_job, existing["job_id"])
-                return self._job_payload(existing)
+            if self._retry_not_submitted_create(
+                conn, existing, args.get("prompt", "ping"),
+                created_prompt_paths=created_prompt_paths,
+            ):
+                existing = conn.execute(
+                    "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
+                ).fetchone()
+            return self._job_payload(existing)
         if operation == "session.create":
-            self._validate_create_account(requested_account)
+            if not existing_checked:
+                self._validate_create_account(requested_account)
         else:
             conversation_id = args.get("conversation_id")
             if not conversation_id:
@@ -1854,79 +1867,112 @@ class ChatGPTDirectClient:
             if owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
+        outstanding = conn.execute(
+            "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+        if outstanding >= self.max_queue_size:
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
+            )
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
+        if prompt_path:
+            created_prompt_paths.append(prompt_path)
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
-        existing_payload = None
-        existing_job_id = None
-        with self._db_lock, self._connect() as conn:
-            # Serialize capacity check + insert across concurrent MCP requests.
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
-            if existing:
-                if prompt_path:
-                    Path(prompt_path).unlink(missing_ok=True)
-                if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
-                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
-                    receipt = conn.execute(
-                        "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
-                        (existing["job_id"],),
-                    ).fetchone()
-                    if (
-                        receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                        and receipt["submitted_at"] and receipt["http_status"] == 200
-                        and receipt["user_message_id"]
-                    ):
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                            "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                            (existing["job_id"],),
-                        )
-                        existing = conn.execute(
-                            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                        ).fetchone()
-                if self._retry_not_submitted_create(conn, existing, prompt):
-                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
-                existing_payload = self._job_payload(existing)
-                if existing["status"] == "queued":
-                    existing_job_id = existing["job_id"]
-            else:
-                outstanding = conn.execute(
-                    "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
-                ).fetchone()[0]
-                if outstanding >= self.max_queue_size:
-                    if prompt_path:
-                        Path(prompt_path).unlink(missing_ok=True)
-                    raise SessionOpsError(
-                        "RESOURCE_EXHAUSTED",
-                        f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
-                    )
-                conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
-                    VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
-                if operation == "session.create":
-                    aid = "sca_" + uuid.uuid4().hex
-                    conn.execute("INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
-                                 (aid, job_id, created))
-                    conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
-                                 (aid, job_id, tenant_id, principal_id, requested_account, created))
-                    conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
-            conn.commit()
-        if existing_payload is not None:
-            if existing_job_id is not None:
-                try:
-                    self._executor.submit(self._execute_job, existing_job_id)
-                except RuntimeError:
-                    pass
-            return existing_payload
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
+               conversation_id,requested_account,prompt_path,created_at,payload_hash)
+               VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""",
+            (job_id, tenant_id, principal_id, operation, idempotency_key,
+             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash),
+        )
+        if operation == "session.create":
+            aid = "sca_" + uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
+                (aid, job_id, created),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) "
+                "VALUES(?,?,?,?,?,'PREPARED',?)",
+                (aid, job_id, tenant_id, principal_id, requested_account, created),
+            )
+            conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
+        return {
+            "job_id": job_id, "operation": operation, "status": "queued",
+            "created_at": created, "conversation_id": args.get("conversation_id"),
+        }
+
+    def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
+        created_prompt_paths = []
         try:
-            self._executor.submit(self._execute_job, job_id)
-        except RuntimeError:
-            # Shutdown raced with admission after the durable insert. Leave the
-            # job queued for restart recovery rather than dropping or replaying it.
-            pass
-        return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
+            # Phase 1: idempotency lookup under the lock. A hit must not re-run
+            # account preflight, and it returns the original job unchanged.
+            result = None
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = conn.execute(
+                        "SELECT 1 FROM chatgpt_jobs "
+                        "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+                        (tenant_id, principal_id, idempotency_key),
+                    ).fetchone()
+                    if existing:
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+
+            if result is None:
+                # Phase 2: preflight outside _db_lock so concurrent creates can
+                # reach the account check together instead of serializing on it.
+                if operation == "session.create":
+                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+
+                # Phase 3: recheck idempotency and insert atomically. A job
+                # inserted by a racing caller is returned through the normal
+                # idempotent path instead of being duplicated.
+                with self._db_lock:
+                    conn = self._connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+        except BaseException:
+            for path in created_prompt_paths:
+                Path(path).unlink(missing_ok=True)
+            raise
+        if result.get("status") == "queued":
+            try:
+                self._executor.submit(self._execute_job, result["job_id"])
+            except RuntimeError:
+                pass
+            self._notify_job_waiters()
+        return result
 
     @staticmethod
     def _canonical_uuid4(value: str, field: str) -> str:

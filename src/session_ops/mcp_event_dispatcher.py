@@ -15,7 +15,8 @@ class MCPEventDispatcher:
 
     def __init__(self, events_store: Any, *, authorize: Any = None,
                  poll_seconds: float = 5.0, delivery_batch_size: int = 32,
-                 cleanup_interval_seconds: float = 3600) -> None:
+                 cleanup_interval_seconds: float = 3600,
+                 consumer: Any = None) -> None:
         if not 0.05 <= float(poll_seconds) <= 60:
             raise ValueError("poll_seconds must be in 0.05..60")
         if isinstance(delivery_batch_size, bool) or not isinstance(delivery_batch_size, int) or not 1 <= delivery_batch_size <= 128:
@@ -24,6 +25,7 @@ class MCPEventDispatcher:
             raise ValueError("cleanup_interval_seconds must be in 60..86400")
         self.events_store = events_store
         self.authorize = authorize
+        self.consumer = consumer
         self.poll_seconds = float(poll_seconds)
         self.delivery_batch_size = delivery_batch_size
         self.cleanup_interval_seconds = float(cleanup_interval_seconds)
@@ -41,7 +43,7 @@ class MCPEventDispatcher:
             "last_loop_at": None, "last_delivery_at": None,
             "last_exception_category": None, "last_exception_at": None,
             "consecutive_errors": 0, "delivery_count": 0,
-            "last_batch_size": 0,
+            "last_batch_size": 0, "consumed_count": 0,
         }
 
     def _record_error(self, exc: BaseException) -> None:
@@ -50,13 +52,14 @@ class MCPEventDispatcher:
             self._metrics["last_exception_at"] = time.time()
             self._metrics["consecutive_errors"] += 1
 
-    def _record_loop(self, delivered: int, had_error: bool) -> None:
+    def _record_loop(self, delivered: int, had_error: bool, consumed: int = 0) -> None:
         now = time.time()
         with self._metrics_lock:
             self._metrics["loop_count"] += 1
             self._metrics["last_loop_at"] = now
             self._metrics["last_batch_size"] = delivered
             self._metrics["delivery_count"] += delivered
+            self._metrics["consumed_count"] += consumed
             if delivered:
                 self._metrics["last_delivery_at"] = now
             if not had_error:
@@ -140,8 +143,19 @@ class MCPEventDispatcher:
                     had_error = True
                     self._record_error(exc)
                     logging.error("MCP webhook delivery loop failed; exception_category=%s", type(exc).__name__)
-                self._record_loop(delivered, had_error)
-                if delivered == 0 and not stop_event.is_set():
+                consumed = 0
+                if self.consumer is not None and not stop_event.is_set():
+                    try:
+                        consumed = int(self.consumer())
+                    except Exception as exc:
+                        had_error = True
+                        self._record_error(exc)
+                        logging.error(
+                            "MCP WorkItem event consumption failed; exception_category=%s",
+                            type(exc).__name__,
+                        )
+                self._record_loop(delivered, had_error, consumed)
+                if delivered == 0 and consumed == 0 and not stop_event.is_set():
                     with self._wakeup_condition:
                         current_generation = self._wakeup_generation
                         if current_generation != observed_generation:

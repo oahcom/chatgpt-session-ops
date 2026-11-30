@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -33,6 +34,9 @@ from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_
 from src.session_ops.mcp_auth import (
     _PinnedHTTPSHandler,
     _resolve_validated_address,
+)
+from src.session_ops.event_consumer import (
+    DEFAULT_CONSUMER_ID, RECEIPT_TABLE, consume, ensure_receipt_schema,
 )
 
 MAX_EVENT_BYTES = 256 * 1024
@@ -215,6 +219,7 @@ class MCPEventsStore:
         # supported until a cross-process barrier exists.
         self._delivery_lock = _delivery_lock_for_database(database)
         self._dispatcher_wakeup: Callable[[], None] | None = None
+        self._enqueue_bridge: Any = None
         self.post_json = post_json or _post_public_https
         self.clock = clock
         self._metrics_lock = threading.Lock()
@@ -1161,6 +1166,72 @@ class MCPEventsStore:
             "deleted_subscriptions": deleted_subscriptions,
             "deleted_verifications": deleted_verifications,
         }
+
+    def set_enqueue_bridge(self, bridge: Any) -> None:
+        """Install the in-process transactional WorkItem enqueue bridge."""
+        self._enqueue_bridge = bridge
+
+    def consume_pending(self, *, limit: int = 100) -> int:
+        """Consume a bounded outbox batch atomically; dispatch only after commit."""
+        bridge = self._enqueue_bridge
+        if bridge is None:
+            return 0
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be in 1..1000")
+        created_prompt_paths: list[str] = []
+        job_ids: list[str] = []
+        processed = 0
+        try:
+            with self._delivery_lock.delivery():
+                db = self._connect()
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    ensure_receipt_schema(db)
+                    events = db.execute(
+                        f"""
+                        SELECT e.event_id, e.tenant_id, e.principal_id, e.name, e.data_json
+                        FROM event_outbox AS e
+                        LEFT JOIN {RECEIPT_TABLE} AS r
+                          ON r.event_id=e.event_id AND r.consumer_id=?
+                        WHERE r.event_id IS NULL OR r.state='retryable'
+                        ORDER BY e.created_at, e.event_id
+                        LIMIT ?
+                        """,
+                        (DEFAULT_CONSUMER_ID, limit),
+                    ).fetchall()
+                    for event in events:
+                        receipt = consume(
+                            db, event=event,
+                            enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
+                                conn, created_prompt_paths=created_prompt_paths, **kwargs
+                            ),
+                        )
+                        processed += 1
+                        if receipt["state"] == "enqueued" and receipt["job_id"]:
+                            job_ids.append(receipt["job_id"])
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    try:
+                        secure_sqlite_artifacts(self.database)
+                    finally:
+                        db.close()
+        except BaseException:
+            try:
+                bridge.on_rollback(created_prompt_paths)
+            except Exception:
+                logging.exception("WorkItem consumer rollback cleanup failed")
+            raise
+        if job_ids:
+            try:
+                bridge.on_commit(job_ids)
+            except Exception:
+                # The DB commit is durable. Never attempt to roll it back because
+                # post-commit dispatch or waiter notification failed.
+                logging.exception("WorkItem consumer post-commit dispatch failed")
+        return processed
 
     def deliver_pending(self, *, limit: int = 100, authorize: Any = None) -> int:
         with self._delivery_lock.delivery():
