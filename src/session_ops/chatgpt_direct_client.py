@@ -362,7 +362,12 @@ class ChatGPTDirectClient:
         self._account_submit_locks: dict[str, threading.Lock] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
         self._harvest_wakeup = threading.Event()
+        self._harvest_rate_limit_lock = threading.Lock()
+        self._harvest_get_locks: dict[str, threading.Lock] = {}
         self._harvest_account_cooldowns: dict[str, float] = {}
+        self._harvest_account_429_strikes: dict[str, int] = {}
+        # Generation counts 429 events, allowing stale successful GETs to be ignored.
+        self._harvest_account_429_generations: dict[str, int] = {}
         self._harvest_thread: threading.Thread | None = None
         self._emergency_unavailable_accounts = set()
         self._emergency_quarantine_deadlines = {}
@@ -3181,6 +3186,14 @@ class ChatGPTDirectClient:
                 ack_conv_id = result["conversation_id"]
                 ack_account = result["account"]
                 now_ts = _now()
+                cooldown_until = self._get_harvest_cooldown_until(ack_account)
+                harvest_after = (
+                    self._format_harvest_after(
+                        cooldown_until + self._jitter_fn(0.5, 3.0)
+                    )
+                    if cooldown_until > time.time()
+                    else now_ts
+                )
                 with self._db_lock, self._connect() as conn:
                     conn.execute(
                         """UPDATE chatgpt_jobs
@@ -3190,7 +3203,7 @@ class ChatGPTDirectClient:
                                submitted_at=?,
                                harvest_after=?
                            WHERE job_id=? AND status='running'""",
-                        (ack_conv_id, ack_account, now_ts, now_ts, job_id),
+                        (ack_conv_id, ack_account, now_ts, harvest_after, job_id),
                     )
                 self._harvest_wakeup.set()
                 logger.info(
@@ -4058,6 +4071,61 @@ class ChatGPTDirectClient:
 
         return max(2.0, min(25.0 if is_error else 20.0, delay))
 
+    def _record_harvest_rate_limit(
+        self, account: str, retry_after: float | None = None
+    ) -> tuple[float, float]:
+        with self._harvest_rate_limit_lock:
+            strikes = self._harvest_account_429_strikes.get(account, 0) + 1
+            self._harvest_account_429_strikes[account] = strikes
+            self._harvest_account_429_generations[account] = (
+                self._harvest_account_429_generations.get(account, 0) + 1
+            )
+            cooldown_seconds = (60.0, 90.0, 120.0)[min(strikes - 1, 2)]
+            try:
+                retry_after_seconds = float(retry_after)
+                if math.isfinite(retry_after_seconds):
+                    cooldown_seconds = max(
+                        cooldown_seconds,
+                        min(180.0, max(0.0, retry_after_seconds)),
+                    )
+            except (TypeError, ValueError, OverflowError):
+                pass
+            cooldown_seconds += self._jitter_fn(0.0, 5.0)
+            cooldown_until = time.time() + cooldown_seconds
+            self._harvest_account_cooldowns[account] = cooldown_until
+        return cooldown_until, cooldown_seconds
+
+    def _get_harvest_cooldown_until(self, account: str) -> float:
+        with self._harvest_rate_limit_lock:
+            return self._harvest_account_cooldowns.get(account, 0.0)
+
+    def _get_harvest_get_lock(self, account: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._harvest_get_locks.get(account)
+            if lock is None:
+                lock = threading.Lock()
+                self._harvest_get_locks[account] = lock
+            return lock
+
+    def _get_harvest_rate_limit_generation(self, account: str) -> int:
+        with self._harvest_rate_limit_lock:
+            return self._harvest_account_429_generations.get(account, 0)
+
+    def _clear_harvest_rate_limit_strikes(
+        self, account: str, expected_generation: int
+    ) -> bool:
+        with self._harvest_rate_limit_lock:
+            if self._harvest_account_429_generations.get(account, 0) != expected_generation:
+                return False
+            self._harvest_account_429_strikes.pop(account, None)
+            return True
+
+    @staticmethod
+    def _format_harvest_after(target_epoch: float) -> str:
+        return datetime.fromtimestamp(
+            math.ceil(target_epoch), tz=timezone.utc
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
@@ -4173,24 +4241,66 @@ class ChatGPTDirectClient:
                 job_id, account, conversation_id, attempts, elapsed_seconds,
             )
             return
-        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
+        cooldown_until = self._get_harvest_cooldown_until(account)
         if cooldown_until > time.time():
+            next_ts = self._format_harvest_after(
+                cooldown_until + self._jitter_fn(0.5, 3.0)
+            )
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                    (next_ts, job_id),
+                )
             return
         try:
             api = self._cli.ChatGPTAPI(account=account)
-            _tail, raw, status, _err = api.live_tail_once(
-                conversation_id,
-                timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-            )
-            if status == 429:
-                self._harvest_account_cooldowns[account] = time.time() + 60.0
-                next_ts = datetime.fromtimestamp(time.time() + 60.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            deferred_cooldown_until = None
+            rate_limit_result = None
+            with self._get_harvest_get_lock(account):
+                cooldown_until = self._get_harvest_cooldown_until(account)
+                if cooldown_until > time.time():
+                    deferred_cooldown_until = cooldown_until
+                else:
+                    rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                    _tail, raw, status, _err = api.live_tail_once(
+                        conversation_id,
+                        timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                    )
+                    if status == 429:
+                        # Publish the cooldown before releasing the per-account GET lock.
+                        rate_limit_result = self._record_harvest_rate_limit(
+                            account, getattr(api, "last_failure_retry_after", None)
+                        )
+                    elif status == 200:
+                        self._clear_harvest_rate_limit_strikes(
+                            account, rate_limit_gen
+                        )
+
+            if deferred_cooldown_until is not None:
+                next_ts = self._format_harvest_after(
+                    deferred_cooldown_until + self._jitter_fn(0.5, 3.0)
+                )
                 with self._db_lock, self._connect() as conn:
                     conn.execute(
-                        "UPDATE chatgpt_jobs SET harvest_attempts=?, harvest_after=? WHERE job_id=? AND status='running'",
-                        (attempts, next_ts, job_id),
+                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                        (next_ts, job_id),
                     )
-                logger.warning("chatgpt_harvest_rate_limited job_id=%s account=%s conv_id=%s cooldown=60s", job_id, account, conversation_id)
+                return
+
+            if rate_limit_result is not None:
+                cooldown_until, cooldown_seconds = rate_limit_result
+                next_ts = self._format_harvest_after(
+                    cooldown_until + self._jitter_fn(0.5, 3.0)
+                )
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                        (next_ts, job_id),
+                    )
+                logger.warning(
+                    "chatgpt_harvest_rate_limited job_id=%s account=%s conv_id=%s cooldown=%.1fs",
+                    job_id, account, conversation_id, cooldown_seconds,
+                )
                 return
             if status == 200 and raw:
                 rows, complete = self._cli._scan_mapping(raw)
@@ -4503,19 +4613,48 @@ class ChatGPTDirectClient:
         api = self._cli.ChatGPTAPI(account=account)
         if self.enable_async_harvest:
             try:
-                _ht, hist_raw, hist_status, _he = api.live_tail_once(
-                    conversation_id,
-                    timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-                )
-                if hist_status == 200 and hist_raw:
-                    # Reuse this response inside send_prompt instead of
-                    # performing another conversation-history GET.
-                    api._prefetched_tail_conv_id = conversation_id
-                    api._prefetched_tail_raw = hist_raw
-                    hist_rows, _hc = self._cli._scan_mapping(hist_raw)
-                    base_asst_count = sum(
-                        1 for _m, role, txt in hist_rows if role == "assistant" and isinstance(txt, str)
+                hist_cooldown_until = None
+                base_asst_count = None
+                with self._get_harvest_get_lock(account):
+                    if self._get_harvest_cooldown_until(account) <= time.time():
+                        rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                        _ht, hist_raw, hist_status, _he = api.live_tail_once(
+                            conversation_id,
+                            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                        )
+                        if hist_status == 429:
+                            hist_cooldown_until, _cooldown_seconds = (
+                                self._record_harvest_rate_limit(
+                                    account,
+                                    getattr(api, "last_failure_retry_after", None),
+                                )
+                            )
+                        elif hist_status == 200:
+                            self._clear_harvest_rate_limit_strikes(
+                                account, rate_limit_gen
+                            )
+                            if hist_raw:
+                                # Reuse this response inside send_prompt instead of
+                                # performing another conversation-history GET.
+                                api._prefetched_tail_conv_id = conversation_id
+                                api._prefetched_tail_raw = hist_raw
+                                hist_rows, _hc = self._cli._scan_mapping(hist_raw)
+                                base_asst_count = sum(
+                                    1 for _m, role, txt in hist_rows
+                                    if role == "assistant" and isinstance(txt, str)
+                                )
+
+                # Do SQLite writes only after releasing the per-account GET lock.
+                if hist_cooldown_until is not None:
+                    harvest_after = self._format_harvest_after(
+                        hist_cooldown_until + self._jitter_fn(0.5, 3.0)
                     )
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                            (harvest_after, row["job_id"]),
+                        )
+                if base_asst_count is not None:
                     with self._db_lock, self._connect() as conn:
                         conn.execute(
                             "UPDATE chatgpt_jobs SET base_asst_count=? WHERE job_id=? AND status='running'",
