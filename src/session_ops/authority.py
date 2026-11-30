@@ -17,6 +17,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -25,7 +26,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Tuple, Union
 
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 from src.session_ops.work_items import (
@@ -42,6 +43,7 @@ from src.session_ops.work_items import (
 )
 
 Scope = str
+_LOGGER = logging.getLogger("so-mcp.authority")
 SCOPES = ("read", "write")
 
 PRINCIPAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
@@ -235,6 +237,86 @@ class NotAuthorized(AuthorityError):
         super().__init__(self.MESSAGE)
         self.code = "NOT_FOUND"
         self.details = {}
+
+
+def authorize_event_resources(
+    store: Any, *, tenant_id: str, principal_id: str, event_name: str,
+    job_id: Optional[str], work_item_id: Optional[str],
+    event_data: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    """Authorize an event against its typed, authoritative terminal resource."""
+    principal = Principal(tenant_id, principal_id)
+    job_event_status = {
+        "chatgpt.job.completed": "succeeded",
+        "chatgpt.job.failed": "failed",
+        "chatgpt.job.cancelled": "cancelled",
+    }
+    if event_name in job_event_status:
+        if not isinstance(job_id, str) or not job_id:
+            return False
+        # Existing event schemas are typed and disallow cross-resource fields.
+        if not isinstance(event_data, Mapping):
+            return False
+        if work_item_id is not None or "work_item_id" in event_data:
+            return False
+        db = store._connect()
+        try:
+            row = db.execute(
+                """SELECT job_id,tenant_id,principal_id,status,terminal_version,error_json
+                   FROM chatgpt_jobs WHERE job_id=?""",
+                (job_id,),
+            ).fetchone()
+        finally:
+            db.close()
+        if (
+            row is None or row["job_id"] != job_id
+            or row["tenant_id"] != tenant_id
+            or row["principal_id"] != principal_id
+        ):
+            return False
+        if row["status"] == "succeeded":
+            authoritative_event = "chatgpt.job.completed"
+        elif row["status"] == "failed":
+            try:
+                error = json.loads(row["error_json"] or "{}")
+            except (TypeError, ValueError):
+                return False
+            authoritative_event = (
+                "chatgpt.job.cancelled"
+                if isinstance(error, dict) and error.get("code") == "CANCELLED"
+                else "chatgpt.job.failed"
+            )
+        else:
+            return False
+        version = row["terminal_version"]
+        if (
+            authoritative_event != event_name
+            or type(version) is not int or version < 1
+            or type(event_data.get("terminal_version")) is not int
+            or event_data.get("terminal_version") != version
+            or event_data.get("job_id") != job_id
+            or event_data.get("status") != job_event_status[event_name]
+        ):
+            return False
+    elif event_name in ("chatgpt.work_item.completed", "chatgpt.work_item.cancelled"):
+        if not isinstance(work_item_id, str) or not work_item_id:
+            return False
+        if job_id is not None or not isinstance(event_data, Mapping) or "job_id" in event_data:
+            return False
+        if event_data.get("work_item_id") != work_item_id:
+            return False
+        expected_status = event_name.rsplit(".", 1)[1]
+        if event_data.get("status") != expected_status:
+            return False
+        try:
+            store.get_work_item(principal, work_item_id)
+        except (NotAuthorized, InvalidIdentifier):
+            return False
+        except InvalidIdentifier:
+            return False
+    else:
+        return False
+    return True
 
 
 class UnconfirmedSession(AuthorityError):
@@ -432,6 +514,7 @@ class SecureWorkItemStore:
         store: Optional[WorkItemStore] = None,
         principal_directory: Optional[PrincipalDirectory] = None,
         completion_event_publisher: Optional[Callable[..., Any]] = None,
+        completion_event_notifier: Optional[Callable[[], Any]] = None,
     ) -> None:
         raw_path = str(database_path)
         self.database_path = (
@@ -442,6 +525,7 @@ class SecureWorkItemStore:
         self._store = store or WorkItemStore(self.database_path)
         self._principal_directory = principal_directory or DenyAllPrincipalDirectory()
         self._completion_event_publisher = completion_event_publisher
+        self._completion_event_notifier = completion_event_notifier
 
     def initialize(self) -> None:
         self._store.initialize()
@@ -1414,6 +1498,10 @@ class SecureWorkItemStore:
                 "ORDER BY linked_at, link_id",
                 (work_item_id,),
             ).fetchall()
+            # A WorkItem terminal transition is not a ChatGPT Job terminal
+            # transition. Do not manufacture a Job event using work_item_id
+            # as job_id; Job events are emitted only by chatgpt_jobs status
+            # transitions in the shared database transaction.
             if self._completion_event_publisher is not None:
                 owner = conn.execute(
                     "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id = ?",
@@ -1421,24 +1509,14 @@ class SecureWorkItemStore:
                 ).fetchone()
                 if owner is None:
                     raise AuthorityError("WorkItem owner is missing")
-                event_id = "evt_" + uuid.uuid5(
-                    uuid.NAMESPACE_URL, "chatgpt-session-ops:%s" % work_item_id
-                ).hex
-                source_conversations = [link["session_id"] for link in active_links]
-                event_conversation = (
-                    {"source_conversation_ids": source_conversations}
-                    if source_conversations else {}
-                )
                 self._completion_event_publisher(
                     conn,
                     tenant_id=owner["tenant_id"],
                     principal_id=owner["owner_principal_id"],
-                    job_id=work_item_id,
-                    summary="Work item completed" if status == "completed" else "Work item cancelled",
-                    event_id=event_id,
+                    work_item_id=work_item_id,
+                    status=status,
                     completed_at=changed_at,
-                    status="succeeded" if status == "completed" else "failed",
-                    **event_conversation,
+                    source_conversation_ids=[link["session_id"] for link in active_links],
                 )
             for link in active_links:
                 changed = conn.execute(
@@ -1466,6 +1544,11 @@ class SecureWorkItemStore:
             }
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
+            if self._completion_event_notifier is not None:
+                try:
+                    self._completion_event_notifier()
+                except Exception:
+                    _LOGGER.exception("dispatcher notification failed after WorkItem commit")
             return _row_to_work_item(stored)
         except BaseException:
             if conn.in_transaction:

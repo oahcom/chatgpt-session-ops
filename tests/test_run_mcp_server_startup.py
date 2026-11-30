@@ -1069,7 +1069,8 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
         store_type.assert_called_once_with(
             Path(events_db).resolve(),
             principal_directory=None,
-            completion_event_publisher=events_store.publish_job_completed_in_transaction,
+            completion_event_publisher=events_store.publish_work_item_terminal_in_transaction,
+            completion_event_notifier=events_store.notify_dispatcher,
         )
         dispatcher_type.assert_called_once()
         self.assertIs(dispatcher_type.call_args.args[0], events_store)
