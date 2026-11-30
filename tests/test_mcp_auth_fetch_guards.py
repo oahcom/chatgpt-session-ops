@@ -806,6 +806,41 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         self.assertIs(ctx.exception, failure)
         self.assertTrue(socket_obj.closed, "the raw socket must be closed on failure")
 
+    def test_pinned_https_handler_without_check_hostname_attribute(self):
+        """Python 3.14 HTTPSHandler has no _check_hostname attribute."""
+        import ssl
+        import urllib.request
+        from unittest.mock import patch
+
+        handler = urllib.request.HTTPSHandler(context=ssl.create_default_context())
+        self.assertFalse(hasattr(handler, "_check_hostname"))
+
+        from src.session_ops.mcp_auth import _PinnedHTTPSHandler
+
+        pinned_handler = _PinnedHTTPSHandler(
+            pinned_ip="93.184.216.34",
+            total_timeout=10.0,
+            deadline=None,
+        )
+        request = urllib.request.Request("https://example.com/events/subscribe")
+        captured = {}
+
+        def fake_do_open(connection_class, req, **kwargs):
+            captured["connection_class"] = connection_class
+            captured["request"] = req
+            captured["kwargs"] = kwargs
+            return object()
+
+        with patch.object(pinned_handler, "do_open", side_effect=fake_do_open):
+            result = pinned_handler.https_open(request)
+
+        self.assertIsNotNone(result)
+        self.assertIs(captured["request"], request)
+        self.assertIn("context", captured["kwargs"])
+        self.assertNotIn("check_hostname", captured["kwargs"])
+        self.assertIs(captured["kwargs"]["context"], pinned_handler._context)
+
+
 
 class _FakeResponse:
     """Minimal urllib response: context manager + geturl + bounded read."""
