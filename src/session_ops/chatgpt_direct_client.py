@@ -162,6 +162,8 @@ class ChatGPTDirectClient:
         # Capacity includes the active job: one executor slot plus eight
         # durable queued jobs. Keep this aligned with the MCP admission bound.
         max_queue_size: int = 9,
+        allow_multi_worker: bool = False,
+        enable_async_harvest: bool = False,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -174,21 +176,36 @@ class ChatGPTDirectClient:
         self.accounts_dir = Path(accounts_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.prompt_dir = self.runtime_dir / "prompts"
-        # One in-process queue consumer only. Do not fan out CLI children
-        # before durable account reservations and signed receipts exist.
-        if (
-            type(max_workers) is not int
-            or max_workers != 1
-            or type(max_queue_size) is not int
-            or not 1 <= max_queue_size <= 9
-        ):
-            raise ValueError("the direct ChatGPT queue requires one consumer and at most nine outstanding jobs")
+        if allow_multi_worker:
+            if (
+                type(max_workers) is not int
+                or not 1 <= max_workers <= 32
+                or type(max_queue_size) is not int
+                or not 1 <= max_queue_size <= 512
+            ):
+                raise ValueError("multi-worker queue requires 1..32 workers and 1..512 max_queue_size")
+        else:
+            if (
+                type(max_workers) is not int
+                or max_workers != 1
+                or type(max_queue_size) is not int
+                or not 1 <= max_queue_size <= 9
+            ):
+                raise ValueError("the direct ChatGPT queue requires one consumer and at most nine outstanding jobs")
         self.max_workers = max_workers
         self.max_queue_size = max_queue_size
+        self.allow_multi_worker = bool(allow_multi_worker)
+        self.enable_async_harvest = bool(enable_async_harvest)
         self._db_lock = threading.RLock()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._locks_guard = threading.Lock()
+        self._account_submit_locks: dict[str, threading.Lock] = {}
+        self._conv_locks: dict[str, threading.Lock] = {}
+        self._harvest_wakeup = threading.Event()
+        self._harvest_account_cooldowns: dict[str, float] = {}
+        self._harvest_thread: threading.Thread | None = None
         self._emergency_unavailable_accounts = set()
         self._emergency_quarantine_deadlines = {}
         self._quarantine_storage_failed = False
@@ -215,6 +232,13 @@ class ChatGPTDirectClient:
             self._initialize_database(legacy_database_path)
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
+            if self.enable_async_harvest:
+                self._harvest_thread = threading.Thread(
+                    target=self._harvest_loop,
+                    name="chatgpt-harvest",
+                    daemon=True,
+                )
+                self._harvest_thread.start()
             self._recover_queued_jobs()
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
@@ -230,6 +254,16 @@ class ChatGPTDirectClient:
     @classmethod
     def from_env(cls, database_path: str | Path):
         root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
+        raw_workers = os.environ.get("SO_MCP_CHATGPT_WORKERS", "6").strip()
+        try:
+            workers = max(1, min(32, int(raw_workers)))
+        except ValueError:
+            workers = 6
+        raw_qsize = os.environ.get("SO_MCP_CHATGPT_MAX_QUEUE_SIZE", "").strip()
+        try:
+            qsize = max(9, min(512, int(raw_qsize))) if raw_qsize else max(64, workers * 4)
+        except ValueError:
+            qsize = max(64, workers * 4)
         return cls(
             database_path,
             repository_root=root,
@@ -238,6 +272,10 @@ class ChatGPTDirectClient:
             # Legacy metadata is migrated once by the root-owned migration
             # command; the running MCP service never reads the old database.
             legacy_database_path=None,
+            max_workers=workers,
+            max_queue_size=qsize,
+            allow_multi_worker=True,
+            enable_async_harvest=True,
         )
 
     def start(self) -> None:
@@ -255,8 +293,11 @@ class ChatGPTDirectClient:
         # Queued jobs remain status='queued' in SQLite and are recovered on
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
+        self._harvest_wakeup.set()
         try:
             self._executor.shutdown(wait=True, cancel_futures=True)
+            if self._harvest_thread is not None and self._harvest_thread.is_alive():
+                self._harvest_thread.join(timeout=5.0)
         finally:
             self._release_process_lock()
             self._release_process_cli_owner()
@@ -613,15 +654,26 @@ class ChatGPTDirectClient:
             job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
             if "payload_hash" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN payload_hash TEXT")
-            # Queued jobs are durable and safe to resume. A running operation
-            # may already have reached ChatGPT, so its outcome is unknown and
-            # it must never be replayed automatically.
+            if "phase" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN phase TEXT")
+            if "harvest_after" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN harvest_after TEXT")
+            if "harvest_attempts" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN harvest_attempts INTEGER NOT NULL DEFAULT 0")
+            if "submitted_at" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN submitted_at TEXT")
+            # Queued jobs and confirmed-submitted (phase='harvesting') jobs are safe to resume.
+            # Only jobs stuck in pre-ACK submit (phase IS NULL OR phase='submitting') become OUTCOME_UNKNOWN.
             stale_rows = conn.execute(
-                "SELECT job_id, prompt_path FROM chatgpt_jobs WHERE status='running' OR (status IN ('succeeded','failed') AND prompt_path IS NOT NULL)"
+                "SELECT job_id, prompt_path FROM chatgpt_jobs WHERE (status='running' AND (phase IS NULL OR phase='submitting')) OR (status IN ('succeeded','failed') AND prompt_path IS NOT NULL)"
             ).fetchall()
-            conn.execute("""UPDATE chatgpt_jobs SET status='failed', completed_at=?,
-                outcome_unknown=1, error_json=? WHERE status='running'""",
+            conn.execute("""UPDATE chatgpt_jobs SET status='failed', phase='completed', completed_at=?,
+                outcome_unknown=1, error_json=? WHERE status='running' AND (phase IS NULL OR phase='submitting')""",
                 (_now(), json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})))
+            conn.execute(
+                "UPDATE chatgpt_jobs SET harvest_after=? WHERE status='running' AND phase='harvesting'",
+                (_now(),),
+            )
             if stale_rows:
                 for stale in stale_rows:
                     sp = stale["prompt_path"]
@@ -1071,7 +1123,7 @@ class ChatGPTDirectClient:
                 conn.execute("BEGIN IMMEDIATE")
                 changed = conn.execute(
                     """UPDATE chatgpt_jobs
-                       SET status='running', started_at=?
+                       SET status='running', phase='submitting', started_at=?
                        WHERE job_id=? AND status='queued'""",
                     (_now(), job_id),
                 ).rowcount
@@ -1121,12 +1173,33 @@ class ChatGPTDirectClient:
         try:
             result = self._run_operation(row)
             elapsed_s = round(time.monotonic() - t_start, 2)
-            with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
-            logger.info(
-                "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s elapsed_s=%.2f",
-                job_id, operation, result.get("account") or "-", result.get("conversation_id") or conv_id or "-", elapsed_s,
-            )
+            if isinstance(result, dict) and result.get("_harvest_pending"):
+                ack_conv_id = result["conversation_id"]
+                ack_account = result["account"]
+                now_ts = _now()
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        """UPDATE chatgpt_jobs
+                           SET phase='harvesting',
+                               conversation_id=COALESCE(?, conversation_id),
+                               resolved_account=?,
+                               submitted_at=?,
+                               harvest_after=?
+                           WHERE job_id=? AND status='running'""",
+                        (ack_conv_id, ack_account, now_ts, now_ts, job_id),
+                    )
+                self._harvest_wakeup.set()
+                logger.info(
+                    "chatgpt_job_submitted_for_harvest job_id=%s op=%s account=%s conv_id=%s submit_elapsed_s=%.2f",
+                    job_id, operation, ack_account, ack_conv_id, elapsed_s,
+                )
+            else:
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+                logger.info(
+                    "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s elapsed_s=%.2f",
+                    job_id, operation, result.get("account") or "-", result.get("conversation_id") or conv_id or "-", elapsed_s,
+                )
         except SessionOpsError as exc:
             elapsed_s = round(time.monotonic() - t_start, 2)
             stage = getattr(exc, "stage", None) or ("unknown" if exc.code == "OUTCOME_UNKNOWN" else "direct_client")
@@ -1211,6 +1284,124 @@ class ChatGPTDirectClient:
             retryable=True,
         )
 
+    def _get_account_submit_lock(self, account: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._account_submit_locks.get(account)
+            if lock is None:
+                lock = threading.Lock()
+                self._account_submit_locks[account] = lock
+            return lock
+
+    def _get_conv_lock(self, conversation_id: str) -> threading.Lock:
+        with self._locks_guard:
+            lock = self._conv_locks.get(conversation_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._conv_locks[conversation_id] = lock
+            return lock
+
+    def _harvest_loop(self) -> None:
+        while not self._closed:
+            try:
+                now_ts = _now()
+                with self._db_lock, self._connect() as conn:
+                    due = conn.execute(
+                        """SELECT * FROM chatgpt_jobs
+                           WHERE status='running' AND phase='harvesting'
+                             AND (harvest_after IS NULL OR harvest_after <= ?)
+                           ORDER BY submitted_at ASC, created_at ASC
+                           LIMIT 10""",
+                        (now_ts,),
+                    ).fetchall()
+                if due:
+                    for row in due:
+                        if self._closed:
+                            break
+                        self._harvest_one(row)
+                self._harvest_wakeup.wait(timeout=1.5)
+                self._harvest_wakeup.clear()
+            except Exception:
+                logger.exception("chatgpt_harvest_loop_error")
+                self._harvest_wakeup.wait(timeout=2.0)
+                self._harvest_wakeup.clear()
+
+    def _harvest_one(self, row: Any) -> None:
+        job_id = row["job_id"]
+        conversation_id = row["conversation_id"]
+        account = row["resolved_account"]
+        attempts = int(row["harvest_attempts"] or 0) + 1
+        if not conversation_id or not account:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
+                    (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id),
+                )
+            return
+        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
+        if cooldown_until > time.time():
+            return
+        if attempts > 140:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
+                    (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id),
+                )
+            logger.warning("chatgpt_harvest_timeout job_id=%s account=%s conv_id=%s attempts=%d", job_id, account, conversation_id, attempts)
+            return
+        try:
+            api = self._cli.ChatGPTAPI(account=account)
+            _tail, raw, status, _err = api.live_tail_once(
+                conversation_id,
+                timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+            )
+            if status == 429:
+                self._harvest_account_cooldowns[account] = time.time() + 60.0
+                next_ts = datetime.fromtimestamp(time.time() + 60.0, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET harvest_attempts=?, harvest_after=? WHERE job_id=? AND status='running'",
+                        (attempts, next_ts, job_id),
+                    )
+                logger.warning("chatgpt_harvest_rate_limited job_id=%s account=%s conv_id=%s cooldown=60s", job_id, account, conversation_id)
+                return
+            if status == 200 and raw:
+                rows, complete = self._cli._scan_mapping(raw)
+                asst_msgs = [txt for _mid, role, txt in rows if role == "assistant" and isinstance(txt, str)]
+                if complete and asst_msgs:
+                    reply = asst_msgs[-1]
+                    result = {
+                        "conversation_id": conversation_id,
+                        "account": account,
+                        "response_chars": len(reply),
+                        "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+                        "reply_state": "captured",
+                        "reply_source": "async_harvest",
+                        "receipt_durable": True,
+                    }
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
+                            (json.dumps(result), _now(), attempts, job_id),
+                        )
+                    logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
+                    return
+            backoff_s = min(20, 3 + attempts * 2)
+            next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET harvest_attempts=?, harvest_after=? WHERE job_id=? AND status='running'",
+                    (attempts, next_ts, job_id),
+                )
+        except Exception as exc:
+            backoff_s = min(30, 5 + attempts * 2)
+            next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET harvest_attempts=?, harvest_after=? WHERE job_id=? AND status='running'",
+                    (attempts, next_ts, job_id),
+                )
+            logger.warning("chatgpt_harvest_retry job_id=%s account=%s conv_id=%s attempts=%d exc=%s", job_id, account, conversation_id, attempts, type(exc).__name__)
+
     def _run_operation(self, row):
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
@@ -1218,20 +1409,34 @@ class ChatGPTDirectClient:
         if row["operation"] == "session.create":
             # Re-check at execution: health can change after enqueue preflight.
             active = self._validate_create_account(requested)
-            with self._rotation_lock:
-                previous_pool = self._cli.ROTATION_PRIMARY
-                self._cli.ROTATION_PRIMARY = active
+            acct_lock = self._get_account_submit_lock(requested if requested != "auto" else "create_rotation")
+            with acct_lock:
+                previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
+                create_result = {}
                 try:
-                    # WorkItem context disables anonymous fallback locally; do
-                    # not mutate process-global environment for other callers.
-                    previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
-                    create_result = {}
-                    exit_code = self._cli.create_chat_rotating(
-                        prompt_path,
-                        result_out=create_result,
-                        work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
-                        account=None if requested == "auto" else requested,
-                    )
+                    import inspect
+                    sig = inspect.signature(self._cli.create_chat_rotating)
+                    if "primary_pool" in sig.parameters:
+                        exit_code = self._cli.create_chat_rotating(
+                            prompt_path,
+                            result_out=create_result,
+                            work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
+                            account=None if requested == "auto" else requested,
+                            primary_pool=active,
+                        )
+                    else:
+                        with self._rotation_lock:
+                            previous_pool = self._cli.ROTATION_PRIMARY
+                            self._cli.ROTATION_PRIMARY = active
+                            try:
+                                exit_code = self._cli.create_chat_rotating(
+                                    prompt_path,
+                                    result_out=create_result,
+                                    work_item_context={"job_id": row["job_id"], "tenant_id": tenant_id, "principal_id": principal_id},
+                                    account=None if requested == "auto" else requested,
+                                )
+                            finally:
+                                self._cli.ROTATION_PRIMARY = previous_pool
                     conversation_id = create_result.get("conversation_id")
                     account = create_result.get("account")
                     terminal_cause = create_result.get("terminal_cause")
@@ -1286,7 +1491,7 @@ class ChatGPTDirectClient:
                     if not conversation_id or conversation_id == previous or account not in active:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified new conversation; do not retry")
                 finally:
-                    self._cli.ROTATION_PRIMARY = previous_pool
+                    pass
             self._store_owner(conversation_id, tenant_id, principal_id, account)
             return {"conversation_id": conversation_id, "account": account, "reply_state": "unverified", "receipt_durable": False}
 
@@ -1305,12 +1510,26 @@ class ChatGPTDirectClient:
                 "conversation ownership prevents account rotation",
             )
         api = self._cli.ChatGPTAPI(account=account)
-        try:
-            status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
-        except Exception as exc:
-            if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
-                raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
-            raise
+        if self.enable_async_harvest:
+            api.fast_submit = True
+            api.last_fast_submit_acked = False
+        conv_lock = self._get_conv_lock(conversation_id)
+        acct_lock = self._get_account_submit_lock(account)
+        with conv_lock, acct_lock:
+            try:
+                status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
+            except Exception as exc:
+                if self._is_known_not_submitted(api, getattr(api, "last_status", 0)):
+                    raise self._known_send_failure(api, getattr(api, "last_status", 0)) from exc
+                raise
+        if (
+            self.enable_async_harvest
+            and status == 200
+            and getattr(api, "last_fast_submit_acked", False)
+            and getattr(conv, "reply_complete", None) is not True
+        ):
+            self._store_owner(conversation_id, tenant_id, principal_id, account)
+            return {"_harvest_pending": True, "conversation_id": conversation_id, "account": account}
         if status == 429 and self._is_known_not_submitted(api, status):
             # A definitive 429 from requirements preflight or the conversation
             # POST is known not-submitted. Preserve that outcome, cool down only

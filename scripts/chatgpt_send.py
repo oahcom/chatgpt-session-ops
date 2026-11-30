@@ -3895,9 +3895,9 @@ def discover_configured_accounts(root=None):
     return found
 
 
-def _rotation_primary():
+def _rotation_primary(primary_pool=None):
     discovered = discover_configured_accounts()
-    configured = ROTATION_PRIMARY
+    configured = ROTATION_PRIMARY if primary_pool is None else primary_pool
     if configured is None:
         return discovered
     allowed = {a for a in configured if _is_account_identity(a)}
@@ -5253,7 +5253,10 @@ class ChatGPTAPI:
         self.last_partial_bytes = 0
         try:
             with self._opener.open(rq, timeout=timeout) as resp:
-                self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
+                if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
+                    self.last_fast_submit_acked = self._read_stream_until_ack(resp, sink, deadline=total_deadline)
+                else:
+                    self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
                 data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
                 self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
                 self.quota = self._quota_from_headers(self.last_headers)
@@ -5302,6 +5305,30 @@ class ChatGPTAPI:
             self.last_body = ""
             self.last_status = 0
             return 0, "EXC " + str(e)
+
+    @staticmethod
+    def _read_stream_until_ack(resp, sink, deadline=None):
+        """Read SSE chunks until a valid conversation_id frame is confirmed, then return."""
+        buf = b""
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("total response deadline exceeded")
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    sock.settimeout(remaining)
+            reader = getattr(resp, "read1", None)
+            chunk = (reader or resp.read)(8192)
+            if not chunk:
+                return False
+            sink.append(chunk)
+            buf += chunk
+            if b'"conversation_id"' in buf:
+                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf):
+                    return True
 
     @staticmethod
     def _read_stream(resp, sink, deadline=None):
@@ -8131,7 +8158,7 @@ def _mark_success(st, name, conv, prompt_file, attempts):
 
 
 def create_chat_rotating(
-    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None
+    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None, primary_pool=None
 ):
     """登录态优先建会话：动态发现的 acctN 均分轮转；
     仅当全部都 429 才用匿名兜底。
@@ -8175,7 +8202,7 @@ def create_chat_rotating(
             result_out.update(result)
         return exit_code
 
-    primary = _rotation_primary()
+    primary = _rotation_primary(primary_pool=primary_pool)
     operator_disabled = set(_as_seq(st.get("operator_disabled")))
 
     for name in primary:
