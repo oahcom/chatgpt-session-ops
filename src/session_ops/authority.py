@@ -37,6 +37,7 @@ from src.session_ops.work_items import (
     ALLOWED_TRANSITIONS,
     CONVERSATION_ID_RE,
     STATUSES,
+    DuplicateGitHubIssueRef,
     InvalidTransition,
     SessionAlreadyLinked,
     SessionLink,
