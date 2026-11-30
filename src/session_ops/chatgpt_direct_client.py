@@ -2576,7 +2576,9 @@ class ChatGPTDirectClient:
                     raise SessionOpsError("CONFLICT", "a different evidence payload is already durable")
                 conn.execute("COMMIT")
                 return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
-            if receipt["state"] not in ("POST_STARTED", "OUTCOME_UNKNOWN"):
+
+            receipt_state = receipt["state"]
+            if receipt_state not in ("POST_STARTED", "OUTCOME_UNKNOWN"):
                 raise SessionOpsError("CONFLICT", "WorkItem evidence requires an accepted POST checkpoint")
             if receipt["user_message_id"] != evidence.get("user_message_id"):
                 raise SessionOpsError("CONFLICT", "WorkItem evidence user message id differs from durable POST identity")
@@ -2679,9 +2681,18 @@ class ChatGPTDirectClient:
                 "UPDATE chatgpt_work_item_submit_receipts SET state='EVIDENCE_DURABLE',"
                 "evidence_json=?,evidence_sha256=?,archive_path=?,archive_sha256=?,"
                 "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? "
-                "AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
-                (encoded, evidence_digest, archive_path, evidence["archive_sha256"],
-                 archive_size, _now(), job_id, attempt_id),
+                "AND state=?",
+                (
+                    encoded,
+                    evidence_digest,
+                    archive_path,
+                    evidence["archive_sha256"],
+                    archive_size,
+                    _now(),
+                    job_id,
+                    attempt_id,
+                    receipt_state,
+                ),
             ).rowcount
             if changed != 1:
                 raise SessionOpsError("CONFLICT", "WorkItem evidence receipt changed concurrently")
@@ -3270,20 +3281,8 @@ class ChatGPTDirectClient:
                             "OUTCOME_UNKNOWN",
                             "accepted WorkItem checkpoint is incomplete; refusing another POST",
                         )
-                    # Reconciliation is GET-only, but it must still respect
-                    # the pinned account's operator-disable and 429 cooldown.
-                    # Never rotate an accepted conversation to another account.
-                    self._validate_create_account(context["account"])
-                    evidence = self._cli.reconcile_work_item_submit(
-                        api,
-                        context["attempt_id"],
-                        context["work_item_id"],
-                        context["conversation_id"],
-                        context["session_link_id"],
-                        row["prompt_path"],
-                        context["_prompt_text"],
-                        context["user_message_id"],
-                        context["http_status"],
+                    evidence = self._reconcile_work_item_submit_get(
+                        api, context, row
                     )
                 else:
                     # Allocate the stable message identity before invoking the
@@ -3303,11 +3302,15 @@ class ChatGPTDirectClient:
                             row["prompt_path"],
                             context["_prompt_text"],
                             before_post=lambda user_message_id=None: self.mark_work_item_submit_post_started(
-                                row["job_id"], context["attempt_id"],
+                                row["job_id"],
+                                context["attempt_id"],
                                 user_message_id or context["user_message_id"],
                             ),
                             on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
-                                row["job_id"], context["attempt_id"], user_message_id, status
+                                row["job_id"],
+                                context["attempt_id"],
+                                user_message_id,
+                                status,
                             ),
                         )
                     except Exception:
@@ -3320,7 +3323,8 @@ class ChatGPTDirectClient:
                             accepted = conn.execute(
                                 "SELECT user_message_id,submitted_at,http_status "
                                 "FROM chatgpt_work_item_submit_receipts "
-                                "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
+                                "WHERE job_id=? AND attempt_id=? "
+                                "AND state IN ('POST_STARTED','OUTCOME_UNKNOWN')",
                                 (row["job_id"], context["attempt_id"]),
                             ).fetchone()
                         if not accepted or not accepted["submitted_at"]:
@@ -3329,19 +3333,8 @@ class ChatGPTDirectClient:
                         context["submitted_at"] = accepted["submitted_at"]
                         context["http_status"] = accepted["http_status"]
                         # Collector-error recovery is another GET-only entrypoint.
-                        # Revalidate the original pinned account immediately
-                        # before GET; the post-GET identity check is not enough.
-                        self._validate_create_account(context["account"])
-                        evidence = self._cli.reconcile_work_item_submit(
-                            api,
-                            context["attempt_id"],
-                            context["work_item_id"],
-                            context["conversation_id"],
-                            context["session_link_id"],
-                            row["prompt_path"],
-                            context["_prompt_text"],
-                            context["user_message_id"],
-                            context["http_status"],
+                        evidence = self._reconcile_work_item_submit_get(
+                            api, context, row
                         )
             except Exception as exc:
                 if getattr(exc, "status", None) == 401:
@@ -3355,7 +3348,8 @@ class ChatGPTDirectClient:
                         try:
                             cooldown_seconds = (
                                 retry_after(60, getattr(api, "last_body", None))
-                                if callable(retry_after) else self._cli.COOLDOWN_429
+                                if callable(retry_after)
+                                else self._cli.COOLDOWN_429
                             )
                         except Exception:
                             cooldown_seconds = self._cli.COOLDOWN_429
@@ -3367,7 +3361,8 @@ class ChatGPTDirectClient:
                         # This only cools the pinned account; accepted recovery
                         # remains GET-only and never falls back to a new POST.
                         cooldown_persisted = self._cooldown_bound_account_after_429(
-                            context["account"], cooldown_seconds=cooldown_seconds
+                            context["account"],
+                            cooldown_seconds=cooldown_seconds,
                         )
                         if not cooldown_persisted:
                             raise SessionOpsError(
@@ -3390,7 +3385,8 @@ class ChatGPTDirectClient:
                     try:
                         cooldown_seconds = (
                             retry_after(60, getattr(api, "last_body", None))
-                            if callable(retry_after) else self._cli.COOLDOWN_429
+                            if callable(retry_after)
+                            else self._cli.COOLDOWN_429
                         )
                     except Exception:
                         # A malformed/missing Retry-After must never prevent
@@ -3402,7 +3398,8 @@ class ChatGPTDirectClient:
                         cooldown_seconds = float(self._cli.COOLDOWN_429)
                     cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                     cooldown_persisted = self._cooldown_bound_account_after_429(
-                        context["account"], cooldown_seconds=cooldown_seconds
+                        context["account"],
+                        cooldown_seconds=cooldown_seconds,
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
@@ -3410,7 +3407,11 @@ class ChatGPTDirectClient:
                         else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
                     )
                     if code == "NOT_SUBMITTED":
-                        raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted) from exc
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED",
+                            detail,
+                            retryable=cooldown_persisted,
+                        ) from exc
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         detail + "; conversation POST may have been accepted",
@@ -3425,7 +3426,11 @@ class ChatGPTDirectClient:
                         ) from exc
                 if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
                     code = "OUTCOME_UNKNOWN"
-                raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
+                raise SessionOpsError(
+                    code,
+                    "WorkItem CLI submission did not produce verified evidence",
+                ) from exc
+
             # The CLI has returned verified SUBMITTED evidence. From this
             # point onward, *any* local validation/archive/SQLite failure is
             # ambiguous with respect to the remote side effect. Never let a
@@ -3654,13 +3659,31 @@ class ChatGPTDirectClient:
                 # permitted here is acct_lock -> _db_lock.
                 with self._db_lock, self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
+                    current_receipt = conn.execute(
+                        "SELECT state,account,user_message_id,submitted_at,http_status "
+                        "FROM chatgpt_session_create_receipts "
+                        "WHERE job_id=? AND attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if (
+                        current_receipt is None
+                        or current_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                        or current_receipt["account"] != account
+                        or current_receipt["user_message_id"] != receipt["user_message_id"]
+                        or current_receipt["submitted_at"] != receipt["submitted_at"]
+                        or current_receipt["http_status"] != 200
+                    ):
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "session.create receipt changed before finalization",
+                        )
+                    current_state = current_receipt["state"]
                     updated = conn.execute(
                         "UPDATE chatgpt_session_create_receipts "
                         "SET state='FINALIZED',conversation_id=?,archive_path=?,"
                         "archive_sha256=?,archive_size=? "
                         "WHERE job_id=? AND attempt_id=? "
-                        "AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
-                        "AND account=? AND user_message_id=? "
+                        "AND state=? AND account=? AND user_message_id=? "
                         "AND submitted_at=? AND http_status=200",
                         (
                             result["conversation_id"],
@@ -3669,9 +3692,10 @@ class ChatGPTDirectClient:
                             result["archive_size"],
                             job_id,
                             attempt_id,
+                            current_state,
                             account,
-                            receipt["user_message_id"],
-                            receipt["submitted_at"],
+                            current_receipt["user_message_id"],
+                            current_receipt["submitted_at"],
                         ),
                     )
                     if updated.rowcount != 1:
@@ -4468,6 +4492,26 @@ class ChatGPTDirectClient:
         page = messages[-limit:] if after_message_id is None else messages[:limit]
         next_after = page[-1]["message_id"] if after_message_id is not None and len(messages) > limit and page else None
         return {"conversation_id": conversation_id, "messages": page, "complete": bool(complete), "next_after_message_id": next_after}
+
+    def _reconcile_work_item_submit_get(self, api, context, row):
+        """Run accepted WorkItem reconciliation under the pinned account lock."""
+        account = context["account"]
+        with self._get_account_submit_lock(account):
+            # Accepted work is pinned to its original account. This check
+            # preserves operator-disable and cooldown behavior immediately
+            # before the read-only remote reconciliation.
+            self._validate_create_account(account)
+            return self._cli.reconcile_work_item_submit(
+                api,
+                context["attempt_id"],
+                context["work_item_id"],
+                context["conversation_id"],
+                context["session_link_id"],
+                row["prompt_path"],
+                context["_prompt_text"],
+                context["user_message_id"],
+                context["http_status"],
+            )
 
 
 def _now():
