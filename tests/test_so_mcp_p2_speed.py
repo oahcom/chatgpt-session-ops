@@ -1,0 +1,501 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sqlite3
+import tempfile
+import unittest
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from scripts import so_mcp_latency_report as latency
+
+
+class ClientTestCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db = self.root / "work-items.sqlite3"
+        self.accounts = self.root / "accounts"
+        self.runtime = self.root / "runtime"
+        account = self.accounts / "acct1"
+        account.mkdir(parents=True)
+        (account / "access_token.txt").write_text("test-token")
+        (account / "cookies.json").write_text(
+            json.dumps([{"name": "session", "value": "test"}])
+        )
+        self.runtime.mkdir()
+        self.client = None
+
+    def make_client(self, **kwargs):
+        self.client = ChatGPTDirectClient(
+            self.db,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts,
+            runtime_dir=self.runtime,
+            **kwargs,
+        )
+        return self.client
+
+    def tearDown(self):
+        if self.client is not None:
+            self.client.stop()
+        self.tmp.cleanup()
+
+
+class TestHarvestBackoff(ClientTestCase):
+    def test_early_dense_probes(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        values = [fn(n, n * 5) for n in range(1, 10)]
+        self.assertGreater(len(set(values)), 2)
+        self.assertTrue(all(2.0 <= x <= 15.0 for x in values))
+        self.assertTrue(any(x <= 5.0 for x in values))
+
+    def test_mid_window(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        values = [fn(n, elapsed) for n, elapsed in
+                  ((10, 60), (15, 90), (20, 119))]
+        self.assertTrue(all(2.0 <= x <= 15.0 for x in values))
+
+    def test_late_window(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        values = [fn(n, elapsed) for n, elapsed in
+                  ((25, 120), (35, 180), (60, 300))]
+        self.assertTrue(all(2.0 <= x <= 20.0 for x in values))
+
+    def test_error_bump(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        normal = fn(5, 30)
+        error = fn(5, 30, is_error=True)
+        self.assertGreaterEqual(error, normal)
+        self.assertLessEqual(error, 25.0)
+
+    def test_clamping(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        for value in (fn(0, 0), fn(1, 0), fn(10000, 100000)):
+            self.assertGreaterEqual(value, 2.0)
+            self.assertLessEqual(value, 20.0)
+
+
+class TestHarvestElapsed(ClientTestCase):
+    def test_iso_z_timestamp(self):
+        now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        row = {
+            "submitted_at": "2026-11-30T11:58:00Z",
+            "created_at": "2026-11-30T11:50:00Z",
+        }
+        self.assertAlmostEqual(
+            ChatGPTDirectClient._harvest_elapsed_seconds(row, now=now),
+            120.0,
+        )
+
+    def test_fallback_to_created_at(self):
+        now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        row = {
+            "submitted_at": None,
+            "created_at": "2026-11-30T11:55:00Z",
+        }
+        self.assertAlmostEqual(
+            ChatGPTDirectClient._harvest_elapsed_seconds(row, now=now),
+            300.0,
+        )
+
+    def test_invalid_and_missing_timestamps(self):
+        for row in (
+            {},
+            {"submitted_at": "invalid", "created_at": "invalid"},
+            {"submitted_at": None, "created_at": None},
+        ):
+            self.assertEqual(
+                ChatGPTDirectClient._harvest_elapsed_seconds(row),
+                0.0,
+            )
+
+
+class TestHarvestTermination(ClientTestCase):
+    CONV = "00000000-0000-4000-8000-000000000099"
+
+    def insert_job(self, *, submitted_at, attempts):
+        with self.client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, conversation_id,
+                    requested_account, resolved_account, created_at,
+                    started_at, submitted_at, harvest_after,
+                    harvest_attempts, phase, outcome_unknown
+                ) VALUES (
+                    'job-test', 't1', 'p1', 'session.send',
+                    'key-test', 'running', ?, 'auto', 'acct1', ?,
+                    ?, ?, ?, ?, 'harvesting', 0
+                )""",
+                (
+                    self.CONV,
+                    submitted_at,
+                    submitted_at,
+                    submitted_at,
+                    submitted_at,
+                    attempts,
+                ),
+            )
+            return conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id='job-test'"
+            ).fetchone()
+
+    def assert_terminal_unknown(self, row):
+        with self.client._connect() as conn:
+            saved = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id='job-test'"
+            ).fetchone()
+        self.assertEqual(saved["status"], "failed")
+        self.assertEqual(saved["phase"], "completed")
+        self.assertEqual(saved["outcome_unknown"], 1)
+        self.assertEqual(
+            json.loads(saved["error_json"])["code"],
+            "OUTCOME_UNKNOWN",
+        )
+
+    def assert_not_terminal_unknown(self, row):
+        with self.client._connect() as conn:
+            saved = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id='job-test'"
+            ).fetchone()
+        self.assertFalse(
+            saved["status"] == "failed"
+            and saved["phase"] == "completed"
+            and saved["outcome_unknown"] == 1
+            and json.loads(saved["error_json"] or "{}").get("code")
+            == "OUTCOME_UNKNOWN"
+        )
+
+    def test_300_seconds_does_not_prematurely_terminate(self):
+        publisher = Mock()
+        self.make_client(
+            enable_async_harvest=True,
+            completion_event_publisher=publisher,
+        )
+        old = datetime.now(timezone.utc) - timedelta(seconds=300)
+        stamp = old.isoformat().replace("+00:00", "Z")
+        row = self.insert_job(submitted_at=stamp, attempts=1)
+        self.client._harvest_account_cooldowns["acct1"] = time_value()
+        self.client._harvest_one(row)
+        self.assert_not_terminal_unknown(row)
+        publisher.assert_not_called()
+
+    def test_configured_wall_clock_deadline_precedes_account_cooldown(self):
+        publisher = Mock()
+        self.make_client(
+            enable_async_harvest=True,
+            completion_event_publisher=publisher,
+        )
+        self.client._harvest_max_seconds = 1800.0
+        old = datetime.now(timezone.utc) - timedelta(seconds=1801)
+        stamp = old.isoformat().replace("+00:00", "Z")
+        row = self.insert_job(submitted_at=stamp, attempts=1)
+        self.client._harvest_account_cooldowns["acct1"] = time_value()
+        self.client._harvest_one(row)
+        self.assert_terminal_unknown(row)
+        publisher.assert_called_once()
+        self.assertEqual(publisher.call_args.kwargs["status"], "failed")
+        self.assertEqual(
+            publisher.call_args.kwargs["error_code"],
+            "OUTCOME_UNKNOWN",
+        )
+
+    def test_attempt_limit_precedes_account_cooldown(self):
+        publisher = Mock()
+        self.make_client(
+            enable_async_harvest=True,
+            completion_event_publisher=publisher,
+        )
+        self.client._harvest_max_attempts = 140
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        row = self.insert_job(submitted_at=stamp, attempts=141)
+        self.client._harvest_account_cooldowns["acct1"] = time_value()
+        self.client._harvest_one(row)
+        self.assert_terminal_unknown(row)
+        publisher.assert_called_once()
+
+    def test_harvest_wakeup_during_loop_is_not_lost(self):
+        import threading
+        import time
+
+        client = self.make_client(enable_async_harvest=False)
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.insert_job(submitted_at=stamp, attempts=0)
+        wakeup = client._harvest_wakeup
+        first_harvest_started = threading.Event()
+        release_first_harvest = threading.Event()
+        second_harvest_started = threading.Event()
+        harvest_calls = 0
+
+        with client._db_lock, client._connect() as conn:
+            conn.execute(
+                """UPDATE chatgpt_jobs
+                   SET status='running', phase='harvesting',
+                       harvest_after=NULL
+                   WHERE job_id='job-test'"""
+            )
+
+        def harvest_one(_row):
+            nonlocal harvest_calls
+            harvest_calls += 1
+            if harvest_calls == 1:
+                first_harvest_started.set()
+                self.assertTrue(release_first_harvest.wait(timeout=1.0))
+            elif harvest_calls == 2:
+                second_harvest_started.set()
+
+        client._harvest_one = harvest_one
+        loop_thread = threading.Thread(target=client._harvest_loop, daemon=True)
+        loop_thread.start()
+        try:
+            self.assertTrue(first_harvest_started.wait(timeout=1.0))
+            wakeup.set()
+            started_at = time.monotonic()
+            release_first_harvest.set()
+            self.assertTrue(second_harvest_started.wait(timeout=0.5))
+            self.assertLess(time.monotonic() - started_at, 0.5)
+        finally:
+            release_first_harvest.set()
+            client.stop()
+            loop_thread.join(timeout=1.0)
+        self.assertFalse(loop_thread.is_alive())
+        self.assertGreaterEqual(harvest_calls, 2)
+
+
+def time_value():
+    import time
+    return time.time() + 3600
+
+
+class TestSendTailOptimization(ClientTestCase):
+    CONV = "00000000-0000-4000-8000-000000000099"
+
+    @staticmethod
+    def raw_history():
+        return json.dumps({
+            "mapping": {
+                "parent-message": {
+                    "message": {"create_time": 100.0}
+                }
+            }
+        })
+
+    def make_api(self, raw, prefetched=False):
+        api = SimpleNamespace(
+            account="acct1",
+            is_anon=False,
+            live_tail_once=Mock(return_value=(None, raw, 200, None)),
+            cached_tail=Mock(return_value=None),
+            requirements=Mock(side_effect=RuntimeError("STOP")),
+        )
+        if prefetched:
+            api._prefetched_tail_conv_id = self.CONV
+            api._prefetched_tail_raw = raw
+            api._prefetched_tail = None
+        return api
+
+    def invoke_send(self, api):
+        from scripts.chatgpt_send import _send_prompt_impl
+        with self.assertRaisesRegex(RuntimeError, "STOP"):
+            _send_prompt_impl(
+                api, self.CONV, "unused.txt", text="test", thinking=False
+            )
+
+    def test_prefetched_raw_skips_second_get(self):
+        api = self.make_api(self.raw_history(), prefetched=True)
+        self.invoke_send(api)
+        api.live_tail_once.assert_not_called()
+
+    def test_live_tail_raw_is_parsed(self):
+        api = self.make_api(self.raw_history())
+        self.invoke_send(api)
+        api.live_tail_once.assert_called_once_with(self.CONV)
+
+    def test_mock_without_instance_parser(self):
+        api = self.make_api(self.raw_history(), prefetched=True)
+        self.assertFalse(hasattr(api, "tail_from_mapping"))
+        self.invoke_send(api)
+        api.live_tail_once.assert_not_called()
+
+    def test_run_operation_reuses_api_and_prefetches_history(self):
+        self.make_client(enable_async_harvest=True)
+        self.client._store_owner(self.CONV, "t1", "p1", "acct1")
+        raw = self.raw_history()
+        api = SimpleNamespace(
+            account="acct1",
+            live_tail_once=Mock(return_value=(None, raw, 200, None)),
+            last_fast_submit_acked=True,
+            last_failure_status=None,
+        )
+        captured = {}
+
+        def send(instance, conv, prompt):
+            instance.last_fast_submit_acked = True
+            captured["api"] = instance
+            captured["conv"] = conv
+            captured["prefetched"] = getattr(
+                instance, "_prefetched_tail_raw", None
+            )
+            return 200, "", SimpleNamespace(
+                reply_complete=False, send_truncated=False
+            )
+
+        row = {
+            "operation": "session.send",
+            "tenant_id": "t1",
+            "principal_id": "p1",
+            "requested_account": "auto",
+            "conversation_id": self.CONV,
+            "prompt_path": "prompt.txt",
+            "job_id": "job-test",
+            "active_attempt_id": None,
+        }
+        with patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api
+        ) as factory, patch.object(
+            self.client._cli, "send_prompt", side_effect=send
+        ), patch.object(
+            self.client, "_active_accounts", return_value=["acct1"]
+        ), patch.object(
+            self.client, "_load_rotation_state", return_value={}
+        ), patch.object(
+            self.client._cli, "is_unavailable", return_value=False
+        ):
+            result = self.client._run_operation(row)
+
+        self.assertEqual(factory.call_count, 1)
+        self.assertIs(captured["api"], api)
+        self.assertEqual(captured["conv"], self.CONV)
+        self.assertEqual(captured["prefetched"], raw)
+        self.assertEqual(result["_harvest_pending"], True)
+        api.live_tail_once.assert_called_once()
+
+
+class TestLatencyReport(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Path(self.tmp.name) / "jobs.sqlite3"
+        self.now = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        with sqlite3.connect(self.db) as conn:
+            conn.execute("""
+                CREATE TABLE chatgpt_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT, created_at TEXT, started_at TEXT,
+                    submitted_at TEXT, completed_at TEXT,
+                    harvest_attempts INTEGER, phase TEXT,
+                    operation TEXT, resolved_account TEXT, error_json TEXT
+                )
+            """)
+            def stamp(seconds):
+                return (self.now - timedelta(seconds=seconds)).isoformat().replace(
+                    "+00:00", "Z"
+                )
+
+            rows = [
+                ("sync", "succeeded", 3600, 3590, None, 3580, 0),
+                ("async1", "succeeded", 7200, 7190, 7180, 7150, 4),
+                ("async2", "succeeded", 10800, 10790, 10780, 10750, 2),
+                ("stuck", "running", 1000, 950, 900, None, 3),
+            ]
+            for jid, status, created, started, submitted, completed, attempts in rows:
+                conn.execute("""
+                    INSERT INTO chatgpt_jobs VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, 'completed',
+                        'session.send', 'acct1', NULL
+                    )
+                """, (
+                    jid, status, stamp(created), stamp(started),
+                    stamp(submitted) if submitted else None,
+                    stamp(completed) if completed else None,
+                    attempts,
+                ))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def build(self, **kwargs):
+        return latency.build_latency_report(
+            self.db, now=self.now, **kwargs
+        )
+
+    def test_build_metrics_and_histogram(self):
+        report = self.build()
+        self.assertEqual(report["summary"]["jobs"], 4)
+        self.assertEqual(report["summary"]["succeeded"], 3)
+        self.assertEqual(report["summary"]["stuck"], 1)
+        self.assertTrue(report["hourly"])
+        histogram = {
+            (x["attempts"], x["status"]): x["count"]
+            for x in report["harvest_attempts"]
+        }
+        self.assertEqual(histogram[(4, "succeeded")], 1)
+        self.assertEqual(histogram[(3, "running")], 1)
+
+    def test_hour_filter(self):
+        report = self.build(hours=2)
+        self.assertEqual(report["summary"]["jobs"], 3)
+        self.assertEqual(report["summary"]["succeeded"], 2)
+
+    def test_stuck_detection(self):
+        report = self.build(stuck_seconds=300)
+        self.assertEqual(len(report["stuck_jobs"]), 1)
+        self.assertEqual(report["stuck_jobs"][0]["job_id"], "stuck")
+
+    def test_format_report(self):
+        output = latency.format_report(self.build())
+        self.assertIn("SO MCP ChatGPT latency report", output)
+        self.assertIn("Hourly latency", output)
+        self.assertIn("Harvest attempts", output)
+        self.assertIn("stuck", output)
+
+    def test_json_cli(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = latency.main(["--db", str(self.db), "--json"])
+        self.assertEqual(result, 0)
+        self.assertIn("hourly", json.loads(output.getvalue()))
+
+    def test_text_cli(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = latency.main(["--db", str(self.db)])
+        self.assertEqual(result, 0)
+        self.assertIn("Hourly latency", output.getvalue())
+
+    def test_cli_hours_filter(self):
+        output = io.StringIO()
+        with patch.object(
+            latency, "datetime", wraps=datetime
+        ) as mocked_datetime, contextlib.redirect_stdout(output):
+            mocked_datetime.now.return_value = self.now
+            result = latency.main([
+                "--db", str(self.db), "--hours", "2", "--json"
+            ])
+        self.assertEqual(result, 0)
+        self.assertEqual(json.loads(output.getvalue())["summary"]["jobs"], 3)
+
+    def test_read_only_database(self):
+        latency.build_latency_report(self.db, now=self.now)
+        with sqlite3.connect(self.db) as conn:
+            self.assertEqual(
+                conn.execute("SELECT COUNT(*) FROM chatgpt_jobs").fetchone()[0],
+                4,
+            )
+
+    def test_empty_result_filter(self):
+        report = self.build(hours=0.01)
+        self.assertEqual(report["summary"]["jobs"], 0)
+
+    def test_invalid_hours(self):
+        with self.assertRaises(ValueError):
+            self.build(hours=0)
+
+
+if __name__ == "__main__":
+    unittest.main()
