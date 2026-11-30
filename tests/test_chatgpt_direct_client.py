@@ -1480,13 +1480,14 @@ def test_adapter_respects_persistent_cli_operator_disable(tmp_path):
             raise AssertionError("adapter ignored the persistent CLI operator disable")
 
 
-def test_adapter_pins_cli_auth_root_to_runtime_despite_legacy_env(tmp_path, monkeypatch):
+def test_adapter_pins_cli_auth_root_to_canonical_vault_despite_legacy_env(tmp_path, monkeypatch):
     client = make_client(tmp_path)
     legacy = tmp_path / "legacy-auth"
     legacy.mkdir()
     monkeypatch.setenv("CHATGPT_AUTH_DIR", str(legacy))
     cli = client._load_cli()
-    assert cli._auth_base() == str(client.runtime_dir)
+    assert cli._auth_base() == str(client.accounts_dir.parent)
+    assert cli.BASE == str(client.runtime_dir)
 
 
 def test_read_only_vault_credentials_are_accepted_and_new_accounts_are_discovered(tmp_path):

@@ -1167,7 +1167,10 @@ class ChatGPTDirectClient:
         sys.path.insert(0, str(self.repository_root))
         cli = importlib.import_module("scripts.chatgpt_send")
         cli.BASE = str(self.runtime_dir)
-        cli.AUTH_BASE = str(self.runtime_dir)
+        # Credential discovery rejects symlinked credential files with
+        # O_NOFOLLOW. Runtime account entries point into the canonical vault,
+        # so AUTH_BASE must resolve the vault itself, not the runtime links.
+        cli.AUTH_BASE = str(self.accounts_dir.parent)
         cli.ROTATION_FILE = str(self.runtime_dir / "account-rotation.json")
         cli.CONV_MAP_FILE = str(self.runtime_dir / "conv-accounts.json")
         cli.ANON_SESSIONS_FILE = str(self.runtime_dir / "anon-sessions.json")
