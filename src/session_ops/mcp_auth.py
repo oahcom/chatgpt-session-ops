@@ -905,7 +905,6 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
             PinnedConnection,
             request,
             context=self._context,
-            check_hostname=self._check_hostname,
         )
 
 
