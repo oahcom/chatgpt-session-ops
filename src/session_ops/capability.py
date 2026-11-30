@@ -30,7 +30,10 @@ DEFAULT_TTL_SECONDS = 300
 MAX_TTL_SECONDS = 900
 MIN_TTL_SECONDS = 1
 
-MAX_SPAWN_DEPTH = 1
+MAX_SPAWN_DEPTH = 0
+
+ALLOWED_ROLES = ("Worker", "Reviewer")
+ALLOWED_OPERATIONS = ("memory.store", "memory.retrieve")
 
 KEY_MIN_BYTES = 32
 
@@ -326,13 +329,13 @@ def verify_capability(
 
     _validate_key(key)
 
+    supplied = _decode_signature(capability["signature"])
+
     expected = hmac.new(
         key,
         canonical_signing_bytes(capability),
         hashlib.sha256,
     ).digest()
-
-    supplied = _decode_signature(capability["signature"])
 
     if not hmac.compare_digest(expected, supplied):
         raise CapabilityError(
@@ -353,9 +356,8 @@ def verify_capability(
         )
 
     if (
-        capability["max_spawn_depth"] > MAX_SPAWN_DEPTH
-        or capability["current_spawn_depth"]
-        > capability["max_spawn_depth"]
+        capability["max_spawn_depth"] != MAX_SPAWN_DEPTH
+        or capability["current_spawn_depth"] != 0
     ):
         raise CapabilityError(
             "CAPABILITY_DEPTH_EXCEEDED",
@@ -368,6 +370,21 @@ def verify_capability(
         raise CapabilityError(
             "CAPABILITY_EXPIRED",
             "capability has expired",
+        )
+
+    if capability["role"] not in ALLOWED_ROLES:
+        raise CapabilityError(
+            "CAPABILITY_INVALID",
+            "capability role is not recognized",
+        )
+
+    if any(
+        operation not in ALLOWED_OPERATIONS
+        for operation in capability["operations"]
+    ):
+        raise CapabilityError(
+            "CAPABILITY_INVALID",
+            "capability operation is not recognized",
         )
 
 
@@ -404,7 +421,11 @@ def issue_capability(
             "authority snapshot is invalid",
         )
 
-    if ttl_seconds < MIN_TTL_SECONDS or ttl_seconds > MAX_TTL_SECONDS:
+    if (
+        type(ttl_seconds) is not int
+        or ttl_seconds < MIN_TTL_SECONDS
+        or ttl_seconds > MAX_TTL_SECONDS
+    ):
         raise CapabilityError(
             "CAPABILITY_INVALID",
             "capability TTL is outside the permitted range",
