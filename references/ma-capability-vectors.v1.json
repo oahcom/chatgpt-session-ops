@@ -1,0 +1,204 @@
+{
+  "schema_version": "1",
+  "protocol": "MA-CAPABILITY-V1",
+  "key_encoding": "ASCII",
+  "key": "0123456789abcdef0123456789abcdef",
+  "canonical_anchor": {
+    "capability_id": "cap-test-001",
+    "expected_signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c",
+    "canonical_length": 240
+  },
+  "vectors": [
+    {
+      "id": "V1-valid",
+      "description": "合法 Worker capability",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "worker-001",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "ok",
+      "so_expected": "ok"
+    },
+    {
+      "id": "V2-expired",
+      "description": "签名有效但已过期",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "worker-001",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 1,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "564bb5911f748bef536df47908b66d3c769e6699fd26ded8cc7b6c97822631c3"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "CAPABILITY_EXPIRED",
+      "so_expected": "CAPABILITY_EXPIRED"
+    },
+    {
+      "id": "V3-audience-mismatch",
+      "description": "签名有效但 audience 不符",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "other.service",
+        "subject": "worker-001",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "d4c00a60db304a40c1380da6984047fa0ae4ce5c5712ae339561361a74fa71f1"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "CAPABILITY_AUDIENCE_DENIED",
+      "so_expected": "CAPABILITY_AUDIENCE_DENIED"
+    },
+    {
+      "id": "V4-uppercase-hex",
+      "description": "大写十六进制签名",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "worker-001",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "A8FB496B9595793017FF37D3CEC609D18951CE3FC638BE67BC8FBC5BBDAAD72C"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "CAPABILITY_INVALID",
+      "so_expected": "CAPABILITY_INVALID"
+    },
+    {
+      "id": "V5-missing-subject",
+      "description": "缺少 subject 字段",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "CAPABILITY_INVALID",
+      "so_expected": "CAPABILITY_INVALID"
+    },
+    {
+      "id": "V6-subject-session-mismatch",
+      "description": "签名有效，但 subject 不代表 session 所属主体",
+      "capability": {
+        "capability_id": "cap-test-001",
+        "issuer": "SO",
+        "audience": "ma.memory-adapter",
+        "subject": "tenant:attacker",
+        "role": "Worker",
+        "work_item_ids": [
+          "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        ],
+        "session_ids": ["s001"],
+        "operations": [
+          "memory.store",
+          "memory.retrieve"
+        ],
+        "expires_at": 4102444800,
+        "max_spawn_depth": 0,
+        "current_spawn_depth": 0,
+        "signature": "e546af5fb470b49fcb48ef0d76d6c9153e1764672b5a6cdc7c91ebda772a6573"
+      },
+      "request": {
+        "operation": "store",
+        "payload": {
+          "work_item_id": "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "session_id": "s001"
+        }
+      },
+      "ma_expected": "ok",
+      "so_expected": "CAPABILITY_SCOPE_DENIED"
+    }
+  ]
+}
