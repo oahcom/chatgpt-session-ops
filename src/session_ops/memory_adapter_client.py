@@ -24,6 +24,10 @@ from typing import Any, Sequence
 
 CONTRACT_VERSION = "0.1"
 
+# Unknown MA codes are never trusted as SO control-flow codes.
+# raw_code preserves the received value for diagnostics and contract review.
+UNKNOWN_ERROR_CODE = "UNKNOWN_ERROR_CODE"
+
 # MA error codes that are part of the frozen contract. A recognized code is
 # preserved verbatim; anything else is not trusted as a protocol code.
 KNOWN_ERROR_CODES: frozenset[str] = frozenset(
@@ -239,11 +243,13 @@ class MemoryAdapterError(Exception):
         code: str,
         request_id: str | None,
         message: str,
+        raw_code: Any = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.request_id = request_id
         self.message = message
+        self.raw_code = raw_code
 
 
 def _bounded(text: str | None) -> str:
@@ -680,10 +686,11 @@ class MemoryAdapterClient:
         message = error.get("message")
         if not isinstance(code, str) or code not in KNOWN_ERROR_CODES:
             raise MemoryAdapterError(
-                "INTERNAL_ERROR",
+                UNKNOWN_ERROR_CODE,
                 request_id,
                 "memory adapter returned unrecognized error code %r"
                 % (code,),
+                raw_code=code,
             )
         raise MemoryAdapterError(
             code,
