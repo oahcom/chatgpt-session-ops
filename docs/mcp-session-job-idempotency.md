@@ -29,8 +29,13 @@ intent across arbitrary reconnects and newly allocated JSON-RPC request IDs.
 ## Legacy compatibility boundary
 
 Older connectors may omit `idempotency_key`. For those calls, the MCP server
-derives a deterministic UUIDv4 from the authenticated tenant/principal, tool,
-MCP session ID, and JSON-RPC request ID before argument validation. This
+derives a deterministic opaque 128-bit key from the authenticated
+tenant/principal, tool, MCP session ID, and JSON-RPC request ID before argument
+validation. The implementation takes the first 16 bytes of SHA-256 over those
+NUL-delimited fields and sets the UUID version/variant bits to the UUIDv4
+layout for compatibility; because the underlying bytes are deterministic,
+this is not a standards-generated random UUIDv4 and must not be described as
+one. This
 preserves idempotency for an exact transport retry that repeats the same
 request ID within the same MCP session, including when the MCP process restarts
 and the durable job database is retained.

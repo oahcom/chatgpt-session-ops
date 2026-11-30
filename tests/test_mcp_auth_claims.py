@@ -82,13 +82,17 @@ class TestRequiredScopesForTool(unittest.TestCase):
     def test_every_registered_tool_has_an_explicit_scope_mapping(self):
         self.assertEqual(set(TOOL_SCHEMAS), set(TOOL_REQUIRED_SCOPES))
 
-    def test_all_chatgpt_tools_use_the_dedicated_scope_contract(self):
+    def test_chatgpt_tools_use_provisioned_session_scopes_and_submit_uses_dedicated_scope(self):
         expected = {
             "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
-            "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
             "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
-            "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
             "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
+            "work_item.submit": (
+                "session_ops.work_item.write",
+                CHATGPT_SESSION_WRITE_SCOPE,
+            ),
         }
         for name, scopes in expected.items():
             with self.subTest(tool=name):
