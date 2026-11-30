@@ -29,7 +29,8 @@ class JobTerminalEventPipelineTests(unittest.TestCase):
             "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,status) VALUES(?,?,?,'running')",
             [("job-success", "tenant", "owner"), ("job-failed", "tenant", "owner"),
              ("job-cancelled", "tenant", "owner"), ("job-rollback", "tenant", "owner"),
-             ("job-insert-failure", "tenant", "owner")],
+             ("job-insert-failure", "tenant", "owner"), ("job-failed-no-code", "tenant", "owner"),
+             ("job-failed-null-code", "tenant", "owner"), ("job-failed-numeric-code", "tenant", "owner")],
         )
         self.conn.commit()
 
@@ -205,6 +206,18 @@ class JobTerminalEventPipelineTests(unittest.TestCase):
         self.assertEqual(payload["error_code"], "REMOTE_ERROR")
         self.assertEqual(payload["status"], "failed")
 
+    def test_failed_without_authoritative_text_error_code_omits_optional_key(self):
+        cases = (("job-failed-no-code", None), ("job-failed-null-code", {"code": None}),
+                 ("job-failed-numeric-code", {"code": 17}))
+        for job_id, error in cases:
+            with self.subTest(job_id=job_id):
+                self.transition(job_id, "failed", error)
+                rows = self.events_for(job_id)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["name"], "chatgpt.job.failed")
+                payload = json.loads(rows[0]["data_json"])
+                self.assertNotIn("error_code", payload)
+
     def test_cancelled_emits_distinct_cancelled_event_without_new_job_status(self):
         self.transition("job-cancelled", "failed", {"code": "CANCELLED"})
         rows = self.events_for("job-cancelled")
@@ -261,6 +274,16 @@ class JobTerminalEventPipelineTests(unittest.TestCase):
         self.assertEqual([row["name"] for row in rows], ["chatgpt.job.failed", "chatgpt.job.completed"])
         self.assertEqual([json.loads(row["data_json"])["terminal_version"] for row in rows], [1, 2])
         self.assertEqual(json.loads(rows[1]["data_json"])["completed_at"], "2026-11-30T00:00:01Z")
+
+    def test_ordinary_failed_job_does_not_receive_finalization_recovery_exception(self):
+        self.transition("job-failed", "failed", {"code": "REMOTE_ERROR"})
+        self.conn.execute(
+            "UPDATE chatgpt_jobs SET status='succeeded',error_json=NULL WHERE job_id='job-failed'"
+        )
+        self.conn.commit()
+        rows = self.events_for("job-failed")
+        self.assertEqual([row["name"] for row in rows], ["chatgpt.job.failed"])
+        self.assertEqual([json.loads(row["data_json"])["terminal_version"] for row in rows], [1])
 
     def test_terminal_transition_rollback_removes_event(self):
         self._subscribe_job()

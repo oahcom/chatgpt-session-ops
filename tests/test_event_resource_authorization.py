@@ -28,12 +28,15 @@ class EventResourceAuthorizationTests(unittest.TestCase):
         try:
             db.execute("""CREATE TABLE chatgpt_jobs (
                 job_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL,
-                status TEXT NOT NULL, terminal_version INTEGER NOT NULL, error_json TEXT
+                status TEXT NOT NULL, terminal_version INTEGER NOT NULL, error_json TEXT,
+                completed_at TEXT, outcome_unknown INTEGER NOT NULL DEFAULT 0
             )""")
-            db.executemany("INSERT INTO chatgpt_jobs VALUES(?,?,?,?,?,?)", [
-                ("job-a", "tenant-a", "owner-a", "succeeded", 1, None),
-                ("job-b", "tenant-b", "owner-b", "failed", 1, '{"code":"OTHER"}'),
-                ("job-c", "tenant-a", "owner-a", "failed", 1, '{"code":"CANCELLED"}'),
+            db.executemany("""INSERT INTO chatgpt_jobs
+                (job_id,tenant_id,principal_id,status,terminal_version,error_json,completed_at,outcome_unknown)
+                VALUES(?,?,?,?,?,?,?,?)""", [
+                ("job-a", "tenant-a", "owner-a", "succeeded", 1, None, "2026-11-30T00:00:00Z", 0),
+                ("job-b", "tenant-b", "owner-b", "failed", 1, '{"code":"OTHER"}', "2026-11-30T00:00:00Z", 0),
+                ("job-c", "tenant-a", "owner-a", "failed", 1, '{"code":"CANCELLED"}', "2026-11-30T00:00:00Z", 0),
             ])
             db.commit()
         finally:
@@ -50,7 +53,21 @@ class EventResourceAuthorizationTests(unittest.TestCase):
                     "chatgpt.job.failed": "failed",
                     "chatgpt.job.cancelled": "cancelled",
                 }.get(event_name)
-                event_data = {"job_id": job_id, "status": status, "terminal_version": 1}
+                with sqlite3.connect(self.database) as db:
+                    row = db.execute(
+                        "SELECT completed_at,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                if row is None:
+                    event_data = {"job_id": job_id, "status": status, "terminal_version": 1}
+                else:
+                    error = json.loads(row[2]) if row[2] is not None else {}
+                    event_data = {
+                        "job_id": job_id, "status": status, "terminal_version": 1,
+                        "completed_at": row[0], "outcome_unknown": bool(row[1]),
+                    }
+                    if isinstance(error.get("code"), str):
+                        event_data["error_code"] = error["code"]
             elif event_name.startswith("chatgpt.work_item."):
                 event_data = {
                     "work_item_id": work_item_id,
@@ -89,6 +106,8 @@ class EventResourceAuthorizationTests(unittest.TestCase):
 
     def test_authorized_job_and_work_item_resources_are_accepted(self):
         self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a"))
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE work_items SET status='completed' WHERE work_item_id=?", (self.item.work_item_id,))
         self.assertTrue(self.authorize(
             self.owner, "chatgpt.work_item.completed", work_item_id=self.item.work_item_id,
         ))
@@ -184,11 +203,14 @@ class EventResourceAuthorizationTests(unittest.TestCase):
                 "arguments": {"work_item_id": self.item.work_item_id},
                 "delivery": {**delivery, "url": "https://events.example.test/typed-work-item"},
             })
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE work_items SET status='completed' WHERE work_item_id=?", (self.item.work_item_id,))
         with self.events._db() as db:
             db.execute("BEGIN IMMEDIATE")
             for event_id, name, data, sub in (
                 ("evt_typed_job", "chatgpt.job.completed",
-                 {"job_id": "job-a", "status": "succeeded", "terminal_version": 1}, job_sub["id"]),
+                 {"job_id": "job-a", "status": "succeeded", "terminal_version": 1,
+                  "completed_at": "2026-11-30T00:00:00Z", "outcome_unknown": False}, job_sub["id"]),
                 ("evt_typed_work_item", "chatgpt.work_item.completed",
                  {"work_item_id": self.item.work_item_id, "status": "completed"}, item_sub["id"]),
             ):
@@ -213,6 +235,84 @@ class EventResourceAuthorizationTests(unittest.TestCase):
         self.assertEqual({payload["eventId"] for payload in delivered}, {
             "evt_typed_job", "evt_typed_work_item",
         })
+
+    def _set_work_item_status(self, status):
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE work_items SET status=? WHERE work_item_id=?", (status, self.item.work_item_id))
+
+    def test_work_item_terminal_event_requires_matching_persisted_status(self):
+        cases = (("active", "completed", False), ("active", "cancelled", False),
+                 ("completed", "cancelled", False), ("cancelled", "completed", False),
+                 ("completed", "completed", True), ("cancelled", "cancelled", True))
+        for persisted, claimed, expected in cases:
+            with self.subTest(persisted=persisted, claimed=claimed):
+                self._set_work_item_status(persisted)
+                result = self.authorize(
+                    self.owner, f"chatgpt.work_item.{claimed}", work_item_id=self.item.work_item_id,
+                )
+                self.assertIs(result, expected)
+
+    def _job_payload(self, job_id="job-a", event_name="chatgpt.job.completed"):
+        status = {"chatgpt.job.completed": "succeeded", "chatgpt.job.failed": "failed",
+                  "chatgpt.job.cancelled": "cancelled"}[event_name]
+        with sqlite3.connect(self.database) as db:
+            row = db.execute("SELECT completed_at,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+        payload = {"job_id": job_id, "status": status, "terminal_version": 1,
+                   "completed_at": row[0], "outcome_unknown": bool(row[1])}
+        error = json.loads(row[2]) if row[2] is not None else {}
+        if isinstance(error.get("code"), str):
+            payload["error_code"] = error["code"]
+        return payload
+
+    def test_job_completed_at_must_match_authoritative_row(self):
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        for mutate in (lambda p: p.update(completed_at="tampered"), lambda p: p.pop("completed_at")):
+            changed = dict(payload); mutate(changed)
+            self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=changed))
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE chatgpt_jobs SET completed_at=NULL WHERE job_id='job-a'")
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload["completed_at"] = "unexpected"
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+
+    def test_job_outcome_unknown_requires_exact_boolean_equivalence(self):
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE chatgpt_jobs SET outcome_unknown=1 WHERE job_id='job-a'")
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload["outcome_unknown"] = False
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload["outcome_unknown"] = True
+        payload["outcome_unknown"] = "false"
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+
+    def test_job_error_code_presence_and_value_are_authoritative(self):
+        self.assertTrue(self.authorize(self.other, "chatgpt.job.failed", job_id="job-b"))
+        payload = self._job_payload("job-b", "chatgpt.job.failed")
+        payload["error_code"] = "ALTERED"
+        self.assertFalse(self.authorize(self.other, "chatgpt.job.failed", job_id="job-b", event_data=payload))
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload["error_code"] = None
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload["error_code"] = "UNPERSISTED"
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        with sqlite3.connect(self.database) as db:
+            db.execute("UPDATE chatgpt_jobs SET error_json=? WHERE job_id='job-a'", ('{"code":"AUTHORITATIVE"}',))
+        payload = self._job_payload()
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+        payload.pop("error_code")
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a", event_data=payload))
+
+    def test_cancelled_job_requires_persisted_cancel_code_and_matching_metadata(self):
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.cancelled", job_id="job-c"))
+        payload = self._job_payload("job-c", "chatgpt.job.cancelled")
+        payload["completed_at"] = "wrong"
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.cancelled", job_id="job-c", event_data=payload))
 
     def test_unknown_event_type_and_missing_typed_resource_fail_closed(self):
         self.assertFalse(self.authorize(self.owner, "chatgpt.unknown", job_id="job-a"))
