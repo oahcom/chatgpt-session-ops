@@ -15,6 +15,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
+from src.session_ops.github_issue_ref import (
+    GitHubIssueRef,
+    validate_github_issue_ref,
+)
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 
 WorkItemStatus = Literal["active", "paused", "completed", "cancelled"]
@@ -73,12 +77,18 @@ class SessionAlreadyLinked(WorkItemError):
     """Session already has an active WorkItem link."""
 
 
+class DuplicateGitHubIssueRef(WorkItemError):
+    """A GitHub Issue is already linked to another WorkItem."""
+
+
 @dataclass(frozen=True)
 class WorkItem:
     work_item_id: str
     status: WorkItemStatus
     created_at: str
     updated_at: str
+    github_issue_ref: GitHubIssueRef | None = None
+    github_ref_state: str = "legacy_unlinked"
 
 
 @dataclass(frozen=True)
@@ -104,6 +114,27 @@ CREATE TABLE IF NOT EXISTS work_items (
         ),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
+    github_repository_full_name TEXT,
+    github_issue_number INTEGER,
+    github_issue_url TEXT,
+    github_ref_state TEXT NOT NULL DEFAULT 'legacy_unlinked'
+        CHECK (github_ref_state IN ('linked', 'legacy_unlinked')),
+    CHECK (
+        (
+            github_ref_state = 'legacy_unlinked'
+            AND github_repository_full_name IS NULL
+            AND github_issue_number IS NULL
+            AND github_issue_url IS NULL
+        )
+        OR
+        (
+            github_ref_state = 'linked'
+            AND github_repository_full_name IS NOT NULL
+            AND github_issue_number IS NOT NULL
+            AND github_issue_url IS NOT NULL
+            AND github_issue_number > 0
+        )
+    ),
     CHECK (
         length(work_item_id) = 39
         AND substr(work_item_id, 1, 3) = 'wi_'
@@ -313,6 +344,71 @@ def validate_session_id(session_id: str) -> str:
     return session_id
 
 
+def _normalize_issue_ref(
+    issue_ref: GitHubIssueRef | None,
+) -> GitHubIssueRef | None:
+    """Validate and normalize an optional GitHub Issue reference.
+
+    Raw-store callers may omit the reference for legacy compatibility. A
+    supplied reference is reconstructed through the public parser so that
+    persistence always uses the canonical repository name and URL.
+    """
+    if issue_ref is None:
+        return None
+    if not isinstance(issue_ref, GitHubIssueRef):
+        raise TypeError("issue_ref must be a GitHubIssueRef or None")
+
+    normalized = GitHubIssueRef.parse(
+        issue_ref.repository_full_name,
+        issue_ref.issue_number,
+        issue_ref.issue_url,
+    )
+    # Keep the shared validator in the raw-store validation path. The parser
+    # is responsible for constructing the canonical immutable value.
+    validate_github_issue_ref(normalized)
+    return normalized
+
+
+def _row_to_work_item(row: sqlite3.Row | None) -> WorkItem | None:
+    if row is None:
+        return None
+
+    repository_full_name = row["github_repository_full_name"]
+    issue_number = row["github_issue_number"]
+    issue_url = row["github_issue_url"]
+    github_ref_state = row["github_ref_state"]
+
+    issue_ref: GitHubIssueRef | None = None
+    if github_ref_state == "linked":
+        if (
+            repository_full_name is None
+            or issue_number is None
+            or issue_url is None
+        ):
+            raise WorkItemError(
+                "linked WorkItem has an incomplete GitHub Issue reference"
+            )
+        issue_ref = GitHubIssueRef.parse(
+            repository_full_name,
+            issue_number,
+            issue_url,
+        )
+    elif github_ref_state != "legacy_unlinked":
+        raise WorkItemError(
+            "WorkItem has an unknown GitHub reference state: %r"
+            % github_ref_state
+        )
+
+    return WorkItem(
+        work_item_id=row["work_item_id"],
+        status=row["status"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        github_issue_ref=issue_ref,
+        github_ref_state=github_ref_state,
+    )
+
+
 class WorkItemStore:
     def __init__(self, database_path: Path) -> None:
         raw_path = str(database_path)
@@ -342,22 +438,172 @@ class WorkItemStore:
     def initialize(self) -> None:
         conn = self._connect()
         try:
+            # executescript() establishes the base tables and existing
+            # indexes/triggers. The GitHub Issue index is deliberately created
+            # only after the migration below, because an older deployed
+            # work_items table does not yet have the columns it indexes.
             conn.executescript(DDL)
-        finally:
-            conn.close()
 
-    def create_work_item(self) -> WorkItem:
-        work_item_id = new_work_item_id()
-        now = _utc_now()
-        conn = self._connect()
-        try:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                columns = {
+                    row["name"]
+                    for row in conn.execute(
+                        "PRAGMA table_info(work_items)"
+                    ).fetchall()
+                }
+
+                # SQLite cannot add a NOT NULL column without a non-NULL
+                # default to a populated table. These columns intentionally
+                # remain nullable at the column level; the table CHECK on
+                # newly created databases and application writes enforce the
+                # linked/legacy_unlinked shape.
+                migrations = (
+                    (
+                        "github_repository_full_name",
+                        "ALTER TABLE work_items"
+                        " ADD COLUMN github_repository_full_name TEXT",
+                    ),
+                    (
+                        "github_issue_number",
+                        "ALTER TABLE work_items"
+                        " ADD COLUMN github_issue_number INTEGER",
+                    ),
+                    (
+                        "github_issue_url",
+                        "ALTER TABLE work_items"
+                        " ADD COLUMN github_issue_url TEXT",
+                    ),
+                    (
+                        "github_ref_state",
+                        "ALTER TABLE work_items"
+                        " ADD COLUMN github_ref_state TEXT"
+                        " NOT NULL DEFAULT 'legacy_unlinked'"
+                        " CHECK (github_ref_state IN"
+                        " ('linked', 'legacy_unlinked'))",
+                    ),
+                )
+
+                for column_name, statement in migrations:
+                    if column_name not in columns:
+                        conn.execute(statement)
+
+                # Existing rows are intentionally classified as
+                # legacy_unlinked. No repository, Issue number, or URL is
+                # inferred or fabricated for historical WorkItems.
                 conn.execute(
-                    "INSERT INTO work_items"
-                    " (work_item_id, status, created_at, updated_at)"
-                    " VALUES (?, 'active', ?, ?)",
-                    (work_item_id, now, now),
+                    "UPDATE work_items"
+                    " SET github_ref_state = 'legacy_unlinked'"
+                    " WHERE github_ref_state IS NULL"
+                )
+
+                # Validate any pre-existing rows before installing the
+                # uniqueness constraint. Legacy rows must have no GitHub
+                # reference; linked rows must have all fields and a positive
+                # Issue number. Fail closed rather than silently repairing
+                # potentially ambiguous data.
+                malformed = conn.execute(
+                    """
+                    SELECT work_item_id
+                    FROM work_items
+                    WHERE NOT (
+                        (
+                            github_ref_state = 'legacy_unlinked'
+                            AND github_repository_full_name IS NULL
+                            AND github_issue_number IS NULL
+                            AND github_issue_url IS NULL
+                        )
+                        OR
+                        (
+                            github_ref_state = 'linked'
+                            AND github_repository_full_name IS NOT NULL
+                            AND github_issue_number IS NOT NULL
+                            AND github_issue_url IS NOT NULL
+                            AND github_issue_number > 0
+                        )
+                    )
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if malformed is not None:
+                    raise WorkItemError(
+                        "invalid GitHub Issue reference state on WorkItem %s"
+                        % malformed["work_item_id"]
+                    )
+
+                conn.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS
+                        ux_work_items_github_issue
+                    ON work_items(
+                        github_repository_full_name,
+                        github_issue_number
+                    )
+                    WHERE github_ref_state = 'linked'
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS
+                        trg_work_items_github_ref_insert
+                    BEFORE INSERT ON work_items
+                    WHEN NOT (
+                        (
+                            NEW.github_ref_state IS 'legacy_unlinked'
+                            AND NEW.github_repository_full_name IS NULL
+                            AND NEW.github_issue_number IS NULL
+                            AND NEW.github_issue_url IS NULL
+                        )
+                        OR
+                        (
+                            NEW.github_ref_state IS 'linked'
+                            AND NEW.github_repository_full_name IS NOT NULL
+                            AND NEW.github_issue_number IS NOT NULL
+                            AND NEW.github_issue_url IS NOT NULL
+                            AND NEW.github_issue_number > 0
+                        )
+                    )
+                    BEGIN
+                        SELECT RAISE(
+                            ABORT,
+                            'work_items github ref shape is invalid'
+                        );
+                    END
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS
+                        trg_work_items_github_ref_update
+                    BEFORE UPDATE OF
+                        github_repository_full_name,
+                        github_issue_number,
+                        github_issue_url,
+                        github_ref_state
+                    ON work_items
+                    WHEN NOT (
+                        (
+                            NEW.github_ref_state IS 'legacy_unlinked'
+                            AND NEW.github_repository_full_name IS NULL
+                            AND NEW.github_issue_number IS NULL
+                            AND NEW.github_issue_url IS NULL
+                        )
+                        OR
+                        (
+                            NEW.github_ref_state IS 'linked'
+                            AND NEW.github_repository_full_name IS NOT NULL
+                            AND NEW.github_issue_number IS NOT NULL
+                            AND NEW.github_issue_url IS NOT NULL
+                            AND NEW.github_issue_number > 0
+                        )
+                    )
+                    BEGIN
+                        SELECT RAISE(
+                            ABORT,
+                            'work_items github ref shape is invalid'
+                        );
+                    END
+                    """
                 )
             except BaseException:
                 conn.execute("ROLLBACK")
@@ -365,31 +611,112 @@ class WorkItemStore:
             conn.execute("COMMIT")
         finally:
             conn.close()
+
+    def create_work_item(
+        self,
+        issue_ref: GitHubIssueRef | None = None,
+    ) -> WorkItem:
+        normalized_ref = _normalize_issue_ref(issue_ref)
+        work_item_id = new_work_item_id()
+        now = _utc_now()
+
+        if normalized_ref is None:
+            repository_full_name = None
+            issue_number = None
+            issue_url = None
+            github_ref_state = "legacy_unlinked"
+        else:
+            repository_full_name = normalized_ref.repository_full_name
+            issue_number = normalized_ref.issue_number
+            issue_url = normalized_ref.issue_url
+            github_ref_state = "linked"
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO work_items (
+                            work_item_id,
+                            status,
+                            created_at,
+                            updated_at,
+                            github_repository_full_name,
+                            github_issue_number,
+                            github_issue_url,
+                            github_ref_state
+                        )
+                        VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            work_item_id,
+                            now,
+                            now,
+                            repository_full_name,
+                            issue_number,
+                            issue_url,
+                            github_ref_state,
+                        ),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    message = str(exc)
+                    if (
+                        normalized_ref is not None
+                        and (
+                            "ux_work_items_github_issue" in message
+                            or "UNIQUE constraint failed: "
+                            "work_items.github_repository_full_name, "
+                            "work_items.github_issue_number" in message
+                        )
+                    ):
+                        raise DuplicateGitHubIssueRef(
+                            "GitHub Issue %s#%s is already linked to a WorkItem"
+                            % (
+                                normalized_ref.repository_full_name,
+                                normalized_ref.issue_number,
+                            )
+                        ) from exc
+                    raise
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
         return WorkItem(
             work_item_id=work_item_id,
             status="active",
             created_at=now,
             updated_at=now,
+            github_issue_ref=normalized_ref,
+            github_ref_state=github_ref_state,
         )
 
     def get_work_item(self, work_item_id: str) -> WorkItem | None:
         conn = self._connect()
         try:
             row = conn.execute(
-                "SELECT work_item_id, status, created_at, updated_at"
-                " FROM work_items WHERE work_item_id = ?",
+                """
+                SELECT
+                    work_item_id,
+                    status,
+                    created_at,
+                    updated_at,
+                    github_repository_full_name,
+                    github_issue_number,
+                    github_issue_url,
+                    github_ref_state
+                FROM work_items
+                WHERE work_item_id = ?
+                """,
                 (work_item_id,),
             ).fetchone()
         finally:
             conn.close()
-        if row is None:
-            return None
-        return WorkItem(
-            work_item_id=row["work_item_id"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        return _row_to_work_item(row)
 
     def set_status(self, work_item_id: str, status: WorkItemStatus) -> WorkItem:
         validate_work_item_id(work_item_id)
@@ -436,16 +763,25 @@ class WorkItemStore:
         conn: sqlite3.Connection, work_item_id: str
     ) -> WorkItem:
         row = conn.execute(
-            "SELECT work_item_id, status, created_at, updated_at"
-            " FROM work_items WHERE work_item_id = ?",
+            """
+            SELECT
+                work_item_id,
+                status,
+                created_at,
+                updated_at,
+                github_repository_full_name,
+                github_issue_number,
+                github_issue_url,
+                github_ref_state
+            FROM work_items
+            WHERE work_item_id = ?
+            """,
             (work_item_id,),
         ).fetchone()
-        return WorkItem(
-            work_item_id=row["work_item_id"],
-            status=row["status"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-        )
+        stored = _row_to_work_item(row)
+        if stored is None:
+            raise WorkItemNotFound("unknown work item: %s" % work_item_id)
+        return stored
 
     def link_session(self, session_id: str, work_item_id: str) -> SessionLink:
         validate_session_id(session_id)

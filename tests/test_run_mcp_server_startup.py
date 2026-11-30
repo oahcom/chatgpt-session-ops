@@ -1039,6 +1039,7 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
         }
         events_store = mock.Mock()
         dispatcher = mock.Mock()
+        sweeper = mock.Mock()
         direct_client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
         direct_client.start = mock.Mock()
         direct_client.stop = mock.Mock()
@@ -1060,6 +1061,7 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
                 mock.patch("scripts.run_mcp_server.MCPEventsStore", return_value=events_store) as events_type,
                 mock.patch("scripts.run_mcp_server.ChatGPTDirectClient.from_env", return_value=direct_client),
                 mock.patch("scripts.run_mcp_server.MCPEventDispatcher", return_value=dispatcher) as dispatcher_type,
+                mock.patch("scripts.run_mcp_server.ExecutionReconcileSweeper", return_value=sweeper),
                 mock.patch("scripts.run_mcp_server.build_mcp_server", return_value=mcp_app) as build_server,
             ):
                 app = create_application(config)
@@ -1078,8 +1080,9 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
         build_server.assert_called_once()
         self.assertIs(build_server.call_args.kwargs["events_store"], events_store)
         self.assertIs(app.inner, mcp_app)
-        self.assertEqual(app.background_tasks, [direct_client, dispatcher])
+        self.assertEqual(app.background_tasks, [direct_client, sweeper, dispatcher])
         self.assertIsNotNone(app.readiness_snapshot)
+        self.assertIn("reconcile_sweeper", app.readiness_snapshot())
 
     def test_events_reject_memory_database_and_relative_events_path(self):
         base_config = {

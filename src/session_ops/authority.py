@@ -29,10 +29,15 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Tuple, Union
 
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.github_issue_ref import (
+    GitHubIssueRef,
+    validate_github_issue_ref,
+)
 from src.session_ops.work_items import (
     ALLOWED_TRANSITIONS,
     CONVERSATION_ID_RE,
     STATUSES,
+    DuplicateGitHubIssueRef,
     InvalidTransition,
     SessionAlreadyLinked,
     SessionLink,
@@ -40,7 +45,9 @@ from src.session_ops.work_items import (
     WorkItem,
     WorkItemStatus,
     WorkItemStore,
+    _row_to_work_item as _work_item_from_row,
 )
+from src.session_ops.terminal_predicate import initialize_terminal_schema
 
 Scope = str
 _LOGGER = logging.getLogger("so-mcp.authority")
@@ -507,11 +514,47 @@ def _decode_cursor(cursor: Optional[str], expected_kind: str) -> Optional[Dict[s
 
 
 def _row_to_work_item(row: sqlite3.Row) -> WorkItem:
+    """Build a WorkItem using the canonical raw-store row decoder."""
+    item = _work_item_from_row(row)
+    if item is None:
+        raise NotAuthorized()
+    return item
+
+
+def _work_item_from_receipt(result: dict) -> WorkItem:
+    """Rebuild a WorkItem from the JSON-safe create operation receipt."""
+    repository_full_name = result.get("github_repository_full_name")
+    issue_number = result.get("github_issue_number")
+    issue_url = result.get("github_issue_url")
+    github_ref_state = result.get("github_ref_state", "legacy_unlinked")
+
+    issue_ref = None
+    if github_ref_state == "linked":
+        if (
+            repository_full_name is None
+            or issue_number is None
+            or issue_url is None
+        ):
+            raise AuthorityError(
+                "work_item.create receipt contains an incomplete GitHub Issue reference"
+            )
+        issue_ref = GitHubIssueRef.parse(
+            repository_full_name,
+            issue_number,
+            issue_url,
+        )
+    elif github_ref_state != "legacy_unlinked":
+        raise AuthorityError(
+            "work_item.create receipt contains an invalid GitHub reference state"
+        )
+
     return WorkItem(
-        work_item_id=row["work_item_id"],
-        status=row["status"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
+        work_item_id=result["work_item_id"],
+        status=result["status"],
+        created_at=result["created_at"],
+        updated_at=result["updated_at"],
+        github_issue_ref=issue_ref,
+        github_ref_state=github_ref_state,
     )
 
 
@@ -552,6 +595,7 @@ class SecureWorkItemStore:
         conn = self._connect()
         try:
             conn.executescript(AUTHZ_DDL)
+            initialize_terminal_schema(conn)
             audit_columns = {
                 row["name"]
                 for row in conn.execute(
@@ -945,6 +989,10 @@ class SecureWorkItemStore:
             conn.close()
             raise
 
+    def connection_factory(self):
+        """Return a callable that opens a configured connection for background workers."""
+        return self._connect
+
     def audit_orphans(self) -> OrphanReport:
         """Report pre-existing WorkItems with no owner; never deletes or repairs."""
         conn = self._connect()
@@ -1154,25 +1202,99 @@ class SecureWorkItemStore:
         principal: Principal,
         request_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        issue_ref: GitHubIssueRef | None = None,
     ) -> WorkItem:
         """Create WorkItem and owner row atomically; no intermediate orphan."""
+        normalized_ref = (
+            validate_github_issue_ref(issue_ref)
+            if issue_ref is not None
+            else None
+        )
         operation_id = idempotency_key if idempotency_key is not None else request_id
         now = _utc_now()
         work_item_id = "wi_" + str(uuid.uuid4())
+
+        if normalized_ref is None:
+            repository_full_name = None
+            issue_number = None
+            issue_url = None
+            github_ref_state = "legacy_unlinked"
+        else:
+            repository_full_name = normalized_ref.repository_full_name
+            issue_number = normalized_ref.issue_number
+            issue_url = normalized_ref.issue_url
+            github_ref_state = "linked"
+
+        operation_arguments = {
+            "github_repository_full_name": repository_full_name,
+            "github_issue_number": issue_number,
+            "github_issue_url": issue_url,
+            "github_ref_state": github_ref_state,
+        }
+
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
             replay = self._operation_begin(
-                conn, principal, "work_item.create", operation_id, {}
+                conn,
+                principal,
+                "work_item.create",
+                operation_id,
+                operation_arguments,
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return WorkItem(**replay)
-            conn.execute(
-                "INSERT INTO work_items(work_item_id, status, created_at, updated_at) "
-                "VALUES (?, 'active', ?, ?)",
-                (work_item_id, now, now),
-            )
+                return _work_item_from_receipt(replay)
+
+            # Keep WorkItem and owner creation in this same transaction.
+            # Calling the raw store here would open a second SQLite connection
+            # while this transaction holds the write lock and would break the
+            # no-orphan atomicity guarantee.
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO work_items (
+                        work_item_id,
+                        status,
+                        created_at,
+                        updated_at,
+                        github_repository_full_name,
+                        github_issue_number,
+                        github_issue_url,
+                        github_ref_state
+                    )
+                    VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        work_item_id,
+                        now,
+                        now,
+                        repository_full_name,
+                        issue_number,
+                        issue_url,
+                        github_ref_state,
+                    ),
+                )
+            except sqlite3.IntegrityError as exc:
+                message = str(exc)
+                is_issue_duplicate = (
+                    normalized_ref is not None
+                    and (
+                        "ux_work_items_github_issue" in message
+                        or (
+                            "UNIQUE constraint failed: "
+                            "work_items.github_repository_full_name, "
+                            "work_items.github_issue_number"
+                        ) in message
+                    )
+                )
+                if is_issue_duplicate:
+                    raise DuplicateGitHubIssueRef(
+                        "GitHub issue already linked: "
+                        f"{normalized_ref.repository_full_name}"
+                        f"#{normalized_ref.issue_number}"
+                    ) from exc
+                raise
             conn.execute(
                 "INSERT INTO work_item_owners"
                 "(work_item_id, tenant_id, owner_principal_id, created_at) "
@@ -1184,9 +1306,17 @@ class SecureWorkItemStore:
                 request_id=request_id,
             )
             self._operation_complete(
-                conn, principal, "work_item.create", operation_id,
-                {"work_item_id": work_item_id, "status": "active",
-                 "created_at": now, "updated_at": now},
+                conn,
+                principal,
+                "work_item.create",
+                operation_id,
+                {
+                    "work_item_id": work_item_id,
+                    "status": "active",
+                    "created_at": now,
+                    "updated_at": now,
+                    **operation_arguments,
+                },
             )
             conn.execute("COMMIT")
         except BaseException:
@@ -1195,7 +1325,15 @@ class SecureWorkItemStore:
             raise
         finally:
             conn.close()
-        return WorkItem(work_item_id, "active", now, now)
+
+        return WorkItem(
+            work_item_id,
+            "active",
+            now,
+            now,
+            github_issue_ref=normalized_ref,
+            github_ref_state=github_ref_state,
+        )
 
     def get_work_item(self, principal: Principal, work_item_id: str) -> WorkItem:
         validate_work_item_id(work_item_id)
@@ -1203,7 +1341,9 @@ class SecureWorkItemStore:
         try:
             self._require(conn, principal, work_item_id, "read")
             row = conn.execute(
-                "SELECT work_item_id, status, created_at, updated_at "
+                "SELECT work_item_id, status, created_at, updated_at, "
+                "github_repository_full_name, github_issue_number, "
+                "github_issue_url, github_ref_state "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -1234,7 +1374,9 @@ class SecureWorkItemStore:
         conn = self._connect()
         try:
             sql = (
-                "SELECT w.work_item_id, w.status, w.created_at, w.updated_at "
+                "SELECT w.work_item_id, w.status, w.created_at, w.updated_at, "
+                "w.github_repository_full_name, w.github_issue_number, "
+                "w.github_issue_url, w.github_ref_state "
                 "FROM work_items AS w "
                 "JOIN work_item_owners AS o ON o.work_item_id = w.work_item_id "
                 "WHERE o.tenant_id = ? AND (o.owner_principal_id = ? OR EXISTS "
@@ -1301,7 +1443,7 @@ class SecureWorkItemStore:
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return WorkItem(**replay)
+                return _work_item_from_receipt(replay)
             row = conn.execute(
                 "SELECT status, updated_at FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
@@ -1336,7 +1478,9 @@ class SecureWorkItemStore:
                 request_id=request_id,
             )
             stored = conn.execute(
-                "SELECT work_item_id, status, created_at, updated_at "
+                "SELECT work_item_id, status, created_at, updated_at, "
+                "github_repository_full_name, github_issue_number, "
+                "github_issue_url, github_ref_state "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -1345,6 +1489,10 @@ class SecureWorkItemStore:
                 "status": stored["status"],
                 "created_at": stored["created_at"],
                 "updated_at": stored["updated_at"],
+                "github_repository_full_name": stored["github_repository_full_name"],
+                "github_issue_number": stored["github_issue_number"],
+                "github_issue_url": stored["github_issue_url"],
+                "github_ref_state": stored["github_ref_state"],
             }
             self._operation_complete(
                 conn, principal, "work_item.update", operation_id, result
@@ -1486,7 +1634,7 @@ class SecureWorkItemStore:
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return WorkItem(**replay)
+                return _work_item_from_receipt(replay)
             row = conn.execute(
                 "SELECT status FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
@@ -1555,12 +1703,19 @@ class SecureWorkItemStore:
                 work_item_id=work_item_id, request_id=request_id,
             )
             stored = conn.execute(
-                "SELECT work_item_id, status, created_at, updated_at FROM work_items WHERE work_item_id = ?",
+                "SELECT work_item_id, status, created_at, updated_at, "
+                "github_repository_full_name, github_issue_number, "
+                "github_issue_url, github_ref_state "
+                "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
             result = {
                 "work_item_id": stored["work_item_id"], "status": stored["status"],
                 "created_at": stored["created_at"], "updated_at": stored["updated_at"],
+                "github_repository_full_name": stored["github_repository_full_name"],
+                "github_issue_number": stored["github_issue_number"],
+                "github_issue_url": stored["github_issue_url"],
+                "github_ref_state": stored["github_ref_state"],
             }
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")

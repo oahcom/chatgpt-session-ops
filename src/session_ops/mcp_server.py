@@ -36,6 +36,11 @@ from src.session_ops.authority import (
     SessionAlreadyLinked,
     UnconfirmedSession,
 )
+from src.session_ops.github_issue_ref import (
+    GitHubIssueRef,
+    InvalidGitHubIssueRef,
+)
+from src.session_ops.work_items import DuplicateGitHubIssueRef
 from src.session_ops.mcp_auth import (
     AuthContext,
     AuthenticationError,
@@ -303,8 +308,30 @@ TOOL_SCHEMAS = {
         ("work_item_id", "session_id", "prompt", "idempotency_key"),
     ),
     "work_item.create": _object_schema(
-        {"idempotency_key": _IDEMPOTENCY_KEY},
-        ("idempotency_key",),
+        {
+            "repository_full_name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][A-Za-z0-9.-]*$",
+                "maxLength": 201,
+            },
+            "issue_number": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 2147483647,
+            },
+            "issue_url": {
+                "type": "string",
+                "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][A-Za-z0-9.-]*/issues/[1-9][0-9]*$",
+                "maxLength": 512,
+            },
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        (
+            "repository_full_name",
+            "issue_number",
+            "issue_url",
+            "idempotency_key",
+        ),
     ),
     "work_item.get": _object_schema(
         {"work_item_id": _WORK_ITEM_ID},
@@ -1325,6 +1352,15 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     if isinstance(exc, (QuarantineNotCleared, UnconfirmedSession)):
         return "QUARANTINED_SESSION", {}
 
+    if isinstance(exc, InvalidGitHubIssueRef):
+        return "INVALID_ARGUMENT", {}
+
+    if isinstance(exc, DuplicateGitHubIssueRef):
+        return "CONFLICT", {
+            "reason": "github_issue_already_linked",
+            "detail": _detail(_redact(str(exc))),
+        }
+
     if isinstance(exc, (InvalidTransition, SessionAlreadyLinked)):
         return "CONFLICT", {}
 
@@ -1585,9 +1621,16 @@ class MCPToolService:
                 }
 
             elif name == "work_item.create":
+                issue_ref = GitHubIssueRef.parse(
+                    args["repository_full_name"],
+                    args["issue_number"],
+                    args["issue_url"],
+                )
                 result = self._run_db(
                     lambda: self.store.create_work_item(
-                        principal, request_id=request_id,
+                        principal,
+                        issue_ref=issue_ref,
+                        request_id=request_id,
                         idempotency_key=args["idempotency_key"],
                     ),
                     mutation=True,
