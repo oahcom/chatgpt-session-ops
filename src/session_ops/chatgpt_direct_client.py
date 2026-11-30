@@ -317,9 +317,6 @@ class ChatGPTDirectClient:
             events_store=events_store,
         )
 
-    def _publish_terminal_event_in_tx(self, *args: Any, **kwargs: Any) -> None:
-        """Legacy hook retained as a no-op; Job events are emitted by SQLite triggers."""
-        return None
 
     def start(self) -> None:
         """ASGI lifespan hook; the durable executor is initialized in __init__."""
@@ -1078,12 +1075,6 @@ class ChatGPTDirectClient:
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='NOT_SUBMITTED')",
                 (now, json.dumps({"code": "NOT_SUBMITTED", "retryable": False})),
             )
-            plain_interrupted_rows = conn.execute(
-                "SELECT job_id,tenant_id,principal_id,operation,conversation_id,resolved_account,requested_account "
-                "FROM chatgpt_jobs "
-                "WHERE status='running' AND (phase IS NULL OR phase!='harvesting') "
-                "AND operation NOT IN ('work_item.submit.v1','session.create')"
-            ).fetchall()
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=1,error_json=? "
                 "WHERE status='running' AND (phase IS NULL OR phase!='harvesting') AND (operation!='work_item.submit.v1' OR NOT EXISTS ("
@@ -1092,20 +1083,6 @@ class ChatGPTDirectClient:
                 "('PREPARED','EVIDENCE_DURABLE','NOT_SUBMITTED'))) ",
                 (now, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})),
             )
-            for interrupted in plain_interrupted_rows:
-                self._publish_terminal_event_in_tx(
-                    conn,
-                    job_id=interrupted["job_id"],
-                    tenant_id=interrupted["tenant_id"],
-                    principal_id=interrupted["principal_id"],
-                    operation=interrupted["operation"],
-                    status="failed",
-                    completed_at=now,
-                    conversation_id=interrupted["conversation_id"],
-                    account=interrupted["resolved_account"] or interrupted["requested_account"],
-                    error_code="OUTCOME_UNKNOWN",
-                    outcome_unknown=True,
-                )
             finalized_creates = conn.execute(
                 "SELECT j.job_id,j.prompt_path,c.conversation_id,c.account FROM chatgpt_jobs j "
                 "JOIN chatgpt_session_create_receipts c ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id "
@@ -2932,20 +2909,6 @@ class ChatGPTDirectClient:
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))
-                    if cur.rowcount == 1:
-                        self._publish_terminal_event_in_tx(
-                            conn,
-                            job_id=job_id,
-                            tenant_id=row["tenant_id"],
-                            principal_id=row["principal_id"],
-                            operation=row["operation"],
-                            status="succeeded",
-                            completed_at=term_at,
-                            conversation_id=result.get("conversation_id") or row["conversation_id"],
-                            account=result.get("account") or row["resolved_account"],
-                            response_chars=result.get("response_chars"),
-                            outcome_unknown=False,
-                        )
                 logger.info(
                     "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s",
                     job_id, row["operation"], result.get("account") or "-", result.get("conversation_id") or row["conversation_id"] or "-",
@@ -3106,20 +3069,6 @@ class ChatGPTDirectClient:
                 "WHERE job_id=? AND status='running'",
                 (json.dumps({"code": final_code, "retryable": final_retryable}), int(outcome_unknown), fail_at, job_id),
             )
-            if cur.rowcount == 1:
-                self._publish_terminal_event_in_tx(
-                    conn,
-                    job_id=job_id,
-                    tenant_id=job["tenant_id"],
-                    principal_id=job["principal_id"],
-                    operation=job["operation"],
-                    status="failed",
-                    completed_at=fail_at,
-                    conversation_id=job["conversation_id"],
-                    account=job["resolved_account"],
-                    error_code=final_code,
-                    outcome_unknown=outcome_unknown,
-                )
             conn.execute("COMMIT")
 
     def _run_work_item_submit(self, row):
@@ -3581,20 +3530,8 @@ class ChatGPTDirectClient:
                     "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
                     (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                 )
-                if cur.rowcount == 1:
-                    self._publish_terminal_event_in_tx(
-                        conn,
-                        job_id=job_id,
-                        tenant_id=row["tenant_id"],
-                        principal_id=row["principal_id"],
-                        operation=row["operation"],
-                        status="failed",
-                        completed_at=term_at,
-                        conversation_id=conversation_id,
-                        account=account,
-                        error_code="OUTCOME_UNKNOWN",
-                        outcome_unknown=True,
-                    )
+            if cur.rowcount == 1:
+                self._notify_events_dispatcher()
             self._notify_job_waiters()
             return
         cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
@@ -3607,20 +3544,8 @@ class ChatGPTDirectClient:
                     "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
                     (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                 )
-                if cur.rowcount == 1:
-                    self._publish_terminal_event_in_tx(
-                        conn,
-                        job_id=job_id,
-                        tenant_id=row["tenant_id"],
-                        principal_id=row["principal_id"],
-                        operation=row["operation"],
-                        status="failed",
-                        completed_at=term_at,
-                        conversation_id=conversation_id,
-                        account=account,
-                        error_code="OUTCOME_UNKNOWN",
-                        outcome_unknown=True,
-                    )
+            if cur.rowcount == 1:
+                self._notify_events_dispatcher()
             self._notify_job_waiters()
             logger.warning("chatgpt_harvest_timeout job_id=%s account=%s conv_id=%s attempts=%d", job_id, account, conversation_id, attempts)
             return
@@ -3661,20 +3586,8 @@ class ChatGPTDirectClient:
                             "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
                             (json.dumps(result), term_at, attempts, job_id),
                         )
-                        if cur.rowcount == 1:
-                            self._publish_terminal_event_in_tx(
-                                conn,
-                                job_id=job_id,
-                                tenant_id=row["tenant_id"],
-                                principal_id=row["principal_id"],
-                                operation=row["operation"],
-                                status="succeeded",
-                                completed_at=term_at,
-                                conversation_id=conversation_id,
-                                account=account,
-                                response_chars=len(reply),
-                                outcome_unknown=False,
-                            )
+                    if cur.rowcount == 1:
+                        self._notify_events_dispatcher()
                     self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return

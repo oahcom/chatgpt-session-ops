@@ -122,9 +122,12 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
         self.assertEqual(data["job_id"], job_id)
         self.assertEqual(data["status"], status)
         self.assertEqual(data["terminal_version"], 1)
-        self.assertEqual(bool(data.get("outcome_unknown")), outcome_unknown)
+        self.assertIs(data.get("outcome_unknown"), outcome_unknown)
         self.assertNotIn("source_conversation_ids", data)
-        self.assertNotIn("error_code", data)
+        if error_code is None:
+            self.assertNotIn("error_code", data)
+        else:
+            self.assertEqual(data["error_code"], error_code)
         return data
 
     def test_sync_success_persists_completion_event(self):

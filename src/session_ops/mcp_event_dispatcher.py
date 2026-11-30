@@ -29,7 +29,10 @@ class MCPEventDispatcher:
         self.cleanup_interval_seconds = float(cleanup_interval_seconds)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
-        self._wakeup_event = threading.Event()
+        # A generation is a durable in-process hint: unlike Event.clear(),
+        # it cannot erase a producer notification that races a scan/wait.
+        self._wakeup_condition = threading.Condition()
+        self._wakeup_generation = 0
         self._lock = threading.Lock()
         self._operation_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
@@ -58,6 +61,12 @@ class MCPEventDispatcher:
                 self._metrics["last_delivery_at"] = now
             if not had_error:
                 self._metrics["consecutive_errors"] = 0
+
+    def notify_dispatcher(self) -> None:
+        """Record a post-commit wakeup without a clearable boolean race."""
+        with self._wakeup_condition:
+            self._wakeup_generation += 1
+            self._wakeup_condition.notify_all()
 
     def health_snapshot(self) -> dict[str, Any]:
         with self._lock:
@@ -99,7 +108,8 @@ class MCPEventDispatcher:
         last_cleanup = float("-inf")
         set_wakeup = getattr(self.events_store, "set_dispatcher_wakeup", None)
         if callable(set_wakeup):
-            set_wakeup(self._wakeup_event)
+            set_wakeup(self.notify_dispatcher)
+        observed_generation = 0
         with ThreadPoolExecutor(max_workers=self.GLOBAL_CONCURRENCY, thread_name_prefix="mcp-event-delivery") as executor:
             while not stop_event.is_set():
                 had_error = False
@@ -132,11 +142,18 @@ class MCPEventDispatcher:
                     logging.error("MCP webhook delivery loop failed; exception_category=%s", type(exc).__name__)
                 self._record_loop(delivered, had_error)
                 if delivered == 0 and not stop_event.is_set():
-                    # Event.set() after a durable commit is a hint. If the hint
-                    # races this wait it remains set; the periodic timeout is
-                    # the independent lost-wakeup recovery path.
-                    self._wakeup_event.wait(self.poll_seconds)
-                    self._wakeup_event.clear()
+                    with self._wakeup_condition:
+                        current_generation = self._wakeup_generation
+                        if current_generation != observed_generation:
+                            # A commit was announced during/after this scan.
+                            # Consume the generation and immediately rescan.
+                            observed_generation = current_generation
+                            continue
+                        # Condition.wait atomically releases the lock. A
+                        # producer cannot notify in a gap between predicate
+                        # check and actually entering the wait.
+                        self._wakeup_condition.wait(self.poll_seconds)
+                        observed_generation = self._wakeup_generation
         if callable(set_wakeup):
             set_wakeup(None)
 
@@ -144,7 +161,6 @@ class MCPEventDispatcher:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
-            self._wakeup_event.clear()
             stop_event = threading.Event()
             thread = threading.Thread(target=self._run, args=(stop_event,), name="mcp-events", daemon=False)
             self._stop_event = stop_event
@@ -158,7 +174,7 @@ class MCPEventDispatcher:
             stop_event, thread = self._stop_event, self._thread
             if stop_event is not None:
                 stop_event.set()
-                self._wakeup_event.set()
+                self.notify_dispatcher()
                 with self._metrics_lock:
                     self._metrics["stop_count"] += 1
                 if not self._operation_lock.acquire(timeout=30):

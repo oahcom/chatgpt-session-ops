@@ -26,7 +26,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Tuple, Union
 
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 from src.session_ops.work_items import (
@@ -242,49 +242,80 @@ class NotAuthorized(AuthorityError):
 def authorize_event_resources(
     store: Any, *, tenant_id: str, principal_id: str, event_name: str,
     job_id: Optional[str], work_item_id: Optional[str],
+    event_data: Optional[Mapping[str, Any]] = None,
 ) -> bool:
-    """Authorize typed Job and WorkItem identities independently, fail closed."""
+    """Authorize an event against its typed, authoritative terminal resource."""
     principal = Principal(tenant_id, principal_id)
-    if event_name.startswith("chatgpt.job."):
+    job_event_status = {
+        "chatgpt.job.completed": "succeeded",
+        "chatgpt.job.failed": "failed",
+        "chatgpt.job.cancelled": "cancelled",
+    }
+    if event_name in job_event_status:
         if not isinstance(job_id, str) or not job_id:
+            return False
+        # Existing event schemas are typed and disallow cross-resource fields.
+        if not isinstance(event_data, Mapping):
+            return False
+        if work_item_id is not None or "work_item_id" in event_data:
             return False
         db = store._connect()
         try:
             row = db.execute(
-                "SELECT job_id FROM chatgpt_jobs WHERE job_id=? AND tenant_id=? AND principal_id=?",
-                (job_id, tenant_id, principal_id),
+                """SELECT job_id,tenant_id,principal_id,status,terminal_version,error_json
+                   FROM chatgpt_jobs WHERE job_id=?""",
+                (job_id,),
             ).fetchone()
         finally:
             db.close()
-        if row is None or row["job_id"] != job_id:
+        if (
+            row is None or row["job_id"] != job_id
+            or row["tenant_id"] != tenant_id
+            or row["principal_id"] != principal_id
+        ):
             return False
-    elif event_name.startswith("chatgpt.work_item."):
+        if row["status"] == "succeeded":
+            authoritative_event = "chatgpt.job.completed"
+        elif row["status"] == "failed":
+            try:
+                error = json.loads(row["error_json"] or "{}")
+            except (TypeError, ValueError):
+                return False
+            authoritative_event = (
+                "chatgpt.job.cancelled"
+                if isinstance(error, dict) and error.get("code") == "CANCELLED"
+                else "chatgpt.job.failed"
+            )
+        else:
+            return False
+        version = row["terminal_version"]
+        if (
+            authoritative_event != event_name
+            or type(version) is not int or version < 1
+            or type(event_data.get("terminal_version")) is not int
+            or event_data.get("terminal_version") != version
+            or event_data.get("job_id") != job_id
+            or event_data.get("status") != job_event_status[event_name]
+        ):
+            return False
+    elif event_name in ("chatgpt.work_item.completed", "chatgpt.work_item.cancelled"):
         if not isinstance(work_item_id, str) or not work_item_id:
+            return False
+        if job_id is not None or not isinstance(event_data, Mapping) or "job_id" in event_data:
+            return False
+        if event_data.get("work_item_id") != work_item_id:
+            return False
+        expected_status = event_name.rsplit(".", 1)[1]
+        if event_data.get("status") != expected_status:
             return False
         try:
             store.get_work_item(principal, work_item_id)
-        except NotAuthorized:
+        except (NotAuthorized, InvalidIdentifier):
             return False
         except InvalidIdentifier:
             return False
     else:
         return False
-    if job_id is not None and not event_name.startswith("chatgpt.job."):
-        db = store._connect()
-        try:
-            row = db.execute(
-                "SELECT job_id FROM chatgpt_jobs WHERE job_id=? AND tenant_id=? AND principal_id=?",
-                (job_id, tenant_id, principal_id),
-            ).fetchone()
-        finally:
-            db.close()
-        if row is None or row["job_id"] != job_id:
-            return False
-    if work_item_id is not None and not event_name.startswith("chatgpt.work_item."):
-        try:
-            store.get_work_item(principal, work_item_id)
-        except (NotAuthorized, InvalidIdentifier):
-            return False
     return True
 
 
@@ -1869,10 +1900,18 @@ class SecureWorkItemStore:
                 "WHERE job_id=? AND attempt_id=? AND state='EVIDENCE_DURABLE'",
                 (now, job_id, attempt_id),
             ).rowcount
+            # FINALIZATION_PENDING is a recoverable terminal observation. Move
+            # it through the nonterminal state inside this same transaction so
+            # the trigger emits the new successful terminal transition once.
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='running' "
+                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status='failed'",
+                (job_id, principal.tenant_id, principal.principal_id),
+            )
             job_changed = conn.execute(
                 "UPDATE chatgpt_jobs SET status='succeeded',conversation_id=?,resolved_account=?,"
                 "result_json=?,error_json=NULL,outcome_unknown=0,completed_at=? "
-                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status IN ('running','failed')",
+                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status='running'",
                 (row["attempt_conversation_id"], row["attempt_account"],
                  json.dumps(result, ensure_ascii=False, sort_keys=True), now,
                  job_id, principal.tenant_id, principal.principal_id),

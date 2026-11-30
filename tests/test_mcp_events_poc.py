@@ -23,6 +23,7 @@ from src.session_ops.mcp_events import (
     _post_public_https,
     _secret_key,
 )
+from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
 
 
 def _deliver_in_separate_process(database, encryption_key, now, result_queue):
@@ -719,6 +720,10 @@ class MCPEventsStoreTests(unittest.TestCase):
             "event_name": "chatgpt.job.completed",
             "job_id": "job-revoked",
             "work_item_id": None,
+            "event_data": {
+                "job_id": "job-revoked", "status": "succeeded",
+                "summary": "Finished", "completed_at": "2026-11-30T00:00:00Z",
+            },
         }])
         self.assertEqual(len(self.callback.requests), 1)  # challenge only; event never sent
         with self.store._db() as db:
@@ -884,6 +889,64 @@ class MCPEventsStoreTests(unittest.TestCase):
         delivered_event_ids = [json.loads(item[1])["eventId"] for item in self.callback.requests if b'"eventId"' in item[1]]
         self.assertEqual(delivered_event_ids, [event_id, event_id])
 
+    def test_permanent_failure_does_not_block_later_event_for_same_resource(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        first_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-permanent-order", "first")
+        second_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-permanent-order", "second")
+        callback_event_ids = []
+
+        def permanent_then_success(_url, body, _headers):
+            if b'"eventId"' not in body:
+                payload = json.loads(body)
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+            callback_event_ids.append(json.loads(body)["eventId"])
+            return (403, b"permanent") if len(callback_event_ids) == 1 else (204, b"")
+
+        self.store.post_json = permanent_then_success
+        self.assertEqual(self.store.deliver_pending(), 0)
+        with self.store._db() as db:
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=?", (first_id,)).fetchone()["status"], "failed")
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=?", (second_id,)).fetchone()["status"], "pending")
+        self.assertEqual(self.store.deliver_pending(), 1)
+        with self.store._db() as db:
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=?", (second_id,)).fetchone()["status"], "delivered")
+        self.assertEqual(callback_event_ids, [first_id, second_id])
+
+    def test_retryable_earlier_event_blocks_later_event_until_resolved(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        first_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-retry-order", "first")
+        second_id = self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-retry-order", "second")
+        callback_event_ids = []
+
+        def retry_then_success(_url, body, _headers):
+            if b'"eventId"' not in body:
+                payload = json.loads(body)
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+            event_id = json.loads(body)["eventId"]
+            callback_event_ids.append(event_id)
+            if event_id == first_id and callback_event_ids.count(first_id) == 1:
+                return 503, b"retry"
+            return 204, b""
+
+        self.store.post_json = retry_then_success
+        self.assertEqual(self.store.deliver_pending(), 0)
+        with self.store._db() as db:
+            first = db.execute("SELECT status,next_attempt_at FROM event_deliveries WHERE event_id=?", (first_id,)).fetchone()
+            second = db.execute("SELECT status FROM event_deliveries WHERE event_id=?", (second_id,)).fetchone()
+        self.assertEqual(first["status"], "pending")
+        self.assertGreater(first["next_attempt_at"], int(self.store.clock()))
+        self.assertEqual(second["status"], "pending")
+        self.assertEqual(callback_event_ids, [first_id])
+
+        with self.store._db() as db:
+            db.execute("UPDATE event_deliveries SET next_attempt_at=0 WHERE event_id=?", (first_id,))
+        self.assertEqual(self.store.deliver_pending(), 1)
+        self.assertEqual(callback_event_ids, [first_id, first_id])
+        self.assertEqual(self.store.deliver_pending(), 1)
+        self.assertEqual(callback_event_ids, [first_id, first_id, second_id])
+
     def test_secret_refresh_uses_dual_signature_during_rotation_window(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             first = self.subscribe(job_id="rotation-task")
@@ -945,7 +1008,7 @@ class MCPEventsStoreTests(unittest.TestCase):
 
     def test_committed_outbox_publish_notifies_dispatcher(self):
         wakeup = threading.Event()
-        self.store.set_dispatcher_wakeup(wakeup)
+        self.store.set_dispatcher_wakeup(wakeup.set)
         self._insert_job_event_fixture("tenant-a", "issuer:user-a", "job-wakeup-after-commit", "wake")
         self.assertTrue(wakeup.is_set())
 
@@ -1048,8 +1111,17 @@ class MCPEventsStoreTests(unittest.TestCase):
             return 204, b""
 
         self.store.post_json = callback
+        other_store = MCPEventsStore(
+            self.db, post_json=callback, encryption_key=b"k" * 32,
+            clock=self.store.clock,
+        )
+        self.assertIsNot(other_store, self.store)
         results = []
-        workers = [threading.Thread(target=lambda: results.append(self.store.deliver_pending(limit=1))) for _ in range(3)]
+        worker_stores = (self.store, other_store, self.store)
+        workers = [
+            threading.Thread(target=lambda store=store: results.append(store.deliver_pending(limit=1)))
+            for store in worker_stores
+        ]
         workers[0].start()
         workers[1].start()
         with entered:
@@ -1077,12 +1149,69 @@ class MCPEventsStoreTests(unittest.TestCase):
             db.execute("UPDATE event_deliveries SET attempts=1, lease_until=0, status='sending' WHERE event_id=?", (event_id,))
         metrics = self.store.delivery_metrics_snapshot()
         self.assertEqual(metrics["expired_lease_count"], 1)
+        self.assertEqual(metrics["queue_depth"], 0)
+        self.assertEqual(metrics["outstanding"], 1)
         with self.store._db() as db:
             db.execute("UPDATE event_deliveries SET status='pending', attempts=1, next_attempt_at=0 WHERE event_id=?", (event_id,))
         metrics = self.store.delivery_metrics_snapshot()
         self.assertEqual(metrics["retry_count"], 1)
         self.assertEqual(metrics["queue_depth"], 1)
+        self.assertEqual(metrics["outstanding"], 1)
         self.assertIn("oldest_event_age_seconds", metrics)
+
+    def test_delivery_metrics_distinguish_pending_sending_retried_and_completed(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        event_ids = [
+            self._insert_job_event_fixture("tenant-a", "issuer:user-a", f"job-metric-state-{i}", "metrics")
+            for i in range(4)
+        ]
+        with self.store._db() as db:
+            db.execute("UPDATE event_deliveries SET status='sending',attempts=2,lease_until=? WHERE event_id=?", (int(self.store.clock()) + 30, event_ids[1]))
+            db.execute("UPDATE event_deliveries SET status='pending',attempts=3 WHERE event_id=?", (event_ids[2],))
+            db.execute("UPDATE event_deliveries SET status='delivered',attempts=1 WHERE event_id=?", (event_ids[3],))
+        metrics = self.store.delivery_metrics_snapshot()
+        self.assertEqual(metrics["queue_depth"], 2)  # pending-only: event 0 + event 2
+        self.assertEqual(metrics["outstanding"], 3)  # pending + sending; delivered excluded
+        self.assertEqual(metrics["retry_count"], 1)  # pending rows with attempts > 0
+        self.assertEqual(metrics["outstanding_retry_count"], 3)  # (2-1) + (3-1), completed excluded
+
+    def test_periodic_dispatch_scan_recovers_persisted_event_without_notification(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe(job_id="job-poll-recovery")
+        first_scan = threading.Event()
+        original_deliver = self.store.deliver_pending
+
+        def observe_scan(**kwargs):
+            result = original_deliver(**kwargs)
+            first_scan.set()
+            return result
+
+        self.store.deliver_pending = observe_scan
+        dispatcher = MCPEventDispatcher(
+            self.store, poll_seconds=0.05, delivery_batch_size=1,
+            cleanup_interval_seconds=3600,
+        )
+        dispatcher.start()
+        try:
+            self.assertTrue(first_scan.wait(1), "dispatcher did not complete its initial empty scan")
+            event_id = self._insert_job_event_fixture(
+                "tenant-a", "issuer:user-a", "job-poll-recovery", "persisted without wakeup",
+            )
+            # The fixture commits directly and deliberately does not call
+            # notify_dispatcher; periodic polling must discover the row.
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                with self.store._db() as db:
+                    state = db.execute(
+                        "SELECT status FROM event_deliveries WHERE event_id=?", (event_id,),
+                    ).fetchone()["status"]
+                if state == "delivered":
+                    break
+                threading.Event().wait(0.01)
+            self.assertEqual(state, "delivered")
+        finally:
+            dispatcher.stop()
 
     def test_concurrent_delivery_workers_claim_each_event_once(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):

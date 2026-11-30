@@ -27,11 +27,13 @@ class EventResourceAuthorizationTests(unittest.TestCase):
         db = sqlite3.connect(self.database)
         try:
             db.execute("""CREATE TABLE chatgpt_jobs (
-                job_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL
+                job_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+                status TEXT NOT NULL, terminal_version INTEGER NOT NULL, error_json TEXT
             )""")
-            db.executemany("INSERT INTO chatgpt_jobs VALUES(?,?,?)", [
-                ("job-a", "tenant-a", "owner-a"),
-                ("job-b", "tenant-b", "owner-b"),
+            db.executemany("INSERT INTO chatgpt_jobs VALUES(?,?,?,?,?,?)", [
+                ("job-a", "tenant-a", "owner-a", "succeeded", 1, None),
+                ("job-b", "tenant-b", "owner-b", "failed", 1, '{"code":"OTHER"}'),
+                ("job-c", "tenant-a", "owner-a", "failed", 1, '{"code":"CANCELLED"}'),
             ])
             db.commit()
         finally:
@@ -40,10 +42,24 @@ class EventResourceAuthorizationTests(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def authorize(self, principal, event_name, *, job_id=None, work_item_id=None):
+    def authorize(self, principal, event_name, *, job_id=None, work_item_id=None, event_data=None):
+        if event_data is None:
+            if event_name.startswith("chatgpt.job."):
+                status = {
+                    "chatgpt.job.completed": "succeeded",
+                    "chatgpt.job.failed": "failed",
+                    "chatgpt.job.cancelled": "cancelled",
+                }.get(event_name)
+                event_data = {"job_id": job_id, "status": status, "terminal_version": 1}
+            elif event_name.startswith("chatgpt.work_item."):
+                event_data = {
+                    "work_item_id": work_item_id,
+                    "status": event_name.rsplit(".", 1)[1],
+                }
         return authorize_event_resources(
             self.store, tenant_id=principal.tenant_id, principal_id=principal.principal_id,
             event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+            event_data=event_data,
         )
 
     def test_job_access_does_not_authorize_associated_work_item(self):
@@ -76,9 +92,70 @@ class EventResourceAuthorizationTests(unittest.TestCase):
         self.assertTrue(self.authorize(
             self.owner, "chatgpt.work_item.completed", work_item_id=self.item.work_item_id,
         ))
-        self.assertTrue(self.authorize(
+        self.assertFalse(self.authorize(
             self.owner, "chatgpt.job.completed", job_id="job-a",
             work_item_id=self.item.work_item_id,
+        ))
+
+    def _set_job(self, job_id, *, status, terminal_version=1, error_json=None,
+                 tenant_id="tenant-a", principal_id="owner-a"):
+        with sqlite3.connect(self.database) as db:
+            db.execute(
+                "UPDATE chatgpt_jobs SET status=?,terminal_version=?,error_json=?,tenant_id=?,principal_id=? WHERE job_id=?",
+                (status, terminal_version, error_json, tenant_id, principal_id, job_id),
+            )
+
+    def test_authoritative_completed_failed_and_cancelled_events_are_allowed(self):
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a"))
+        self.assertTrue(self.authorize(self.other, "chatgpt.job.failed", job_id="job-b"))
+        self.assertTrue(self.authorize(self.owner, "chatgpt.job.cancelled", job_id="job-c"))
+
+    def test_unknown_job_event_name_is_rejected(self):
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.paused", job_id="job-a"))
+
+    def test_persisted_status_and_event_name_must_match(self):
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-b"))
+        self._set_job("job-a", status="succeeded")
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.failed", job_id="job-a"))
+
+    def test_cancelled_classification_uses_authoritative_error_json(self):
+        self.assertFalse(self.authorize(self.other, "chatgpt.job.cancelled", job_id="job-b"))
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.failed", job_id="job-c"))
+
+    def test_terminal_version_must_be_present_exact_and_current(self):
+        for event_data in (
+            {"job_id": "job-a", "status": "succeeded"},
+            {"job_id": "job-a", "status": "succeeded", "terminal_version": 2},
+            {"job_id": "job-a", "status": "succeeded", "terminal_version": 0},
+        ):
+            self.assertFalse(self.authorize(
+                self.owner, "chatgpt.job.completed", job_id="job-a", event_data=event_data,
+            ))
+        self._set_job("job-a", status="succeeded", terminal_version=2)
+        self.assertFalse(self.authorize(
+            self.owner, "chatgpt.job.completed", job_id="job-a",
+            event_data={"job_id": "job-a", "status": "succeeded", "terminal_version": 1},
+        ))
+
+    def test_event_payload_status_cannot_override_persisted_status(self):
+        self.assertFalse(self.authorize(
+            self.owner, "chatgpt.job.completed", job_id="job-a",
+            event_data={"job_id": "job-a", "status": "failed", "terminal_version": 1},
+        ))
+
+    def test_job_tenant_and_principal_are_checked_against_authoritative_row(self):
+        self.assertFalse(self.authorize(self.other, "chatgpt.job.completed", job_id="job-a"))
+        self._set_job("job-a", status="succeeded", tenant_id="tenant-b", principal_id="owner-a")
+        self.assertFalse(self.authorize(self.owner, "chatgpt.job.completed", job_id="job-a"))
+
+    def test_mixed_job_and_work_item_identity_is_rejected(self):
+        self.assertFalse(self.authorize(
+            self.owner, "chatgpt.job.completed", job_id="job-a",
+            work_item_id=self.item.work_item_id,
+        ))
+        self.assertFalse(self.authorize(
+            self.owner, "chatgpt.work_item.completed", work_item_id=self.item.work_item_id,
+            event_data={"work_item_id": self.item.work_item_id, "status": "completed", "job_id": "job-a"},
         ))
 
     def test_authorized_subscribers_receive_their_typed_resource_events(self):
@@ -111,7 +188,7 @@ class EventResourceAuthorizationTests(unittest.TestCase):
             db.execute("BEGIN IMMEDIATE")
             for event_id, name, data, sub in (
                 ("evt_typed_job", "chatgpt.job.completed",
-                 {"job_id": "job-a", "status": "succeeded"}, job_sub["id"]),
+                 {"job_id": "job-a", "status": "succeeded", "terminal_version": 1}, job_sub["id"]),
                 ("evt_typed_work_item", "chatgpt.work_item.completed",
                  {"work_item_id": self.item.work_item_id, "status": "completed"}, item_sub["id"]),
             ):

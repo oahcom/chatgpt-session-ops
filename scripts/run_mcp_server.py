@@ -488,11 +488,13 @@ def _load_events_encryption_key(path_value: str) -> bytes:
 def _authorize_event_resource(
     store: SecureWorkItemStore, *, tenant_id: str, principal_id: str,
     event_name: str, job_id: str | None, work_item_id: str | None,
+    event_data: dict[str, Any],
 ) -> bool:
     """Re-check each typed resource independently immediately before callback I/O."""
     return authorize_event_resources(
         store, tenant_id=tenant_id, principal_id=principal_id,
         event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+        event_data=event_data,
     )
 
 
@@ -822,10 +824,12 @@ def create_application(
         def authorize_event(
             *, tenant_id: str, principal_id: str, event_name: str,
             job_id: str | None, work_item_id: str | None,
+            event_data: dict[str, Any],
         ) -> bool:
             return _authorize_event_resource(
                 store, tenant_id=tenant_id, principal_id=principal_id,
                 event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+                event_data=event_data,
             )
         dispatcher = MCPEventDispatcher(events_store, authorize=authorize_event)
         background_tasks.append(dispatcher)

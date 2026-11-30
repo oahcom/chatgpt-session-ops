@@ -88,7 +88,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
     def test_work_item_commit_wakes_dispatcher_only_after_outbox_is_durable(self):
         item, _session_id = self._create_linked_item()
         wakeup = __import__("threading").Event()
-        self.events.set_dispatcher_wakeup(wakeup)
+        self.events.set_dispatcher_wakeup(wakeup.set)
         notified = []
 
         def notify_after_commit():
@@ -195,20 +195,181 @@ class WorkItemCompletionEventTests(unittest.TestCase):
             "https://events.example.test/first", "https://events.example.test/other"})
         self.assertTrue(all(data["work_item_id"] == item.work_item_id for _url, data in delivered))
         self.assertTrue(all("conversation_id" not in data for _url, data in delivered))
+
+    def test_subscription_resource_and_event_type_isolation(self):
+        item_a = self.store.create_work_item(self.principal)
+        item_b = self.store.create_work_item(self.principal)
+        tenant_b = Principal("tenant-b", "owner-b")
+        item_c = self.store.create_work_item(tenant_b)
+        sub_a = self._subscribe("https://events.example.test/resource-a", job_id=item_a.work_item_id)
+        sub_b = self._subscribe("https://events.example.test/resource-b", job_id=item_b.work_item_id)
+        sub_c = self._subscribe(
+            "https://events.example.test/tenant-b", principal=tenant_b,
+            job_id=item_c.work_item_id,
+        )
+        job_auth = SimpleNamespace(principal=SimpleNamespace(
+            tenant_id=self.principal.tenant_id, principal_id=self.principal.principal_id,
+        ))
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            job_sub = self.events.subscribe(job_auth, {
+                "name": "chatgpt.job.completed", "arguments": {"job_id": "job-one"},
+                "delivery": {
+                    "mode": "webhook", "url": "https://events.example.test/job-only",
+                    "secret": "whsec_" + base64.b64encode(b"j" * 32).decode(),
+                },
+            })
+            job_sub_two = self.events.subscribe(job_auth, {
+                "name": "chatgpt.job.completed", "arguments": {"job_id": "job-two"},
+                "delivery": {
+                    "mode": "webhook", "url": "https://events.example.test/job-only-two",
+                    "secret": "whsec_" + base64.b64encode(b"k" * 32).decode(),
+                },
+            })
+
+        self.store.finish_work_item(self.principal, item_a.work_item_id, "completed")
+        self.store.finish_work_item(self.principal, item_b.work_item_id, "completed")
+        self.store.finish_work_item(tenant_b, item_c.work_item_id, "completed")
+
+        # Add one real trigger-produced Job event for the same principal.
+        with self.events._db() as db:
+            db.execute("""CREATE TABLE chatgpt_jobs (
+                job_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+                status TEXT NOT NULL, completed_at TEXT, error_json TEXT,
+                outcome_unknown INTEGER NOT NULL DEFAULT 0,
+                terminal_version INTEGER NOT NULL DEFAULT 0
+            )""")
+            db.execute("BEGIN IMMEDIATE")
+            self.events.install_job_terminal_event_triggers_in_transaction(db)
+            db.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,status) VALUES('job-one','tenant-a','owner-a','running')"
+            )
+            db.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,status) VALUES('job-two','tenant-a','owner-a','running')"
+            )
+            db.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',completed_at='2026-11-30T00:00:00Z' WHERE job_id='job-one'"
+            )
+            db.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',completed_at='2026-11-30T00:00:00Z' WHERE job_id='job-two'"
+            )
+            db.commit()
+
+        with self.events._db() as db:
+            rows = db.execute(
+                """SELECT s.id,s.tenant_id,e.event_key,e.name FROM event_deliveries d
+                   JOIN event_subscriptions s ON s.id=d.subscription_id
+                   JOIN event_outbox e ON e.event_id=d.event_id"""
+            ).fetchall()
+        by_subscription = {}
+        for row in rows:
+            by_subscription.setdefault(row["id"], set()).add((row["event_key"], row["name"]))
+        self.assertEqual(by_subscription[sub_a], {
+            (f"chatgpt.work_item.terminal:{item_a.work_item_id}", "chatgpt.work_item.completed"),
+        })
+        self.assertEqual(by_subscription[sub_b], {
+            (f"chatgpt.work_item.terminal:{item_b.work_item_id}", "chatgpt.work_item.completed"),
+        })
+        self.assertEqual(by_subscription[sub_c], {
+            (f"chatgpt.work_item.terminal:{item_c.work_item_id}", "chatgpt.work_item.completed"),
+        })
+        self.assertEqual(by_subscription[job_sub["id"]], {
+            ("chatgpt.job.terminal:job-one:1", "chatgpt.job.completed"),
+        })
+        self.assertEqual(by_subscription[job_sub_two["id"]], {
+            ("chatgpt.job.terminal:job-two:1", "chatgpt.job.completed"),
+        })
+
+    def test_work_item_publisher_rejects_untrusted_identity_and_metadata_without_writes(self):
+        from src.session_ops.authority import UnconfirmedSession
+
+        def reject(work_item_id, *, status="completed", tenant="tenant-a", principal="owner-a",
+                   terminalize=True, source_ids=None, expected=ValueError):
+            with self.events._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if terminalize and work_item_id != "wi_missing":
+                    db.execute(
+                        "UPDATE work_items SET status='completed',updated_at='2026-11-30T00:00:00Z' WHERE work_item_id=?",
+                        (work_item_id,),
+                    )
+                before = (
+                    db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0],
+                    db.execute("SELECT COUNT(*) FROM event_deliveries").fetchone()[0],
+                )
+                with self.assertRaises(expected):
+                    self.events.publish_work_item_terminal_in_transaction(
+                        db, tenant_id=tenant, principal_id=principal,
+                        work_item_id=work_item_id, status=status,
+                        completed_at="2099-01-01T00:00:00Z",
+                        source_conversation_ids=source_ids,
+                    )
+                after = (
+                    db.execute("SELECT COUNT(*) FROM event_outbox").fetchone()[0],
+                    db.execute("SELECT COUNT(*) FROM event_deliveries").fetchone()[0],
+                )
+                self.assertEqual(after, before)
+                db.rollback()
+
+        reject("wi_missing")
+        item = self.store.create_work_item(self.principal)
+        reject(item.work_item_id, tenant="tenant-wrong")
+        item = self.store.create_work_item(self.principal)
+        reject(item.work_item_id, principal="owner-wrong")
+        item = self.store.create_work_item(self.principal)
+        reject(item.work_item_id, terminalize=False)
+        item = self.store.create_work_item(self.principal)
+        reject(item.work_item_id, status="cancelled")
+
+        linked_item, session_id = self._create_linked_item()
+        reject(linked_item.work_item_id, source_ids=(session_id,))
+        reject(linked_item.work_item_id, source_ids=[""])
+        reject(linked_item.work_item_id, source_ids=["not-a-conversation-id"], expected=UnconfirmedSession)
+        reject(linked_item.work_item_id, source_ids=[session_id, session_id])
+
+    def test_work_item_publisher_uses_authoritative_row_and_is_idempotent(self):
+        item, session_id = self._create_linked_item()
+        with self.events._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE work_items SET status='completed',updated_at='2026-11-30T00:00:00Z' WHERE work_item_id=?",
+                (item.work_item_id,),
+            )
+            first = self.events.publish_work_item_terminal_in_transaction(
+                db, tenant_id=self.principal.tenant_id, principal_id=self.principal.principal_id,
+                work_item_id=item.work_item_id, status="completed",
+                completed_at="caller-value-is-ignored",
+            )
+            self.assertTrue(db.in_transaction, "publisher must not commit the caller's transaction")
+            second = self.events.publish_work_item_terminal_in_transaction(
+                db, tenant_id=self.principal.tenant_id, principal_id=self.principal.principal_id,
+                work_item_id=item.work_item_id, status="completed",
+                completed_at="different-caller-value-is-ignored",
+            )
+            self.assertTrue(db.in_transaction, "idempotent publisher must retain caller transaction ownership")
+            self.assertEqual(first, second)
+            db.commit()
+        with self.events._db() as db:
+            rows = db.execute(
+                "SELECT name,data_json FROM event_outbox WHERE event_key=?",
+                (f"chatgpt.work_item.terminal:{item.work_item_id}",),
+            ).fetchall()
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["name"], "chatgpt.work_item.completed")
+            payload = json.loads(rows[0]["data_json"])
+            self.assertEqual(payload["completed_at"], "2026-11-30T00:00:00Z")
+            self.assertEqual(payload["source_conversation_ids"], [session_id])
+            self.assertNotIn("job_id", payload)
+            self.assertEqual(db.execute(
+                "SELECT COUNT(*) FROM event_outbox WHERE event_key LIKE 'chatgpt.job.terminal:%'"
+            ).fetchone()[0], 0)
     def test_replay_backfill_targets_subscribed_work_chats_not_source_sessions(self):
-        first_session = "12345678-1234-4234-8234-123456789abc"
         self.events.clock = lambda: 1000.0
-        conn = self.store._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            replay_event_id = self.events.publish_work_item_terminal_in_transaction(
-                conn, tenant_id=self.principal.tenant_id,
-                principal_id=self.principal.principal_id, work_item_id="wi_replay",
-                status="completed", completed_at="1970-01-01T00:16:41Z",
-                source_conversation_ids=[first_session])
-            conn.commit()
-        finally:
-            conn.close()
+        item, _session_id = self._create_linked_item()
+        self.store.finish_work_item(self.principal, item.work_item_id, "completed")
+        with self.events._db() as db:
+            replay_event_id = db.execute(
+                "SELECT event_id FROM event_outbox WHERE event_key=?",
+                (f"chatgpt.work_item.terminal:{item.work_item_id}",),
+            ).fetchone()["event_id"]
         self._subscribe("https://events.example.test/replay-first")
         self._subscribe("https://events.example.test/replay-other")
         with self.events._db() as db:
@@ -458,10 +619,11 @@ class WorkItemCompletionEventTests(unittest.TestCase):
     def test_completion_event_belongs_to_owner_not_delegated_writer(self):
         from src.session_ops.authority import NotAuthorized
 
-        def authorize_resource(*, tenant_id, principal_id, event_name, job_id, work_item_id):
+        def authorize_resource(*, tenant_id, principal_id, event_name, job_id, work_item_id, event_data):
             self.assertEqual(event_name, "chatgpt.work_item.completed")
             self.assertIsNone(job_id)
             self.assertEqual(work_item_id, item.work_item_id)
+            self.assertEqual(event_data["work_item_id"], item.work_item_id)
             principal = Principal(tenant_id, principal_id)
             try:
                 self.store.get_work_item(principal, work_item_id)
@@ -539,28 +701,33 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.events.clock = lambda: now
         self._subscribe()
         completed_at = "2020-01-01T00:00:00Z"
+        item = self.store.create_work_item(self.principal)
         conn = self.store._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "UPDATE work_items SET status='completed',updated_at=? WHERE work_item_id=?",
+                (completed_at, item.work_item_id),
+            )
             self.events.publish_work_item_terminal_in_transaction(
                 conn,
                 tenant_id=self.principal.tenant_id,
                 principal_id=self.principal.principal_id,
-                work_item_id="wi_12345678-1234-4234-8234-123456789abc",
+                work_item_id=item.work_item_id,
                 status="completed",
-                completed_at=completed_at,
+                completed_at="2099-01-01T00:00:00Z",
             )
             conn.commit()
         finally:
             conn.close()
         with self.events._db() as db:
-            row = db.execute("SELECT created_at, data_json FROM event_outbox WHERE event_key=?", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()
+            row = db.execute("SELECT created_at, data_json FROM event_outbox WHERE event_key=?", (f"chatgpt.work_item.terminal:{item.work_item_id}",)).fetchone()
         self.assertEqual(row["created_at"], now)
         self.assertEqual(json.loads(row["data_json"])["completed_at"], completed_at)
         self.events.cleanup_expired(retention_seconds=86400)
         with self.events._db() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_key=?", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=(SELECT event_id FROM event_outbox WHERE event_key=?)", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()["status"], "pending")
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_key=?", (f"chatgpt.work_item.terminal:{item.work_item_id}",)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=(SELECT event_id FROM event_outbox WHERE event_key=?)", (f"chatgpt.work_item.terminal:{item.work_item_id}",)).fetchone()["status"], "pending")
 
     def test_transactional_publisher_rejects_a_different_database(self):
         other_db = Path(self.tmp.name) / "other.sqlite3"
