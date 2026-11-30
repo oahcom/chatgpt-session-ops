@@ -534,7 +534,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertIn("verification_fingerprint", columns)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             reopened.subscribe(self.auth, {
@@ -583,7 +583,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertIn("verification_fingerprint", columns)
         self.assertEqual(row["secret_fingerprint"], legacy_fingerprint)
         self.assertEqual(row["verification_fingerprint"], "")
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         # The legacy secret-only cache must not bypass the subscription-bound
         # verification challenge after the schema upgrade.
@@ -622,7 +622,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertEqual(migrated, original)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         reopened._verify_callback(
             "tenant-a",
@@ -888,6 +888,73 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertEqual(self.store.deliver_pending(), 1)
         delivered_event_ids = [json.loads(item[1])["eventId"] for item in self.callback.requests if b'"eventId"' in item[1]]
         self.assertEqual(delivered_event_ids, [event_id, event_id])
+    def test_operator_reconciliation_expedites_only_authorized_pending_retry(self):
+        job_id = "cgj_123e4567-e89b-42d3-a456-426614174099"
+        self.subscribe(job_id=job_id)
+        event_id = self._insert_job_event_fixture(
+            "tenant-a",
+            "issuer:user-a",
+            job_id,
+            "retry reconciliation",
+        )
+
+        self.callback.fail_statuses = [503]
+        self.assertEqual(self.store.deliver_pending(limit=1), 0)
+
+        with self.store._db() as db:
+            before = db.execute(
+                "SELECT event_id,subscription_id,status,attempts,next_attempt_at,generation "
+                "FROM event_deliveries WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+
+        self.assertEqual(before["status"], "pending")
+        self.assertEqual(before["attempts"], 1)
+        self.assertGreater(before["next_attempt_at"], int(self.store.clock()))
+
+        result = self.store.reconcile_job_deliveries(
+            tenant_id="tenant-a",
+            principal_id="issuer:user-a",
+            job_id=job_id,
+            retry_event_ids=[event_id],
+            authorize=lambda **_kwargs: True,
+        )
+
+        self.assertEqual(result["requeued_event_ids"], [event_id])
+        self.assertEqual(result["requeued_delivery_count"], 1)
+        self.assertEqual(result["deliveries"][0]["event_id"], event_id)
+
+        with self.store._db() as db:
+            after = db.execute(
+                "SELECT event_id,subscription_id,status,attempts,next_attempt_at,generation "
+                "FROM event_deliveries WHERE event_id=?",
+                (event_id,),
+            ).fetchone()
+
+        self.assertEqual(after["event_id"], before["event_id"])
+        self.assertEqual(after["subscription_id"], before["subscription_id"])
+        self.assertEqual(after["generation"], before["generation"])
+        self.assertEqual(after["status"], "pending")
+        self.assertEqual(after["attempts"], 1)
+        self.assertEqual(after["next_attempt_at"], 0)
+
+    def test_operator_reconciliation_requires_per_delivery_authorization(self):
+        job_id = "cgj_123e4567-e89b-42d3-a456-426614174098"
+        self.subscribe(job_id=job_id)
+        self._insert_job_event_fixture(
+            "tenant-a",
+            "issuer:user-a",
+            job_id,
+            "authorization required",
+        )
+
+        with self.assertRaises(PermissionError):
+            self.store.reconcile_job_deliveries(
+                tenant_id="tenant-a",
+                principal_id="issuer:user-a",
+                job_id=job_id,
+                authorize=lambda **_kwargs: False,
+            )
 
     def test_permanent_failure_does_not_block_later_event_for_same_resource(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):

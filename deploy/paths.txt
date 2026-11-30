@@ -9,6 +9,7 @@ scripts/pow_solver.py
 # Application package
 src/session_ops/__init__.py
 src/session_ops/authority.py
+src/session_ops/capability.py
 src/session_ops/chatgpt_direct_client.py
 src/session_ops/github_issue_ref.py
 src/session_ops/mcp_auth.py
@@ -17,10 +18,15 @@ src/session_ops/mcp_server.py
 src/session_ops/scopes.py
 src/session_ops/mcp_events.py
 src/session_ops/mcp_event_dispatcher.py
+src/session_ops/event_consumer.py
+src/session_ops/event_reconciler.py
 src/session_ops/memory_adapter_client.py
 src/session_ops/terminal_predicate.py
 src/session_ops/work_items.py
+src/session_ops/session_retirement.py
+src/session_ops/session_rotation.py
 src/session_ops/sqlite_security.py
+src/session_ops/wakeup.py
 
 # Runtime dependency declaration
 requirements-mcp.txt

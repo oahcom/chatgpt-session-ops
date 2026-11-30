@@ -13,20 +13,41 @@ class MCPEventDispatcher:
 
     GLOBAL_CONCURRENCY = 8
 
-    def __init__(self, events_store: Any, *, authorize: Any = None,
-                 poll_seconds: float = 5.0, delivery_batch_size: int = 32,
-                 cleanup_interval_seconds: float = 3600) -> None:
+    def __init__(
+        self,
+        events_store: Any,
+        *,
+        authorize: Any = None,
+        poll_seconds: float = 5.0,
+        delivery_batch_size: int = 32,
+        cleanup_interval_seconds: float = 3600,
+        consumer: Any = None,
+        reconciler: Any = None,
+        reconcile_interval_seconds: float | None = None,
+    ) -> None:
         if not 0.05 <= float(poll_seconds) <= 60:
             raise ValueError("poll_seconds must be in 0.05..60")
-        if isinstance(delivery_batch_size, bool) or not isinstance(delivery_batch_size, int) or not 1 <= delivery_batch_size <= 128:
+        if (
+            isinstance(delivery_batch_size, bool)
+            or not isinstance(delivery_batch_size, int)
+            or not 1 <= delivery_batch_size <= 128
+        ):
             raise ValueError("delivery_batch_size must be in 1..128")
         if not 60 <= float(cleanup_interval_seconds) <= 86400:
             raise ValueError("cleanup_interval_seconds must be in 60..86400")
+        if reconcile_interval_seconds is None:
+            reconcile_interval_seconds = cleanup_interval_seconds
+        if not 60 <= float(reconcile_interval_seconds) <= 86400:
+            raise ValueError("reconcile_interval_seconds must be in 60..86400")
+
         self.events_store = events_store
         self.authorize = authorize
+        self.consumer = consumer
+        self.reconciler = reconciler
         self.poll_seconds = float(poll_seconds)
         self.delivery_batch_size = delivery_batch_size
         self.cleanup_interval_seconds = float(cleanup_interval_seconds)
+        self.reconcile_interval_seconds = float(reconcile_interval_seconds)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
         # A generation is a durable in-process hint: unlike Event.clear(),
@@ -37,11 +58,18 @@ class MCPEventDispatcher:
         self._operation_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
         self._metrics = {
-            "start_count": 0, "stop_count": 0, "loop_count": 0,
-            "last_loop_at": None, "last_delivery_at": None,
-            "last_exception_category": None, "last_exception_at": None,
-            "consecutive_errors": 0, "delivery_count": 0,
+            "start_count": 0,
+            "stop_count": 0,
+            "loop_count": 0,
+            "last_loop_at": None,
+            "last_delivery_at": None,
+            "last_exception_category": None,
+            "last_exception_at": None,
+            "consecutive_errors": 0,
+            "delivery_count": 0,
             "last_batch_size": 0,
+            "consumed_count": 0,
+            "reconciled_count": 0,
         }
 
     def _record_error(self, exc: BaseException) -> None:
@@ -50,13 +78,21 @@ class MCPEventDispatcher:
             self._metrics["last_exception_at"] = time.time()
             self._metrics["consecutive_errors"] += 1
 
-    def _record_loop(self, delivered: int, had_error: bool) -> None:
+    def _record_loop(
+        self,
+        delivered: int,
+        had_error: bool,
+        consumed: int = 0,
+        reconciled: int = 0,
+    ) -> None:
         now = time.time()
         with self._metrics_lock:
             self._metrics["loop_count"] += 1
             self._metrics["last_loop_at"] = now
             self._metrics["last_batch_size"] = delivered
             self._metrics["delivery_count"] += delivered
+            self._metrics["consumed_count"] += consumed
+            self._metrics["reconciled_count"] += reconciled
             if delivered:
                 self._metrics["last_delivery_at"] = now
             if not had_error:
@@ -81,15 +117,24 @@ class MCPEventDispatcher:
                 snapshot["metrics_error_category"] = type(exc).__name__
         return snapshot
 
-    def _deliver_batch(self, executor: ThreadPoolExecutor, stop_event: threading.Event) -> tuple[int, bool]:
+    def _deliver_batch(
+        self,
+        executor: ThreadPoolExecutor,
+        stop_event: threading.Event,
+    ) -> tuple[int, bool]:
         delivered = 0
         had_error = False
         remaining = self.delivery_batch_size
         while remaining > 0 and not stop_event.is_set():
             width = min(self.GLOBAL_CONCURRENCY, remaining)
-            futures = [executor.submit(
-                self.events_store.deliver_pending, limit=1, authorize=self.authorize
-            ) for _ in range(width)]
+            futures = [
+                executor.submit(
+                    self.events_store.deliver_pending,
+                    limit=1,
+                    authorize=self.authorize,
+                )
+                for _ in range(width)
+            ]
             wave_delivered = 0
             for future in futures:
                 try:
@@ -97,7 +142,10 @@ class MCPEventDispatcher:
                 except Exception as exc:
                     had_error = True
                     self._record_error(exc)
-                    logging.error("MCP webhook delivery failed; exception_category=%s", type(exc).__name__)
+                    logging.error(
+                        "MCP webhook delivery failed; exception_category=%s",
+                        type(exc).__name__,
+                    )
             delivered += wave_delivered
             remaining -= width
             if wave_delivered == 0:
@@ -106,15 +154,22 @@ class MCPEventDispatcher:
 
     def _run(self, stop_event: threading.Event) -> None:
         last_cleanup = float("-inf")
+        last_reconcile = float("-inf")
         set_wakeup = getattr(self.events_store, "set_dispatcher_wakeup", None)
         if callable(set_wakeup):
             set_wakeup(self.notify_dispatcher)
         observed_generation = 0
-        with ThreadPoolExecutor(max_workers=self.GLOBAL_CONCURRENCY, thread_name_prefix="mcp-event-delivery") as executor:
+        with ThreadPoolExecutor(
+            max_workers=self.GLOBAL_CONCURRENCY,
+            thread_name_prefix="mcp-event-delivery",
+        ) as executor:
             while not stop_event.is_set():
                 had_error = False
                 delivered = 0
+                consumed = 0
+                reconciled = 0
                 now = time.monotonic()
+
                 if now - last_cleanup >= self.cleanup_interval_seconds:
                     try:
                         with self._operation_lock:
@@ -124,24 +179,74 @@ class MCPEventDispatcher:
                     except Exception as exc:
                         had_error = True
                         self._record_error(exc)
-                        logging.error("MCP event retention cleanup failed; exception_category=%s", type(exc).__name__)
-                        last_cleanup = now - self.cleanup_interval_seconds + min(60.0, self.cleanup_interval_seconds)
+                        logging.error(
+                            "MCP event retention cleanup failed; exception_category=%s",
+                            type(exc).__name__,
+                        )
+                        last_cleanup = now - self.cleanup_interval_seconds + min(
+                            60.0, self.cleanup_interval_seconds
+                        )
                     else:
                         last_cleanup = now
+
                 if stop_event.is_set():
                     break
+
                 try:
                     with self._operation_lock:
                         if stop_event.is_set():
                             break
-                        delivered, delivery_error = self._deliver_batch(executor, stop_event)
+                        delivered, delivery_error = self._deliver_batch(
+                            executor, stop_event
+                        )
                         had_error = had_error or delivery_error
                 except Exception as exc:
                     had_error = True
                     self._record_error(exc)
-                    logging.error("MCP webhook delivery loop failed; exception_category=%s", type(exc).__name__)
-                self._record_loop(delivered, had_error)
-                if delivered == 0 and not stop_event.is_set():
+                    logging.error(
+                        "MCP webhook delivery loop failed; exception_category=%s",
+                        type(exc).__name__,
+                    )
+
+                if self.consumer is not None and not stop_event.is_set():
+                    try:
+                        consumed = int(self.consumer())
+                    except Exception as exc:
+                        had_error = True
+                        self._record_error(exc)
+                        logging.error(
+                            "MCP WorkItem event consumption failed; exception_category=%s",
+                            type(exc).__name__,
+                        )
+
+                now = time.monotonic()
+                if (
+                    self.reconciler is not None
+                    and not stop_event.is_set()
+                    and now - last_reconcile >= self.reconcile_interval_seconds
+                ):
+                    try:
+                        reconciled = int(self.reconciler())
+                    except Exception as exc:
+                        had_error = True
+                        self._record_error(exc)
+                        logging.error(
+                            "MCP GET-only Job reconciliation failed; exception_category=%s",
+                            type(exc).__name__,
+                        )
+                        last_reconcile = now - self.reconcile_interval_seconds + min(
+                            60.0, self.reconcile_interval_seconds
+                        )
+                    else:
+                        last_reconcile = now
+
+                self._record_loop(delivered, had_error, consumed, reconciled)
+                if (
+                    delivered == 0
+                    and consumed == 0
+                    and reconciled == 0
+                    and not stop_event.is_set()
+                ):
                     with self._wakeup_condition:
                         current_generation = self._wakeup_generation
                         if current_generation != observed_generation:
@@ -154,6 +259,7 @@ class MCPEventDispatcher:
                         # check and actually entering the wait.
                         self._wakeup_condition.wait(self.poll_seconds)
                         observed_generation = self._wakeup_generation
+
         if callable(set_wakeup):
             set_wakeup(None)
 
@@ -162,7 +268,12 @@ class MCPEventDispatcher:
             if self._thread is not None and self._thread.is_alive():
                 return
             stop_event = threading.Event()
-            thread = threading.Thread(target=self._run, args=(stop_event,), name="mcp-events", daemon=False)
+            thread = threading.Thread(
+                target=self._run,
+                args=(stop_event,),
+                name="mcp-events",
+                daemon=False,
+            )
             self._stop_event = stop_event
             self._thread = thread
             thread.start()
@@ -175,11 +286,13 @@ class MCPEventDispatcher:
             if stop_event is not None:
                 stop_event.set()
                 self.notify_dispatcher()
+                if not self._operation_lock.acquire(timeout=30):
+                    raise TimeoutError(
+                        "MCP event dispatcher did not leave its in-flight operation"
+                    )
+                self._operation_lock.release()
                 with self._metrics_lock:
                     self._metrics["stop_count"] += 1
-                if not self._operation_lock.acquire(timeout=30):
-                    raise TimeoutError("MCP event dispatcher did not leave its in-flight operation")
-                self._operation_lock.release()
             if thread is not None and thread.is_alive():
                 thread.join(timeout=30)
                 if thread.is_alive():

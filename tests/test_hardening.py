@@ -5036,8 +5036,11 @@ class TestEvidenceMatrix(unittest.TestCase):
         self.assertEqual(dup, [], "同一术语出现多行（重复计数）")
 
     def test_citations_resolve(self):
-        tests_src = open(os.path.join(HERE, "test_hardening.py"), encoding="utf-8").read()
-        test_names = set(re.findall(r"def (test_\w+)\s*\(", tests_src))
+        test_names = set()
+        for fn in sorted(os.listdir(HERE)):
+            if fn.startswith("test_") and fn.endswith(".py"):
+                with open(os.path.join(HERE, fn), encoding="utf-8") as f:
+                    test_names |= set(re.findall(r"def (test_\w+)\s*\(", f.read()))
         scripts = ""
         for fn in os.listdir(os.path.join(self.ROOT, "scripts")):
             if fn.endswith(".py"):

@@ -811,7 +811,23 @@ class ErrorMappingTestCase(MemoryAdapterClientTestCase):
                 content="c",
                 provenance=self.provenance(),
             )
-        self.assertEqual(ctx.exception.code, "INTERNAL_ERROR")
+
+        self.assertEqual(
+            ctx.exception.code,
+            "UNKNOWN_ERROR_CODE",
+            "SO must not silently downgrade an unrecognized MA code "
+            "to INTERNAL_ERROR",
+        )
+        self.assertEqual(
+            ctx.exception.raw_code,
+            "SOMETHING_ELSE",
+            "SO must preserve the exact untrusted MA code for diagnosis",
+        )
+        self.assertNotEqual(
+            ctx.exception.code,
+            ctx.exception.raw_code,
+            "an unrecognized MA code must not become a trusted SO code",
+        )
 
     def test_store_failure_is_never_reported_as_success(self) -> None:
         # Assertion 26
