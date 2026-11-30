@@ -31,7 +31,7 @@ class TestChatGPTJobWait(unittest.TestCase):
         self.runtime_dir.mkdir(parents=True)
         self.client = ChatGPTDirectClient(
             self.db_path,
-            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            repository_root=Path(__file__).resolve().parents[1],
             accounts_dir=self.accounts_dir,
             runtime_dir=self.runtime_dir,
             max_workers=1,

@@ -43,7 +43,7 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
     def make_client(self, *, async_harvest=False):
         return ChatGPTDirectClient(
             self.db_path,
-            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            repository_root=Path(__file__).resolve().parents[1],
             accounts_dir=self.accounts_dir,
             runtime_dir=self.runtime_dir,
             max_workers=1,

@@ -24,7 +24,7 @@ class TestChatGPTDirectClientReliability(unittest.TestCase):
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
         self.client = ChatGPTDirectClient(
             self.db_path,
-            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            repository_root=Path(__file__).resolve().parents[1],
             accounts_dir=self.accounts_dir,
             runtime_dir=self.runtime_dir,
         )
@@ -50,7 +50,7 @@ class TestChatGPTDirectClientReliability(unittest.TestCase):
         self.client.stop()
         restarted = ChatGPTDirectClient(
             self.db_path,
-            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            repository_root=Path(__file__).resolve().parents[1],
             accounts_dir=self.accounts_dir,
             runtime_dir=self.runtime_dir,
         )
