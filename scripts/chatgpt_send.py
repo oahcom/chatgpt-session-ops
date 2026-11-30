@@ -3932,13 +3932,24 @@ def discover_configured_accounts(root=None):
     return found
 
 
-def _rotation_primary():
+def _rotation_primary(primary_pool=None):
     discovered = discover_configured_accounts()
-    configured = ROTATION_PRIMARY
+    configured = ROTATION_PRIMARY if primary_pool is None else primary_pool
     if configured is None:
         return discovered
-    allowed = {a for a in configured if _is_account_identity(a)}
-    return [a for a in discovered if a in allowed]
+    allowed = [a for a in configured if _is_account_identity(a)]
+    matched = [a for a in discovered if a in set(allowed)]
+    if matched or primary_pool is None:
+        return matched
+    # When ChatGPTDirectClient passes a vault-validated primary_pool, runtime_dir
+    # holds read-only symlinks to the vault credentials (rejected by O_NOFOLLOW in
+    # discover_configured_accounts). Accept entries whose runtime credential files exist.
+    root = _auth_root()
+    return [
+        a for a in allowed
+        if os.path.isfile(os.path.join(_account_credentials_dir(a, root), "cookies.json"))
+        and os.path.isfile(os.path.join(_account_credentials_dir(a, root), "access_token.txt"))
+    ]
 
 
 def normalize_account_identity(account):
@@ -5305,7 +5316,10 @@ class ChatGPTAPI:
                 self.last_status = resp.status
                 if callable(on_response_headers):
                     on_response_headers(resp.status, self.last_headers)
-                self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
+                if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
+                    self.last_fast_submit_acked = self._read_stream_until_ack(resp, sink, deadline=total_deadline)
+                else:
+                    self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
                 data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
                 text = data.decode("utf-8", "replace")
                 self.last_body = text
@@ -5351,6 +5365,30 @@ class ChatGPTAPI:
             self.last_body = ""
             self.last_status = 0
             return 0, "EXC " + str(e)
+
+    @staticmethod
+    def _read_stream_until_ack(resp, sink, deadline=None):
+        """Read SSE chunks until a valid conversation_id frame is confirmed, then return."""
+        buf = b""
+        while True:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise socket.timeout("total response deadline exceeded")
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    sock.settimeout(remaining)
+            reader = getattr(resp, "read1", None)
+            chunk = (reader or resp.read)(8192)
+            if not chunk:
+                return False
+            sink.append(chunk)
+            buf += chunk
+            if b'"conversation_id"' in buf:
+                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf):
+                    return True
 
     @staticmethod
     def _read_stream(resp, sink, deadline=None):
@@ -9399,7 +9437,7 @@ LAST_CREATE_FAILURE = None
 
 
 def create_chat_rotating(
-    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None
+    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None, primary_pool=None
 ):
     """登录态优先建会话：动态发现的 acctN 均分轮转；
     仅当全部都 429 才用匿名兜底。
@@ -9445,7 +9483,7 @@ def create_chat_rotating(
             result_out.update(result)
         return exit_code
 
-    primary = _rotation_primary()
+    primary = _rotation_primary(primary_pool=primary_pool)
     operator_disabled = set(_as_seq(st.get("operator_disabled")))
 
     for name in primary:

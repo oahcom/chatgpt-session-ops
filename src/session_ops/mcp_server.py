@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import logging
 import os
 import re
@@ -70,6 +71,7 @@ DB_DEADLINE_SECONDS = 3.0
 ADAPTER_DEADLINE_SECONDS = 8.0
 REQUEST_DEADLINE_SECONDS = 10.0
 CHATGPT_READ_REQUEST_DEADLINE_SECONDS = 20.0
+CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS = 260.0
 AUTH_VERIFY_DEADLINE_SECONDS = 3.5
 logger = logging.getLogger(__name__)
 
@@ -414,6 +416,39 @@ TOOL_SCHEMAS = {
         {"job_id": _JOB_ID},
         ("job_id",),
     ),
+    "chatgpt.job.wait": {
+        **_object_schema(
+            {
+                "job_id": _JOB_ID,
+                "job_ids": {
+                    "type": "array",
+                    "items": _JOB_ID,
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "uniqueItems": True,
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 240,
+                    "default": 180,
+                },
+                "wait_mode": {
+                    "type": "string",
+                    "enum": ["all", "any"],
+                    "default": "all",
+                },
+                "include_reply": {
+                    "type": "boolean",
+                    "default": True,
+                },
+            }
+        ),
+        "oneOf": [
+            {"required": ["job_id"]},
+            {"required": ["job_ids"]},
+        ],
+    },
     "chatgpt.session.read": _object_schema(
         {
             "conversation_id": _SESSION_ID,
@@ -460,6 +495,13 @@ TOOL_DESCRIPTIONS = {
         "Success means the job was persisted, not that the remote answered. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second send."
     ),
     "chatgpt.job.get": "Get the status and result summary of a queued ChatGPT job.",
+    "chatgpt.job.wait": (
+        "Block until one or more ChatGPT jobs reach terminal states (succeeded or failed). "
+        "Accepts exactly one of job_id or job_ids (1..16 unique jobs). "
+        "wait_mode='all' waits for all jobs; wait_mode='any' returns when any job finishes. "
+        "timeout_seconds defaults to 180 (max 240). When include_reply is true, succeeded jobs "
+        "include latest_reply (up to 32768 chars, best-effort)."
+    ),
     "chatgpt.session.read": (
         "Read harvested messages from a remote ChatGPT session owned by the "
         "authenticated principal."
@@ -853,6 +895,11 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
     schema = TOOL_SCHEMAS[name]
     properties = schema["properties"]
     supplied = dict(arguments)
+    if name == "chatgpt.job.wait":
+        has_single = "job_id" in supplied
+        has_multiple = "job_ids" in supplied
+        if has_single == has_multiple:
+            raise ValueError("exactly one of job_id or job_ids must be provided")
 
     if any(key not in properties for key in supplied):
         raise ValueError("unknown argument")
@@ -885,6 +932,21 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         elif expected == "boolean":
             if not isinstance(value, bool):
                 raise ValueError("boolean argument required")
+        elif expected == "array":
+            if not isinstance(value, list):
+                raise ValueError("array argument required")
+            if len(value) < rule.get("minItems", 0):
+                raise ValueError("array argument has too few items")
+            if len(value) > rule.get("maxItems", 2**31):
+                raise ValueError("array argument has too many items")
+            if rule.get("uniqueItems") and len(value) != len(set(value)):
+                raise ValueError("array argument contains duplicate items")
+            item_rule = rule.get("items", {})
+            for item in value:
+                if not isinstance(item, str):
+                    raise ValueError("array item must be a string")
+                if "pattern" in item_rule and re.fullmatch(item_rule["pattern"], item) is None:
+                    raise ValueError("array item has invalid format")
 
     if "page_size" in properties and "page_size" not in supplied:
         supplied["page_size"] = DEFAULT_PAGE_SIZE
@@ -896,6 +958,10 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         supplied["account"] = "auto"
     if name == "chatgpt.session.read" and "limit" not in supplied:
         supplied["limit"] = 20
+    if name == "chatgpt.job.wait":
+        supplied.setdefault("timeout_seconds", 180)
+        supplied.setdefault("wait_mode", "all")
+        supplied.setdefault("include_reply", True)
     if name == "session.context" and not supplied["query"].strip():
         raise ValueError("query must not be blank")
     return supplied
@@ -1072,7 +1138,7 @@ def _project_job(payload: Any) -> Dict[str, Any]:
     if outcome_unknown and error is not None:
         error["retryable"] = False
 
-    return {
+    projected = {
         "job_id": _require_text(payload, "job_id", max_chars=64),
         "operation": _require_text(payload, "operation", max_chars=32),
         "status": _job_status(payload),
@@ -1086,6 +1152,16 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         "error": error,
         "outcome_unknown": outcome_unknown,
     }
+    if "latest_reply" in payload:
+        latest_reply = payload["latest_reply"]
+        reply_truncated = payload.get("reply_truncated", False)
+        if not isinstance(latest_reply, str) or len(latest_reply) > 32768:
+            raise _ProtocolError("dependency job latest_reply is malformed")
+        if not isinstance(reply_truncated, bool):
+            raise _ProtocolError("dependency job reply_truncated is malformed")
+        projected["latest_reply"] = latest_reply
+        projected["reply_truncated"] = reply_truncated
+    return projected
 
 
 def _project_sessions(payload: Any) -> Dict[str, Any]:
@@ -1291,6 +1367,7 @@ class MCPToolService:
         "chatgpt.session.list",
         "chatgpt.session.send",
         "chatgpt.job.get",
+        "chatgpt.job.wait",
         "chatgpt.session.read",
     })
 
@@ -1657,6 +1734,44 @@ class MCPToolService:
                         job_id=args["job_id"],
                     )
                 )
+            elif name == "chatgpt.job.wait":
+                job_ids = [args["job_id"]] if "job_id" in args else args["job_ids"]
+                wait_method = getattr(self._session_ops(), "wait_jobs", None)
+                if not callable(wait_method):
+                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT job waiting is not supported by this client")
+                result = wait_method(
+                    principal_id=principal.principal_id,
+                    tenant_id=principal.tenant_id,
+                    job_ids=job_ids,
+                    timeout_seconds=args["timeout_seconds"],
+                    wait_mode=args["wait_mode"],
+                    include_reply=args["include_reply"],
+                )
+                if not isinstance(result, Mapping):
+                    raise _ProtocolError("dependency job wait response is malformed")
+                timed_out = result.get("timed_out")
+                elapsed_seconds = result.get("elapsed_seconds")
+                returned_mode = result.get("wait_mode")
+                returned_jobs = result.get("jobs")
+                if not isinstance(timed_out, bool):
+                    raise _ProtocolError("dependency job wait timed_out is malformed")
+                if (
+                    isinstance(elapsed_seconds, bool)
+                    or not isinstance(elapsed_seconds, (int, float))
+                    or not math.isfinite(elapsed_seconds)
+                    or elapsed_seconds < 0
+                ):
+                    raise _ProtocolError("dependency job wait elapsed_seconds is malformed")
+                if returned_mode not in ("all", "any"):
+                    raise _ProtocolError("dependency job wait wait_mode is malformed")
+                if not isinstance(returned_jobs, list) or len(returned_jobs) != len(job_ids):
+                    raise _ProtocolError("dependency job wait jobs is malformed")
+                data = {
+                    "timed_out": timed_out,
+                    "wait_mode": returned_mode,
+                    "elapsed_seconds": float(elapsed_seconds),
+                    "jobs": [_project_job(job) for job in returned_jobs],
+                }
 
             elif name == "chatgpt.session.read":
                 data = _project_messages(
@@ -1898,6 +2013,11 @@ def build_mcp_server(
                         timeout=CHATGPT_READ_REQUEST_DEADLINE_SECONDS,
                         key=read_key,
                     )
+                elif params.name == "chatgpt.job.wait":
+                    future = loop.run_in_executor(None, dispatch)
+                    envelope = await asyncio.wait_for(
+                        future, timeout=CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS
+                    )
                 else:
                     future = loop.run_in_executor(None, dispatch)
                     envelope = await asyncio.wait_for(
@@ -1940,7 +2060,7 @@ def build_mcp_server(
                 types.TextContent(
                     type="text",
                     text=(
-                        "Tool completed."
+                        json.dumps(envelope, ensure_ascii=False, separators=(",", ":"))
                         if envelope["ok"]
                         else envelope["error"]["message"]
                     ),
@@ -1969,19 +2089,32 @@ def build_mcp_server(
             state = request.scope.get("state", {})
             return state.get("session_ops_auth") if isinstance(state, dict) else None
 
-        async def on_events_list(ctx: Any, params: Any) -> Any:
+        def _require_event_auth(ctx: Any, required_scope: str) -> AuthContext:
+            from mcp.shared.exceptions import MCPError
             auth = _event_auth(ctx)
             if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_READ_SCOPE)
+                raise MCPError(
+                    code=-32001,
+                    message="Authentication required",
+                    data={"reason": "unauthenticated"},
+                )
+            try:
+                auth.require(required_scope)
+            except ScopeError as exc:
+                raise MCPError(
+                    code=-32003,
+                    message="Insufficient OAuth scope",
+                    data={"reason": "insufficient_scope", "required_scope": required_scope},
+                ) from exc
+            return auth
+
+        async def on_events_list(ctx: Any, params: Any) -> Any:
+            auth = _require_event_auth(ctx, EVENTS_READ_SCOPE)
             events_store._identity(auth)
             return {"events": events_store.event_catalog()}
 
         async def on_events_subscribe(ctx: Any, params: Any) -> Any:
-            auth = _event_auth(ctx)
-            if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_WRITE_SCOPE)
+            auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
 
             def create_subscription() -> Any:
                 payload = params.model_dump(by_alias=True, exclude_unset=True)
@@ -2016,10 +2149,7 @@ def build_mcp_server(
                 ) from exc
 
         async def on_events_unsubscribe(ctx: Any, params: Any) -> Any:
-            auth = _event_auth(ctx)
-            if not isinstance(auth, AuthContext):
-                raise AuthenticationError("verified authentication context required")
-            auth.require(EVENTS_WRITE_SCOPE)
+            auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
             return await asyncio.to_thread(
                 events_store.unsubscribe,
                 auth,
