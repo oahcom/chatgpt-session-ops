@@ -2737,7 +2737,9 @@ class ChatGPTDirectClient:
                     )
                     final_code = "NOT_SUBMITTED" if final_code == "OUTCOME_UNKNOWN" else final_code
                     outcome_unknown = False
-                    final_retryable = False
+                    # PREPARED proves that the durable before_post boundary was
+                    # never crossed. Preserve the caller's authoritative
+                    # pre-submit retry classification (e.g. requirements 5xx/429).
                 elif state in ("POST_STARTED", "SUBMITTED", "OUTCOME_UNKNOWN"):
                     conn.execute(
                         "UPDATE chatgpt_session_create_receipts SET state='OUTCOME_UNKNOWN' "

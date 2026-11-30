@@ -1444,12 +1444,12 @@ def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
             "principal_id": "principal",
             "job_id": "job-1",
         })
-    assert result["conversation_id"] == conversation_id
+    assert result["conversation_id"] == "new-conversation"
     assert result["account"] == "acct2"
     reconcile.assert_called_once_with(
         {"operation": "session.create", "requested_account": "acct2", "prompt_path": str(tmp_path / "prompt.txt"),
          "tenant_id": "tenant", "principal_id": "principal", "job_id": "job-1"},
-        conversation_id="new-conversation",
+        conversation_id=conversation_id,
     )
     kwargs = create.call_args.kwargs
     assert kwargs["account"] == "acct2"
@@ -2710,6 +2710,10 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
 
         @staticmethod
         def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            context = kwargs["work_item_context"]
+            message_id = "123e4567-e89b-42d3-a456-426614174098"
+            context["before_post"]("acct1", message_id)
+            context["on_submitted"]("acct1", message_id, 200, {})
             result_out.update({
                 "terminal_cause": "SUCCESS",
                 "conversation_id": conversation_id,
@@ -2718,6 +2722,25 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
                 "outcomes": {"acct1": 200},
             })
             return 3
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return SimpleNamespace(session=SimpleNamespace(close=lambda: None))
+
+        @staticmethod
+        def load_prompt_text(prompt_path):
+            return "prompt"
+
+        @staticmethod
+        def reconcile_session_create(api, prompt_path, prompt_text, user_message_id, submitted_at, conversation_id=None):
+            return {
+                "conversation_id": conversation_id,
+                "account": "acct1",
+                "reply_state": "unverified",
+                "archive_path": str(tmp_path / "reply.json"),
+                "archive_sha256": "a" * 64,
+                "archive_size": 1,
+            }
 
     client._cli = FakeCli()
     queued = client.enqueue(
@@ -2930,6 +2953,9 @@ def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcom
 
         @staticmethod
         def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            if terminal_cause == "OUTCOME_UNKNOWN":
+                context = kwargs["work_item_context"]
+                context["before_post"]("acct1", "123e4567-e89b-42d3-a456-426614174099")
             if result_out is not None:
                 result_out.update({"terminal_cause": terminal_cause, "outcomes": outcomes or {}})
             return exit_code
