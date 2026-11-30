@@ -1268,43 +1268,59 @@ class SecureWorkItemStore:
         Job without its Attempt row is still ambiguous durable evidence and
         must block owner status changes rather than disappear in an INNER JOIN.
         """
-        schema_count = conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' "
-            "AND name IN ('chatgpt_work_item_attempts', 'chatgpt_jobs')"
-        ).fetchone()[0]
-        if schema_count == 1:
-            raise AuthorityError("ChatGPT submit queue schema is incomplete")
-        if schema_count == 0:
+        required_tables = {
+            "chatgpt_work_item_attempts",
+            "chatgpt_jobs",
+            "chatgpt_work_item_submit_receipts",
+        }
+        existing_tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+            if row["name"] in required_tables
+        }
+        if not existing_tables:
             return False
-        receipt_table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' "
-            "AND name='chatgpt_work_item_submit_receipts'"
-        ).fetchone()
-        if receipt_table is None:
+        if existing_tables != required_tables:
             raise AuthorityError("ChatGPT submit queue schema is incomplete")
-        required_job_columns = {
-            "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown"
+
+        # These sets are derived from the CREATE TABLE definitions and every
+        # column referenced by the two queries below. Validate all dependencies
+        # before issuing either state query so partial schemas fail closed.
+        required_columns = {
+            "chatgpt_work_item_attempts": {
+                "attempt_id", "job_id", "work_item_id", "operation",
+                "tenant_id", "principal_id", "account", "conversation_id",
+            },
+            "chatgpt_jobs": {
+                "job_id", "tenant_id", "principal_id", "operation",
+                "status", "outcome_unknown",
+            },
+            "chatgpt_work_item_submit_receipts": {
+                "job_id", "attempt_id", "work_item_id", "tenant_id",
+                "principal_id", "account", "conversation_id",
+                "session_link_id", "state",
+            },
         }
-        required_attempt_columns = {"job_id", "work_item_id", "operation"}
-        required_receipt_columns = {
-            "job_id", "attempt_id", "work_item_id", "tenant_id", "principal_id",
-            "account", "conversation_id", "session_link_id", "state",
+        for table, required in required_columns.items():
+            actual = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(%s)" % table)
+            }
+            if not required.issubset(actual):
+                missing = ", ".join(sorted(required - actual))
+                raise AuthorityError(
+                    "ChatGPT submit queue schema is incomplete: %s missing %s"
+                    % (table, missing)
+                )
+        # session_links is a pre-existing WorkItemStore dependency used by
+        # the receipt identity query; do not let its absence leak as SQL error.
+        session_link_columns = {
+            row["name"] for row in conn.execute("PRAGMA table_info(session_links)")
         }
-        job_columns = {
-            row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
-        }
-        attempt_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
-        }
-        receipt_columns = {
-            row["name"]
-            for row in conn.execute("PRAGMA table_info(chatgpt_work_item_submit_receipts)")
-        }
-        if not required_job_columns.issubset(job_columns) or not required_attempt_columns.issubset(
-            attempt_columns
-        ) or not required_receipt_columns.issubset(receipt_columns):
-            raise AuthorityError("ChatGPT submit queue schema is incomplete")
+        if not {"link_id", "session_id", "work_item_id"}.issubset(session_link_columns):
+            raise AuthorityError("ChatGPT submit queue schema is incomplete: session_links")
         inconsistent_receipt = conn.execute(
             "SELECT 1 FROM chatgpt_work_item_attempts AS a "
             "JOIN chatgpt_jobs AS j ON j.job_id = a.job_id "

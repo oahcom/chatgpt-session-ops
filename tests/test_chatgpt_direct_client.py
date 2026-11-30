@@ -2519,3 +2519,68 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
     assert job["error"]["code"] == "PERMISSION_DENIED"
     assert job["outcome_unknown"] is False
     assert job["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("suppress_errors", [True, False])
+def test_process_lock_cleanup_propagates_non_oserror_even_in_best_effort_mode(monkeypatch, suppress_errors):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            raise AttributeError("invalid lock object")
+
+        def close(self):
+            self.did_close = True
+
+    lock_file = BrokenLock()
+    with pytest.raises(AttributeError, match="invalid lock object"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=suppress_errors)
+    assert lock_file.did_close is True
+
+
+def test_process_lock_cleanup_keeps_only_oserror_best_effort(monkeypatch):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            return 123
+
+        def close(self):
+            self.did_close = True
+
+    lock_file = BrokenLock()
+    monkeypatch.setattr(
+        direct_client_module.fcntl, "flock",
+        lambda *_args: (_ for _ in ()).throw(OSError("unlock failed")),
+    )
+    direct_client_module._release_process_lock_files((lock_file,), suppress_errors=True)
+    assert lock_file.did_close is True
+
+    lock_file = BrokenLock()
+    with pytest.raises(OSError, match="unlock failed"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=False)
+    assert lock_file.did_close is True
+
+
+def test_process_lock_cleanup_does_not_hide_non_oserror_after_oserror(monkeypatch):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            return 123
+
+        def close(self):
+            self.did_close = True
+            raise ValueError("invalid close state")
+
+    monkeypatch.setattr(
+        direct_client_module.fcntl, "flock",
+        lambda *_args: (_ for _ in ()).throw(OSError("unlock failed")),
+    )
+    lock_file = BrokenLock()
+    with pytest.raises(ValueError, match="invalid close state"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=True)
+    assert lock_file.did_close is True

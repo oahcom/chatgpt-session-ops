@@ -7646,6 +7646,11 @@ def _send_prompt_impl(
         api.last_send_stage = "conversation_post"
         if _before_post_callback is not None:
             _before_post_callback()
+            # The callback durably commits POST_STARTED. From this point onward,
+            # any failure is conservatively ambiguous unless send() receives an
+            # authoritative HTTP response. Callback failure remains pre-POST and
+            # therefore retains the caller's NOT_SUBMITTED certainty.
+            api.last_send_certainty = "UNKNOWN"
         st, resp = api.send(conv_id, text, tail, req_token, proof, model=model,
                             timeout=send_timeout)
         send_certainty = getattr(api, "last_send_certainty", None)

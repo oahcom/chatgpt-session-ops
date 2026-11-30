@@ -1681,7 +1681,8 @@ def test_receipt_session_link_migration_backfills_only_unambiguous_history(tmp_p
 
 def test_receipt_session_link_migration_does_not_guess_ambiguous_history(tmp_path):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
-    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
     with db_connection(client._connect()) as conn:
         conn.execute(
             "INSERT INTO session_links(link_id,session_id,work_item_id,linked_at,unlinked_at) VALUES(?,?,?,?,?)",
@@ -1709,6 +1710,36 @@ def test_receipt_session_link_migration_does_not_guess_ambiguous_history(tmp_pat
     assert value is None
     with pytest.raises(SessionOpsError, match="receipt is missing or inconsistent"):
         restarted.work_item_attempt_context(intent["job_id"])
+    with db_connection(restarted._connect()) as conn:
+        before = (
+            conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0],
+            conn.execute("SELECT count(*) FROM chatgpt_work_item_submit_receipts").fetchone()[0],
+        )
+    with pytest.raises(SessionOpsError, match="immutable WorkItem Attempt"):
+        submit(restarted, principal, work_item, conversation_id, idempotency_key)
+    with db_connection(restarted._connect()) as conn:
+        after = (
+            conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0],
+            conn.execute("SELECT count(*) FROM chatgpt_work_item_submit_receipts").fetchone()[0],
+        )
+    assert after == before
+
+    authority = SecureWorkItemStore(restarted.database_path)
+    authority.initialize()
+    with db_connection(restarted._connect()) as conn:
+        before_finalization = (
+            conn.execute("SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)).fetchone(),
+            conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone(),
+        )
+    with pytest.raises(AuthorityError, match="identity mismatch"):
+        authority.finalize_work_item_submit(principal, intent["job_id"], intent["attempt_id"])
+    with db_connection(restarted._connect()) as conn:
+        after_finalization = (
+            conn.execute("SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)).fetchone(),
+            conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (intent["job_id"],)).fetchone(),
+        )
+    assert tuple(before_finalization[0]) == tuple(after_finalization[0])
+    assert tuple(before_finalization[1]) == tuple(after_finalization[1])
     restarted.stop()
 
 
@@ -2269,3 +2300,154 @@ def test_concurrent_duplicate_link_calls_create_one_link_for_attempt(tmp_path):
             (work_item.work_item_id, attempt_id),
         ).fetchone()[0] == 1
     client.stop()
+
+
+_QUEUE_SCHEMA_COLUMNS = {
+    "chatgpt_jobs": {
+        "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown",
+    },
+    "chatgpt_work_item_attempts": {
+        "attempt_id", "job_id", "work_item_id", "operation", "tenant_id",
+        "principal_id", "account", "conversation_id",
+    },
+    "chatgpt_work_item_submit_receipts": {
+        "job_id", "attempt_id", "work_item_id", "tenant_id", "principal_id",
+        "account", "conversation_id", "session_link_id", "state",
+    },
+}
+
+
+def _make_authority_queue_schema(conn, present=None, missing_column=None):
+    present = set(_QUEUE_SCHEMA_COLUMNS) if present is None else set(present)
+    for table, columns in _QUEUE_SCHEMA_COLUMNS.items():
+        if table not in present:
+            continue
+        actual = sorted(columns - ({missing_column[1]} if missing_column and missing_column[0] == table else set()))
+        conn.execute("CREATE TABLE %s (%s)" % (
+            table, ", ".join("%s TEXT" % column for column in actual)
+        ))
+    conn.execute(
+        "CREATE TABLE session_links (link_id TEXT, session_id TEXT, work_item_id TEXT)"
+    )
+
+
+def _call_in_flight(conn):
+    return SecureWorkItemStore._has_in_flight_work_item_submit(
+        conn, "wi_00000000-0000-4000-8000-000000000000", "tenant_test", "principal_test"
+    )
+
+
+def test_authority_submit_schema_all_absent_returns_false():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        assert _call_in_flight(conn) is False
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("present_count", [1, 2])
+def test_authority_submit_schema_any_partial_table_set_fails_closed(present_count):
+    from itertools import combinations
+
+    names = tuple(_QUEUE_SCHEMA_COLUMNS)
+    for present in combinations(names, present_count):
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        try:
+            _make_authority_queue_schema(conn, present=present)
+            with pytest.raises(AuthorityError, match="queue schema is incomplete"):
+                _call_in_flight(conn)
+        finally:
+            conn.close()
+
+
+def test_authority_submit_schema_complete_empty_queue_returns_false():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _make_authority_queue_schema(conn)
+        assert _call_in_flight(conn) is False
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "table,column",
+    [
+        ("chatgpt_work_item_attempts", column)
+        for column in sorted(_QUEUE_SCHEMA_COLUMNS["chatgpt_work_item_attempts"])
+    ] + [
+        ("chatgpt_jobs", column)
+        for column in sorted(_QUEUE_SCHEMA_COLUMNS["chatgpt_jobs"])
+    ] + [
+        ("chatgpt_work_item_submit_receipts", column)
+        for column in sorted(_QUEUE_SCHEMA_COLUMNS["chatgpt_work_item_submit_receipts"])
+    ],
+)
+def test_authority_submit_schema_each_required_column_is_checked(table, column):
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    try:
+        _make_authority_queue_schema(conn, missing_column=(table, column))
+        with pytest.raises(AuthorityError, match="queue schema is incomplete"):
+            _call_in_flight(conn)
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    "http_status,certainty_code,expected_receipt",
+    [
+        (403, "NOT_SUBMITTED", "OUTCOME_UNKNOWN"),
+        (429, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN"),
+        (500, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN"),
+        (418, "OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN"),
+    ],
+)
+def test_post_started_http_rejection_certainty_never_downgrades_receipt(
+    tmp_path, monkeypatch, http_status, certainty_code, expected_receipt
+):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    try:
+        intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+        row = client._claim_job(intent["job_id"])
+        assert row is not None
+
+        class FakeSession:
+            def close(self):
+                pass
+
+        api = type("FakeAPI", (), {"session": FakeSession()})()
+        monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda **_kwargs: api)
+
+        def rejected_after_post(*_args, before_post=None, **_kwargs):
+            before_post()
+            raise client._cli.WorkItemSubmitEvidenceError(
+                certainty_code, "HTTP %s" % http_status,
+                certainty_code == "OUTCOME_UNKNOWN", status=http_status,
+            )
+
+        monkeypatch.setattr(client._cli, "execute_work_item_submit", rejected_after_post)
+        with pytest.raises(SessionOpsError) as exc:
+            client._run_work_item_submit(row)
+        assert exc.value.code == certainty_code
+        client._record_job_failure(
+            intent["job_id"], exc.value.code,
+            unknown=(exc.value.code == "OUTCOME_UNKNOWN"),
+        )
+        with db_connection(client._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,error_json,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 1
+        assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+        assert receipt["state"] == expected_receipt
+    finally:
+        client.stop()

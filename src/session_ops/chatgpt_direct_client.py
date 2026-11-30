@@ -114,21 +114,31 @@ _CLI_GLOBAL_STATE_LOCK = threading.RLock()
 
 
 def _release_process_lock_files(lock_files: Any, *, suppress_errors: bool = True) -> None:
-    first_error = None
+    first_os_error = None
+    first_non_os_error = None
     for lock_file in reversed(tuple(lock_files or ())):
         try:
             if not lock_file.closed:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         except (AttributeError, OSError, ValueError) as exc:
-            if first_error is None and isinstance(exc, OSError):
-                first_error = exc
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
         try:
             lock_file.close()
         except (AttributeError, OSError, ValueError) as exc:
-            if first_error is None and isinstance(exc, OSError):
-                first_error = exc
-    if first_error is not None and not suppress_errors:
-        raise first_error
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
+    # A non-OSError is never best-effort, even if an earlier OSError occurred.
+    if first_non_os_error is not None:
+        raise first_non_os_error
+    if first_os_error is not None and not suppress_errors:
+        raise first_os_error
 
 
 def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> None:
@@ -390,8 +400,13 @@ class ChatGPTDirectClient:
                     "runtime directory changed while process locks were being acquired",
                 )
             return tuple(lock_files)
-        except BaseException:
-            _release_process_lock_files(lock_files)
+        except BaseException as primary_error:
+            try:
+                _release_process_lock_files(lock_files)
+            except BaseException as cleanup_error:
+                # Preserve the acquisition failure as the primary exception,
+                # while retaining a non-OSError cleanup failure as its cause.
+                raise primary_error from cleanup_error
             raise
         finally:
             if runtime_dir_fd is not None:
