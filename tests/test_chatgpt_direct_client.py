@@ -94,22 +94,26 @@ def test_session_create_does_not_mutate_process_environment(tmp_path):
         "job_id": "env-restore-job",
     }
     previous = {"last": {"conv_id": "old"}}
-    completed = {"last": {"conv_id": "new", "account": "acct1"}}
+    conversation_id = "12345678-1234-4234-8234-123456789abc"
 
     def fake_create(*args, **kwargs):
         assert client._cli.ROTATION_PRIMARY == ("acct1",)
         assert kwargs["account"] == "acct1"
-        return 0
+        kwargs["result_out"].update({
+            "terminal_cause": "SUCCESS", "conversation_id": conversation_id,
+            "account": "acct1", "outcomes": {"acct1": 200},
+        })
+        return 3
 
     with patch.dict(os.environ, {
         "CHATGPT_ANON_FALLBACK": "1",
         "CHATGPT_ALLOWED_ACCOUNTS": "acct2",
     }):
-        with patch.object(client._cli, "load_rotation", side_effect=[previous, completed]), patch.object(
+        with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
             client._cli, "create_chat_rotating", side_effect=fake_create
         ), patch.object(client, "_store_owner"):
             result = client._run_operation(row)
-        assert result["conversation_id"] == "new"
+        assert result["conversation_id"] == conversation_id
         assert os.environ["CHATGPT_ANON_FALLBACK"] == "1"
         assert os.environ["CHATGPT_ALLOWED_ACCOUNTS"] == "acct2"
         assert client._cli.ROTATION_PRIMARY is None
@@ -989,13 +993,17 @@ def test_cookie_warmup_atomic_replace_keeps_vault_read_only(tmp_path):
 def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
     client = make_client(tmp_path)
     previous = {"last": {"conv_id": "old"}}
-    completed = {"last": {"conv_id": "new-conversation", "account": "acct2"}}
+    conversation_id = "12345678-1234-4234-8234-123456789abd"
     def fake_create(*args, **kwargs):
         assert client._cli.ROTATION_PRIMARY == ("acct1", "acct2")
         assert kwargs["account"] == "acct2"
-        return 0
+        kwargs["result_out"].update({
+            "terminal_cause": "SUCCESS", "conversation_id": conversation_id,
+            "account": "acct2", "outcomes": {"acct2": 200},
+        })
+        return 3
 
-    with patch.object(client._cli, "load_rotation", side_effect=[{"operator_disabled": []}, previous, completed]), patch.object(
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
         client._cli, "create_chat_rotating", side_effect=fake_create
     ) as create, patch.object(client, "_store_owner"):
         result = client._run_operation({
@@ -1006,7 +1014,7 @@ def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
             "principal_id": "principal",
             "job_id": "job-1",
         })
-    assert result["conversation_id"] == "new-conversation"
+    assert result["conversation_id"] == conversation_id
     assert result["account"] == "acct2"
     kwargs = create.call_args.kwargs
     assert kwargs["account"] == "acct2"
@@ -1017,15 +1025,14 @@ def test_explicit_create_uses_cli_strict_pin_and_work_item_context(tmp_path):
 def test_auto_create_all_429_returns_known_rate_limit_failure(tmp_path):
     client = make_client(tmp_path)
     previous = {"last": {"conv_id": "old"}}
-    cooled = {
-        "last": {"conv_id": "old"},
-        "unavailable": {
-            "acct1": {"reason": "HTTP 429"},
-            "acct2": {"reason": "HTTP 429"},
-        },
-    }
-    with patch.object(client._cli, "load_rotation", side_effect=[{"operator_disabled": []}, previous, cooled]), patch.object(
-        client._cli, "create_chat_rotating", return_value=1
+    def fail_all_429(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED",
+            "outcomes": {"acct1": 429, "acct2": 429},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_all_429
     ) as create:
         try:
             client._run_operation({
@@ -1038,7 +1045,7 @@ def test_auto_create_all_429_returns_known_rate_limit_failure(tmp_path):
             })
         except SessionOpsError as exc:
             assert exc.code == "RESOURCE_EXHAUSTED"
-            assert "all active accounts" in str(exc)
+            assert "all eligible ChatGPT accounts" in str(exc)
         else:
             raise AssertionError("all-account 429 was incorrectly reported as an unknown outcome")
     assert create.call_args.kwargs["account"] is None
@@ -1048,12 +1055,13 @@ def test_auto_create_all_429_returns_known_rate_limit_failure(tmp_path):
 def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp_path):
     client = make_client(tmp_path)
     previous = {"last": {"conv_id": "old"}}
-    cooled = {
-        "last": {"conv_id": "old", "account": "acct2"},
-        "unavailable": {"acct2": {"reason": "HTTP 429"}},
-    }
-    with patch.object(client._cli, "load_rotation", side_effect=[{"operator_disabled": []}, previous, cooled]), patch.object(
-        client._cli, "create_chat_rotating", return_value=1
+    def fail_pinned_429(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct2": 429},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_pinned_429
     ) as create:
         try:
             client._run_operation({
@@ -1075,20 +1083,14 @@ def test_explicit_create_429_returns_known_rate_limit_failure_after_cooldown(tmp
 def test_explicit_create_requirements_503_is_dependency_unavailable_not_unknown(tmp_path):
     client = make_client(tmp_path)
     previous = {"last": {"conv_id": "old"}}
-    failed_preflight = {
-        "last": {"conv_id": "old"},
-        "unavailable": {
-            "acct2": {
-                "reason": "HTTP 503 requirements unavailable before conversation POST",
-                "ttl": 60,
-            }
-        },
-    }
-    with patch.object(
-        client._cli,
-        "load_rotation",
-        side_effect=[{"operator_disabled": []}, previous, failed_preflight],
-    ), patch.object(client._cli, "create_chat_rotating", return_value=1):
+    def fail_pinned_503(*args, **kwargs):
+        kwargs["result_out"].update({
+            "terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct2": 503},
+        })
+        return 1
+    with patch.object(client._cli, "load_rotation", return_value=previous), patch.object(
+        client._cli, "create_chat_rotating", side_effect=fail_pinned_503
+    ):
         try:
             client._run_operation({
                 "operation": "session.create",
@@ -1866,3 +1868,654 @@ def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monk
         runtime_dir=runtime_dir,
     )
     replacement.stop()
+
+
+# Mainline regressions retained while preserving the PR-specific test suite.
+
+def test_active_accounts_accepts_read_only_credentials(tmp_path):
+    client = make_client(tmp_path)
+    real_access = os.access
+
+    def read_only_access(path, mode, *args, **kwargs):
+        if Path(path).name in {"cookies.json", "access_token.txt"} and mode & os.W_OK:
+            return False
+        return real_access(path, mode, *args, **kwargs)
+
+    with patch(
+        "src.session_ops.chatgpt_direct_client.os.access",
+        side_effect=read_only_access,
+    ):
+        assert client._active_accounts() == ("acct1", "acct2")
+
+
+def test_create_requirements_failure_is_retryable_and_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._validate_create_account = lambda _requested: ("acct1",)
+
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 503}})
+            return 1
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="pre-post-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_requirements_exception_is_retryable_and_not_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+    client._active_accounts = lambda: ("acct1",)
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+        last_status = 0
+
+    api = FakeApi()
+
+    def fail_before_post(*args, **kwargs):
+        raise RuntimeError("requirements token unavailable")
+
+    class FakeCli:
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            return fail_before_post(*args, **kwargs)
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="pre-post-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_send_failure_after_post_may_have_started_remains_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._store_owner("conv-1", "t1", "p1", "acct1")
+    client._active_accounts = lambda: ("acct1",)
+
+    class FakeApi:
+        account = "acct1"
+        last_send_certainty = "UNKNOWN"
+        last_send_stage = "conversation_post"
+
+    api = FakeApi()
+
+    class FakeCli:
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            return 0, None, None
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-1", "prompt": "test"},
+        idempotency_key="post-uncertain-send",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def test_auto_create_all_pre_submit_failures_are_retryable(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 1, "ALL_ACCOUNTS_FAILED")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "DEPENDENCY_UNAVAILABLE", "retryable": True}
+
+
+def test_auto_create_http_413_is_terminal_not_outcome_unknown(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 1, "HTTP_413")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": False}
+
+
+def test_auto_create_unknown_outcome_remains_non_retryable(tmp_path):
+    job = _run_auto_create_terminal_result(tmp_path, 2, "OUTCOME_UNKNOWN")
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def test_create_requirements_429_is_retryable_resource_exhausted(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._validate_create_account = lambda _requested: ("acct1",)
+
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 429}})
+            return 1
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="requirements-429-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": True}
+
+
+def test_auto_create_all_429_maps_to_retryable_resource_exhausted(tmp_path):
+    job = _run_auto_create_terminal_result(
+        tmp_path, 1, "ANON_FALLBACK_BLOCKED", {"acct1": 429, "acct2": 429}
+    )
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is False
+    assert job["error"] == {"code": "RESOURCE_EXHAUSTED", "retryable": True}
+
+
+def test_get_job_is_scoped_to_exact_tenant_and_principal(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    queued = client.enqueue(
+        principal_id="principal-a", tenant_id="tenant-a", operation="session.create",
+        arguments={"account": "acct1"}, idempotency_key="job-owner-boundary",
+    )
+    assert client.get_job(
+        principal_id="principal-a", tenant_id="tenant-a", job_id=queued["job_id"]
+    )["job_id"] == queued["job_id"]
+    for principal_id, tenant_id in (
+        ("principal-b", "tenant-a"), ("principal-a", "tenant-b")
+    ):
+        try:
+            client.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=queued["job_id"])
+        except SessionOpsError as exc:
+            assert exc.code == "NOT_FOUND"
+        else:
+            raise AssertionError("cross-principal or cross-tenant job read was allowed")
+
+
+def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path):
+    for operation in ("session.create", "session.send"):
+        client = make_client(tmp_path / operation.replace(".", "-"))
+
+        class DeferredExecutor:
+            def submit(self, function, *args):
+                return None
+
+        client._executor.shutdown(wait=True)
+        client._executor = DeferredExecutor()
+        arguments = {"account": "acct1"}
+        if operation == "session.create":
+            client._validate_create_account = lambda _requested: ("acct1",)
+
+            class FakeCli:
+                ROTATION_PRIMARY = ("acct1",)
+
+                @staticmethod
+                def load_rotation():
+                    return {"last": None}
+
+                @staticmethod
+                def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                    result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 401}})
+                    return 1
+
+            client._cli = FakeCli()
+        else:
+            client._active_accounts = lambda: ("acct1",)
+            client._store_owner("conv-1", "t1", "p1", "acct1")
+            arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+
+            class FakeApi:
+                account = "acct1"
+                last_send_certainty = None
+                last_send_stage = "requirements"
+                last_status = 401
+
+            api = FakeApi()
+
+            class FakeCli:
+                @staticmethod
+                def load_rotation():
+                    return {"unavailable": {}}
+
+                @staticmethod
+                def is_unavailable(rotation, account):
+                    return False
+
+                @staticmethod
+                def ChatGPTAPI(account):
+                    return api
+
+                @staticmethod
+                def send_prompt(*args, **kwargs):
+                    return 401, None, None
+
+            client._cli = FakeCli()
+
+        queued = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation=operation,
+            arguments=arguments, idempotency_key=f"requirements-401-{operation}",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            client._execute_job(queued["job_id"])
+        job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] is False
+        assert job["error"] == {"code": "UNAUTHENTICATED", "retryable": False}
+        client._closed = True
+        client._release_process_lock()
+        client._release_process_cli_owner()
+        _ACTIVE_DIRECT_CLIENTS.discard(client)
+
+
+def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path):
+    client = make_client(tmp_path)
+    conversation_id = "12345678-1234-4234-8234-123456789abc"
+    client._validate_create_account = lambda _requested: ("acct1",)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ("acct1",)
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            result_out.update({
+                "terminal_cause": "SUCCESS",
+                "conversation_id": conversation_id,
+                "account": "acct1",
+                "send_truncated": True,
+                "outcomes": {"acct1": 200},
+            })
+            return 3
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key="truncated-known-create",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "succeeded"
+    assert job["outcome_unknown"] is False
+    assert job["result"]["conversation_id"] == conversation_id
+    assert job["result"]["reply_state"] == "unverified"
+    assert client._owner(conversation_id, "t1", "p1")["account"] == "acct1"
+
+
+def test_direct_clients_share_process_wide_cli_state_lock(tmp_path):
+    # The production singleton permits one DirectClient per process; verify
+    # that its rotation critical section is the module-wide CLI state lock.
+    client = make_client(tmp_path)
+    try:
+        assert client._rotation_lock is direct_client_module._CLI_GLOBAL_STATE_LOCK
+    finally:
+        client.stop()
+
+
+def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tmp_path):
+    for operation, status, expected_code in (
+        ("session.create", 413, "RESOURCE_EXHAUSTED"),
+        ("session.create", 401, "UNAUTHENTICATED"),
+        ("session.create", 403, "PERMISSION_DENIED"),
+        ("session.create", 429, "RESOURCE_EXHAUSTED"),
+        ("session.send", 413, "RESOURCE_EXHAUSTED"),
+        ("session.send", 401, "UNAUTHENTICATED"),
+        ("session.send", 403, "PERMISSION_DENIED"),
+        ("session.send", 429, "RESOURCE_EXHAUSTED"),
+    ):
+        client = make_client(tmp_path / f"{operation}-{status}")
+
+        class DeferredExecutor:
+            def submit(self, function, *args):
+                return None
+
+        client._executor.shutdown(wait=True)
+        client._executor = DeferredExecutor()
+        arguments = {"account": "acct1"}
+        if operation == "session.create":
+            client._validate_create_account = lambda _requested: ("acct1",)
+
+            class FakeCli:
+                ROTATION_PRIMARY = ("acct1",)
+
+                @staticmethod
+                def load_rotation():
+                    return {"last": None}
+
+                @staticmethod
+                def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                    cause = "HTTP_413" if status == 413 else "ANON_FALLBACK_BLOCKED"
+                    result_out.update({"terminal_cause": cause, "outcomes": {"acct1": status}})
+                    return 1
+
+            client._cli = FakeCli()
+        else:
+            client._active_accounts = lambda: ("acct1",)
+            client._store_owner("conv-1", "t1", "p1", "acct1")
+            arguments.update({"conversation_id": "conv-1", "prompt": "test"})
+
+            class FakeApi:
+                account = "acct1"
+                last_send_certainty = "NOT_SUBMITTED"
+                last_send_stage = "conversation_post"
+                last_status = status
+
+            api = FakeApi()
+
+            class FakeCli:
+                COOLDOWN_429 = 60
+
+                @staticmethod
+                def load_rotation():
+                    return {"unavailable": {}, "failures": {}}
+
+                @staticmethod
+                def is_unavailable(rotation, account):
+                    return False
+
+                @staticmethod
+                def ChatGPTAPI(account):
+                    return api
+
+                @staticmethod
+                def send_prompt(*args, **kwargs):
+                    return status, None, None
+
+                @staticmethod
+                def mutate_rotation(mutator):
+                    state = {"unavailable": {}, "failures": {}}
+                    mutator(state)
+                    return state
+
+                @staticmethod
+                def mark_unavailable(state, account, reason, ttl):
+                    state.setdefault("unavailable", {})[account] = {"reason": reason}
+
+            client._cli = FakeCli()
+
+        queued = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation=operation,
+            arguments=arguments, idempotency_key=f"post-reject-{operation}-{status}",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            client._execute_job(queued["job_id"])
+        job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+        assert job["status"] == "failed", (operation, status, job)
+        assert job["outcome_unknown"] is False, (operation, status, job)
+        assert job["error"]["code"] == expected_code, (operation, status, job)
+        assert job["error"]["retryable"] is (status == 429), (operation, status, job)
+        client._closed = True
+        client._release_process_lock()
+        client._release_process_cli_owner()
+        _ACTIVE_DIRECT_CLIENTS.discard(client)
+
+
+def test_legacy_adapter_status_zero_is_not_known_not_submitted():
+    class LegacyApi:
+        pass
+
+    # A transport/status-zero failure from an adapter without certainty
+    # metadata may have happened after the POST was written. It must remain
+    # OUTCOME_UNKNOWN rather than being treated as safe to retry.
+    assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 0) is False
+    assert ChatGPTDirectClient._is_known_not_submitted(LegacyApi(), 413) is True
+
+
+def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown(tmp_path):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+    client._active_accounts = lambda: ("acct1",)
+    client._store_owner("conv-legacy", "t1", "p1", "acct1")
+
+    class LegacyApi:
+        account = "acct1"
+        last_status = 0
+        # Deliberately no last_send_certainty attribute: the POST may have begun.
+
+    api = LegacyApi()
+
+    class FakeCli:
+        @staticmethod
+        def load_rotation():
+            return {"unavailable": {}}
+
+        @staticmethod
+        def is_unavailable(rotation, account):
+            return False
+
+        @staticmethod
+        def ChatGPTAPI(account):
+            return api
+
+        @staticmethod
+        def send_prompt(*args, **kwargs):
+            raise RuntimeError("connection dropped after conversation POST began")
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.send",
+        arguments={"account": "acct1", "conversation_id": "conv-legacy", "prompt": "test"},
+        idempotency_key="legacy-status-zero-after-post",
+    )
+    client._execute_job(queued["job_id"])
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["outcome_unknown"] is True
+    assert job["error"] == {"code": "OUTCOME_UNKNOWN", "retryable": False}
+
+
+def test_pinned_session_create_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.create")
+
+
+def test_pinned_session_send_requirements_http_403_is_permission_denied(tmp_path):
+    _assert_requirements_403_is_permission_denied(tmp_path, "session.send")
+
+
+def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcomes=None):
+    client = make_client(tmp_path)
+    client._validate_create_account = lambda _requested: ("acct1", "acct2")
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeCli:
+        ROTATION_PRIMARY = ()
+
+        @staticmethod
+        def load_rotation():
+            return {"last": None}
+
+        @staticmethod
+        def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+            if result_out is not None:
+                result_out.update({"terminal_cause": terminal_cause, "outcomes": outcomes or {}})
+            return exit_code
+
+    client._cli = FakeCli()
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation="session.create",
+        arguments={"account": "auto"}, idempotency_key=f"auto-create-{terminal_cause}",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+    return client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+
+
+def _assert_requirements_403_is_permission_denied(tmp_path, operation):
+    client = make_client(tmp_path)
+
+    class DeferredExecutor:
+        def submit(self, function, *args):
+            return None
+
+    client._executor.shutdown(wait=True)
+    client._executor = DeferredExecutor()
+
+    class FakeApi:
+        account = "acct1"
+        last_status = 403
+        last_send_certainty = "NOT_SUBMITTED"
+        last_send_stage = "requirements"
+
+    api = FakeApi()
+    arguments = {"account": "acct1"}
+    if operation == "session.create":
+        class FakeCli:
+            ROTATION_PRIMARY = ("acct1",)
+
+            @staticmethod
+            def load_rotation():
+                return {"last": None}
+
+            @staticmethod
+            def create_chat_rotating(prompt_path, result_out=None, **kwargs):
+                result_out.update({"terminal_cause": "ANON_FALLBACK_BLOCKED", "outcomes": {"acct1": 403}})
+                return 1
+
+        client._cli = FakeCli()
+        client._validate_create_account = lambda _requested: ("acct1",)
+    else:
+        class FakeCli:
+            @staticmethod
+            def load_rotation():
+                return {"unavailable": {}}
+
+            @staticmethod
+            def is_unavailable(rotation, account):
+                return False
+
+            @staticmethod
+            def ChatGPTAPI(account):
+                return api
+
+            @staticmethod
+            def send_prompt(*args, **kwargs):
+                return 403, None, None
+
+        client._cli = FakeCli()
+        client._active_accounts = lambda: ("acct1",)
+        client._store_owner("conv-403", "t1", "p1", "acct1")
+        arguments.update({"conversation_id": "conv-403", "prompt": "test"})
+
+    queued = client.enqueue(
+        principal_id="p1", tenant_id="t1", operation=operation,
+        arguments=arguments, idempotency_key=f"requirements-403-{operation}",
+    )
+    with patch.dict(os.environ, {}, clear=False):
+        client._execute_job(queued["job_id"])
+
+    job = client.get_job(principal_id="p1", tenant_id="t1", job_id=queued["job_id"])
+    assert job["status"] == "failed"
+    assert job["error"]["code"] == "PERMISSION_DENIED"
+    assert job["outcome_unknown"] is False
+    assert job["error"]["retryable"] is False

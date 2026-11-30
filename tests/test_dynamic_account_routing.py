@@ -52,6 +52,59 @@ class DynamicAccountDiscoveryTests(unittest.TestCase):
         self.assertEqual(sender._account_credentials_dir("acct1", self.root), directory)
         self.assertEqual(sender._account_credentials_dir("default", self.root), directory)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX permission bits are required")
+    def test_fail_closed_state_requires_non_group_and_non_world_writable_mode(self):
+        state = os.path.join(self.root, "rotation.json")
+        with open(state, "w", encoding="utf-8") as handle:
+            handle.write("{}")
+        os.chmod(state, 0o600)
+        self.assertEqual(sender._load_json(state, {}, fail_closed=True), {})
+        for mode in (0o660, 0o666):
+            with self.subTest(mode=oct(mode)):
+                os.chmod(state, mode)
+                with self.assertRaisesRegex(RuntimeError, "unsafe type/owner/mode"):
+                    sender._load_json(state, {}, fail_closed=True)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX O_NOFOLLOW is required")
+    def test_account_directory_and_credential_file_symlinks_are_rejected(self):
+        external = os.path.join(self.root, "external")
+        os.mkdir(external)
+        with open(os.path.join(external, "cookies.json"), "w", encoding="utf-8") as handle:
+            json.dump([{"name": "session", "value": "secret", "domain": ".chatgpt.com"}], handle)
+        with open(os.path.join(external, "access_token.txt"), "w", encoding="utf-8") as handle:
+            handle.write("external-token")
+        with open(os.path.join(external, "cookies.json"), encoding="utf-8") as handle:
+            original_cookie = handle.read()
+        with open(os.path.join(external, "access_token.txt"), encoding="utf-8") as handle:
+            original_token = handle.read()
+
+        accounts = os.path.join(self.root, "accounts")
+        os.makedirs(accounts, exist_ok=True)
+        os.symlink(external, os.path.join(accounts, "acct1"))
+        self.assertFalse(sender._account_credentials_valid("acct1", self.root))
+        os.unlink(os.path.join(accounts, "acct1"))
+
+        for linked_name in ("cookies.json", "access_token.txt"):
+            account_dir = os.path.join(accounts, "acct2")
+            os.makedirs(account_dir, exist_ok=True)
+            for name in ("cookies.json", "access_token.txt"):
+                path = os.path.join(account_dir, name)
+                if os.path.lexists(path):
+                    os.unlink(path)
+            os.symlink(os.path.join(external, linked_name), os.path.join(account_dir, linked_name))
+            other = "access_token.txt" if linked_name == "cookies.json" else "cookies.json"
+            with open(os.path.join(account_dir, other), "w", encoding="utf-8") as handle:
+                if other == "cookies.json":
+                    json.dump([{"name": "session", "value": "x", "domain": ".chatgpt.com"}], handle)
+                else:
+                    handle.write("local-token")
+            self.assertFalse(sender._account_credentials_valid("acct2", self.root))
+
+        with open(os.path.join(external, "cookies.json"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), original_cookie)
+        with open(os.path.join(external, "access_token.txt"), encoding="utf-8") as handle:
+            self.assertEqual(handle.read(), original_token)
+
     def test_dynamic_account_constructor_uses_isolated_directory(self):
         directory = self.write_account("acct10")
         with (
