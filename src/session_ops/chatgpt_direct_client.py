@@ -49,24 +49,89 @@ class _AccountSubmitLock:
         self._cli = cli
         self._account = account
         self._file_context = None
+        self._owner_thread_id = None
 
     @property
     def file_lock_path(self):
         return self._cli.account_submit_lock_path(self._account)
 
-    def __enter__(self):
-        self._thread_lock.acquire()
+    def acquire(self, blocking=True, timeout=-1):
+        if timeout != -1 and not blocking:
+            raise ValueError("can't specify a timeout for a non-blocking call")
+        deadline = time.monotonic() + timeout if timeout != -1 else None
+        if timeout == -1:
+            acquired = self._thread_lock.acquire(blocking)
+        else:
+            acquired = self._thread_lock.acquire(blocking, timeout)
+
+        if not acquired:
+            return False
+
         try:
-            self._file_context = self._cli.account_submit_lock(self._account)
-            self._file_context.__enter__()
-        except BaseException:
+            if blocking and deadline is None:
+                file_context = self._cli.account_submit_lock(self._account)
+            elif blocking:
+                remaining = max(0.0, deadline - time.monotonic())
+                file_context = self._cli.account_submit_lock(
+                    self._account, timeout=remaining
+                )
+            else:
+                file_context = self._cli.account_submit_lock(
+                    self._account, timeout=0
+                )
+
+            file_context.__enter__()
+            self._file_context = file_context
+            self._owner_thread_id = threading.get_ident()
+            return True
+        except BaseException as exc:
             self._thread_lock.release()
+            # The CLI's non-blocking file-lock attempt reports contention
+            # through LockTimeout. Do not turn other locking errors into
+            # successful or silently failed acquisitions.
+            lock_timeout_type = getattr(self._cli, "LockTimeout", None)
+            if (
+                not blocking
+                or timeout != -1
+            ) and (
+                isinstance(lock_timeout_type, type)
+                and issubclass(lock_timeout_type, BaseException)
+                and isinstance(exc, lock_timeout_type)
+            ):
+                return False
             raise
+
+    def release(self):
+        file_context = self._file_context
+        if (
+            file_context is None
+            or self._owner_thread_id != threading.get_ident()
+        ):
+            raise RuntimeError("release unlocked account submit lock")
+
+        self._file_context = None
+        self._owner_thread_id = None
+        try:
+            file_context.__exit__(None, None, None)
+        finally:
+            self._thread_lock.release()
+
+    def __enter__(self):
+        if not self.acquire():
+            raise RuntimeError("failed to acquire account submit lock")
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        file_context = self._file_context
+        if (
+            file_context is None
+            or self._owner_thread_id != threading.get_ident()
+        ):
+            raise RuntimeError("exit unlocked account submit lock")
+        self._file_context = None
+        self._owner_thread_id = None
         try:
-            return self._file_context.__exit__(exc_type, exc, tb)
+            return file_context.__exit__(exc_type, exc, tb)
         finally:
             self._thread_lock.release()
 

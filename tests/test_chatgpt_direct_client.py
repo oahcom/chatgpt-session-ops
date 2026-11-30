@@ -1,5 +1,6 @@
 import json
 import logging
+import contextlib
 import gc
 import hashlib
 import subprocess
@@ -22,6 +23,18 @@ from src.session_ops.chatgpt_direct_client import (
     ChatGPTDirectClient,
     SessionOpsError,
 )
+
+
+class _FakeCliAccountSubmitLockMixin:
+    """Provide the CLI locking interface without filesystem locking in unit fakes."""
+
+    @staticmethod
+    def account_submit_lock_path(account):
+        return None
+
+    @staticmethod
+    def account_submit_lock(account, timeout=None):
+        return contextlib.nullcontext()
 
 
 def test_job_dispatcher_notification_failure_is_diagnostic_and_nonfatal(caplog):
@@ -2763,7 +2776,7 @@ def test_create_requirements_failure_is_retryable_and_not_outcome_unknown(tmp_pa
     client._executor = DeferredExecutor()
     client._validate_create_account = lambda _requested: ("acct1",)
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         ROTATION_PRIMARY = ("acct1",)
 
         @staticmethod
@@ -2811,7 +2824,7 @@ def test_send_requirements_exception_is_retryable_and_not_outcome_unknown(tmp_pa
     def fail_before_post(*args, **kwargs):
         raise RuntimeError("requirements token unavailable")
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         @staticmethod
         def load_rotation():
             return {"unavailable": {}}
@@ -2861,7 +2874,7 @@ def test_send_failure_after_post_may_have_started_remains_outcome_unknown(tmp_pa
 
     api = FakeApi()
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         @staticmethod
         def load_rotation():
             return {"unavailable": {}}
@@ -2924,7 +2937,7 @@ def test_create_requirements_429_is_retryable_resource_exhausted(tmp_path):
     client._executor = DeferredExecutor()
     client._validate_create_account = lambda _requested: ("acct1",)
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         ROTATION_PRIMARY = ("acct1",)
 
         @staticmethod
@@ -2999,7 +3012,7 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
         if operation == "session.create":
             client._validate_create_account = lambda _requested: ("acct1",)
 
-            class FakeCli:
+            class FakeCli(_FakeCliAccountSubmitLockMixin):
                 ROTATION_PRIMARY = ("acct1",)
 
                 @staticmethod
@@ -3025,7 +3038,7 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
 
             api = FakeApi()
 
-            class FakeCli:
+            class FakeCli(_FakeCliAccountSubmitLockMixin):
                 @staticmethod
                 def load_rotation():
                     return {"unavailable": {}}
@@ -3077,7 +3090,7 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
 
     reconciliation_calls = []
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         ROTATION_PRIMARY = ("acct1",)
 
         @staticmethod
@@ -3201,7 +3214,7 @@ def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tm
         if operation == "session.create":
             client._validate_create_account = lambda _requested: ("acct1",)
 
-            class FakeCli:
+            class FakeCli(_FakeCliAccountSubmitLockMixin):
                 ROTATION_PRIMARY = ("acct1",)
 
                 @staticmethod
@@ -3228,7 +3241,7 @@ def test_post_explicit_rejections_are_not_outcome_unknown_for_create_and_send(tm
 
             api = FakeApi()
 
-            class FakeCli:
+            class FakeCli(_FakeCliAccountSubmitLockMixin):
                 COOLDOWN_429 = 60
 
                 @staticmethod
@@ -3306,7 +3319,7 @@ def test_legacy_adapter_exception_after_post_with_status_zero_is_outcome_unknown
 
     api = LegacyApi()
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         @staticmethod
         def load_rotation():
             return {"unavailable": {}}
@@ -3355,7 +3368,7 @@ def _run_auto_create_terminal_result(tmp_path, exit_code, terminal_cause, outcom
     client._executor.shutdown(wait=True)
     client._executor = DeferredExecutor()
 
-    class FakeCli:
+    class FakeCli(_FakeCliAccountSubmitLockMixin):
         ROTATION_PRIMARY = ()
 
         @staticmethod
@@ -3400,7 +3413,7 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
     api = FakeApi()
     arguments = {"account": "acct1"}
     if operation == "session.create":
-        class FakeCli:
+        class FakeCli(_FakeCliAccountSubmitLockMixin):
             ROTATION_PRIMARY = ("acct1",)
 
             @staticmethod
@@ -3415,7 +3428,7 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
         client._cli = FakeCli()
         client._validate_create_account = lambda _requested: ("acct1",)
     else:
-        class FakeCli:
+        class FakeCli(_FakeCliAccountSubmitLockMixin):
             @staticmethod
             def load_rotation():
                 return {"unavailable": {}}

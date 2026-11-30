@@ -209,5 +209,126 @@ with open(result_path, "w", encoding="utf-8") as stream:
                 )
 
 
+import threading
+from unittest.mock import Mock, patch
+
+from src.session_ops.chatgpt_direct_client import _AccountSubmitLock
+
+
+class TestAccountSubmitLockAcquireRelease(unittest.TestCase):
+    def test_acquire_and_release_both_lock_layers(self):
+        thread_lock = threading.Lock()
+        file_context = Mock()
+        file_context.__enter__ = Mock(return_value=None)
+        file_context.__exit__ = Mock(return_value=False)
+        cli = Mock()
+        cli.account_submit_lock.return_value = file_context
+        lock = _AccountSubmitLock(thread_lock, cli, "acct1")
+
+        self.assertTrue(lock.acquire())
+        self.assertTrue(thread_lock.locked())
+        file_context.__enter__.assert_called_once_with()
+
+        lock.release()
+        self.assertFalse(thread_lock.locked())
+        file_context.__exit__.assert_called_once_with(None, None, None)
+
+    def test_nonblocking_acquire_returns_false_on_cli_lock_timeout(self):
+        class LockTimeout(Exception):
+            pass
+
+        class FakeCli:
+            @staticmethod
+            def account_submit_lock(account, timeout=None):
+                raise LockTimeout()
+
+        FakeCli.LockTimeout = LockTimeout
+
+        thread_lock = threading.Lock()
+        lock = _AccountSubmitLock(thread_lock, FakeCli(), "acct1")
+
+        self.assertFalse(lock.acquire(blocking=False))
+        self.assertFalse(thread_lock.locked())
+
+    def test_nonblocking_acquire_does_not_swallow_unrelated_locktimeout(self):
+        class LockTimeout(Exception):
+            pass
+
+        class FakeCli:
+            class LockTimeout(Exception):
+                pass
+
+            @staticmethod
+            def account_submit_lock(account, timeout=None):
+                raise LockTimeout("unrelated exception")
+
+        thread_lock = threading.Lock()
+        lock = _AccountSubmitLock(thread_lock, FakeCli(), "acct1")
+
+        with self.assertRaises(LockTimeout):
+            lock.acquire(blocking=False)
+        self.assertFalse(thread_lock.locked())
+
+    def test_release_from_different_thread_preserves_owner_lock(self):
+        thread_lock = threading.Lock()
+        file_context = Mock()
+        file_context.__enter__ = Mock(return_value=None)
+        file_context.__exit__ = Mock(return_value=False)
+        cli = Mock()
+        cli.account_submit_lock.return_value = file_context
+        lock = _AccountSubmitLock(thread_lock, cli, "acct1")
+
+        self.assertTrue(lock.acquire())
+        errors = []
+
+        def release_from_other_thread():
+            try:
+                lock.release()
+            except RuntimeError as exc:
+                errors.append(exc)
+
+        other_thread = threading.Thread(target=release_from_other_thread)
+        other_thread.start()
+        other_thread.join()
+
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(thread_lock.locked())
+        self.assertIs(lock._file_context, file_context)
+        self.assertEqual(lock._owner_thread_id, threading.get_ident())
+
+        lock.release()
+        self.assertFalse(thread_lock.locked())
+        self.assertIsNone(lock._file_context)
+        self.assertIsNone(lock._owner_thread_id)
+        file_context.__exit__.assert_called_once_with(None, None, None)
+
+    def test_finite_timeout_uses_remaining_budget_and_releases_thread_lock(self):
+        class LockTimeout(Exception):
+            pass
+
+        class FakeCli:
+            @staticmethod
+            def account_submit_lock(account, timeout=None):
+                raise LockTimeout()
+
+        FakeCli.LockTimeout = LockTimeout
+        thread_lock = threading.Lock()
+        cli = FakeCli()
+        lock = _AccountSubmitLock(thread_lock, cli, "acct1")
+
+        with patch(
+            "src.session_ops.chatgpt_direct_client.time.monotonic",
+            side_effect=[10.0, 10.25],
+        ), patch.object(
+            cli,
+            "account_submit_lock",
+            wraps=cli.account_submit_lock,
+        ) as account_submit_lock:
+            self.assertFalse(lock.acquire(timeout=2.0))
+
+        account_submit_lock.assert_called_once_with("acct1", timeout=1.75)
+        self.assertFalse(thread_lock.locked())
+
+
 if __name__ == "__main__":
     unittest.main()
