@@ -5948,7 +5948,7 @@ class ChatGPTAPI:
         rows, complete = _scan_mapping(raw_body)
         return [(role, text) for _, role, text in rows], complete
 
-    def save_reply(self, conv_id, pfile, text):
+    def save_reply(self, conv_id, pfile, text, *, archive_key=None):
         """落盘回复全文。默认不截断（旧版静默只留末尾 2 万字，等于丢结论）。
 
         需要控制体积时设 CHATGPT_REPLY_MAX_CHARS（>0 才生效，保留开头并在头部注明）。
@@ -5987,70 +5987,168 @@ class ChatGPTAPI:
                 raise
         short = id8(conv_id)
         body, note = text, ""
+        # Evidence archives must preserve the complete verified reply. A
+        # deterministic archive_key is used by crash-recoverable session.create;
+        # ordinary interactive archives retain the configurable truncation.
         try:
-            limit = int(os.environ.get("CHATGPT_REPLY_MAX_CHARS") or 0)
+            limit = 0 if archive_key is not None else int(os.environ.get("CHATGPT_REPLY_MAX_CHARS") or 0)
         except ValueError:
             limit = 0  # 变量写错不该让整次收割白跑
         if limit > 0 and len(text) > limit:
             body = text[:limit]
             note = "\n> 已按 CHATGPT_REPLY_MAX_CHARS=%d 截断，原文 %d 字符\n" % (limit, len(text))
         archive_text = "# reply for %s (prompt %s)\n%s\n%s\n" % (short, pfile, note, body)
-        timestamp = datetime.now().strftime("%H%M%S")
-        seq = 0
-        created_fd = None
+        if archive_key is not None and len(archive_text.encode("utf-8")) > 32 * 1024 * 1024:
+            raise OSError("deterministic evidence archive exceeds the 32 MiB evidence limit")
         try:
-            while True:
-                suffix = "" if seq == 0 else "-%d" % seq
-                filename = "reply-%s-%s%s.md" % (short, timestamp, suffix)
+            if archive_key is not None:
+                if (
+                    not isinstance(archive_key, str)
+                    or not re.fullmatch(r"[0-9a-f]{32}", archive_key)
+                    or directory_fd is None
+                ):
+                    raise OSError("deterministic evidence archive requires a canonical key and secure dir_fd support")
+                filename = "reply-%s-create-%s.md" % (short, archive_key)
                 rel = "replies/" + filename
                 path = os.path.join(replies_dir, filename)
+                created_fd = None
                 try:
-                    if directory_fd is not None:
+                    try:
                         created_identity, created_fd = _atomic_create_exclusive_at(
                             directory_fd, filename, archive_text
                         )
-                    else:
-                        _atomic_create_exclusive(path, archive_text)
-                        created_identity = None
-                    break
-                except FileExistsError:
-                    seq += 1
-            if directory_fd is not None:
-                archive_fd = None
-                try:
-                    current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
-                    opened_directory_stat = os.fstat(directory_fd)
-                    if (
-                        not stat.S_ISDIR(current_directory_stat.st_mode)
-                        or (current_directory_stat.st_dev, current_directory_stat.st_ino)
-                        != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
-                    ):
-                        raise OSError("reply archive directory changed during creation")
-                    archive_fd = os.open(
-                        filename,
-                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
-                        dir_fd=directory_fd,
-                    )
-                    archive_stat = os.fstat(archive_fd)
-                    expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
-                    if (
-                        not stat.S_ISREG(archive_stat.st_mode)
-                        or archive_stat.st_uid != expected_uid
-                        or archive_stat.st_nlink != 1
-                        or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
-                    ):
-                        raise OSError(
-                            "reply archive has unexpected type, owner, link count, or identity"
+                    except FileExistsError:
+                        # A prior process may have created this exact per-Job
+                        # archive and crashed before committing its receipt. Reuse
+                        # it only if its bytes and filesystem identity are exact.
+                        current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                        opened_directory_stat = os.fstat(directory_fd)
+                        if (
+                            not stat.S_ISDIR(current_directory_stat.st_mode)
+                            or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                            != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                        ):
+                            raise OSError("reply archive directory changed before deterministic reuse")
+                        archive_fd = os.open(
+                            filename,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=directory_fd,
                         )
-                    os.fchmod(archive_fd, 0o600)
-                    os.fsync(archive_fd)
-                    os.fsync(directory_fd)
+                        try:
+                            archive_stat = os.fstat(archive_fd)
+                            expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                            if (
+                                not stat.S_ISREG(archive_stat.st_mode)
+                                or archive_stat.st_uid != expected_uid
+                                or archive_stat.st_nlink != 1
+                                or stat.S_IMODE(archive_stat.st_mode) != 0o600
+                                or archive_stat.st_size != len(archive_text.encode("utf-8"))
+                            ):
+                                raise OSError("existing deterministic reply archive has unsafe metadata")
+                            existing = bytearray()
+                            while len(existing) <= 32 * 1024 * 1024:
+                                chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - len(existing)))
+                                if not chunk:
+                                    break
+                                existing.extend(chunk)
+                            if bytes(existing) != archive_text.encode("utf-8"):
+                                raise OSError("existing deterministic reply archive does not match verified evidence")
+                        finally:
+                            os.close(archive_fd)
+                        print("reused verified reply -> %s (%d chars)" % (rel, len(text)), flush=True)
+                        return path
+                    archive_fd = None
+                    try:
+                        current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                        opened_directory_stat = os.fstat(directory_fd)
+                        if (
+                            not stat.S_ISDIR(current_directory_stat.st_mode)
+                            or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                            != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                        ):
+                            raise OSError("reply archive directory changed during creation")
+                        archive_fd = os.open(
+                            filename,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                            dir_fd=directory_fd,
+                        )
+                        archive_stat = os.fstat(archive_fd)
+                        expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                        if (
+                            not stat.S_ISREG(archive_stat.st_mode)
+                            or archive_stat.st_uid != expected_uid
+                            or archive_stat.st_nlink != 1
+                            or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
+                        ):
+                            raise OSError("reply archive has unexpected type, owner, link count, or identity")
+                        os.fchmod(archive_fd, 0o600)
+                        os.fsync(archive_fd)
+                        os.fsync(directory_fd)
+                    finally:
+                        if archive_fd is not None:
+                            os.close(archive_fd)
                 finally:
-                    if archive_fd is not None:
-                        os.close(archive_fd)
+                    if created_fd is not None:
+                        os.close(created_fd)
+            else:
+                timestamp = datetime.now().strftime("%H%M%S")
+                seq = 0
+                created_fd = None
+                try:
+                    while True:
+                        suffix = "" if seq == 0 else "-%d" % seq
+                        filename = "reply-%s-%s%s.md" % (short, timestamp, suffix)
+                        rel = "replies/" + filename
+                        path = os.path.join(replies_dir, filename)
+                        try:
+                            if directory_fd is not None:
+                                created_identity, created_fd = _atomic_create_exclusive_at(
+                                    directory_fd, filename, archive_text
+                                )
+                            else:
+                                _atomic_create_exclusive(path, archive_text)
+                                created_identity = None
+                            break
+                        except FileExistsError:
+                            seq += 1
+                    if directory_fd is not None:
+                        archive_fd = None
+                        try:
+                            current_directory_stat = os.stat(replies_dir, follow_symlinks=False)
+                            opened_directory_stat = os.fstat(directory_fd)
+                            if (
+                                not stat.S_ISDIR(current_directory_stat.st_mode)
+                                or (current_directory_stat.st_dev, current_directory_stat.st_ino)
+                                != (opened_directory_stat.st_dev, opened_directory_stat.st_ino)
+                            ):
+                                raise OSError("reply archive directory changed during creation")
+                            archive_fd = os.open(
+                                filename,
+                                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0),
+                                dir_fd=directory_fd,
+                            )
+                            archive_stat = os.fstat(archive_fd)
+                            expected_uid = os.geteuid() if hasattr(os, "geteuid") else archive_stat.st_uid
+                            if (
+                                not stat.S_ISREG(archive_stat.st_mode)
+                                or archive_stat.st_uid != expected_uid
+                                or archive_stat.st_nlink != 1
+                                or (archive_stat.st_dev, archive_stat.st_ino) != created_identity
+                            ):
+                                raise OSError(
+                                    "reply archive has unexpected type, owner, link count, or identity"
+                                )
+                            os.fchmod(archive_fd, 0o600)
+                            os.fsync(archive_fd)
+                            os.fsync(directory_fd)
+                        finally:
+                            if archive_fd is not None:
+                                os.close(archive_fd)
+                finally:
+                    if created_fd is not None:
+                        os.close(created_fd)
+    
         finally:
-            if created_fd is not None:
-                os.close(created_fd)
             if directory_fd is not None:
                 os.close(directory_fd)
         print("saved reply -> %s (%d chars)" % (rel, len(text)), flush=True)
@@ -8133,7 +8231,7 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             "OUTCOME_UNKNOWN", "reply archive is outside the trusted replies directory", True
         )
     if not re.fullmatch(
-        r"reply-[0-9a-f]{8}-[0-9]{6}(?:-[0-9]+)?\.md",
+        r"reply-[0-9a-f]{8}-(?:[0-9]{6}(?:-[0-9]+)?|create-[0-9a-f]{32})\.md",
         os.path.basename(archive_path),
     ):
         raise WorkItemSubmitEvidenceError(
@@ -8331,7 +8429,7 @@ def _verify_work_item_mapping(
     return assistant_message_id
 
 
-def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, submitted_at, conversation_id=None):
+def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, submitted_at, conversation_id=None, archive_key=None):
     """GET-only reconciliation for an accepted session.create POST.
 
     A candidate is accepted only when its mapping contains the exact durable
@@ -8478,7 +8576,7 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
     matched_conversation_id, matched_reply = matches[0]
     api._last_reply_text = matched_reply
     prompt_label = os.path.basename(os.fspath(prompt_file))
-    archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply)
+    archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply, archive_key=archive_key) if archive_key is not None else api.save_reply(matched_conversation_id, prompt_label, matched_reply)
     if not archive_path:
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True
