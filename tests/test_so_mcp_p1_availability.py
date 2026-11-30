@@ -1375,3 +1375,43 @@ class TestRunOperationPreSubmitRetries(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+class TestReadOnlyVaultRuntimeSeparation(unittest.TestCase):
+    def test_chatgpt_api_separates_readonly_credentials_from_runtime(self):
+        import importlib.util
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            script = Path(__file__).resolve().parents[1] / "scripts" / "chatgpt_send.py"
+            spec = importlib.util.spec_from_file_location("chatgpt_send_readonly_regression", script)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+
+            auth_base = tmp_path / "readonly-auth"
+            runtime_base = tmp_path / "writable-runtime"
+            account_dir = auth_base / "accounts" / "acct1"
+            account_dir.mkdir(parents=True)
+            runtime_base.mkdir()
+            (account_dir / "cookies.json").write_text(json.dumps([]), encoding="utf-8")
+            (account_dir / "access_token.txt").write_text("test-token", encoding="utf-8")
+
+            auth_base.chmod(0o500)
+            try:
+                with mock.patch.object(module, "AUTH_BASE", str(auth_base)), \
+                     mock.patch.object(module, "BASE", str(runtime_base)), \
+                     mock.patch.object(module, "resolve_proxy_info", return_value={"url": "http://127.0.0.1:17891", "source": "test"}), \
+                     mock.patch.object(module, "require_proxy", return_value="http://127.0.0.1:17891"):
+                    api = module.ChatGPTAPI(account="acct1")
+                self.assertEqual(api.cookies, [])
+                self.assertEqual(api.token, "test-token")
+                expected_runtime = runtime_base / "accounts" / "acct1"
+                self.assertEqual(Path(api.base_dir), expected_runtime)
+                for directory in ("replies", "conv-api", "timeouts"):
+                    path = Path(api.base_dir) / directory
+                    path.mkdir(parents=True, exist_ok=True)
+                    self.assertTrue(path.is_dir())
+                self.assertTrue((account_dir / "cookies.json").is_file())
+                self.assertTrue((account_dir / "access_token.txt").is_file())
+            finally:
+                auth_base.chmod(0o700)

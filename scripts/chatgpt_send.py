@@ -5064,20 +5064,34 @@ def _filter_openai_cookies(cookies):
 
 class ChatGPTAPI:
     def __init__(self, base_dir=None, account="default"):
-        # CHATGPT_AUTH_DIR selects credential/cache root; account data stays isolated.
+        # Credentials may live in a read-only vault; runtime artifacts must
+        # remain under the writable runtime root.
         root = os.path.abspath(base_dir or _auth_base())
         if account not in ("default", "nologin") and not _is_account_identity(account):
             raise ValueError("account must be default, nologin, or acctN")
-        b = _account_credentials_dir(account, root)
+
+        cred_dir = _account_credentials_dir(account, root)
+
+        if base_dir is not None:
+            # Explicit base_dir preserves standalone CLI and test semantics.
+            runtime_dir = cred_dir
+        elif AUTH_BASE and os.path.abspath(AUTH_BASE) != os.path.abspath(BASE):
+            runtime_dir = os.path.join(
+                os.path.abspath(BASE), "accounts", account
+            )
+        else:
+            runtime_dir = cred_dir
+
         self.account = account
-        self.base_dir = b
-        self.is_anon = account == "nologin"  # 匿名态：走 /backend-anon/，POST 需浏览器过 Turnstile
+        self.base_dir = runtime_dir
+        self.is_anon = account == "nologin"
         self.anon = None
+
         if account == "nologin":
             self.cookies, self.token, self.cookie = [], "", ""
         else:
-            ck_path = os.path.join(b, "cookies.json")
-            tk_path = os.path.join(b, "access_token.txt")
+            ck_path = os.path.join(cred_dir, "cookies.json")
+            tk_path = os.path.join(cred_dir, "access_token.txt")
             with open(ck_path, encoding="utf-8") as f:
                 self.cookies = json.load(f)
             with open(tk_path, encoding="utf-8") as f:
@@ -7820,10 +7834,37 @@ def _send_prompt_impl(
     if new_chat:
         tail = None  # 新会话无 parent
     else:
-        if callable(getattr(api, "live_tail_once", None)):
-            tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
+        raw = None
+        prefetched_conv_id = getattr(api, "_prefetched_tail_conv_id", None)
+        prefetched_raw = getattr(api, "_prefetched_tail_raw", None)
+
+        if prefetched_conv_id == conv_id and prefetched_raw:
+            raw = prefetched_raw
+            tail = getattr(api, "_prefetched_tail", None)
+            if not tail:
+                tail_parser = getattr(api, "tail_from_mapping", None)
+                if not callable(tail_parser):
+                    tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
+                if callable(tail_parser):
+                    tail = tail_parser(raw)
         else:
-            tail, raw = api.live_tail(conv_id, tries=2)
+            if callable(getattr(api, "live_tail_once", None)):
+                tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
+                if not tail and raw:
+                    tail_parser = getattr(api, "tail_from_mapping", None)
+                    if not callable(tail_parser):
+                        tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
+                    if callable(tail_parser):
+                        tail = tail_parser(raw)
+            else:
+                tail, raw = api.live_tail(conv_id, tries=2)
+                if not tail and raw:
+                    tail_parser = getattr(api, "tail_from_mapping", None)
+                    if not callable(tail_parser):
+                        tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
+                    if callable(tail_parser):
+                        tail = tail_parser(raw)
+
         if not tail:
             tail = api.cached_tail(conv_id)
             print("using cached tail:", tail, flush=True)

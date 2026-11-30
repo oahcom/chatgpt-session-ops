@@ -622,6 +622,111 @@ jobs:
           fi
           echo "e2e ran ${RAN} tests against ${RESOLVED_BIN}"
 
+  cross-repo-contract:
+    name: cross-repository contract (pinned MA)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Require MA checkout credential
+        shell: bash
+        env:
+          MA_TOKEN: ${{ secrets.MA_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MA_TOKEN}" ]; then
+            echo "::error::MA_CHECKOUT_TOKEN is required for the cross-repository contract gate"
+            exit 1
+          fi
+
+      - name: Checkout MA at adjudicated immutable SHA
+        shell: bash
+        env:
+          MA_TOKEN: ${{ secrets.MA_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone --no-checkout \
+            "https://x-access-token:${MA_TOKEN}@github.com/oahcom/ai-memory-adapter.git" ma
+          git -C ma checkout --detach 9a98aba9a654f410fe5ac505f71b680204c20561
+
+          ACTUAL="$(git -C ma rev-parse HEAD)"
+          EXPECTED="9a98aba9a654f410fe5ac505f71b680204c20561"
+
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "::error::MA pin mismatch: expected ${EXPECTED}, got ${ACTUAL}"
+            exit 1
+          fi
+
+          test -f ma/scripts/workitem_scheduler.py
+          test -f ma/src/bin/memory-stdio.rs
+          echo "MA_PIN_VERIFIED=${ACTUAL}"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build pinned real memory-stdio
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --manifest-path ma/Cargo.toml --bin memory-stdio
+
+          BIN="${GITHUB_WORKSPACE}/ma/target/release/memory-stdio"
+
+          if [ ! -x "${BIN}" ]; then
+            echo "::error::release memory-stdio binary missing or not executable"
+            exit 1
+          fi
+
+          echo "MA_MEMORY_STDIO=${BIN}" >> "${GITHUB_ENV}"
+          echo "Built pinned memory-stdio: ${BIN}"
+
+      - name: Run cross-repository contract tests
+        shell: bash
+        env:
+          MA_REPO: ${{ github.workspace }}/ma
+          MA_MEMORY_STDIO: ${{ github.workspace }}/ma/target/release/memory-stdio
+        run: |
+          set -euo pipefail
+
+          python -m unittest discover \
+            -s integration/cross_repo_contract \
+            -p 'test_cross_repo_contract.py' \
+            -v 2>&1 | tee cross-repo-contract.log
+
+      - name: Require non-empty cross-repository test execution and zero skips
+        shell: bash
+        run: |
+          python - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          output = Path("cross-repo-contract.log").read_text(encoding="utf-8", errors="replace")
+          ran = re.search(r"^Ran (\d+) tests?(?:\s+in\b.*)?$", output, re.MULTILINE)
+          if ran is None:
+              sys.exit("cross-repo suite has no unittest execution summary")
+
+          count = int(ran.group(1))
+          if count < 6:
+              sys.exit(f"cross-repo suite ran only {count} tests; expected at least 6")
+          if not re.search(r"^OK$", output, re.MULTILINE):
+              sys.exit("cross-repo suite did not finish with OK")
+          for forbidden in (
+              "FAILED",
+              "ERROR:",
+              "skipped=",
+              "expected failures=",
+              "unexpected successes=",
+          ):
+              if forbidden in output:
+                  sys.exit(f"cross-repo suite output contains forbidden marker: {forbidden}")
+
+          print(f"cross_repo_ran={count} skipped=0")
+          PY
+
   windows-memory-adapter-client:
     name: Windows Memory Adapter client
     runs-on: windows-latest

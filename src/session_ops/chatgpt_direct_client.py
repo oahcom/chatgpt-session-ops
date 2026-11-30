@@ -1856,7 +1856,10 @@ class ChatGPTDirectClient:
             # the terminal-event trigger in its own committed transaction.
             self._notify_events_dispatcher()
 
-    def _retry_not_submitted_create(self, conn, existing, prompt, prompt_path=None):
+    def _retry_not_submitted_create(
+        self, conn, existing, prompt, prompt_path=None, *,
+        created_prompt_paths=None,
+    ):
         """Append a fresh Attempt inside the caller-owned admission transaction."""
         if not conn.in_transaction:
             raise SessionOpsError(
@@ -1878,7 +1881,10 @@ class ChatGPTDirectClient:
         if not prior or prior["state"] != "NOT_SUBMITTED":
             return False
         created = _now()
-        prompt_path = prompt_path or self._write_prompt(prompt)
+        if prompt_path is None:
+            prompt_path = self._write_prompt(prompt)
+            if created_prompt_paths is not None:
+                created_prompt_paths.append(prompt_path)
         attempt_id = "sca_" + uuid.uuid4().hex
         conn.execute(
             "INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
@@ -1900,7 +1906,13 @@ class ChatGPTDirectClient:
             )
         return True
 
-    def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
+    def _enqueue_locked(
+        self, conn, *, principal_id, tenant_id, operation, arguments,
+        idempotency_key, created_prompt_paths, existing_checked=False,
+    ):
+        """Admit one job inside the caller-owned SQLite transaction."""
+        if not conn.in_transaction:
+            raise SessionOpsError("CONFLICT", "locked enqueue requires an active transaction")
         if getattr(self, "_closed", False):
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
         if operation not in ("session.create", "session.send"):
@@ -1918,42 +1930,43 @@ class ChatGPTDirectClient:
         # Idempotent retries return the original job even if account health has
         # changed since it was accepted. New creates are preflighted before a
         # prompt file or queued job is created.
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
-            if existing:
-                if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
-                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
-                    receipt = conn.execute(
-                        "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
+        existing = conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (tenant_id, principal_id, idempotency_key),
+        ).fetchone()
+        if existing:
+            if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
+                raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+            if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
+                receipt = conn.execute(
+                    "SELECT state,submitted_at,http_status,user_message_id "
+                    "FROM chatgpt_session_create_receipts WHERE job_id=? "
+                    "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs "
+                    "WHERE job_id=chatgpt_session_create_receipts.job_id)",
+                    (existing["job_id"],),
+                ).fetchone()
+                if (receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                    and receipt["submitted_at"] and receipt["http_status"] == 200
+                    and receipt["user_message_id"]):
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                        "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
                         (existing["job_id"],),
+                    )
+                    existing = conn.execute(
+                        "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
                     ).fetchone()
-                    if (
-                        receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                        and receipt["submitted_at"] and receipt["http_status"] == 200
-                        and receipt["user_message_id"]
-                    ):
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                            "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                            (existing["job_id"],),
-                        )
-                        existing = conn.execute(
-                            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                        ).fetchone()
-                if self._retry_not_submitted_create(conn, existing, args.get("prompt", "ping")):
-                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
-                conn.commit()
-                if existing["status"] == "queued":
-                    # A prior worker may have exhausted bounded claim retries
-                    # while the database was busy. For accepted creates the
-                    # worker sees the durable HTTP-200 receipt and performs GET only.
-                    self._executor.submit(self._execute_job, existing["job_id"])
-                return self._job_payload(existing)
+            if self._retry_not_submitted_create(
+                conn, existing, args.get("prompt", "ping"),
+                created_prompt_paths=created_prompt_paths,
+            ):
+                existing = conn.execute(
+                    "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
+                ).fetchone()
+            return self._job_payload(existing)
         if operation == "session.create":
-            self._validate_create_account(requested_account)
+            if not existing_checked:
+                self._validate_create_account(requested_account)
         else:
             conversation_id = args.get("conversation_id")
             if not conversation_id:
@@ -1964,79 +1977,112 @@ class ChatGPTDirectClient:
             if owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
+        outstanding = conn.execute(
+            "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+        ).fetchone()[0]
+        if outstanding >= self.max_queue_size:
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
+            )
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
+        if prompt_path:
+            created_prompt_paths.append(prompt_path)
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
-        existing_payload = None
-        existing_job_id = None
-        with self._db_lock, self._connect() as conn:
-            # Serialize capacity check + insert across concurrent MCP requests.
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute("""SELECT * FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?""", (tenant_id, principal_id, idempotency_key)).fetchone()
-            if existing:
-                if prompt_path:
-                    Path(prompt_path).unlink(missing_ok=True)
-                if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
-                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
-                    receipt = conn.execute(
-                        "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=chatgpt_session_create_receipts.job_id)",
-                        (existing["job_id"],),
-                    ).fetchone()
-                    if (
-                        receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                        and receipt["submitted_at"] and receipt["http_status"] == 200
-                        and receipt["user_message_id"]
-                    ):
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                            "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                            (existing["job_id"],),
-                        )
-                        existing = conn.execute(
-                            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                        ).fetchone()
-                if self._retry_not_submitted_create(conn, existing, prompt):
-                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
-                existing_payload = self._job_payload(existing)
-                if existing["status"] == "queued":
-                    existing_job_id = existing["job_id"]
-            else:
-                outstanding = conn.execute(
-                    "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
-                ).fetchone()[0]
-                if outstanding >= self.max_queue_size:
-                    if prompt_path:
-                        Path(prompt_path).unlink(missing_ok=True)
-                    raise SessionOpsError(
-                        "RESOURCE_EXHAUSTED",
-                        f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
-                    )
-                conn.execute("""INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash)
-                    VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""", (job_id, tenant_id, principal_id, operation, idempotency_key, args.get("conversation_id"), requested_account, prompt_path, created, payload_hash))
-                if operation == "session.create":
-                    aid = "sca_" + uuid.uuid4().hex
-                    conn.execute("INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
-                                 (aid, job_id, created))
-                    conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
-                                 (aid, job_id, tenant_id, principal_id, requested_account, created))
-                    conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
-            conn.commit()
-        if existing_payload is not None:
-            if existing_job_id is not None:
-                try:
-                    self._executor.submit(self._execute_job, existing_job_id)
-                except RuntimeError:
-                    pass
-            return existing_payload
+        conn.execute(
+            """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
+               conversation_id,requested_account,prompt_path,created_at,payload_hash)
+               VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""",
+            (job_id, tenant_id, principal_id, operation, idempotency_key,
+             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash),
+        )
+        if operation == "session.create":
+            aid = "sca_" + uuid.uuid4().hex
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)",
+                (aid, job_id, created),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) "
+                "VALUES(?,?,?,?,?,'PREPARED',?)",
+                (aid, job_id, tenant_id, principal_id, requested_account, created),
+            )
+            conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
+        return {
+            "job_id": job_id, "operation": operation, "status": "queued",
+            "created_at": created, "conversation_id": args.get("conversation_id"),
+        }
+
+    def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
+        created_prompt_paths = []
         try:
-            self._executor.submit(self._execute_job, job_id)
-        except RuntimeError:
-            # Shutdown raced with admission after the durable insert. Leave the
-            # job queued for restart recovery rather than dropping or replaying it.
-            pass
-        return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
+            # Phase 1: idempotency lookup under the lock. A hit must not re-run
+            # account preflight, and it returns the original job unchanged.
+            result = None
+            with self._db_lock:
+                conn = self._connect()
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    existing = conn.execute(
+                        "SELECT 1 FROM chatgpt_jobs "
+                        "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+                        (tenant_id, principal_id, idempotency_key),
+                    ).fetchone()
+                    if existing:
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
+                    conn.commit()
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+
+            if result is None:
+                # Phase 2: preflight outside _db_lock so concurrent creates can
+                # reach the account check together instead of serializing on it.
+                if operation == "session.create":
+                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+
+                # Phase 3: recheck idempotency and insert atomically. A job
+                # inserted by a racing caller is returned through the normal
+                # idempotent path instead of being duplicated.
+                with self._db_lock:
+                    conn = self._connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+        except BaseException:
+            for path in created_prompt_paths:
+                Path(path).unlink(missing_ok=True)
+            raise
+        if result.get("status") == "queued":
+            try:
+                self._executor.submit(self._execute_job, result["job_id"])
+            except RuntimeError:
+                pass
+            self._notify_job_waiters()
+        return result
 
     @staticmethod
     def _canonical_uuid4(value: str, field: str) -> str:
@@ -3585,78 +3631,178 @@ class ChatGPTDirectClient:
         )
 
     def _reconcile_session_create(self, row, conversation_id=None):
-        """Recover an accepted create exclusively through GET and exact identity proof."""
+        """Recover an accepted create through GET under the account submit lock."""
+        job_id = row["job_id"]
+        attempt_id = row["active_attempt_id"]
+
+        # Read only enough to select the account lock. Do not hold a DB lock
+        # while acquiring the account lock.
         with self._connect() as conn:
-            receipt = conn.execute(
+            initial_receipt = conn.execute(
                 "SELECT account,state,user_message_id,submitted_at,http_status "
                 "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
-                (row["job_id"], row["active_attempt_id"]),
+                (job_id, attempt_id),
             ).fetchone()
+
         if (
-            not receipt or receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
-            or not receipt["submitted_at"] or receipt["http_status"] != 200
-            or not receipt["user_message_id"] or not receipt["account"]
+            not initial_receipt
+            or initial_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
+            or not initial_receipt["submitted_at"]
+            or initial_receipt["http_status"] != 200
+            or not initial_receipt["user_message_id"]
+            or not initial_receipt["account"]
         ):
-            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create has no durable HTTP-200 recovery checkpoint")
-        prompt_path = row["prompt_path"]
-        if not prompt_path:
-            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create recovery prompt was not retained")
-        api = self._cli.ChatGPTAPI(account=receipt["account"])
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "session.create has no durable HTTP-200 recovery checkpoint",
+            )
+
+        account = initial_receipt["account"]
+        api = None
+
         try:
-            prompt_text = self._cli.load_prompt_text(prompt_path)
-            result = self._cli.reconcile_session_create(
-                api, prompt_path, prompt_text, receipt["user_message_id"],
-                receipt["submitted_at"], conversation_id=conversation_id,
-                archive_key=hashlib.sha256(row["job_id"].encode("utf-8")).hexdigest()[:32],
-            )
-            if result.get("account") != receipt["account"] or not result.get("conversation_id"):
-                raise SessionOpsError("OUTCOME_UNKNOWN", "session.create GET reconciliation identity mismatch")
-            try:
-                existing_owner = self._owner(
-                    result["conversation_id"], row["tenant_id"], row["principal_id"]
+            with self._get_account_submit_lock(account):
+                # Re-read both durable records after acquiring the same lock
+                # used by session.create POST. The initial receipt is only a
+                # lock-selection hint and is never used as recovery authority.
+                with self._connect() as conn:
+                    current_job = conn.execute(
+                        "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                    receipt = conn.execute(
+                        "SELECT account,state,user_message_id,submitted_at,http_status "
+                        "FROM chatgpt_session_create_receipts "
+                        "WHERE job_id=? AND attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+
+                if (
+                    current_job is None
+                    or current_job["active_attempt_id"] != attempt_id
+                    or current_job["status"] != "running"
+                    or receipt is None
+                    or receipt["account"] != account
+                    or receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                    or not receipt["submitted_at"]
+                    or receipt["http_status"] != 200
+                    or not receipt["user_message_id"]
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create recovery checkpoint changed before reconciliation",
+                    )
+
+                prompt_path = current_job["prompt_path"]
+                if not prompt_path:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create recovery prompt was not retained",
+                    )
+
+                api = self._cli.ChatGPTAPI(account=account)
+                prompt_text = self._cli.load_prompt_text(prompt_path)
+                result = self._cli.reconcile_session_create(
+                    api,
+                    prompt_path,
+                    prompt_text,
+                    receipt["user_message_id"],
+                    receipt["submitted_at"],
+                    conversation_id=conversation_id,
+                    archive_key=hashlib.sha256(
+                        job_id.encode("utf-8")
+                    ).hexdigest()[:32],
                 )
-            except SessionOpsError as exc:
-                if exc.code != "NOT_FOUND":
-                    raise
-                existing_owner = None
-            if existing_owner is not None and existing_owner.get("account") != receipt["account"]:
-                raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create conversation ID is already bound to a different account",
+
+                if (
+                    result.get("account") != account
+                    or not result.get("conversation_id")
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create GET reconciliation identity mismatch",
+                    )
+
+                try:
+                    existing_owner = self._owner(
+                        result["conversation_id"],
+                        current_job["tenant_id"],
+                        current_job["principal_id"],
+                    )
+                except SessionOpsError as exc:
+                    if exc.code != "NOT_FOUND":
+                        raise
+                    existing_owner = None
+
+                if (
+                    existing_owner is not None
+                    and existing_owner.get("account") != account
+                ):
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create conversation ID is already bound to a different account",
+                    )
+
+                self._store_owner(
+                    result["conversation_id"],
+                    current_job["tenant_id"],
+                    current_job["principal_id"],
+                    account,
                 )
-            self._store_owner(
-                result["conversation_id"], row["tenant_id"], row["principal_id"], receipt["account"]
-            )
-            stored_owner = self._owner(
-                result["conversation_id"], row["tenant_id"], row["principal_id"]
-            )
-            if stored_owner.get("account") != receipt["account"]:
-                raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create conversation ID is already bound to a different account",
+                stored_owner = self._owner(
+                    result["conversation_id"],
+                    current_job["tenant_id"],
+                    current_job["principal_id"],
                 )
-            with self._db_lock, self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                updated = conn.execute(
-                    "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,"
-                    "archive_path=?,archive_sha256=?,archive_size=? "
-                    "WHERE job_id=? AND attempt_id=? AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
-                    "AND account=? AND user_message_id=? AND http_status=200",
-                    (result["conversation_id"], result["archive_path"], result["archive_sha256"],
-                     result["archive_size"], row["job_id"], row["active_attempt_id"], receipt["account"], receipt["user_message_id"]),
-                )
-                if updated.rowcount != 1:
-                    raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed during finalization")
-                conn.execute("COMMIT")
-            return result
+                if stored_owner.get("account") != account:
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create conversation ID is already bound to a different account",
+                    )
+
+                # Account lock is already held. The only nested lock order
+                # permitted here is acct_lock -> _db_lock.
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    updated = conn.execute(
+                        "UPDATE chatgpt_session_create_receipts "
+                        "SET state='FINALIZED',conversation_id=?,archive_path=?,"
+                        "archive_sha256=?,archive_size=? "
+                        "WHERE job_id=? AND attempt_id=? "
+                        "AND state IN ('SUBMITTED','OUTCOME_UNKNOWN') "
+                        "AND account=? AND user_message_id=? "
+                        "AND submitted_at=? AND http_status=200",
+                        (
+                            result["conversation_id"],
+                            result["archive_path"],
+                            result["archive_sha256"],
+                            result["archive_size"],
+                            job_id,
+                            attempt_id,
+                            account,
+                            receipt["user_message_id"],
+                            receipt["submitted_at"],
+                        ),
+                    )
+                    if updated.rowcount != 1:
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "session.create receipt changed during finalization",
+                        )
+                    conn.execute("COMMIT")
+
+                return result
+
         except SessionOpsError:
             raise
         except Exception as exc:
             raise SessionOpsError(
-                "OUTCOME_UNKNOWN", "session.create GET-only reconciliation failed", retryable=False
+                "OUTCOME_UNKNOWN",
+                "session.create GET-only reconciliation failed",
+                retryable=False,
             ) from exc
         finally:
-            session = getattr(api, "session", None)
+            session = getattr(api, "session", None) if api is not None else None
             close = getattr(session, "close", None)
             if callable(close):
                 close()
@@ -3738,9 +3884,65 @@ class ChatGPTDirectClient:
                 self._conv_locks[conversation_id] = lock
             return lock
 
+    @staticmethod
+    def _harvest_elapsed_seconds(
+        row: Any, now: datetime | None = None
+    ) -> float:
+        """Return elapsed wall-clock seconds since submission."""
+        keys = row.keys() if hasattr(row, "keys") else ()
+        value = (
+            (row["submitted_at"] if "submitted_at" in keys else None)
+            or (row["created_at"] if "created_at" in keys else None)
+        )
+        if not value:
+            return 0.0
+        try:
+            submitted = datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+            if submitted.tzinfo is None:
+                submitted = submitted.replace(tzinfo=timezone.utc)
+            current = now or datetime.now(timezone.utc)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+            return max(
+                0.0,
+                (current - submitted).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    @staticmethod
+    def _compute_harvest_backoff_seconds(
+        attempts: int,
+        elapsed_seconds: float,
+        *,
+        is_error: bool = False,
+    ) -> float:
+        """Adaptive polling: dense early probes, bounded later retries."""
+        attempts = max(1, int(attempts))
+        elapsed = max(0.0, float(elapsed_seconds))
+
+        if elapsed < 60.0:
+            early = (2.0, 3.0, 4.0, 5.0, 5.0, 6.0)
+            delay = early[min(attempts - 1, len(early) - 1)]
+        elif elapsed < 120.0:
+            delay = min(12.0, 6.0 + (attempts - 6) * 0.5)
+        elif elapsed < 180.0:
+            delay = min(12.0, 8.0 + (attempts - 12) * 0.5)
+        else:
+            delay = min(20.0, 10.0 + (attempts - 18) * 0.5)
+
+        if is_error:
+            delay = min(25.0, delay + 5.0)
+
+        return max(2.0, min(25.0 if is_error else 20.0, delay))
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
+                # Clear before querying so a concurrent wakeup is not lost.
+                self._harvest_wakeup.clear()
                 self._sweep_stuck_submitting_jobs()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
@@ -3757,18 +3959,51 @@ class ChatGPTDirectClient:
                         if self._closed:
                             break
                         self._harvest_one(row)
-                self._harvest_wakeup.wait(timeout=1.5)
-                self._harvest_wakeup.clear()
+                if self._closed:
+                    break
+                if self._harvest_wakeup.is_set():
+                    continue
+
+                wait_seconds = 1.0
+                next_due = None
+                if not self._closed and not self._harvest_wakeup.is_set():
+                    with self._db_lock, self._connect() as conn:
+                        next_row = conn.execute(
+                            """SELECT MIN(harvest_after) AS next_due
+                               FROM chatgpt_jobs
+                               WHERE status='running' AND phase='harvesting'"""
+                        ).fetchone()
+                    next_due = next_row["next_due"] if next_row else None
+                if self._harvest_wakeup.is_set():
+                    continue
+                if next_due:
+                    try:
+                        due_at = datetime.fromisoformat(
+                            str(next_due).replace("Z", "+00:00")
+                        )
+                        if due_at.tzinfo is None:
+                            due_at = due_at.replace(tzinfo=timezone.utc)
+                        wait_seconds = min(
+                            1.0,
+                            max(
+                                0.05,
+                                (due_at - datetime.now(timezone.utc)).total_seconds(),
+                            ),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        wait_seconds = 0.25
+
+                self._harvest_wakeup.wait(timeout=wait_seconds)
             except Exception:
                 logger.exception("chatgpt_harvest_loop_error")
-                self._harvest_wakeup.wait(timeout=2.0)
-                self._harvest_wakeup.clear()
+                self._harvest_wakeup.wait(timeout=1.0)
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
         account = row["resolved_account"]
         attempts = int(row["harvest_attempts"] or 0) + 1
+        elapsed_seconds = self._harvest_elapsed_seconds(row)
         if not conversation_id or not account:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
@@ -3780,10 +4015,29 @@ class ChatGPTDirectClient:
                 self._notify_events_dispatcher()
             self._notify_job_waiters()
             return
-        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
-        if cooldown_until > time.time():
-            return
-        if attempts > 140:
+        try:
+            max_attempts = int(
+                getattr(
+                    self,
+                    "_harvest_max_attempts",
+                    os.getenv("SO_MCP_HARVEST_MAX_ATTEMPTS", "140"),
+                )
+            )
+        except (TypeError, ValueError):
+            max_attempts = 140
+        max_attempts = max(1, max_attempts)
+        try:
+            max_seconds = float(
+                getattr(
+                    self,
+                    "_harvest_max_seconds",
+                    os.getenv("SO_MCP_HARVEST_MAX_SECONDS", "1800"),
+                )
+            )
+        except (TypeError, ValueError):
+            max_seconds = 1800.0
+        max_seconds = max(1.0, max_seconds)
+        if attempts > max_attempts or elapsed_seconds >= max_seconds:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
                 cur = conn.execute(
@@ -3793,7 +4047,14 @@ class ChatGPTDirectClient:
             if cur.rowcount == 1:
                 self._notify_events_dispatcher()
             self._notify_job_waiters()
-            logger.warning("chatgpt_harvest_timeout job_id=%s account=%s conv_id=%s attempts=%d", job_id, account, conversation_id, attempts)
+            logger.warning(
+                "chatgpt_harvest_timeout job_id=%s account=%s "
+                "conv_id=%s attempts=%d elapsed_seconds=%.1f",
+                job_id, account, conversation_id, attempts, elapsed_seconds,
+            )
+            return
+        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
+        if cooldown_until > time.time():
             return
         try:
             api = self._cli.ChatGPTAPI(account=account)
@@ -3837,7 +4098,9 @@ class ChatGPTDirectClient:
                     self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
-            backoff_s = min(20, 3 + attempts * 2)
+            backoff_s = self._compute_harvest_backoff_seconds(
+                attempts, elapsed_seconds
+            )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -3845,7 +4108,9 @@ class ChatGPTDirectClient:
                     (attempts, next_ts, job_id),
                 )
         except Exception as exc:
-            backoff_s = min(30, 5 + attempts * 2)
+            backoff_s = self._compute_harvest_backoff_seconds(
+                attempts, elapsed_seconds, is_error=True
+            )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -4115,14 +4380,18 @@ class ChatGPTDirectClient:
                 "conversation ownership prevents account rotation",
                 retryable=True,
             )
+        api = self._cli.ChatGPTAPI(account=account)
         if self.enable_async_harvest:
             try:
-                hist_api = self._cli.ChatGPTAPI(account=account)
-                _ht, hist_raw, hist_status, _he = hist_api.live_tail_once(
+                _ht, hist_raw, hist_status, _he = api.live_tail_once(
                     conversation_id,
                     timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
                 )
                 if hist_status == 200 and hist_raw:
+                    # Reuse this response inside send_prompt instead of
+                    # performing another conversation-history GET.
+                    api._prefetched_tail_conv_id = conversation_id
+                    api._prefetched_tail_raw = hist_raw
                     hist_rows, _hc = self._cli._scan_mapping(hist_raw)
                     base_asst_count = sum(
                         1 for _m, role, txt in hist_rows if role == "assistant" and isinstance(txt, str)
@@ -4134,15 +4403,19 @@ class ChatGPTDirectClient:
                         )
             except Exception:
                 pass
+        if self.enable_async_harvest:
+            api.fast_submit = True
+            api.last_fast_submit_acked = False
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
         with conv_lock, acct_lock:
             retry_number = 0
             while True:
-                api = self._cli.ChatGPTAPI(account=account)
-                if self.enable_async_harvest:
-                    api.fast_submit = True
-                    api.last_fast_submit_acked = False
+                if retry_number > 0:
+                    api = self._cli.ChatGPTAPI(account=account)
+                    if self.enable_async_harvest:
+                        api.fast_submit = True
+                        api.last_fast_submit_acked = False
                 send_exception = None
                 try:
                     status, path, conv = self._cli.send_prompt(
@@ -4155,8 +4428,13 @@ class ChatGPTDirectClient:
                         failure_status = getattr(api, "last_status", 0)
                     status = failure_status
 
-                transient = self._is_pre_submit_transient_requirements_failure(
-                    api, status
+                failure_status = getattr(api, "last_failure_status", None)
+                effective_status = status if failure_status is None else failure_status
+                transient = (
+                    self._is_pre_submit_transient_requirements_failure(
+                        api, status
+                    )
+                    and effective_status == 0
                 )
                 may_retry = (
                     transient
@@ -4252,7 +4530,11 @@ class ChatGPTDirectClient:
         timeout_seconds=180,
         wait_mode="all",
         include_reply=True,
+        wait_cursor=None,
     ):
+        import base64
+        import binascii
+
         started = time.monotonic()
         if (
             isinstance(job_ids, (str, bytes))
@@ -4272,8 +4554,65 @@ class ChatGPTDirectClient:
         if not isinstance(include_reply, bool):
             raise SessionOpsError("INVALID_ARGUMENT", "include_reply must be a boolean")
 
-        for jid in job_ids:
+        canonical_job_ids = sorted(job_ids)
+        cursor_versions = None
+        if wait_cursor is not None:
+            try:
+                if (
+                    not isinstance(wait_cursor, str)
+                    or not 1 <= len(wait_cursor) <= 512
+                    or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
+                ):
+                    raise ValueError("invalid cursor encoding")
+                padded = wait_cursor + ("=" * ((4 - len(wait_cursor) % 4) % 4))
+                decoded = base64.b64decode(
+                    padded.encode("ascii"),
+                    altchars=b"-_",
+                    validate=True,
+                )
+                cursor_payload = json.loads(decoded.decode("utf-8"))
+                if (
+                    not isinstance(cursor_payload, dict)
+                    or set(cursor_payload) != {
+                        "v",
+                        "tenant_id",
+                        "principal_id",
+                        "job_ids",
+                        "terminal_versions",
+                    }
+                    or cursor_payload["v"] != 1
+                    or isinstance(cursor_payload["v"], bool)
+                    or cursor_payload["tenant_id"] != tenant_id
+                    or cursor_payload["principal_id"] != principal_id
+                    or cursor_payload["job_ids"] != canonical_job_ids
+                    or not isinstance(cursor_payload["terminal_versions"], dict)
+                    or set(cursor_payload["terminal_versions"]) != set(canonical_job_ids)
+                ):
+                    raise ValueError("cursor identity or job set mismatch")
+                cursor_versions = cursor_payload["terminal_versions"]
+                if any(
+                    isinstance(version, bool)
+                    or not isinstance(version, int)
+                    or version < 0
+                    for version in cursor_versions.values()
+                ):
+                    raise ValueError("invalid terminal version watermark")
+            except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error):
+                raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor is invalid or does not match this caller and job set")
+
+        initial_snapshots = [
             self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
+            for jid in job_ids
+        ]
+        if cursor_versions is not None:
+            for job in initial_snapshots:
+                current_version = job.get("terminal_version")
+                if (
+                    isinstance(current_version, bool)
+                    or not isinstance(current_version, int)
+                    or current_version < cursor_versions[job["job_id"]]
+                ):
+                    raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor terminal version watermark is ahead of the current job")
 
         deadline = started + timeout_seconds
         terminal_states = frozenset(("succeeded", "failed"))
@@ -4328,21 +4667,53 @@ class ChatGPTDirectClient:
                 except Exception:
                     continue
 
+        terminal_versions = {}
+        for job in snapshots:
+            version = job.get("terminal_version")
+            if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "job terminal_version is malformed")
+            terminal_versions[job["job_id"]] = version
+
+        cursor_payload = {
+            "v": 1,
+            "tenant_id": tenant_id,
+            "principal_id": principal_id,
+            "job_ids": canonical_job_ids,
+            "terminal_versions": {
+                job_id: terminal_versions[job_id]
+                for job_id in canonical_job_ids
+            },
+        }
+        cursor_bytes = json.dumps(
+            cursor_payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        ).encode("utf-8")
+        next_cursor = base64.urlsafe_b64encode(cursor_bytes).decode("ascii").rstrip("=")
+
         elapsed = time.monotonic() - started
         return {
             "timed_out": timed_out,
             "wait_mode": wait_mode,
             "elapsed_seconds": round(elapsed, 3),
             "jobs": snapshots,
+            "wait_cursor": next_cursor,
+            "next_poll_after_ms": 1000 if timed_out else 0,
         }
 
     @staticmethod
     def _job_payload(row):
         result = dict(row)
         return {
-            "job_id": result["job_id"], "operation": result["operation"], "status": result["status"],
-            "conversation_id": result["conversation_id"], "created_at": result["created_at"],
-            "started_at": result["started_at"], "completed_at": result["completed_at"],
+            "job_id": result["job_id"],
+            "operation": result["operation"],
+            "status": result["status"],
+            "terminal_version": int(result["terminal_version"]),
+            "conversation_id": result["conversation_id"],
+            "created_at": result["created_at"],
+            "started_at": result["started_at"],
+            "completed_at": result["completed_at"],
             "result": json.loads(result["result_json"]) if result["result_json"] else None,
             "error": json.loads(result["error_json"]) if result["error_json"] else None,
             "outcome_unknown": bool(result["outcome_unknown"]),

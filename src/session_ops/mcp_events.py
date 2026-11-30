@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import sqlite3
@@ -33,6 +34,9 @@ from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_
 from src.session_ops.mcp_auth import (
     _PinnedHTTPSHandler,
     _resolve_validated_address,
+)
+from src.session_ops.event_consumer import (
+    DEFAULT_CONSUMER_ID, RECEIPT_TABLE, consume, ensure_receipt_schema,
 )
 
 MAX_EVENT_BYTES = 256 * 1024
@@ -215,6 +219,7 @@ class MCPEventsStore:
         # supported until a cross-process barrier exists.
         self._delivery_lock = _delivery_lock_for_database(database)
         self._dispatcher_wakeup: Callable[[], None] | None = None
+        self._enqueue_bridge: Any = None
         self.post_json = post_json or _post_public_https
         self.clock = clock
         self._metrics_lock = threading.Lock()
@@ -1162,6 +1167,72 @@ class MCPEventsStore:
             "deleted_verifications": deleted_verifications,
         }
 
+    def set_enqueue_bridge(self, bridge: Any) -> None:
+        """Install the in-process transactional WorkItem enqueue bridge."""
+        self._enqueue_bridge = bridge
+
+    def consume_pending(self, *, limit: int = 100) -> int:
+        """Consume a bounded outbox batch atomically; dispatch only after commit."""
+        bridge = self._enqueue_bridge
+        if bridge is None:
+            return 0
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+            raise ValueError("limit must be in 1..1000")
+        created_prompt_paths: list[str] = []
+        job_ids: list[str] = []
+        processed = 0
+        try:
+            with self._delivery_lock.delivery():
+                db = self._connect()
+                try:
+                    db.execute("BEGIN IMMEDIATE")
+                    ensure_receipt_schema(db)
+                    events = db.execute(
+                        f"""
+                        SELECT e.event_id, e.tenant_id, e.principal_id, e.name, e.data_json
+                        FROM event_outbox AS e
+                        LEFT JOIN {RECEIPT_TABLE} AS r
+                          ON r.event_id=e.event_id AND r.consumer_id=?
+                        WHERE r.event_id IS NULL OR r.state='retryable'
+                        ORDER BY e.created_at, e.event_id
+                        LIMIT ?
+                        """,
+                        (DEFAULT_CONSUMER_ID, limit),
+                    ).fetchall()
+                    for event in events:
+                        receipt = consume(
+                            db, event=event,
+                            enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
+                                conn, created_prompt_paths=created_prompt_paths, **kwargs
+                            ),
+                        )
+                        processed += 1
+                        if receipt["state"] == "enqueued" and receipt["job_id"]:
+                            job_ids.append(receipt["job_id"])
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    try:
+                        secure_sqlite_artifacts(self.database)
+                    finally:
+                        db.close()
+        except BaseException:
+            try:
+                bridge.on_rollback(created_prompt_paths)
+            except Exception:
+                logging.exception("WorkItem consumer rollback cleanup failed")
+            raise
+        if job_ids:
+            try:
+                bridge.on_commit(job_ids)
+            except Exception:
+                # The DB commit is durable. Never attempt to roll it back because
+                # post-commit dispatch or waiter notification failed.
+                logging.exception("WorkItem consumer post-commit dispatch failed")
+        return processed
+
     def deliver_pending(self, *, limit: int = 100, authorize: Any = None) -> int:
         with self._delivery_lock.delivery():
             return self._deliver_pending_locked(limit=limit, authorize=authorize)
@@ -1216,6 +1287,176 @@ class MCPEventsStore:
             "total_subscriber_backlog": int(backlog["total_backlog"] or 0),
         }
 
+    def reconcile_job_deliveries(
+        self,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        job_id: str,
+        retry_event_ids: tuple[str, ...] | list[str] = (),
+        limit: int = 64,
+        authorize: Any = None,
+    ) -> dict[str, Any]:
+        """Inspect a job's deliveries and optionally expedite eligible retries.
+
+        This is an internal operator API, not an unauthenticated MCP surface.
+        The caller must supply an authorization callback. Every returned
+        delivery is independently authorized before it is disclosed or
+        modified. Requeueing preserves event identity, generation and attempt
+        count; it only moves an eligible pending retry's due time to now.
+        """
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id is required")
+        if not isinstance(principal_id, str) or not principal_id:
+            raise ValueError("principal_id is required")
+        if not isinstance(job_id, str) or not job_id or len(job_id) > 128:
+            raise ValueError("job_id is invalid")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
+            raise ValueError("limit must be in 1..128")
+        if not callable(authorize):
+            raise PermissionError("delivery reconciliation requires authorization")
+
+        requested_ids = tuple(retry_event_ids)
+        if (
+            len(requested_ids) > 32
+            or any(
+                not isinstance(event_id, str)
+                or not event_id
+                or len(event_id) > 128
+                for event_id in requested_ids
+            )
+            or len(set(requested_ids)) != len(requested_ids)
+        ):
+            raise ValueError("retry_event_ids must contain at most 32 unique event IDs")
+
+        now = int(self.clock())
+        retryable_statuses = (408, 429, 599)
+        requeued: list[str] = []
+        deliveries: list[dict[str, Any]] = []
+
+        with self._delivery_lock.delivery():
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                rows = db.execute(
+                    """SELECT
+                           e.event_id, e.name, e.data_json, e.created_at,
+                           d.subscription_id, d.status, d.attempts,
+                           d.next_attempt_at, d.last_status, d.generation,
+                           d.lease_until,
+                           s.active AS subscription_active,
+                           s.generation AS subscription_generation,
+                           s.expires_at
+                       FROM event_outbox e
+                       JOIN event_deliveries d ON d.event_id=e.event_id
+                       JOIN event_subscriptions s ON s.id=d.subscription_id
+                       WHERE e.tenant_id=?
+                         AND e.principal_id=?
+                         AND json_extract(e.data_json,'$.job_id')=?
+                       ORDER BY e.created_at, e.event_id, d.subscription_id
+                       LIMIT ?""",
+                    (tenant_id, principal_id, job_id, limit),
+                ).fetchall()
+
+                visible_event_ids = set()
+                for row in rows:
+                    event_data = json.loads(row["data_json"])
+                    if authorize(
+                        tenant_id=tenant_id,
+                        principal_id=principal_id,
+                        event_name=row["name"],
+                        job_id=event_data.get("job_id"),
+                        work_item_id=event_data.get("work_item_id"),
+                        event_data=event_data,
+                    ) is not True:
+                        raise PermissionError("event resource is no longer accessible")
+
+                    visible_event_ids.add(row["event_id"])
+                    deliveries.append({
+                        "event_id": row["event_id"],
+                        "subscription_id": row["subscription_id"],
+                        "status": row["status"],
+                        "attempts": int(row["attempts"]),
+                        "next_attempt_at": int(row["next_attempt_at"]),
+                        "last_status": row["last_status"],
+                        "generation": int(row["generation"]),
+                        "lease_until": row["lease_until"],
+                    })
+
+                if not set(requested_ids).issubset(visible_event_ids):
+                    raise ValueError("one or more requested event IDs are unavailable")
+
+                for event_id in requested_ids:
+                    for row in rows:
+                        if row["event_id"] != event_id:
+                            continue
+
+                        last_status = row["last_status"]
+                        retryable = (
+                            last_status in retryable_statuses
+                            or (
+                                isinstance(last_status, int)
+                                and 500 <= last_status <= 599
+                            )
+                        )
+                        if (
+                            row["status"] != "pending"
+                            or int(row["attempts"]) >= MAX_DELIVERY_ATTEMPTS
+                            or not retryable
+                            or row["subscription_active"] != 1
+                            or row["subscription_generation"] != row["generation"]
+                            or (
+                                row["expires_at"] is not None
+                                and int(row["expires_at"]) <= now
+                            )
+                            or row["lease_until"] is not None
+                        ):
+                            continue
+
+                        updated = db.execute(
+                            """UPDATE event_deliveries
+                               SET next_attempt_at=0
+                               WHERE event_id=?
+                                 AND subscription_id=?
+                                 AND generation=?
+                                 AND status='pending'
+                                 AND attempts<?
+                                 AND last_status IS NOT NULL
+                                 AND (last_status IN (408,429,599)
+                                      OR last_status BETWEEN 500 AND 599)
+                                 AND lease_until IS NULL
+                                 AND EXISTS (
+                                     SELECT 1 FROM event_subscriptions s
+                                     WHERE s.id=event_deliveries.subscription_id
+                                       AND s.active=1
+                                       AND s.generation=event_deliveries.generation
+                                       AND (s.expires_at IS NULL OR s.expires_at>?)
+                                 )""",
+                            (
+                                event_id,
+                                row["subscription_id"],
+                                row["generation"],
+                                MAX_DELIVERY_ATTEMPTS,
+                                now,
+                            ),
+                        )
+                        if updated.rowcount == 1:
+                            requeued.append(event_id)
+
+                # Reflect the committed intent in the returned snapshot.
+                requeued_set = set(requeued)
+                for item in deliveries:
+                    if item["event_id"] in requeued_set and item["status"] == "pending":
+                        item["next_attempt_at"] = 0
+
+            if requeued:
+                self.notify_dispatcher()
+
+        return {
+            "job_id": job_id,
+            "deliveries": deliveries,
+            "requeued_event_ids": sorted(set(requeued)),
+            "requeued_delivery_count": len(requeued),
+        }
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
