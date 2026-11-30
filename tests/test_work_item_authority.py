@@ -6,6 +6,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import tempfile
 import unittest
@@ -471,7 +472,37 @@ class OperationReceiptTests(Base):
     def test_crash_marker_atomic_publication_and_failure_cleanup(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "ready.marker"
-            _publish_crash_marker_atomically(marker, "WAITING_FOR_TERMINATION")
+            replace_started = threading.Event()
+            allow_replace = threading.Event()
+            publish_errors = []
+            real_replace = os.replace
+
+            def pause_before_replace(source, destination):
+                replace_started.set()
+                if not allow_replace.wait(timeout=5):
+                    raise TimeoutError("test did not release atomic marker publication")
+                real_replace(source, destination)
+
+            def publish():
+                try:
+                    _publish_crash_marker_atomically(marker, "WAITING_FOR_TERMINATION")
+                except BaseException as exc:
+                    publish_errors.append(exc)
+
+            with patch.object(os, "replace", side_effect=pause_before_replace):
+                publisher = threading.Thread(target=publish)
+                publisher.start()
+                try:
+                    self.assertTrue(replace_started.wait(timeout=5), "publisher did not reach atomic replace")
+                    self.assertFalse(marker.exists(), "target marker became visible before atomic replace")
+                    temporary_markers = list(Path(directory).glob(".ready.marker.*.tmp"))
+                    self.assertEqual(len(temporary_markers), 1)
+                    self.assertEqual(temporary_markers[0].read_text(encoding="ascii"), "WAITING_FOR_TERMINATION")
+                finally:
+                    allow_replace.set()
+                    publisher.join(timeout=5)
+                self.assertFalse(publisher.is_alive(), "marker publisher did not finish")
+                self.assertEqual(publish_errors, [])
             self.assertEqual(marker.read_text(encoding="ascii"), "WAITING_FOR_TERMINATION")
             self.assertEqual(sorted(path.name for path in Path(directory).iterdir()), ["ready.marker"])
 
