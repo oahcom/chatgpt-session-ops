@@ -1,5 +1,6 @@
 import json
 import gc
+import hashlib
 import subprocess
 import sys
 import os
@@ -80,6 +81,143 @@ def test_read_only_credential_vault_remains_eligible_for_account_preflight(tmp_p
     with patch("src.session_ops.chatgpt_direct_client.os.access", side_effect=read_only_access):
         assert client._active_accounts() == ("acct1", "acct2")
     client.stop()
+
+
+
+
+
+def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    with patch.object(client._executor, "submit"):
+        intent = client.enqueue(
+            principal_id="p1",
+            tenant_id="t1",
+            operation="session.create",
+            arguments={"account": "acct1", "prompt": "owner binding"},
+            idempotency_key="123e4567-e89b-42d3-a456-426614174099",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running' WHERE job_id=?",
+            (intent["job_id"],),
+        )
+    user_message_id = "123e4567-e89b-42d3-a456-426614174098"
+    client.mark_session_create_post_started(
+        intent["job_id"], "acct1", user_message_id, allowed_accounts=("acct1", "acct2")
+    )
+    client.mark_session_create_submitted(
+        intent["job_id"], "acct1", user_message_id, 200
+    )
+    with client._connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)
+        ).fetchone())
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    fake_api = SimpleNamespace(session=FakeSession())
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: fake_api)
+    monkeypatch.setattr(client._cli, "load_prompt_text", lambda _path: "owner binding")
+    monkeypatch.setattr(client._cli, "reconcile_session_create", lambda *_args, **_kwargs: {
+        "conversation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        "account": "acct1",
+        "archive_path": str(tmp_path / "reply.md"),
+        "archive_sha256": "a" * 64,
+        "archive_size": 10,
+        "reply_state": "captured",
+        "receipt_durable": True,
+    })
+    owner_reads = 0
+
+    def fail_post_write_owner_verification(*_args):
+        nonlocal owner_reads
+        owner_reads += 1
+        if owner_reads == 1:
+            raise SessionOpsError("NOT_FOUND", "conversation not found")
+        return {"account": "acct2"}
+
+    monkeypatch.setattr(client, "_owner", fail_post_write_owner_verification)
+
+    with pytest.raises(SessionOpsError) as exc:
+        client._reconcile_session_create(row)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert owner_reads == 2
+    with client._connect() as conn:
+        receipt = conn.execute(
+            "SELECT state,conversation_id FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert tuple(receipt) == ("SUBMITTED", None)
+
+
+
+def test_session_create_reconciliation_preserves_real_conflicting_owner_binding(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    client._store_owner(conversation_id, "t1", "p1", "acct1")
+    with patch.object(client._executor, "submit"):
+        intent = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "acct2", "prompt": "conflicting owner"},
+            idempotency_key="owner-conflict-reconciliation",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running' WHERE job_id=?", (intent["job_id"],)
+        )
+    user_message_id = "123e4567-e89b-42d3-a456-426614174098"
+    client.mark_session_create_post_started(
+        intent["job_id"], "acct2", user_message_id, allowed_accounts=("acct1", "acct2")
+    )
+    client.mark_session_create_submitted(intent["job_id"], "acct2", user_message_id, 200)
+    with client._connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)
+        ).fetchone())
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    fake_api = SimpleNamespace(session=FakeSession())
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: fake_api)
+    monkeypatch.setattr(client._cli, "load_prompt_text", lambda _path: "conflicting owner")
+    monkeypatch.setattr(client._cli, "reconcile_session_create", lambda *_args, **_kwargs: {
+        "conversation_id": conversation_id,
+        "account": "acct2",
+        "archive_path": str(tmp_path / "reply.md"),
+        "archive_sha256": "b" * 64,
+        "archive_size": 10,
+        "reply_state": "captured",
+        "receipt_durable": True,
+    })
+
+    with pytest.raises(SessionOpsError) as exc:
+        client._reconcile_session_create(row)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert client._owner(conversation_id, "t1", "p1")["account"] == "acct1"
+    with client._connect() as conn:
+        owners = conn.execute(
+            "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchall()
+        attempt_rows = conn.execute(
+            "SELECT attempt_id FROM chatgpt_session_create_attempts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchall()
+        receipts = conn.execute(
+            "SELECT state,account,conversation_id,http_status,user_message_id "
+            "FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchall()
+    assert [tuple(owner) for owner in owners] == [("acct1",)]
+    assert len(attempt_rows) == 1
+    assert len(receipts) == 1
+    assert tuple(receipts[0]) == ("SUBMITTED", "acct2", None, 200, user_message_id)
 
 
 def test_session_create_does_not_mutate_process_environment(tmp_path):
@@ -2689,9 +2827,12 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
         _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
-def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path):
+@pytest.mark.parametrize("existing_owner", [False, True], ids=["new-owner", "same-account-idempotent-owner"])
+def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path, existing_owner):
     client = make_client(tmp_path)
     conversation_id = "12345678-1234-4234-8234-123456789abc"
+    if existing_owner:
+        client._store_owner(conversation_id, "t1", "p1", "acct1")
     client._validate_create_account = lambda _requested: ("acct1",)
 
     class DeferredExecutor:
@@ -2700,6 +2841,8 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
 
     client._executor.shutdown(wait=True)
     client._executor = DeferredExecutor()
+
+    reconciliation_calls = []
 
     class FakeCli:
         ROTATION_PRIMARY = ("acct1",)
@@ -2732,7 +2875,16 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
             return "prompt"
 
         @staticmethod
-        def reconcile_session_create(api, prompt_path, prompt_text, user_message_id, submitted_at, conversation_id=None):
+        def reconcile_session_create(
+            api, prompt_path, prompt_text, user_message_id, submitted_at,
+            conversation_id=None, archive_key=None,
+        ):
+            reconciliation_calls.append({
+                "user_message_id": user_message_id,
+                "submitted_at": submitted_at,
+                "conversation_id": conversation_id,
+                "archive_key": archive_key,
+            })
             return {
                 "conversation_id": conversation_id,
                 "account": "acct1",
@@ -2755,6 +2907,32 @@ def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path
     assert job["result"]["conversation_id"] == conversation_id
     assert job["result"]["reply_state"] == "unverified"
     assert client._owner(conversation_id, "t1", "p1")["account"] == "acct1"
+    assert len(reconciliation_calls) == 1
+    assert reconciliation_calls[0]["user_message_id"] == "123e4567-e89b-42d3-a456-426614174098"
+    assert reconciliation_calls[0]["conversation_id"] == conversation_id
+    expected_archive_key = hashlib.sha256(queued["job_id"].encode("utf-8")).hexdigest()[:32]
+    assert reconciliation_calls[0]["archive_key"] == expected_archive_key
+    with client._connect() as conn:
+        receipt = conn.execute(
+            "SELECT state, http_status, user_message_id "
+            "FROM chatgpt_session_create_receipts WHERE job_id=? "
+            "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)",
+            (queued["job_id"], queued["job_id"]),
+        ).fetchone()
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id=?",
+            (queued["job_id"],),
+        ).fetchone()[0]
+        receipts = conn.execute(
+            "SELECT COUNT(*) FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (queued["job_id"],),
+        ).fetchone()[0]
+    assert dict(receipt) == {
+        "state": "FINALIZED",
+        "http_status": 200,
+        "user_message_id": "123e4567-e89b-42d3-a456-426614174098",
+    }
+    assert attempts == receipts == 1
 
 
 def test_direct_clients_share_process_wide_cli_state_lock(tmp_path):

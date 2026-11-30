@@ -1,6 +1,7 @@
 """Requirements preflight failures must preserve status and POST certainty."""
 from __future__ import annotations
 
+import pytest
 from unittest import mock
 
 from scripts import chatgpt_send as sender
@@ -156,6 +157,37 @@ def test_requirements_failures_are_known_pre_post_failures():
             sleep.assert_not_called()
 
 
+
+
+@pytest.mark.skipif(
+    not hasattr(sender.os, "O_NOFOLLOW") or not hasattr(sender.os, "O_DIRECTORY"),
+    reason="deterministic evidence archives require secure dir_fd support",
+)
+def test_session_create_reply_archive_is_complete_and_idempotent(tmp_path, monkeypatch):
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.base_dir = str(tmp_path)
+    api._require_secure_reply_archive = True
+    api._last_reply_text = None
+    monkeypatch.setenv("CHATGPT_REPLY_MAX_CHARS", "3")
+
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    archive_key = "b" * 32
+    first = api.save_reply(
+        conversation_id, "prompt.txt", "complete reply", archive_key=archive_key
+    )
+    second = api.save_reply(
+        conversation_id, "prompt.txt", "complete reply", archive_key=archive_key
+    )
+
+    assert first == second
+    assert list((tmp_path / "replies").glob("reply-aaaaaaaa-create-*.md")) == [
+        tmp_path / "replies" / ("reply-aaaaaaaa-create-" + archive_key + ".md")
+    ]
+    assert (tmp_path / "replies" / ("reply-aaaaaaaa-create-" + archive_key + ".md")).read_text(
+        encoding="utf-8"
+    ) == "# reply for aaaaaaaa (prompt prompt.txt)\n\ncomplete reply\n"
+
+
 def test_attempt_create_persists_create_callbacks_with_pinned_account_and_message_id():
     api = RequirementsFailureAPI(200)
     state = {"failures": {}, "unavailable": {}}
@@ -241,23 +273,24 @@ def test_reconcile_session_create_is_get_only_and_binds_exact_prompt_and_termina
         def harvest_mapping_checked(self, raw_body):
             return "pong", True
 
-        def save_reply(self, conv_id, prompt_label, reply):
-            self.saved.append((conv_id, prompt_label, reply))
+        def save_reply(self, conv_id, prompt_label, reply, *, archive_key=None):
+            self.saved.append((conv_id, prompt_label, reply, archive_key))
             return str(tmp_path / "reply.md")
 
     api = FakeAPI()
     prompt_file = tmp_path / "prompt.md"
+    archive_key = "c" * 32
     with mock.patch.object(
         sender, "_read_work_item_reply_archive",
         return_value={"archive_path": str(tmp_path / "reply.md"), "archive_sha256": "a" * 64, "archive_size": 10},
     ):
         result = sender.reconcile_session_create(
-            api, prompt_file, "ping", user_message_id, submitted_at
+            api, prompt_file, "ping", user_message_id, submitted_at, archive_key=archive_key
         )
     assert result["conversation_id"] == conversation_id
     assert result["account"] == "acct1"
     assert api.gets == [("GET", sender.API_BASE + "/backend-api/conversation/" + conversation_id)]
-    assert api.saved == [(conversation_id, "prompt.md", "pong")]
+    assert api.saved == [(conversation_id, "prompt.md", "pong", archive_key)]
 
     try:
         with mock.patch.object(

@@ -3191,12 +3191,34 @@ class ChatGPTDirectClient:
             result = self._cli.reconcile_session_create(
                 api, prompt_path, prompt_text, receipt["user_message_id"],
                 receipt["submitted_at"], conversation_id=conversation_id,
+                archive_key=hashlib.sha256(row["job_id"].encode("utf-8")).hexdigest()[:32],
             )
             if result.get("account") != receipt["account"] or not result.get("conversation_id"):
                 raise SessionOpsError("OUTCOME_UNKNOWN", "session.create GET reconciliation identity mismatch")
+            try:
+                existing_owner = self._owner(
+                    result["conversation_id"], row["tenant_id"], row["principal_id"]
+                )
+            except SessionOpsError as exc:
+                if exc.code != "NOT_FOUND":
+                    raise
+                existing_owner = None
+            if existing_owner is not None and existing_owner.get("account") != receipt["account"]:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN",
+                    "session.create conversation ID is already bound to a different account",
+                )
             self._store_owner(
                 result["conversation_id"], row["tenant_id"], row["principal_id"], receipt["account"]
             )
+            stored_owner = self._owner(
+                result["conversation_id"], row["tenant_id"], row["principal_id"]
+            )
+            if stored_owner.get("account") != receipt["account"]:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN",
+                    "session.create conversation ID is already bound to a different account",
+                )
             with self._db_lock, self._connect() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 updated = conn.execute(
