@@ -16,6 +16,7 @@ src/session_ops/mcp_server.py
 src/session_ops/scopes.py
 src/session_ops/mcp_events.py
 src/session_ops/mcp_event_dispatcher.py
+src/session_ops/event_consumer.py
 src/session_ops/memory_adapter_client.py
 src/session_ops/work_items.py
 src/session_ops/sqlite_security.py
