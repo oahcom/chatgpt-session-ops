@@ -432,25 +432,25 @@ class WorkItemStore:
                     WHERE github_ref_state = 'linked'
                     """
                 )
-                conn.executescript(
+                conn.execute(
                     """
                     CREATE TRIGGER IF NOT EXISTS
                         trg_work_items_github_ref_insert
                     BEFORE INSERT ON work_items
                     WHEN NOT (
                         (
-                            github_ref_state IS 'legacy_unlinked'
-                            AND github_repository_full_name IS NULL
-                            AND github_issue_number IS NULL
-                            AND github_issue_url IS NULL
+                            NEW.github_ref_state IS 'legacy_unlinked'
+                            AND NEW.github_repository_full_name IS NULL
+                            AND NEW.github_issue_number IS NULL
+                            AND NEW.github_issue_url IS NULL
                         )
                         OR
                         (
-                            github_ref_state IS 'linked'
-                            AND github_repository_full_name IS NOT NULL
-                            AND github_issue_number IS NOT NULL
-                            AND github_issue_url IS NOT NULL
-                            AND github_issue_number > 0
+                            NEW.github_ref_state IS 'linked'
+                            AND NEW.github_repository_full_name IS NOT NULL
+                            AND NEW.github_issue_number IS NOT NULL
+                            AND NEW.github_issue_url IS NOT NULL
+                            AND NEW.github_issue_number > 0
                         )
                     )
                     BEGIN
@@ -458,8 +458,11 @@ class WorkItemStore:
                             ABORT,
                             'work_items github ref shape is invalid'
                         );
-                    END;
-
+                    END
+                    """
+                )
+                conn.execute(
+                    """
                     CREATE TRIGGER IF NOT EXISTS
                         trg_work_items_github_ref_update
                     BEFORE UPDATE OF
@@ -470,18 +473,18 @@ class WorkItemStore:
                     ON work_items
                     WHEN NOT (
                         (
-                            github_ref_state IS 'legacy_unlinked'
-                            AND github_repository_full_name IS NULL
-                            AND github_issue_number IS NULL
-                            AND github_issue_url IS NULL
+                            NEW.github_ref_state IS 'legacy_unlinked'
+                            AND NEW.github_repository_full_name IS NULL
+                            AND NEW.github_issue_number IS NULL
+                            AND NEW.github_issue_url IS NULL
                         )
                         OR
                         (
-                            github_ref_state IS 'linked'
-                            AND github_repository_full_name IS NOT NULL
-                            AND github_issue_number IS NOT NULL
-                            AND github_issue_url IS NOT NULL
-                            AND github_issue_number > 0
+                            NEW.github_ref_state IS 'linked'
+                            AND NEW.github_repository_full_name IS NOT NULL
+                            AND NEW.github_issue_number IS NOT NULL
+                            AND NEW.github_issue_url IS NOT NULL
+                            AND NEW.github_issue_number > 0
                         )
                     )
                     BEGIN
@@ -489,7 +492,7 @@ class WorkItemStore:
                             ABORT,
                             'work_items github ref shape is invalid'
                         );
-                    END;
+                    END
                     """
                 )
             except BaseException:
