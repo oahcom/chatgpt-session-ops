@@ -2944,6 +2944,250 @@ def test_accepted_reconciliation_respects_pinned_account_cooldown(tmp_path, monk
         assert receipt["submitted_at"] and receipt["http_status"] == 200
     finally:
         restarted.stop()
+
+
+@pytest.mark.parametrize("eligibility_failure", ["operator_disabled", "health", "cooldown"])
+def test_accepted_reconciliation_rechecks_pinned_eligibility_before_get(
+    tmp_path, monkeypatch, eligibility_failure,
+):
+    restarted, intent, row = make_restarted_accepted_submit(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = type("FakeAPI", (), {"session": FakeSession(), "account": "acct1"})()
+    monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
+    if eligibility_failure == "operator_disabled":
+        def disable(state):
+            state.setdefault("operator_disabled", []).append("acct1")
+        restarted._cli.mutate_rotation(disable)
+    elif eligibility_failure == "health":
+        with db_connection(restarted._connect()) as conn:
+            updated = conn.execute(
+                "INSERT OR REPLACE INTO chatgpt_account_health(account,state,reason,updated_at) VALUES(?,?,?,?)",
+                ("acct1", "disabled", "test health gate", "2026-11-30T00:00:00Z"),
+            )
+            assert updated.rowcount == 1
+    else:
+        assert restarted._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=75
+        ) is True
+
+    monkeypatch.setattr(
+        restarted._cli, "reconcile_work_item_submit",
+        lambda *_args: calls.append("GET"), raising=False,
+    )
+    monkeypatch.setattr(
+        restarted._cli, "execute_work_item_submit",
+        lambda *_args, **_kwargs: calls.append("POST"),
+    )
+    with db_connection(restarted._connect()) as conn:
+        before = dict(conn.execute(
+            "SELECT state,user_message_id,submitted_at,http_status FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone())
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            restarted._run_work_item_submit(row)
+        assert exc.value.code == "OUTCOME_UNKNOWN"
+        assert calls == []
+        with db_connection(restarted._connect()) as conn:
+            after = dict(conn.execute(
+                "SELECT state,user_message_id,submitted_at,http_status FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone())
+        assert after == before
+    finally:
+        restarted.stop()
+
+
+@pytest.mark.parametrize("eligibility_failure", ["operator_disabled", "health", "cooldown"])
+def test_collector_reconciliation_rechecks_eligibility_after_acceptance_before_get(
+    tmp_path, monkeypatch, eligibility_failure,
+):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+    calls = []
+    user_message_id = str(uuid.uuid4())
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = type("FakeAPI", (), {
+        "session": FakeSession(), "account": "acct1", "base_dir": str(client.runtime_dir),
+    })()
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api)
+
+    validation_calls = []
+
+    def reject_ineligible_pinned_account(account):
+        validation_calls.append(account)
+        raise SessionOpsError(
+            "RESOURCE_EXHAUSTED",
+            "%s eligibility changed after accepted POST" % eligibility_failure,
+        )
+
+    def fake_execute(*_args, before_post=None, on_submitted=None, **_kwargs):
+        calls.append("POST_ACCEPTED")
+        before_post(user_message_id)
+        on_submitted(user_message_id, 200, {})
+        # The account becomes ineligible only after the HTTP 200 checkpoint;
+        # exercise the collector's recovery validation, not the pre-POST gate.
+        monkeypatch.setattr(client, "_validate_create_account", reject_ineligible_pinned_account)
+        raise client._cli.WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "collector interrupted after HTTP acceptance", True
+        )
+
+    def fake_reconcile(*_args):
+        calls.append("GET")
+        raise AssertionError("ineligible pinned account must not issue reconciliation GET")
+
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", fake_execute)
+    monkeypatch.setattr(client._cli, "reconcile_work_item_submit", fake_reconcile, raising=False)
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            client._run_work_item_submit(row)
+        assert exc.value.code == "OUTCOME_UNKNOWN"
+        assert validation_calls == ["acct1"]
+        assert calls == ["POST_ACCEPTED"]
+        with db_connection(client._connect()) as conn:
+            receipt = conn.execute(
+                "SELECT state,user_message_id,submitted_at,http_status FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert receipt["state"] == "POST_STARTED"
+        assert receipt["user_message_id"] == user_message_id
+        assert receipt["submitted_at"] and receipt["http_status"] == 200
+    finally:
+        client.stop()
+
+
+def test_reconciliation_get_429_persists_bounded_retry_after_on_original_pinned_account(
+    tmp_path, monkeypatch,
+):
+    restarted, intent, row = make_restarted_accepted_submit(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    class FakeAPI:
+        account = "acct1"
+        is_anon = False
+        last_body = ""
+        session = FakeSession()
+
+        def req(self, method, url, **kwargs):
+            calls.append(method)
+            assert method == "GET"
+            self.last_body = '{"message":"rate limited"}'
+            return 429, self.last_body
+
+        def _retry_after(self, default, body=None):
+            return 75
+
+    api = FakeAPI()
+    monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
+    monkeypatch.setattr(
+        restarted._cli, "execute_work_item_submit",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("accepted reconciliation must not POST")),
+    )
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            restarted._run_work_item_submit(row)
+        assert exc.value.code == "OUTCOME_UNKNOWN"
+        assert calls == ["GET"]
+        rotation = restarted._cli.load_rotation()
+        assert rotation["unavailable"]["acct1"]["ttl"] == 75
+        assert "acct2" not in rotation["unavailable"]
+        restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
+        with db_connection(restarted._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state,submitted_at,http_status FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed" and job["outcome_unknown"] == 1
+        assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert receipt["submitted_at"] and receipt["http_status"] == 200
+    finally:
+        restarted.stop()
+
+
+def test_reconciliation_get_429_cooldown_persistence_failure_is_explicit_and_quarantines(
+    tmp_path, monkeypatch,
+):
+    restarted, intent, row = make_restarted_accepted_submit(tmp_path, monkeypatch)
+    calls = []
+
+    class BrokenCloseSession:
+        def close(self):
+            raise RuntimeError("session cleanup fault")
+
+    class FakeAPI:
+        account = "acct1"
+        is_anon = False
+        last_body = ""
+        session = BrokenCloseSession()
+
+        def req(self, method, url, **kwargs):
+            calls.append(method)
+            assert method == "GET"
+            self.last_body = '{"message":"rate limited"}'
+            return 429, self.last_body
+
+        def _retry_after(self, default, body=None):
+            return 75
+
+    api = FakeAPI()
+    monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
+    monkeypatch.setattr(
+        restarted._cli, "mutate_rotation",
+        lambda _mutator: (_ for _ in ()).throw(OSError("rotation persistence unavailable")),
+    )
+    monkeypatch.setattr(
+        restarted._cli, "execute_work_item_submit",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("accepted reconciliation must not POST")),
+    )
+
+    try:
+        with pytest.raises(SessionOpsError) as exc:
+            restarted._run_work_item_submit(row)
+        assert exc.value.code == "COOLDOWN_PERSISTENCE_FAILED"
+        assert "quarantined" in str(exc.value)
+        assert calls == ["GET"]
+        assert restarted._account_health("acct1")[0] == "cooldown_persistence_failed"
+        restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=False)
+        with db_connection(restarted._connect()) as conn:
+            job = conn.execute(
+                "SELECT status,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state,submitted_at,http_status FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (intent["job_id"],),
+            ).fetchone()
+        assert job["status"] == "failed" and job["outcome_unknown"] == 1
+        assert json.loads(job["error_json"]) == {
+            "code": "COOLDOWN_PERSISTENCE_FAILED", "retryable": False,
+        }
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert receipt["submitted_at"] and receipt["http_status"] == 200
+    finally:
+        restarted.stop()
 _QUEUE_SCHEMA_COLUMNS = {
     "chatgpt_jobs": {
         "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown",

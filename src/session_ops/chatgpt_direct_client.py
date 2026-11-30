@@ -2460,7 +2460,8 @@ class ChatGPTDirectClient:
                         (next_state, job_id, state),
                     )
                     if next_state == "OUTCOME_UNKNOWN":
-                        final_code = "OUTCOME_UNKNOWN"
+                        if code != "COOLDOWN_PERSISTENCE_FAILED":
+                            final_code = "OUTCOME_UNKNOWN"
                         outcome_unknown = True
                         final_retryable = False
                     else:
@@ -2468,7 +2469,8 @@ class ChatGPTDirectClient:
                             final_code = "NOT_SUBMITTED"
                         outcome_unknown = False
                 elif state == "OUTCOME_UNKNOWN":
-                    final_code = "OUTCOME_UNKNOWN"
+                    if code != "COOLDOWN_PERSISTENCE_FAILED":
+                        final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
                     final_retryable = False
                 elif state == "NOT_SUBMITTED":
@@ -2566,6 +2568,10 @@ class ChatGPTDirectClient:
                         context["user_message_id"] = accepted["user_message_id"]
                         context["submitted_at"] = accepted["submitted_at"]
                         context["http_status"] = accepted["http_status"]
+                        # Collector-error recovery is another GET-only entrypoint.
+                        # Revalidate the original pinned account immediately
+                        # before GET; the post-GET identity check is not enough.
+                        self._validate_create_account(context["account"])
                         evidence = self._cli.reconcile_work_item_submit(
                             api,
                             context["attempt_id"],
@@ -2595,9 +2601,20 @@ class ChatGPTDirectClient:
                         cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                         # This only cools the pinned account; accepted recovery
                         # remains GET-only and never falls back to a new POST.
-                        self._cooldown_bound_account_after_429(
+                        cooldown_persisted = self._cooldown_bound_account_after_429(
                             context["account"], cooldown_seconds=cooldown_seconds
                         )
+                        if not cooldown_persisted:
+                            raise SessionOpsError(
+                                "COOLDOWN_PERSISTENCE_FAILED",
+                                "Reconciliation GET returned HTTP 429; pinned-account cooldown persistence failed and the account was quarantined; accepted POST remains unreconciled and must not be resent",
+                                retryable=False,
+                            ) from exc
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "Reconciliation GET returned HTTP 429; pinned-account cooldown was recorded; accepted POST remains unreconciled and must not be resent",
+                            retryable=False,
+                        ) from exc
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         "ChatGPT accepted this WorkItem POST, but read-only reconciliation did not complete; no resend was attempted",
@@ -2669,7 +2686,16 @@ class ChatGPTDirectClient:
             session = getattr(api, "session", None)
             close = getattr(session, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception as cleanup_exc:
+                    # Cleanup must not replace a primary failure.
+                    print(
+                        "WARNING: WorkItem API session cleanup failed: %s: %s"
+                        % (type(cleanup_exc).__name__, cleanup_exc),
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     @staticmethod
     def _is_known_not_submitted(api, status):

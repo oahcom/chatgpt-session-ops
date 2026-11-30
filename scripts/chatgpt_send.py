@@ -7734,22 +7734,29 @@ def _send_prompt_impl(
                     or not isinstance(proof, str) or not proof.strip()
                 ):
                     return return_preflight_failure()
-            elif kind == "ratelimit" and not conv_id:
-                # New-session create has no existing conversation binding;
-                # rotate immediately instead of waiting on this account.
-                print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
-                return return_preflight_failure(429)
             elif kind == "ratelimit":
-                # Existing conversations stay pinned. Persist the upstream
-                # Retry-After as account cooldown and return to the durable
-                # worker; never rotate or issue an immediate second preflight.
+                # Capture the bounded upstream delay while the original
+                # requirements response headers/body are still attached to
+                # this API object. Both create rotation and pinned-session
+                # cooldown persistence consume this same value downstream.
                 try:
                     retry_after = float(
                         api._retry_after(60, getattr(api, "last_body", ""))
                     )
                 except (AttributeError, TypeError, ValueError, OverflowError):
                     retry_after = None
-                api.last_failure_retry_after = retry_after if retry_after and retry_after > 0 else None
+                api.last_failure_retry_after = (
+                    retry_after
+                    if retry_after and math.isfinite(retry_after) and retry_after > 0
+                    else None
+                )
+                if not conv_id:
+                    # New-session create has no existing conversation
+                    # binding; rotate immediately instead of waiting.
+                    print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
+                # Existing conversations stay pinned. The durable worker
+                # persists this exact parsed value and never rotates or
+                # issues an immediate second preflight.
                 return return_preflight_failure(429)
             elif (
                 kind == "other"
@@ -8982,6 +8989,19 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
         print("rotate: %s requirements 阶段依赖失败（status=%s；未提交 POST）" % (name, status), flush=True)
         return "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE", None
 
+    if failure_stage == "requirements" and status == 403:
+        # L1 decision B: a requirements preflight 403 is an attempted
+        # account for this create only. Record the pre-POST failure and let
+        # the already-materialized rotation plan advance to its next distinct
+        # candidate. Do not inherit conversation-POST 403 cooldown/disable.
+        attempts[-1]["failure_kind"] = "REQUIREMENTS_PREFLIGHT_403"
+        print(
+            "rotate: %s requirements HTTP 403；本次尝试已记录，不设置 POST-403 冷却，切换下一候选身份"
+            % name,
+            flush=True,
+        )
+        return 403, None
+
     if isinstance(conv, ConvRef) and conv.mismatch:
         # HTTP 200 with no unique verified conversation ID is already a
         # possible remote create. Preserve the candidate but stop rotation.
@@ -9010,14 +9030,17 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None):
     elif status == 429:
         reason = "HTTP 429 限速冷却"
         if failure_stage == "requirements":
-            # Preserve the server-declared cooldown without sleeping in the
-            # worker. _retry_after clamps upstream values to [5, 3600] seconds.
-            retry_after = getattr(api, "_retry_after", None)
-            try:
-                ttl = int(retry_after(60)) if callable(retry_after) else COOLDOWN_429
-            except (TypeError, ValueError, OverflowError):
-                ttl = COOLDOWN_429
-            ttl = max(5, min(ttl, 3600))
+            # Prefer the value captured from the original requirements
+            # response. Only legacy adapters without that field are parsed
+            # here; the canonical parser owns its existing bounds/defaults.
+            ttl = getattr(api, "last_failure_retry_after", None)
+            if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not math.isfinite(float(ttl)) or ttl <= 0:
+                retry_after = getattr(api, "_retry_after", None)
+                try:
+                    ttl = int(retry_after(60)) if callable(retry_after) else COOLDOWN_429
+                except (TypeError, ValueError, OverflowError):
+                    ttl = COOLDOWN_429
+            ttl = int(ttl)
         else:
             ttl = COOLDOWN_429
     elif status == 0 and name == "nologin":
