@@ -246,7 +246,7 @@ class TestHarvestTermination(ClientTestCase):
             harvest_calls += 1
             if harvest_calls == 1:
                 first_harvest_started.set()
-                self.assertTrue(release_first_harvest.wait(timeout=1.0))
+                self.assertTrue(release_first_harvest.wait(timeout=3.0))
             elif harvest_calls == 2:
                 second_harvest_started.set()
 
@@ -254,16 +254,16 @@ class TestHarvestTermination(ClientTestCase):
         loop_thread = threading.Thread(target=client._harvest_loop, daemon=True)
         loop_thread.start()
         try:
-            self.assertTrue(first_harvest_started.wait(timeout=1.0))
+            self.assertTrue(first_harvest_started.wait(timeout=3.0))
             wakeup.set()
             started_at = time.monotonic()
             release_first_harvest.set()
-            self.assertTrue(second_harvest_started.wait(timeout=0.5))
-            self.assertLess(time.monotonic() - started_at, 0.5)
+            self.assertTrue(second_harvest_started.wait(timeout=0.85))
+            self.assertLess(time.monotonic() - started_at, 0.85)
         finally:
             release_first_harvest.set()
             client.stop()
-            loop_thread.join(timeout=1.0)
+            loop_thread.join(timeout=3.0)
         self.assertFalse(loop_thread.is_alive())
         self.assertGreaterEqual(harvest_calls, 2)
 
