@@ -1613,7 +1613,11 @@ class ChatGPTDirectClient:
             return None
 
     def _retry_not_submitted_create(self, conn, existing, prompt, prompt_path=None):
-        """Atomically append a fresh Attempt only when the prior POST is proven absent."""
+        """Append a fresh Attempt inside the caller-owned admission transaction."""
+        if not conn.in_transaction:
+            raise SessionOpsError(
+                "CONFLICT", "session.create retry requires an active admission transaction"
+            )
         if existing["operation"] != "session.create" or existing["status"] != "failed":
             return False
         try:
@@ -1641,11 +1645,15 @@ class ChatGPTDirectClient:
             "VALUES(?,?,?,?,?,'PREPARED',?)",
             (attempt_id, existing["job_id"], existing["tenant_id"], existing["principal_id"], existing["requested_account"], created),
         )
-        conn.execute(
+        pointer_update = conn.execute(
             "UPDATE chatgpt_jobs SET active_attempt_id=?,prompt_path=?,status='queued',started_at=NULL,completed_at=NULL,"
             "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=0",
             (attempt_id, prompt_path, existing["job_id"]),
         )
+        if pointer_update.rowcount != 1:
+            raise SessionOpsError(
+                "CONFLICT", "session.create retry could not atomically activate the new Attempt"
+            )
         return True
 
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
@@ -1693,6 +1701,7 @@ class ChatGPTDirectClient:
                         ).fetchone()
                 if self._retry_not_submitted_create(conn, existing, args.get("prompt", "ping")):
                     existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
+                conn.commit()
                 if existing["status"] == "queued":
                     # A prior worker may have exhausted bounded claim retries
                     # while the database was busy. For accepted creates the
@@ -1769,6 +1778,7 @@ class ChatGPTDirectClient:
                     conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
                                  (aid, job_id, tenant_id, principal_id, requested_account, created))
                     conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, job_id))
+            conn.commit()
         if existing_payload is not None:
             if existing_job_id is not None:
                 try:

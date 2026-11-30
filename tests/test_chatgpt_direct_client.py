@@ -3115,9 +3115,22 @@ def test_session_create_not_submitted_same_key_retry_appends_attempt_and_receipt
             old = conn.execute("SELECT attempt_id FROM chatgpt_session_create_receipts WHERE job_id=?", (first["job_id"],)).fetchone()["attempt_id"]
             conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0 WHERE job_id=?", (json.dumps({"code": "NOT_SUBMITTED", "retryable": True}), first["job_id"]))
             conn.execute("UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE attempt_id=?", (old,))
+        committed_before_dispatch = []
+        def observe_committed_retry(*_args):
+            with client._connect() as observer:
+                committed = observer.execute(
+                    "SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?", (first["job_id"],)
+                ).fetchone()[0]
+                assert committed != old
+                assert observer.execute(
+                    "SELECT state FROM chatgpt_session_create_receipts WHERE attempt_id=?", (committed,)
+                ).fetchone()[0] == "PREPARED"
+                committed_before_dispatch.append(committed)
+        submit.side_effect = observe_committed_retry
         retry = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.create", arguments=args, idempotency_key="same-key-not-submitted-retry")
     assert retry["job_id"] == first["job_id"] and retry["status"] == "queued"
     submit.assert_called_once()
+    assert len(committed_before_dispatch) == 1
     with client._connect() as conn:
         rows = conn.execute("SELECT attempt_id,state FROM chatgpt_session_create_receipts WHERE job_id=? ORDER BY created_at,attempt_id", (first["job_id"],)).fetchall()
         job = conn.execute("SELECT active_attempt_id,prompt_path FROM chatgpt_jobs WHERE job_id=?", (first["job_id"],)).fetchone()
@@ -3129,6 +3142,58 @@ def test_session_create_not_submitted_same_key_retry_appends_attempt_and_receipt
     with pytest.raises(SessionOpsError) as stale_attempt:
         client.mark_session_create_post_started(first["job_id"], "acct1", "123e4567-e89b-42d3-a456-426614174099", allowed_accounts=("acct1",), attempt_id=old)
     assert stale_attempt.value.code == "CONFLICT"
+    client.stop()
+
+
+def test_session_create_not_submitted_retry_zero_row_pointer_update_rolls_back_attempt_and_receipt(tmp_path):
+    client = make_client(tmp_path)
+    args = {"account": "acct1", "prompt": "retry rollback"}
+    with patch.object(client._executor, "submit"):
+        first = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments=args, idempotency_key="same-key-zero-row-retry",
+        )
+        with client._connect() as conn:
+            old_attempt = conn.execute(
+                "SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?", (first["job_id"],)
+            ).fetchone()[0]
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0 WHERE job_id=?",
+                (json.dumps({"code": "NOT_SUBMITTED", "retryable": True}), first["job_id"]),
+            )
+            conn.execute(
+                "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE attempt_id=?",
+                (old_attempt,),
+            )
+            conn.execute(
+                "CREATE TRIGGER ignore_retry_active_pointer BEFORE UPDATE OF active_attempt_id ON chatgpt_jobs "
+                "WHEN OLD.job_id='" + first["job_id"] + "' BEGIN SELECT RAISE(IGNORE); END"
+            )
+        with pytest.raises(SessionOpsError) as rejected:
+            client.enqueue(
+                principal_id="p1", tenant_id="t1", operation="session.create",
+                arguments=args, idempotency_key="same-key-zero-row-retry",
+            )
+        assert rejected.value.code == "CONFLICT"
+        with client._connect() as conn:
+            job = conn.execute(
+                "SELECT active_attempt_id,status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (first["job_id"],),
+            ).fetchone()
+            assert job["active_attempt_id"] == old_attempt
+            assert job["status"] == "failed" and job["outcome_unknown"] == 0
+            assert conn.execute(
+                "SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id=?",
+                (first["job_id"],),
+            ).fetchone()[0] == 1
+            assert conn.execute(
+                "SELECT COUNT(*) FROM chatgpt_session_create_receipts WHERE job_id=?",
+                (first["job_id"],),
+            ).fetchone()[0] == 1
+            assert conn.execute(
+                "SELECT state FROM chatgpt_session_create_receipts WHERE attempt_id=?",
+                (old_attempt,),
+            ).fetchone()[0] == "NOT_SUBMITTED"
     client.stop()
 
 
@@ -3177,9 +3242,14 @@ def test_session_create_v0_migration_preserves_legacy_receipt_and_sets_active_at
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,operation TEXT NOT NULL,idempotency_key TEXT NOT NULL,status TEXT NOT NULL,conversation_id TEXT,requested_account TEXT,resolved_account TEXT,prompt_path TEXT,created_at TEXT NOT NULL,started_at TEXT,completed_at TEXT,result_json TEXT,error_json TEXT,outcome_unknown INTEGER NOT NULL DEFAULT 0,payload_hash TEXT,UNIQUE(tenant_id,principal_id,operation,idempotency_key))")
-        conn.execute("CREATE TABLE chatgpt_session_create_receipts(job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,requested_account TEXT NOT NULL,account TEXT,state TEXT NOT NULL,user_message_id TEXT,submitted_at TEXT,http_status INTEGER,conversation_id TEXT,archive_path TEXT,archive_sha256 TEXT,archive_size INTEGER,created_at TEXT NOT NULL)")
+        conn.execute("CREATE TABLE chatgpt_session_create_receipts(job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,requested_account TEXT NOT NULL,account TEXT,state TEXT NOT NULL CHECK(state IN ('PREPARED','POST_STARTED','SUBMITTED','FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED')),user_message_id TEXT,submitted_at TEXT,http_status INTEGER,conversation_id TEXT,archive_path TEXT,archive_sha256 TEXT,archive_size INTEGER,created_at TEXT NOT NULL,CHECK(state!='FINALIZED' OR (conversation_id IS NOT NULL AND archive_path IS NOT NULL AND archive_sha256 IS NOT NULL AND archive_size IS NOT NULL AND archive_size>0)))")
+        legacy_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chatgpt_session_create_receipts'").fetchone()[0]
+        assert "job_id TEXT PRIMARY KEY" in legacy_sql
+        assert conn.execute("PRAGMA table_info(chatgpt_session_create_receipts)").fetchall()[0][5] == 1
         conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,requested_account,created_at) VALUES('cgj_legacy','t1','p1','session.create','legacy-key','failed','acct1','2026-01-01T00:00:00Z')")
         conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_legacy','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z')")
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_legacy','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:01Z')")
     client = make_client(tmp_path)
     with client._connect() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
@@ -3188,4 +3258,37 @@ def test_session_create_v0_migration_preserves_legacy_receipt_and_sets_active_at
         assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id='cgj_legacy'").fetchone()[0] == 1
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
     assert tuple(receipt) == ("cgj_legacy", "t1", "p1", "acct1", "NOT_SUBMITTED", "2026-01-01T00:00:00Z")
+    first_attempt = job["active_attempt_id"]
+    client._initialize_database(None)
+    with client._connect() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert conn.execute("SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id='cgj_legacy'").fetchone()[0] == first_attempt
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id='cgj_legacy'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_receipts WHERE job_id='cgj_legacy'").fetchone()[0] == 1
     client.stop()
+
+
+def test_session_create_v0_migration_interruption_rolls_back_schema_and_history(tmp_path):
+    db_path = tmp_path / "mcp.sqlite3"
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,operation TEXT NOT NULL,idempotency_key TEXT NOT NULL,status TEXT NOT NULL,conversation_id TEXT,requested_account TEXT,resolved_account TEXT,prompt_path TEXT,created_at TEXT NOT NULL,started_at TEXT,completed_at TEXT,result_json TEXT,error_json TEXT,outcome_unknown INTEGER NOT NULL DEFAULT 0,payload_hash TEXT,UNIQUE(tenant_id,principal_id,operation,idempotency_key))")
+        conn.execute("CREATE TABLE chatgpt_session_create_receipts(job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,tenant_id TEXT NOT NULL,principal_id TEXT NOT NULL,requested_account TEXT NOT NULL,account TEXT,state TEXT NOT NULL CHECK(state IN ('PREPARED','POST_STARTED','SUBMITTED','FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED')),user_message_id TEXT,submitted_at TEXT,http_status INTEGER,conversation_id TEXT,archive_path TEXT,archive_sha256 TEXT,archive_size INTEGER,created_at TEXT NOT NULL,CHECK(state!='FINALIZED' OR (conversation_id IS NOT NULL AND archive_path IS NOT NULL AND archive_sha256 IS NOT NULL AND archive_size IS NOT NULL AND archive_size>0)))")
+        conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,requested_account,created_at) VALUES('cgj_interrupted','t1','p1','session.create','interrupted-key','failed','acct1','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_interrupted','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z')")
+        conn.execute("CREATE TRIGGER fail_v0_migration BEFORE UPDATE ON chatgpt_jobs WHEN NEW.job_id='cgj_interrupted' BEGIN SELECT RAISE(ABORT,'injected migration interruption'); END")
+    client = object.__new__(ChatGPTDirectClient)
+    client.database_path = db_path
+    client._db_lock = threading.RLock()
+    with pytest.raises(sqlite3.IntegrityError, match="injected migration interruption"):
+        client._initialize_database(None)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        table_names = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        assert "chatgpt_session_create_attempts" not in table_names
+        assert "chatgpt_session_create_receipts_v0" not in table_names
+        legacy_sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='chatgpt_session_create_receipts'").fetchone()[0]
+        assert "job_id TEXT PRIMARY KEY" in legacy_sql
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_receipts WHERE job_id='cgj_interrupted'").fetchone()[0] == 1
+        assert "active_attempt_id" not in {row[1] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
