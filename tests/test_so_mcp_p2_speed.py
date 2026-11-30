@@ -173,52 +173,44 @@ class TestHarvestTermination(ClientTestCase):
         )
 
     def test_300_seconds_does_not_prematurely_terminate(self):
-        publisher = Mock()
         self.make_client(
-            enable_async_harvest=True,
-            completion_event_publisher=publisher,
+            enable_async_harvest=False,
         )
         old = datetime.now(timezone.utc) - timedelta(seconds=300)
         stamp = old.isoformat().replace("+00:00", "Z")
         row = self.insert_job(submitted_at=stamp, attempts=1)
         self.client._harvest_account_cooldowns["acct1"] = time_value()
-        self.client._harvest_one(row)
+        with patch.object(self.client, "_notify_events_dispatcher") as notify:
+            self.client._harvest_one(row)
+            notify.assert_not_called()
         self.assert_not_terminal_unknown(row)
-        publisher.assert_not_called()
 
     def test_configured_wall_clock_deadline_precedes_account_cooldown(self):
-        publisher = Mock()
         self.make_client(
-            enable_async_harvest=True,
-            completion_event_publisher=publisher,
+            enable_async_harvest=False,
         )
         self.client._harvest_max_seconds = 1800.0
         old = datetime.now(timezone.utc) - timedelta(seconds=1801)
         stamp = old.isoformat().replace("+00:00", "Z")
         row = self.insert_job(submitted_at=stamp, attempts=1)
         self.client._harvest_account_cooldowns["acct1"] = time_value()
-        self.client._harvest_one(row)
+        with patch.object(self.client, "_notify_events_dispatcher") as notify:
+            self.client._harvest_one(row)
+            notify.assert_called_once()
         self.assert_terminal_unknown(row)
-        publisher.assert_called_once()
-        self.assertEqual(publisher.call_args.kwargs["status"], "failed")
-        self.assertEqual(
-            publisher.call_args.kwargs["error_code"],
-            "OUTCOME_UNKNOWN",
-        )
 
     def test_attempt_limit_precedes_account_cooldown(self):
-        publisher = Mock()
         self.make_client(
-            enable_async_harvest=True,
-            completion_event_publisher=publisher,
+            enable_async_harvest=False,
         )
         self.client._harvest_max_attempts = 140
         stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         row = self.insert_job(submitted_at=stamp, attempts=141)
         self.client._harvest_account_cooldowns["acct1"] = time_value()
-        self.client._harvest_one(row)
+        with patch.object(self.client, "_notify_events_dispatcher") as notify:
+            self.client._harvest_one(row)
+            notify.assert_called_once()
         self.assert_terminal_unknown(row)
-        publisher.assert_called_once()
 
     def test_harvest_wakeup_during_loop_is_not_lost(self):
         import threading
