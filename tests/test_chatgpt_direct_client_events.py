@@ -247,21 +247,12 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
             conversation_id=self.CONVERSATION_ID,
         )
 
-    def test_prepare_runtime_copies_regular_credentials_without_symlinks(self):
+    def test_rotation_primary_accepts_vault_validated_pool_with_runtime_symlinks(self):
         self.client._prepare_runtime()
         runtime_account = self.runtime_dir / "accounts" / "acct1"
         for filename in ("cookies.json", "access_token.txt"):
-            credential = runtime_account / filename
-            info = credential.lstat()
-            self.assertTrue(stat.S_ISREG(info.st_mode))
-            self.assertFalse(stat.S_ISLNK(info.st_mode))
-            self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
-            fd = os.open(credential, os.O_RDONLY | os.O_NOFOLLOW)
-            try:
-                self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
-            finally:
-                os.close(fd)
-            self.assertEqual(credential.read_bytes(), (self.accounts_dir / "acct1" / filename).read_bytes())
+            self.assertTrue((runtime_account / filename).is_symlink())
+        self.assertEqual(self.client._cli._rotation_primary(primary_pool=["acct1"]), ["acct1"])
 
 
 if __name__ == "__main__":

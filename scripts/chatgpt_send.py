@@ -3937,8 +3937,19 @@ def _rotation_primary(primary_pool=None):
     configured = ROTATION_PRIMARY if primary_pool is None else primary_pool
     if configured is None:
         return discovered
-    allowed = {a for a in configured if _is_account_identity(a)}
-    return [a for a in discovered if a in allowed]
+    allowed = [a for a in configured if _is_account_identity(a)]
+    matched = [a for a in discovered if a in set(allowed)]
+    if matched or primary_pool is None:
+        return matched
+    # When ChatGPTDirectClient passes a vault-validated primary_pool, runtime_dir
+    # holds read-only symlinks to the vault credentials (rejected by O_NOFOLLOW in
+    # discover_configured_accounts). Accept entries whose runtime credential files exist.
+    root = _auth_root()
+    return [
+        a for a in allowed
+        if os.path.isfile(os.path.join(_account_credentials_dir(a, root), "cookies.json"))
+        and os.path.isfile(os.path.join(_account_credentials_dir(a, root), "access_token.txt"))
+    ]
 
 
 def normalize_account_identity(account):

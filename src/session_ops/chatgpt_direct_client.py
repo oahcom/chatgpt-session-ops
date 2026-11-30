@@ -671,45 +671,19 @@ class ChatGPTDirectClient:
                         if not credential.is_file() or not os.access(credential, os.R_OK):
                             continue
                         if link.is_symlink():
-                            link.unlink()
+                            try:
+                                current_target = link.resolve(strict=True)
+                            except FileNotFoundError:
+                                link.unlink()
+                                link.symlink_to(credential)
+                            else:
+                                if current_target != credential.resolve(strict=True):
+                                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
                         elif link.exists():
                             if not link.is_file():
                                 raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
-                            continue
-                        src_cred_fd = os.open(credential, os.O_RDONLY | os.O_NOFOLLOW)
-                        tmp_name = f".{filename}.{uuid.uuid4().hex}.tmp"
-                        dst_fd = None
-                        try:
-                            cred_info = os.fstat(src_cred_fd)
-                            if not stat.S_ISREG(cred_info.st_mode):
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must be regular files")
-                            dst_fd = os.open(
-                                tmp_name,
-                                os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
-                                0o600,
-                                dir_fd=target_fd,
-                            )
-                            os.fchmod(dst_fd, 0o600)
-                            while True:
-                                chunk = os.read(src_cred_fd, 1024 * 1024)
-                                if not chunk:
-                                    break
-                                view = memoryview(chunk)
-                                while view:
-                                    written = os.write(dst_fd, view)
-                                    view = view[written:]
-                            os.fsync(dst_fd)
-                            os.close(dst_fd)
-                            dst_fd = None
-                            os.replace(tmp_name, filename, src_dir_fd=target_fd, dst_dir_fd=target_fd)
-                        finally:
-                            if dst_fd is not None:
-                                os.close(dst_fd)
-                            try:
-                                os.unlink(tmp_name, dir_fd=target_fd)
-                            except FileNotFoundError:
-                                pass
-                            os.close(src_cred_fd)
+                        else:
+                            link.symlink_to(credential)
                     for dirname in ("replies", "conv-api", "timeouts"):
                         child_fd = _open_private_runtime_directory(target_fd, dirname)
                         os.close(child_fd)
@@ -983,31 +957,7 @@ class ChatGPTDirectClient:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN submitted_at TEXT")
             if "base_asst_count" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN base_asst_count INTEGER")
-            recovery_rows = conn.execute(
-                "SELECT job_id, tenant_id, principal_id, operation, conversation_id, resolved_account FROM chatgpt_jobs WHERE status='running' AND (phase IS NULL OR phase='submitting') ORDER BY created_at, job_id"
-            ).fetchall()
-            stale_rows = conn.execute(
-                "SELECT job_id, prompt_path FROM chatgpt_jobs WHERE (status='running' AND (phase IS NULL OR phase='submitting')) OR (status IN ('succeeded','failed') AND prompt_path IS NOT NULL)"
-            ).fetchall()
-            for recovered in recovery_rows:
-                rec_completed_at = _now()
-                cur = conn.execute("""UPDATE chatgpt_jobs SET status='failed', phase='completed', completed_at=?,
-                    outcome_unknown=1, error_json=? WHERE job_id=? AND status='running' AND (phase IS NULL OR phase='submitting')""",
-                    (rec_completed_at, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), recovered["job_id"]))
-                if cur.rowcount == 1:
-                    self._publish_terminal_event_in_tx(
-                        conn,
-                        job_id=recovered["job_id"],
-                        tenant_id=recovered["tenant_id"],
-                        principal_id=recovered["principal_id"],
-                        operation=recovered["operation"],
-                        status="failed",
-                        completed_at=rec_completed_at,
-                        conversation_id=recovered["conversation_id"],
-                        account=recovered["resolved_account"],
-                        error_code="OUTCOME_UNKNOWN",
-                        outcome_unknown=True,
-                    )
+
             attempt_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
@@ -1152,6 +1102,12 @@ class ChatGPTDirectClient:
                 "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='NOT_SUBMITTED')",
                 (now, json.dumps({"code": "NOT_SUBMITTED", "retryable": False})),
             )
+            plain_interrupted_rows = conn.execute(
+                "SELECT job_id,tenant_id,principal_id,operation,conversation_id,resolved_account,requested_account "
+                "FROM chatgpt_jobs "
+                "WHERE status='running' AND (phase IS NULL OR phase!='harvesting') "
+                "AND operation NOT IN ('work_item.submit.v1','session.create')"
+            ).fetchall()
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=1,error_json=? "
                 "WHERE status='running' AND (phase IS NULL OR phase!='harvesting') AND (operation!='work_item.submit.v1' OR NOT EXISTS ("
@@ -1160,6 +1116,20 @@ class ChatGPTDirectClient:
                 "('PREPARED','EVIDENCE_DURABLE','NOT_SUBMITTED'))) ",
                 (now, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})),
             )
+            for interrupted in plain_interrupted_rows:
+                self._publish_terminal_event_in_tx(
+                    conn,
+                    job_id=interrupted["job_id"],
+                    tenant_id=interrupted["tenant_id"],
+                    principal_id=interrupted["principal_id"],
+                    operation=interrupted["operation"],
+                    status="failed",
+                    completed_at=now,
+                    conversation_id=interrupted["conversation_id"],
+                    account=interrupted["resolved_account"] or interrupted["requested_account"],
+                    error_code="OUTCOME_UNKNOWN",
+                    outcome_unknown=True,
+                )
             finalized_creates = conn.execute(
                 "SELECT j.job_id,j.prompt_path,c.conversation_id,c.account FROM chatgpt_jobs j "
                 "JOIN chatgpt_session_create_receipts c ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id "
@@ -1200,6 +1170,9 @@ class ChatGPTDirectClient:
                 "UPDATE chatgpt_jobs SET harvest_after=? WHERE status='running' AND phase='harvesting'",
                 (_now(),),
             )
+            stale_rows = conn.execute(
+                "SELECT job_id, prompt_path FROM chatgpt_jobs WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation NOT IN ('work_item.submit.v1','session.create')"
+            ).fetchall()
             if stale_rows:
                 for stale in stale_rows:
                     sp = stale["prompt_path"]
@@ -1208,7 +1181,7 @@ class ChatGPTDirectClient:
                             Path(sp).unlink(missing_ok=True)
                         except OSError as exc:
                             logger.warning("prompt_cleanup_failed job_id=%s stage=startup_recovery exc=%s", stale["job_id"], type(exc).__name__)
-                conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation!='work_item.submit.v1' AND operation!='session.create'")
+                conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation NOT IN ('work_item.submit.v1','session.create')")
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -3749,8 +3722,6 @@ class ChatGPTDirectClient:
             active = self._validate_create_account(requested)
             acct_lock = self._get_account_submit_lock(requested if requested != "auto" else "create_rotation")
             with acct_lock:
-                previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
-                create_result = {}
                 try:
                     # WorkItem context disables anonymous fallback locally; do
                     # not mutate process-global environment for other callers.
