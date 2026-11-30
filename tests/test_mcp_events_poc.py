@@ -534,7 +534,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertIn("verification_fingerprint", columns)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             reopened.subscribe(self.auth, {
@@ -583,7 +583,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertIn("verification_fingerprint", columns)
         self.assertEqual(row["secret_fingerprint"], legacy_fingerprint)
         self.assertEqual(row["verification_fingerprint"], "")
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         # The legacy secret-only cache must not bypass the subscription-bound
         # verification challenge after the schema upgrade.
@@ -622,7 +622,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertEqual(migrated, original)
-        self.assertEqual(schema_version, 5)
+        self.assertEqual(schema_version, 7)
 
         reopened._verify_callback(
             "tenant-a",

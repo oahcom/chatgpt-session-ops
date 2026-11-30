@@ -3,7 +3,7 @@ Version: 1.0
 Status: IMPLEMENTATION CONTRACT
 SO tested baseline: oahcom/chatgpt-session-ops@e3fce89c28af36c73be3621d52fd7c7f4270bbe4
 SO merge target: oahcom/chatgpt-session-ops@21eab66
-MA pin: oahcom/ai-memory-adapter@5900a97f58804eabf1a9e217fecb1d0ee3bd5330
+MA pin: oahcom/ai-memory-adapter@9a98aba9a654f410fe5ac505f71b680204c20561
 
 ## 1. Scope and ownership
 
@@ -301,7 +301,9 @@ The Python reference issuer must assert:
         a8fb496b9595793017ff37d3cec609d18951ce3fc638be67bc8fbc5bbdaad72c
 
 The same capability must then be accepted by the real pinned MA
-memory-stdio executable.
+memory-stdio executable for both `store` and `retrieve`; the retrieve
+assertion reads back the record created by the authorized store in the
+same isolated SQLite database.
 
 The fixed vector and the real binary check are separate evidence.
 
@@ -666,7 +668,9 @@ on request_id, event_id, webhook-id, or work_item_id.
 
 The cross-repository suite must execute at least six tests:
 
-1. Independent Python capability signing vector and real MA verifier.
+1. Independent Python capability signing vector, real MA verifier, and
+   successful capability-authorized `store` followed by `retrieve` against
+   the same isolated SQLite database.
 2. Scheduler event replay idempotency and conflicting payload rejection.
 3. Out-of-order scheduler events against authoritative configuration.
 4. Dead-letter correction and same-event retry.
