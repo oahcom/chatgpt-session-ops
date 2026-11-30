@@ -219,3 +219,228 @@ class TestMalformedPort(GuardTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestTransitionAddressRejections(GuardTestCase):
+    """The CLI and MCP auth resolver share the same transition-address policy."""
+
+    def test_private_transition_addresses_rejected_with_patched_dns(self):
+        cases = (
+            "2002:c0a8:0101::1",
+            "2002::1",
+            "2001:0000:c0a8:0101:0000:0000:f7f7:f7f7",
+            "2001:0000:0808:0808:0000:0000:3f57:fefe",
+            "::ffff:c0a8:0101",
+            "2001:4860:4860::5efe:0a00:0001",
+            "2001:4860:4860::200:5efe:0a00:0001",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "64:ff9b:1::a00:1",
+        )
+        for ip in cases:
+            with self.subTest(ip=ip):
+                with mock.patch.object(
+                    socket, "getaddrinfo", _resolver({"callback.example.test": (ip,)})
+                ):
+                    self.assert_rejected(
+                        "https://callback.example.test/mcp",
+                        "UNSAFE_ENDPOINT",
+                        f"callback.example.test resolves to {ipaddress.ip_address(ip)}",
+                    )
+
+    def test_public_transition_addresses_and_controls_allowed(self):
+        cases = (
+            "2002:0808:0808::1",
+            "2001:0000:0808:0808:0000:0000:f7f7:f7f7",
+            "::ffff:0808:0808",
+            "2001:4860:4860::5efe:0808:0808",
+            "2001:4860:4860::200:5efe:0808:0808",
+            "64:ff9b::808:808",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        )
+        for ip in cases:
+            with self.subTest(ip=ip):
+                with mock.patch.object(
+                    socket, "getaddrinfo", _resolver({"callback.example.test": (ip,)})
+                ):
+                    self.assert_allowed("https://callback.example.test/mcp")
+
+
+class TestPinnedRequestTransport(unittest.TestCase):
+    """Exercise _request's actual socket/TLS/HTTP path, not just the URL helper."""
+
+    URL = "https://mcp.example.test:8443/mcp?mode=probe"
+
+    def _fake_response(self, status=200, headers=(), body=b"ok"):
+        response = mock.Mock()
+        response.status = status
+        response.getheaders.return_value = list(headers)
+        response.read.return_value = body
+        return response
+
+    def _transport_mocks(self, status=200, headers=(), body=b"ok"):
+        raw = mock.Mock(name="raw_socket")
+        tls = mock.Mock(name="tls_socket")
+        context = mock.Mock()
+        context.wrap_socket.return_value = tls
+        connection = mock.Mock()
+        connection.getresponse.return_value = self._fake_response(status, headers, body)
+        return raw, tls, context, connection
+
+    def test_request_connects_to_validated_numeric_ip_and_keeps_tls_hostname(self):
+        raw, tls, context, connection = self._transport_mocks()
+        dns = mock.Mock(side_effect=_resolver({
+            "mcp.example.test": ("8.8.8.8", "2606:4700:4700::1111")
+        }))
+        with mock.patch.object(mcp_connector.socket, "getaddrinfo", dns), mock.patch.object(mcp_connector.socket, "create_connection", return_value=raw) as dial, \
+             mock.patch.object(mcp_connector.ssl, "create_default_context", return_value=context), \
+             mock.patch.object(mcp_connector.http.client, "HTTPConnection", return_value=connection):
+            status, response_headers, body = mcp_connector._request(self.URL, "POST", b"{}")
+        self.assertEqual((status, response_headers, body), (200, {}, "ok"))
+        dns.assert_called_once_with("mcp.example.test", 8443, type=socket.SOCK_STREAM,
+                                    proto=socket.IPPROTO_TCP)
+        dial.assert_called_once_with(("8.8.8.8", 8443), timeout=20)
+        context.wrap_socket.assert_called_once_with(raw, server_hostname="mcp.example.test")
+        connection.request.assert_called_once()
+        self.assertEqual(connection.request.call_args.args[:2], ("POST", "/mcp?mode=probe"))
+        self.assertEqual(connection.request.call_args.kwargs["headers"]["Host"],
+                         "mcp.example.test:8443")
+        connection.close.assert_called_once()
+
+    def test_dns_rebinding_cannot_change_pinned_connection(self):
+        raw, tls, context, connection = self._transport_mocks()
+        resolver = mock.Mock(side_effect=[_addrinfo("8.8.8.8"), _addrinfo("127.0.0.1")])
+        with mock.patch.object(mcp_connector.socket, "getaddrinfo", resolver), \
+             mock.patch.object(mcp_connector.socket, "create_connection", return_value=raw) as dial, \
+             mock.patch.object(mcp_connector.ssl, "create_default_context", return_value=context), \
+             mock.patch.object(mcp_connector.http.client, "HTTPConnection", return_value=connection):
+            status, _, _ = mcp_connector._request(self.URL)
+        self.assertEqual(status, 200)
+        resolver.assert_called_once()
+        dial.assert_called_once_with(("8.8.8.8", 8443), timeout=20)
+
+    def test_non_public_answer_is_rejected_before_any_network_dial(self):
+        with mock.patch.object(mcp_connector.socket, "getaddrinfo",
+                               _resolver({"mcp.example.test": ("8.8.8.8", "10.0.0.7")})), \
+             mock.patch.object(mcp_connector.socket, "create_connection") as dial:
+            status, _, body = mcp_connector._request(self.URL)
+        self.assertEqual(status, 0)
+        self.assertIn("UNSAFE_ENDPOINT", body)
+        dial.assert_not_called()
+
+    def test_tls_certificate_validation_and_sni_use_original_hostname(self):
+        raw, _, _, connection = self._transport_mocks()
+        context = mcp_connector.ssl.create_default_context()
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, mcp_connector.ssl.CERT_REQUIRED)
+        context.wrap_socket = mock.Mock(return_value=mock.Mock(name="verified_tls_socket"))
+        with mock.patch.object(mcp_connector.socket, "getaddrinfo",
+                               _resolver({"mcp.example.test": ("8.8.8.8",)})), \
+             mock.patch.object(mcp_connector.socket, "create_connection", return_value=raw), \
+             mock.patch.object(mcp_connector.ssl, "create_default_context", return_value=context), \
+             mock.patch.object(mcp_connector.http.client, "HTTPConnection", return_value=connection):
+            mcp_connector._request(self.URL)
+        context.wrap_socket.assert_called_once_with(raw, server_hostname="mcp.example.test")
+
+    def test_redirect_is_returned_without_following_location(self):
+        raw, _, context, connection = self._transport_mocks(
+            status=302, headers=(("Location", "https://127.0.0.1/private"),), body=b"redirect"
+        )
+        with mock.patch.object(mcp_connector.socket, "getaddrinfo",
+                               _resolver({"mcp.example.test": ("8.8.8.8",)})), \
+             mock.patch.object(mcp_connector.socket, "create_connection", return_value=raw), \
+             mock.patch.object(mcp_connector.ssl, "create_default_context", return_value=context), \
+             mock.patch.object(mcp_connector.http.client, "HTTPConnection", return_value=connection) as factory:
+            status, headers, body = mcp_connector._request(self.URL)
+        self.assertEqual(status, 302)
+        self.assertEqual(headers["Location"], "https://127.0.0.1/private")
+        self.assertEqual(body, "redirect")
+        factory.assert_called_once()
+        connection.request.assert_called_once()
+
+
+class TestSecondaryMetadataValidation(unittest.TestCase):
+    URL = "https://mcp.example.test/mcp"
+
+    def test_resource_metadata_is_validated_before_request(self):
+        calls = []
+        def fake_request(url, *args, **kwargs):
+            calls.append(url)
+            return 401, {"WWW-Authenticate": 'Bearer resource_metadata="https://127.0.0.1/metadata"'}, ""
+        with mock.patch.object(mcp_connector, "assert_safe_url") as validate, \
+             mock.patch.object(mcp_connector, "_request", side_effect=fake_request):
+            result = inspect(self.URL)
+        self.assertEqual(calls, [self.URL, "https://127.0.0.1/metadata", "https://mcp.example.test/.well-known/oauth-authorization-server"])
+        self.assertEqual([c.args[0] for c in validate.call_args_list],
+                         [self.URL, "https://127.0.0.1/metadata", "https://mcp.example.test/.well-known/oauth-authorization-server"])
+        self.assertTrue(result.auth_required)
+
+    def test_malicious_resource_metadata_never_causes_network_request(self):
+        calls = []
+        def fake_request(url, *args, **kwargs):
+            calls.append(url)
+            return 401, {"WWW-Authenticate": 'resource_metadata="https://127.0.0.1/metadata"'}, ""
+        def validate(url):
+            if "127.0.0.1" in url:
+                raise CheckError("UNSAFE_ENDPOINT", "loopback")
+        with mock.patch.object(mcp_connector, "assert_safe_url", side_effect=validate), \
+             mock.patch.object(mcp_connector, "_request", side_effect=fake_request):
+            inspect(self.URL)
+        self.assertEqual(calls, [self.URL, "https://mcp.example.test/.well-known/oauth-authorization-server"])
+        self.assertNotIn("https://127.0.0.1/metadata", calls)
+
+    def test_authorization_server_url_is_validated_before_each_metadata_request(self):
+        calls = []
+        def fake_request(url, *args, **kwargs):
+            calls.append(url)
+            if url == self.URL:
+                return 401, {"WWW-Authenticate": 'resource_metadata="https://mcp.example.test/resource"'}, ""
+            if url.endswith("/resource"):
+                return 200, {}, '{"authorization_servers":["https://127.0.0.1"]}'
+            return 0, {}, ""
+        def validate(url):
+            if "127.0.0.1" in url:
+                raise CheckError("UNSAFE_ENDPOINT", "loopback")
+        with mock.patch.object(mcp_connector, "assert_safe_url", side_effect=validate) as validate_mock, \
+             mock.patch.object(mcp_connector, "_request", side_effect=fake_request):
+            inspect(self.URL)
+        self.assertEqual(calls, [self.URL, "https://mcp.example.test/resource"])
+        validated = [c.args[0] for c in validate_mock.call_args_list]
+        self.assertIn("https://127.0.0.1/.well-known/openid-configuration", validated)
+        self.assertIn("https://127.0.0.1/.well-known/oauth-authorization-server", validated)
+
+    def test_malicious_authorization_server_never_causes_network_request(self):
+        calls = []
+        def fake_request(url, *args, **kwargs):
+            calls.append(url)
+            if url == self.URL:
+                return 401, {"WWW-Authenticate": 'resource_metadata="https://mcp.example.test/resource"'}, ""
+            return 200, {}, '{"authorization_servers":["https://127.0.0.1"]}'
+        def validate(url):
+            if "127.0.0.1" in url:
+                raise CheckError("UNSAFE_ENDPOINT", "loopback")
+        with mock.patch.object(mcp_connector, "assert_safe_url", side_effect=validate), \
+             mock.patch.object(mcp_connector, "_request", side_effect=fake_request):
+            inspect(self.URL)
+        self.assertEqual(calls, [self.URL, "https://mcp.example.test/resource"])
+
+    def test_legal_discovery_flow_still_completes(self):
+        calls = []
+        def fake_request(url, *args, **kwargs):
+            calls.append(url)
+            if url == self.URL:
+                return 401, {"WWW-Authenticate": 'resource_metadata="https://mcp.example.test/resource"'}, ""
+            if url.endswith("/resource"):
+                return 200, {}, '{"authorization_servers":["https://auth.example.test"]}'
+            if url.endswith("openid-configuration"):
+                return 200, {}, '{"code_challenge_methods_supported":["S256"],"registration_endpoint":"https://auth.example.test/register"}'
+            return 404, {}, ""
+        with mock.patch.object(mcp_connector, "assert_safe_url") as validate, \
+             mock.patch.object(mcp_connector, "_request", side_effect=fake_request):
+            result = inspect(self.URL)
+        self.assertEqual(calls, [self.URL, "https://mcp.example.test/resource",
+                                 "https://auth.example.test/.well-known/openid-configuration"])
+        self.assertTrue(result.pkce)
+        self.assertTrue(result.dcr)
+        self.assertGreaterEqual(validate.call_count, 3)
