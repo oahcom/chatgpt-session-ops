@@ -129,19 +129,95 @@ def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(t
         "reply_state": "captured",
         "receipt_durable": True,
     })
-    monkeypatch.setattr(client, "_store_owner", lambda *_args: None)
-    monkeypatch.setattr(client, "_owner", lambda *_args: {"account": "acct2"})
+    owner_reads = 0
+
+    def fail_post_write_owner_verification(*_args):
+        nonlocal owner_reads
+        owner_reads += 1
+        if owner_reads == 1:
+            raise SessionOpsError("NOT_FOUND", "conversation not found")
+        return {"account": "acct2"}
+
+    monkeypatch.setattr(client, "_owner", fail_post_write_owner_verification)
 
     with pytest.raises(SessionOpsError) as exc:
         client._reconcile_session_create(row)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert owner_reads == 2
     with client._connect() as conn:
         receipt = conn.execute(
             "SELECT state,conversation_id FROM chatgpt_session_create_receipts WHERE job_id=?",
             (intent["job_id"],),
         ).fetchone()
     assert tuple(receipt) == ("SUBMITTED", None)
+
+
+
+def test_session_create_reconciliation_preserves_real_conflicting_owner_binding(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    client._store_owner(conversation_id, "t1", "p1", "acct1")
+    with patch.object(client._executor, "submit"):
+        intent = client.enqueue(
+            principal_id="p1", tenant_id="t1", operation="session.create",
+            arguments={"account": "acct2", "prompt": "conflicting owner"},
+            idempotency_key="owner-conflict-reconciliation",
+        )
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running' WHERE job_id=?", (intent["job_id"],)
+        )
+    user_message_id = "123e4567-e89b-42d3-a456-426614174098"
+    client.mark_session_create_post_started(
+        intent["job_id"], "acct2", user_message_id, allowed_accounts=("acct1", "acct2")
+    )
+    client.mark_session_create_submitted(intent["job_id"], "acct2", user_message_id, 200)
+    with client._connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)
+        ).fetchone())
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    fake_api = SimpleNamespace(session=FakeSession())
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: fake_api)
+    monkeypatch.setattr(client._cli, "load_prompt_text", lambda _path: "conflicting owner")
+    monkeypatch.setattr(client._cli, "reconcile_session_create", lambda *_args, **_kwargs: {
+        "conversation_id": conversation_id,
+        "account": "acct2",
+        "archive_path": str(tmp_path / "reply.md"),
+        "archive_sha256": "b" * 64,
+        "archive_size": 10,
+        "reply_state": "captured",
+        "receipt_durable": True,
+    })
+
+    with pytest.raises(SessionOpsError) as exc:
+        client._reconcile_session_create(row)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert client._owner(conversation_id, "t1", "p1")["account"] == "acct1"
+    with client._connect() as conn:
+        owners = conn.execute(
+            "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchall()
+        attempt_rows = conn.execute(
+            "SELECT attempt_id FROM chatgpt_session_create_attempts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchall()
+        receipts = conn.execute(
+            "SELECT state,account,conversation_id,http_status,user_message_id "
+            "FROM chatgpt_session_create_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchall()
+    assert [tuple(owner) for owner in owners] == [("acct1",)]
+    assert len(attempt_rows) == 1
+    assert len(receipts) == 1
+    assert tuple(receipts[0]) == ("SUBMITTED", "acct2", None, 200, user_message_id)
 
 
 def test_session_create_does_not_mutate_process_environment(tmp_path):
