@@ -40,6 +40,35 @@ class SessionOpsError(RuntimeError):
         self.retryable = bool(retryable)
         super().__init__(detail or code)
 
+class _AccountSubmitLock:
+    """客户端线程互斥 + CLI 跨进程文件锁的组合上下文管理器。"""
+
+    def __init__(self, thread_lock, cli, account):
+        self._thread_lock = thread_lock
+        self._cli = cli
+        self._account = account
+        self._file_context = None
+
+    @property
+    def file_lock_path(self):
+        return self._cli.account_submit_lock_path(self._account)
+
+    def __enter__(self):
+        self._thread_lock.acquire()
+        try:
+            self._file_context = self._cli.account_submit_lock(self._account)
+            self._file_context.__enter__()
+        except BaseException:
+            self._thread_lock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return self._file_context.__exit__(exc_type, exc, tb)
+        finally:
+            self._thread_lock.release()
+
 
 def _require_secure_runtime_directory_support() -> None:
     """Fail closed unless descriptor-relative, no-follow directory I/O is available."""
@@ -3782,11 +3811,13 @@ class ChatGPTDirectClient:
                 )
             conn.execute("COMMIT")
 
-    def _get_account_submit_lock(self, account: str) -> threading.Lock:
+    def _get_account_submit_lock(self, account: str):
+        """返回线程互斥 + 跨进程账号文件锁；文件锁失败必须向上抛出。"""
         with self._locks_guard:
             lock = self._account_submit_locks.get(account)
             if lock is None:
-                lock = threading.Lock()
+                thread_lock = threading.Lock()
+                lock = _AccountSubmitLock(thread_lock, self._cli, account)
                 self._account_submit_locks[account] = lock
             return lock
 

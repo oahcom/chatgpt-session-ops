@@ -37,7 +37,7 @@
 | A12 | **PARTIAL** | 测试+代码 | `test:test_reply_digest_reports_parts_and_sha` `test:test_tail_from_mapping_picks_newest` `test:test_malformed_bodies_never_raise` `test:test_malformed_sse_never_raises` `test:test_reply_digest_malformed_returns_none` `test:test_shape_helper_contract` `test:test_mapping_checked_reports_incomplete` `test:test_mapping_checked_complete_when_clean` `test:test_sse_checked_reports_bad_events_and_done` `test:test_tail_from_mapping_returns_none_when_malformed` `test:test_non_string_part_makes_reply_digest_none` `test:test_non_string_part_makes_mapping_incomplete` `test:test_as_ctime_rejects_non_finite_and_huge` `test:test_as_ctime_accepts_normal_values` `test:test_as_ctime_rejects_large_integer_valued_float` `test:test_structured_user_part_does_not_break_mapping` `test:test_structured_user_part_does_not_break_digest` `test:test_illegal_part_in_user_message_makes_digest_none` `test:test_structured_assistant_part_makes_digest_none` `test:test_reply_digest_matches_harvest_with_whitespace` `test:test_reply_digest_selects_same_assistant_as_harvest_on_ct_tie` `test:test_digest_none_never_leaves_harvest_complete` `code:reply_digest` `code:tail_from_mapping` `code:_scan_mapping` `code:_scan_sse` `code:_as_dict` `code:_split_parts` `code:_part_is_structured` `code:_assistant_text` | 截断补全文时按 part 数 + 拼接 SHA-256 对账，不只看「变长了」；对账器是**完整性证明器**——任何畸形整体判不可用，不许跳过坏 node 拿剩余 part 算摘要（F-12）；`parts` 里混进非字符串元素同样算畸形（F-12a）；时间戳必须有限且在 float64 精确整数范围内（F-12c）；**多模态 part 合法但不可文本化**——用户消息里的结构化 part 不算畸形、不得把 assistant 回复误报成残缺；assistant 消息含结构化 part 则对账整体判不可用（F-19）；**digest 与落盘 full 必须同口径**——两者共用 `_assistant_text`（拼接+strip），首尾带空白的合法回复不得被误判不完整（F-26）；**digest 与 harvest 必须选同一节点**——选最新 assistant 用 `(ct, order)`，ct 相同取插入序最后，与 `_scan_mapping` 稳定排序对齐（F-27） ；`human:只能对账 GET 结果自身，证明不了服务端没丢 part` |
 | A13 | **PARTIAL** | 测试+代码 | `test:test_full_text_is_kept` `test:test_optional_truncation_is_labelled` `test:test_malformed_sse_skipped_but_good_line_kept` `test:test_archiving_not_blocked_by_digest_failure` `test:test_non_string_part_marks_sse_bad_event` `test:test_sse_missing_author_counts_as_bad_event` `test:test_sse_non_dict_author_counts_as_bad_event` `test:test_sse_event_without_message_is_not_bad` `test:test_explicit_null_message_is_bad_event` `test:test_explicit_non_dict_message_is_bad_event` `test:test_absent_message_key_is_not_bad_event` `test:test_incomplete_sse_is_labelled_not_silent` `test:test_completeness_requires_get_evidence_not_selfratio` `test:test_events_after_done_are_ignored` `test:test_sse_content_after_done_is_not_harvested` `test:test_structured_user_part_in_sse_is_not_bad_event` `test:test_illegal_part_still_counts_as_bad_event` `test:test_whitespace_padded_full_reply_is_proven_complete` `test:test_ct_tie_full_reply_is_proven_complete` `code:save_reply` | 默认全文；截断必须写进文件头；**辅助对账器不得成为归档的前置硬依赖**——对账失败/崩溃也必须继续落盘（F-12）；SSE 坏事件（缺/坏 author、坏 part、显式 `message: null`）必须计入坏事件数，不得静默跳过还报完整（F-12a/b、F-15）；`[DONE]` 之后的事件不采信（F-16）；**SSE 不完整必须触发 GET 补全与 digest 核验**，仍无法证明完整时归档文本自带「完整性未证明」声明、不冒充定稿（F-23/F-24）；**GET 补全拉回的完整回复首尾带空白时仍须证明完整**，不得因 digest/full 口径不一致而误标不完整（F-26）；**多条 assistant 同 ct 时仍须证明完整**，不得因选节点不一致而误标不完整（F-27） `human:截断阈值由调用方设，没有默认上限可断言` |
 | A14 | **PARTIAL** | 测试+代码 | `test:test_jar_is_persisted_and_header_is_readable` `test:test_auth_cookies_are_never_written_to_disk` `test:test_cookie_helpers_never_raise_on_non_str` `code:save_device_cookie` `code:parse_cookie_header` | 发前落身份，auth cookie 永不落盘 ；`human:CDP 取 jar 的真机路径无法离线复现` |
-| A15 | **PARTIAL** | 测试+代码+人判 | `code:_file_lock` `test:test_same_account_work_item_gets_are_serialized_by_production_helper` `human:跨进程 / 跨 automation 的账号级互斥没有实现，离线只能证明同进程内同账号 GET 串行` | 同账号并发 GET 由生产 `_reconcile_work_item_submit_get()` 与 `_reconcile_session_create()` 共用的进程内账号锁串行化，并有双线程回归用例；跨进程 / 跨 automation 仍缺，后续需引入共享账号级文件锁或等价协调机制。 |
+| A15 | **FULL** | 测试+代码+人判 | `code:account_submit_lock` `code:rotation_state_lock` `code:_attempt_create` `code:_mark_success` `code:send_prompt` `code:create_chat_rotating` `code:_file_lock` `test:test_account_submit_lock_serializes_two_processes` `test:test_account_submit_lock_reclaims_released_stale_lock` `test:test_account_submit_lock_times_out_explicitly` `test:test_client_helper_and_cli_post_entry_share_lock_path` | 同账号提交使用既有 `_file_lock` 协议实现跨进程互斥；客户端操作锁与 CLI POST 入口共享同一规范化绝对路径，并支持同线程嵌套重入。`create_chat_rotating()` 在轮转状态锁内完成轮转计划读取、账号尝试及 cursor 更新；账号锁负责同账号提交互斥，轮转状态锁负责共享轮转状态临界区。获取、释放、超时、残留回收及释放失败均有计数和日志；释放失败以 `LockReleaseError` fail-closed。 |
 | A16 | **FULL** | 测试+代码 | `test:test_cli_thinking_keeps_1800s_tier_without_timeout_flag` `test:test_cli_thinking_tier_is_420_when_not_thinking` `test:test_cli_explicit_timeout_still_overrides_thinking` `code:send_prompt` | 思考 1800s / 非思考 420s 两档都有断言，且从**真实 CLI 入口**验证「没有显式 --timeout 就不覆盖分档」 |
 | A17 | **PARTIAL** | 测试+代码 | `test:test_retry_after_is_clamped` `test:test_retry_after_prefers_body_rate_limit` `code:_retry_after` | Retry-After 当下限；body 里的 resets_in 优先 ；`human:服务端不给时限时只能退默认值，等价性靠实测` |
 | A18 | **CODE_ONLY** | 代码+人判 | `code:classify_failure` `code:warm_cookies` `human:401/403/429 各自冷却时长由调用方按定性结果落地，无集中断言` | 403 补 cookie + PoW 单次重试有实现，冷却值是调用点约定 |
@@ -106,13 +106,13 @@
 
 | 等级 | 条数 | 条款 |
 |---|---|---|
-| FULL | 22 | A1 A3 A4 A5 A6 A10 A11 A16 A19 A21 A22 A23 A24 A25 A26 A27 A28 A29 B4 B8 B10 B11 |
-| PARTIAL | 13 | A2 A7 A8 A12 A13 A14 A15 A17 A20 B1 B5 B12 B15 |
+| FULL | 23 | A1 A10 A11 A15 A16 A19 A21 A22 A23 A24 A25 A26 A27 A28 A29 A3 A4 A5 A6 B10 B11 B4 B8 |
+| PARTIAL | 12 | A2 A7 A8 A12 A13 A14 A17 A20 B1 B5 B12 B15 |
 | CODE_ONLY | 2 | A9 A18 |
 | HUMAN | 14 | A0 B0 B2 B3 B6 B7 B9 B13 B14 C1 C2 C3 C4 E1 |
 | 合计 | 51 | — |
 
-**结论**：51 条里 **22 条（43%）真正机械化**，13 条半机械化，2 条只有代码，14 条人判。任何「全都可以机器判定」的说法都是夸大。
+**结论**：51 条里 **23 条（45%）真正机械化**，12 条半机械化，2 条只有代码，14 条人判。任何「全都可以机器判定」的说法都是夸大。
 
 **已知缺口（按危害排序，不许糊过去）**：
 
@@ -120,7 +120,7 @@
 2. **B6 路径类型校验只在 prompt 里**——工作目录写错时，报错发生在半小时后的业务步骤，而不是 preflight。
 3. **B5 只做了「创建前预防」**——存量过期 ACTIVE 的发现与 PAUSED 归档仍是人工接口操作，没有自动化回归。
 4. **A2 的 `--fence` 是非合规辅助**——位置索引不等于交付身份；合规路径只有 `--between`。
-5. **A7 缺「显式账号与登记冲突退 2」的回归**；A15/A16/A18 的判定依赖调用点约定。
+5. **A7 缺「显式账号与登记冲突退 2」的回归**；A16/A18 的判定依赖调用点约定。
 6. **A10 升 FULL 后的残余**：落点不一致的**判定与处置**已用离线桩钉住（判失败 + 隔离保全 + 双 id + 待认领登记），但「真实服务端在什么条件下会落错会话」只能靠真机观测；隔离档案的**人工判定流程**（把回复迁回正确会话）尚无自动化。
 7. **多模态内容只能投影成文本**：结构化 part（图片/音频对象）合法但不可文本化——用户消息里的多模态 part 会被文本收割器丢掉（不报畸形，避免误伤 assistant 回复），assistant 消息里的则让对账整体判不可用。要真正保留多模态内容需要另走附件通道。
 

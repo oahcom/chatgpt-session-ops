@@ -440,7 +440,9 @@ def _send_exit_code(status, conv=None):
 ROTATION_FALLBACK = ("nologin",)
 ROTATION_PRIMARY = None  # Optional runtime allowlist supplied by ChatGPTDirectClient
 AUTH_BASE = None  # Adapter-owned credential root; keeps legacy env overrides out of MCP runtime
-ROTATION_FILE = os.path.join(BASE, "account-rotation.json")
+ROTATION_FILE = os.path.normcase(
+    os.path.abspath(os.path.join(BASE, "account-rotation.json"))
+)
 CONV_MAP_FILE = os.path.join(BASE, "conv-accounts.json")
 ANON_SESSIONS_FILE = os.path.join(BASE, "anon-sessions.json")
 UNAVAILABLE_TTL = 6 * 3600  # 不可用标记有效期：过期后容许再试一次（凭据可能已刷新）
@@ -1906,6 +1908,133 @@ class LockTimeout(RuntimeError):
     """抢锁超时。strict 模式下必须抛出，绝不「跳过加锁继续跑」。"""
 
 
+class LockReleaseError(RuntimeError):
+    """账号级文件锁无法完成释放时抛出；调用方不得把它当作成功。"""
+
+
+_ACCOUNT_SUBMIT_METRICS_GUARD = threading.Lock()
+_ACCOUNT_SUBMIT_METRICS = {
+    "acquire": 0,
+    "release": 0,
+    "timeout": 0,
+    "stale_reclaim": 0,
+    "release_failure": 0,
+}
+
+
+def _account_submit_key(account):
+    """把账号身份映射为稳定、跨进程一致的锁键。"""
+    if account in ("auto", "create_rotation"):
+        return "create_rotation"
+    if account == "default":
+        return "acct1"
+    if account == "nologin":
+        return "nologin"
+    if not isinstance(account, str) or not _is_account_identity(account):
+        raise ValueError("invalid account identity for submit lock")
+    return account
+
+
+def account_submit_lock_path(account):
+    """返回跨进程共享的规范化账号锁路径。
+
+    锁路径从 ROTATION_FILE 所在目录派生，避免不同工作目录产生不同锁。
+    _file_lock 会在该路径后追加 .lock。
+    """
+    key = _account_submit_key(account)
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:24]
+    rotation_path = os.path.abspath(os.fspath(ROTATION_FILE))
+    directory = os.path.dirname(rotation_path)
+    filename = os.path.basename(rotation_path) + ".account-submit-" + digest
+    return os.path.normcase(os.path.abspath(os.path.join(directory, filename)))
+
+
+def _is_account_submit_lock_path(path):
+    """识别账号锁的 _file_lock 基础路径或其 .lock 文件。"""
+    value = os.path.normcase(os.path.abspath(os.fspath(path)))
+    return ".account-submit-" in os.path.basename(value)
+
+
+def account_submit_lock_snapshot():
+    """返回观测计数的独立快照，不暴露内部可变字典。"""
+    with _ACCOUNT_SUBMIT_METRICS_GUARD:
+        return dict(_ACCOUNT_SUBMIT_METRICS)
+
+
+def _account_submit_metric(name):
+    with _ACCOUNT_SUBMIT_METRICS_GUARD:
+        _ACCOUNT_SUBMIT_METRICS[name] += 1
+
+
+@contextlib.contextmanager
+def account_submit_lock(account, timeout=LOCK_TIMEOUT_SEC):
+    """同账号跨线程、跨进程互斥；超时与释放失败均向调用方抛出。"""
+    path = account_submit_lock_path(account)
+    key = _account_submit_key(account)
+    started = time.monotonic()
+
+    try:
+        with _file_lock(path, timeout=timeout, strict=True):
+            _account_submit_metric("acquire")
+            print(
+                "ACCOUNT_SUBMIT_LOCK acquire account=%s path=%s wait_ms=%.1f"
+                % (key, path, (time.monotonic() - started) * 1000),
+                flush=True,
+            )
+            try:
+                yield
+            finally:
+                # _file_lock 的退出阶段负责真正释放；若释放失败，它会抛出
+                # LockReleaseError，本函数不能将它折叠成正常退出。
+                pass
+    except LockTimeout:
+        _account_submit_metric("timeout")
+        print(
+            "ACCOUNT_SUBMIT_LOCK timeout account=%s path=%s wait_ms=%.1f"
+            % (key, path, (time.monotonic() - started) * 1000),
+            flush=True,
+        )
+        raise
+    except LockReleaseError:
+        _account_submit_metric("release_failure")
+        print(
+            "ACCOUNT_SUBMIT_LOCK release_failure account=%s path=%s"
+            % (key, path),
+            flush=True,
+        )
+        raise
+    else:
+        _account_submit_metric("release")
+        print(
+            "ACCOUNT_SUBMIT_LOCK release account=%s path=%s"
+            % (key, path),
+            flush=True,
+        )
+
+
+@contextlib.contextmanager
+def rotation_state_lock():
+    """跨进程保护轮转计划读取、账号尝试及 cursor/last 更新的整体临界区。
+
+    必须使用 ROTATION_FILE 本身作为 _file_lock path：
+    _update_json(ROTATION_FILE, ...) 也使用这个 path，因而锁内读改写
+    会按 _LOCK_HELD 的原始 path 字符串正确重入。
+    """
+    path = os.path.abspath(os.fspath(ROTATION_FILE))
+    if os.name == "nt":
+        path = os.path.normcase(path)
+
+    # ROTATION_FILE 在模块初始化时就是绝对路径。为保证 _update_json
+    # 与本锁的重入键逐字节相同，若 Windows 需要大小写规范化，应同时
+    # 在 ROTATION_FILE 定义处规范化，而不是只在这里单边规范化。
+    if path != ROTATION_FILE:
+        raise RuntimeError(
+            "ROTATION_FILE is not canonical; refusing unsafe rotation lock path"
+        )
+
+    with _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
+        yield
+
 def _kernel_lock(fd, timeout):
     """内核文件锁（Windows: msvcrt.locking / POSIX: fcntl.flock）。
 
@@ -1979,41 +2108,56 @@ def _try_reclaim_stale(lock):
         except OSError:
             pass
 
+_try_reclaim_stale_without_account_metrics = _try_reclaim_stale
 
-def _release_lock_file(lock):
-    """释放时删除锁文件；删不掉（Windows 共享冲突）就改写成「已释放」终态。
 
-    为什么不能只 `except OSError: pass`：Windows 上只要还有任何未关闭的句柄
-    （`_lock_holder_stale` 每次抢锁失败都会 open(lock) 读身份），os.remove 就抛
-    WinError 32（errno=EACCES）。fd 已关闭，没有别的删除手段；静默放弃会把一把
-    「活 pid + 匹配启动时间」的锁永久留在盘上——判定永远为活，之后每个抢锁者
-    都要等满 timeout 抛 LockTimeout（跨进程永久死锁，不是等 60 秒就好）。
+def _try_reclaim_stale(lock):
+    reclaimed = _try_reclaim_stale_without_account_metrics(lock)
+    if reclaimed and _is_account_submit_lock_path(lock):
+        _account_submit_metric("stale_reclaim")
+        print(
+            "ACCOUNT_SUBMIT_LOCK stale_reclaim path=%s"
+            % os.path.abspath(os.fspath(lock)),
+            flush=True,
+        )
+    return reclaimed
 
-    重试只覆盖「等待者恰好在这几毫秒里读完」的窗口；仍然删不掉就写入
-    `{"released": true}`（读共享允许写），让任何抢锁者立即回收。写完后**不再
-    碰这个路径**：此刻别的抢锁者可能已删旧建新，再删就会删掉别人的新锁。
+
+def _release_lock_file(lock, *, strict=False):
+    """释放锁文件；strict 模式下删除和终态标记都失败则抛出。
+
+    `{"released": true}` 是成功释放的逻辑终态：即使 Windows 文件共享
+    冲突导致不能删除，等待者仍可立即识别并回收。
     """
+    last_error = None
     for attempt in range(4):
         if attempt:
-            time.sleep(0.01)          # 首次直删；冲突时最多再等 30ms
+            time.sleep(0.01)
         try:
             os.remove(lock)
-            return
-        except OSError:
-            pass
-    marked = False
-    if os.path.exists(lock):
-        try:
+            return "removed"
+        except FileNotFoundError:
+            return "already_removed"
+        except OSError as exc:
+            last_error = exc
+
+    try:
+        if os.path.exists(lock):
             with open(lock, "w", encoding="utf-8") as f:
                 f.write('{"released": true}')
-            marked = True
-        except OSError:
-            pass
-    if not marked and os.path.exists(lock):
-        # 连标记都写不进去（只读/无权限/被独占）：锁会卡死直到有人手工清掉，
-        # 必须让这件事可见，不能又是静默 pass。
-        print("WARN: 锁文件无法删除也无法标记已释放（%s）" % os.path.basename(lock),
-              flush=True)
+                f.flush()
+            return "marked_released"
+    except OSError as exc:
+        last_error = exc
+
+    if os.path.exists(lock):
+        message = "锁文件无法删除也无法标记已释放（%s）" % os.path.basename(lock)
+        print("WARN: " + message, flush=True)
+        if strict:
+            raise LockReleaseError(message) from last_error
+        return "release_failed"
+
+    return "already_removed"
 
 
 @contextlib.contextmanager
@@ -2091,11 +2235,20 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
         finally:
             _LOCK_HELD.pop(path, None)
             if fd is not None:
+                account_lock = _is_account_submit_lock_path(path)
+                close_error = None
                 try:
                     os.close(fd)
-                except OSError:
-                    pass
-                _release_lock_file(lock)
+                except OSError as exc:
+                    if account_lock:
+                        close_error = exc
+
+                _release_lock_file(lock, strict=account_lock)
+
+                if close_error is not None:
+                    raise LockReleaseError(
+                        "账号锁文件描述符关闭失败（%s）" % os.path.basename(path)
+                    ) from close_error
     finally:
         tlock.release()
 
@@ -11515,6 +11668,89 @@ def _main_impl():
         }, ensure_ascii=False), flush=True)
     return _send_exit_code(status, conv)
 
+
+def _install_submit_lock_wrappers():
+    """给真实 CLI 入口加锁；保留原函数体和原有返回/异常语义。"""
+
+    original_attempt_create = _attempt_create
+    original_mark_success = _mark_success
+    original_send_prompt = send_prompt
+    original_create_chat_rotating = create_chat_rotating
+
+    def locked_attempt_create(
+        st, name, prompt_file, attempts, thinking=None, work_item_context=None
+    ):
+        with account_submit_lock(name):
+            return original_attempt_create(
+                st,
+                name,
+                prompt_file,
+                attempts,
+                thinking=thinking,
+                work_item_context=work_item_context,
+            )
+
+    def locked_mark_success(st, name, conv, prompt_file, attempts):
+        # create_chat_rotating 正常路径已经持有 rotation_state_lock；
+        # 此处单独加锁也保证其他直接调用者不会无锁推进 cursor。
+        with rotation_state_lock():
+            return original_mark_success(st, name, conv, prompt_file, attempts)
+
+    def locked_send_prompt(
+        api,
+        conv_id,
+        prompt_file,
+        new_chat=False,
+        thinking=None,
+        *,
+        before_post=None,
+        on_submitted=None,
+    ):
+        account = getattr(api, "account", None)
+        if not account:
+            raise RuntimeError(
+                "send_prompt requires an explicit API account for account locking"
+            )
+        with account_submit_lock(account):
+            return original_send_prompt(
+                api,
+                conv_id,
+                prompt_file,
+                new_chat,
+                thinking,
+                before_post=before_post,
+                on_submitted=on_submitted,
+            )
+
+    def locked_create_chat_rotating(
+        prompt_file,
+        thinking=None,
+        result_out=None,
+        *,
+        work_item_context=None,
+        account=None,
+        primary_pool=None,
+    ):
+        # 覆盖：轮转状态读取 -> 计划物化 -> 账号尝试 -> _mark_success
+        # cursor/last 更新。mutate_rotation() 的 _update_json 在同线程
+        # 对 ROTATION_FILE 重入，不会自锁。
+        with rotation_state_lock():
+            return original_create_chat_rotating(
+                prompt_file,
+                thinking,
+                result_out,
+                work_item_context=work_item_context,
+                account=account,
+                primary_pool=primary_pool,
+            )
+
+    globals()["_attempt_create"] = locked_attempt_create
+    globals()["_mark_success"] = locked_mark_success
+    globals()["send_prompt"] = locked_send_prompt
+    globals()["create_chat_rotating"] = locked_create_chat_rotating
+
+
+_install_submit_lock_wrappers()
 
 if __name__ == "__main__":
     sys.exit(main())
