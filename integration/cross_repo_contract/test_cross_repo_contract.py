@@ -44,7 +44,7 @@ from src.session_ops.memory_adapter_client import (  # noqa: E402
 )
 
 
-MA_PIN = "5900a97f58804eabf1a9e217fecb1d0ee3bd5330"
+MA_PIN = "9a98aba9a654f410fe5ac505f71b680204c20561"
 KEY = b"0123456789abcdef0123456789abcdef"
 WI_A = "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 WI_B = "wi_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
@@ -284,6 +284,37 @@ class CrossRepoContractTest(unittest.TestCase):
             self.assertRegex(
                 accepted["result"]["memory_id"],
                 r"^[0-9a-f-]{36}$",
+            )
+
+            # Reuse the same isolated SQLite database: this is a positive
+            # capability-authorized retrieve against the record just stored
+            # by the real pinned memory-stdio binary.
+            retrieved = self.invoke_ma(
+                make_request(
+                    "retrieve",
+                    {
+                        "work_item_id": WI_A,
+                        "session_id": "s001",
+                        "query": "cross repository capability integration probe",
+                        "limit": 10,
+                        "threshold": 0.34,
+                    },
+                    capability,
+                    request_id="cross-repo-authorized-retrieve",
+                ),
+                root / "accepted",
+            )
+            self.assertIs(retrieved["ok"], True)
+            entries = retrieved["result"]["entries"]
+            self.assertTrue(entries, "authorized retrieve must return the stored entry")
+            self.assertTrue(
+                any(
+                    entry["content"] == "cross repository capability integration probe"
+                    and entry["work_item_id"] == WI_A
+                    and entry["session_id"] == "s001"
+                    for entry in entries
+                ),
+                "authorized retrieve must return the stored WorkItem/Session record",
             )
 
             missing = self.invoke_ma(
