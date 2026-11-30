@@ -446,6 +446,49 @@ ANON_SESSIONS_FILE = os.path.join(BASE, "anon-sessions.json")
 UNAVAILABLE_TTL = 6 * 3600  # 不可用标记有效期：过期后容许再试一次（凭据可能已刷新）
 COOLDOWN_429 = 180          # 429 只是临时限速，短冷却后重新纳入轮转
 COOLDOWN_403 = 900          # 403 多为 PoW/风控或隐性限速，15 分钟后允许重试
+COOLDOWN_5XX = 30           # transient upstream failure; do not starve a healthy pool
+
+
+def compute_account_cooldown(
+    status,
+    *,
+    stage=None,
+    retry_after=None,
+    healthy_pool_size=None,
+):
+    """Return an account cooldown without conflating rate limits and outages.
+
+    429 and 403 retain their established policies. Transient 5xx and
+    pre-submit transport failures receive short cooldowns. A small healthy
+    pool gets a tighter cap so one transient outage cannot starve rotation.
+    """
+    if status == 429:
+        try:
+            value = float(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            value = float(COOLDOWN_429)
+        if not math.isfinite(value) or value <= 0:
+            value = float(COOLDOWN_429)
+        return int(max(5.0, min(value, 3600.0)))
+
+    if status == 403:
+        return COOLDOWN_403
+
+    if status == 0:
+        cooldown = 15
+    elif type(status) is int and status >= 500:
+        cooldown = COOLDOWN_5XX
+    else:
+        return 0
+
+    if (
+        isinstance(healthy_pool_size, int)
+        and not isinstance(healthy_pool_size, bool)
+        and healthy_pool_size > 0
+        and healthy_pool_size <= 3
+    ):
+        cooldown = min(cooldown, 15)
+    return cooldown
 
 
 def _now():
@@ -5021,20 +5064,34 @@ def _filter_openai_cookies(cookies):
 
 class ChatGPTAPI:
     def __init__(self, base_dir=None, account="default"):
-        # CHATGPT_AUTH_DIR selects credential/cache root; account data stays isolated.
+        # Credentials may live in a read-only vault; runtime artifacts must
+        # remain under the writable runtime root.
         root = os.path.abspath(base_dir or _auth_base())
         if account not in ("default", "nologin") and not _is_account_identity(account):
             raise ValueError("account must be default, nologin, or acctN")
-        b = _account_credentials_dir(account, root)
+
+        cred_dir = _account_credentials_dir(account, root)
+
+        if base_dir is not None:
+            # Explicit base_dir preserves standalone CLI and test semantics.
+            runtime_dir = cred_dir
+        elif AUTH_BASE and os.path.abspath(AUTH_BASE) != os.path.abspath(BASE):
+            runtime_dir = os.path.join(
+                os.path.abspath(BASE), "accounts", account
+            )
+        else:
+            runtime_dir = cred_dir
+
         self.account = account
-        self.base_dir = b
-        self.is_anon = account == "nologin"  # 匿名态：走 /backend-anon/，POST 需浏览器过 Turnstile
+        self.base_dir = runtime_dir
+        self.is_anon = account == "nologin"
         self.anon = None
+
         if account == "nologin":
             self.cookies, self.token, self.cookie = [], "", ""
         else:
-            ck_path = os.path.join(b, "cookies.json")
-            tk_path = os.path.join(b, "access_token.txt")
+            ck_path = os.path.join(cred_dir, "cookies.json")
+            tk_path = os.path.join(cred_dir, "access_token.txt")
             with open(ck_path, encoding="utf-8") as f:
                 self.cookies = json.load(f)
             with open(tk_path, encoding="utf-8") as f:
@@ -9419,11 +9476,31 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             reason = "requirements response missing token (HTTP 200); conversation POST not submitted"
         else:
             reason = "requirements transport failure before conversation POST (HTTP status unavailable)"
-        ttl = 60
+        operator_disabled = set(_as_seq(st.get("operator_disabled")))
+        healthy_pool_size = sum(
+            1
+            for acct in _rotation_primary()
+            if acct not in operator_disabled and not is_unavailable(st, acct)
+        )
+        ttl = compute_account_cooldown(
+            status,
+            stage=failure_stage,
+            healthy_pool_size=healthy_pool_size,
+        )
     elif type(status) is int and status >= 500:
+        operator_disabled = set(_as_seq(st.get("operator_disabled")))
+        healthy_pool_size = sum(
+            1
+            for acct in _rotation_primary()
+            if acct not in operator_disabled and not is_unavailable(st, acct)
+        )
         reason, ttl = (
             "HTTP %s requirements unavailable before conversation POST" % status,
-            60,
+            compute_account_cooldown(
+                status,
+                stage=failure_stage,
+                healthy_pool_size=healthy_pool_size,
+            ),
         )
 
     def failed(s):
