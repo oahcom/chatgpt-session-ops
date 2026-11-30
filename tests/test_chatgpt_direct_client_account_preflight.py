@@ -2,7 +2,9 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+import os
 from pathlib import Path
+from unittest.mock import patch
 
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
 
@@ -24,6 +26,7 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
         self.prompts = self.runtime / "prompts"
         self.accounts.mkdir()
         self.prompts.mkdir(parents=True)
+        self.runtime.chmod(0o700)
         for account in ("acct1", "acct5"):
             folder = self.accounts / account
             folder.mkdir()
@@ -72,6 +75,74 @@ class ChatGPTDirectClientAccountPreflightTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def _runtime_fixture(self, root):
+        accounts = root / "vault" / "accounts"
+        source = accounts / "acct1"
+        source.mkdir(parents=True)
+        (source / "cookies.json").write_text("[]", encoding="utf-8")
+        (source / "access_token.txt").write_text("token", encoding="utf-8")
+        runtime = root / "runtime"
+        runtime.mkdir(mode=0o700)
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.accounts_dir = accounts
+        client.runtime_dir = runtime
+        client.prompt_dir = runtime / "prompts"
+        client.database_path = root / "state.sqlite3"
+        return client
+
+    def test_runtime_subdirectories_reject_external_symlinks_without_touching_targets(self):
+        for directory in ("logs", "replies", "conv-api", "timeouts"):
+            with self.subTest(directory=directory):
+                root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+                client = self._runtime_fixture(root)
+                target = root / "outside"
+                target.mkdir()
+                marker = target / "marker"
+                marker.write_bytes(b"external-data-must-remain-unchanged")
+                if directory == "logs":
+                    link = client.runtime_dir / directory
+                else:
+                    account_runtime = client.runtime_dir / "accounts" / "acct1"
+                    account_runtime.mkdir(parents=True, mode=0o700)
+                    link = account_runtime / directory
+                link.symlink_to(target, target_is_directory=True)
+
+                with self.assertRaises(SessionOpsError) as caught:
+                    client._prepare_runtime()
+
+                self.assertEqual(caught.exception.code, "DEPENDENCY_UNAVAILABLE")
+                self.assertTrue(link.is_symlink())
+                self.assertEqual(marker.read_bytes(), b"external-data-must-remain-unchanged")
+                self.assertEqual(sorted(p.name for p in target.iterdir()), ["marker"])
+
+    def test_runtime_subdirectories_create_and_reuse_private_directories(self):
+        root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        client = self._runtime_fixture(root)
+        client._prepare_runtime()
+        paths = [
+            client.runtime_dir / "logs",
+            client.runtime_dir / "accounts" / "acct1" / "replies",
+            client.runtime_dir / "accounts" / "acct1" / "conv-api",
+            client.runtime_dir / "accounts" / "acct1" / "timeouts",
+        ]
+        for path in paths:
+            self.assertTrue(path.is_dir())
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+        client._prepare_runtime()
+        for path in paths:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_runtime_directory_security_primitives_missing_fails_before_creation(self):
+        root = Path(self.tmp.name)
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.accounts_dir = self.accounts
+        client.runtime_dir = root / "unsupported-runtime"
+        client.prompt_dir = client.runtime_dir / "prompts"
+        with patch("src.session_ops.chatgpt_direct_client.os.O_NOFOLLOW", None):
+            with self.assertRaisesRegex(SessionOpsError, "require O_DIRECTORY, O_NOFOLLOW"):
+                client._prepare_runtime()
+        self.assertFalse(client.runtime_dir.exists())
 
     def test_disabled_pinned_account_is_rejected_before_job_or_prompt_creation(self):
         with self.assertRaises(SessionOpsError) as caught:

@@ -809,3 +809,112 @@ def test_exclusive_archive_fstat_failure_closes_fd_without_unlinking_replacement
     assert replacement.st_size == 0
     original_unlink(name, dir_fd=directory_fd)
     os.close(directory_fd)
+
+
+@pytest.mark.parametrize("status", [200, 201, 204])
+def test_chatgpt_send_success_http_status_sets_submitted(status):
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.req = lambda *_args, **_kwargs: (status, "ok")
+    returned_status, _ = api.send("conversation-id", "prompt", "parent-id", "req", "proof")
+    assert returned_status == status
+    assert api.last_send_certainty == "SUBMITTED"
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422])
+def test_chatgpt_send_explicit_rejection_http_status_sets_not_submitted(status):
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.req = lambda *_args, **_kwargs: (status, "rejected")
+    returned_status, _ = api.send("conversation-id", "prompt", "parent-id", "req", "proof")
+    assert returned_status == status
+    assert api.last_send_certainty == "NOT_SUBMITTED"
+
+
+@pytest.mark.parametrize("status", [429, 500, 418, 0])
+def test_chatgpt_send_other_http_status_remains_unknown(status):
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.req = lambda *_args, **_kwargs: (status, "uncertain")
+    returned_status, _ = api.send("conversation-id", "prompt", "parent-id", "req", "proof")
+    assert returned_status == status
+    assert api.last_send_certainty == "UNKNOWN"
+
+
+def test_chatgpt_send_network_or_response_parse_exception_remains_unknown():
+    for failure in (OSError("socket reset"), ValueError("response parse failed")):
+        api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+
+        def fail_request(*_args, _failure=failure, **_kwargs):
+            raise _failure
+
+        api.req = fail_request
+        with pytest.raises(type(failure)):
+            api.send("conversation-id", "prompt", "parent-id", "req", "proof")
+        assert api.last_send_certainty == "UNKNOWN"
+
+
+def test_post_started_callback_failure_never_calls_conversation_post():
+    calls = []
+
+    class FakeAPI:
+        is_anon = False
+        account = "acct1"
+
+        def requirements(self):
+            return "requirements", "proof"
+
+        def send(self, *_args, **_kwargs):
+            calls.append("POST")
+            return 200, "{}"
+
+    api = FakeAPI()
+
+    def fail_checkpoint():
+        calls.append("callback")
+        raise RuntimeError("receipt checkpoint failed")
+
+    with pytest.raises(RuntimeError, match="receipt checkpoint failed"):
+        sender._send_prompt_impl(
+            api, None, "prompt.md", new_chat=True, thinking=False,
+            text="prompt", _before_post_callback=fail_checkpoint,
+        )
+    assert calls == ["callback"]
+    assert api.last_send_certainty == "NOT_SUBMITTED"
+    assert api.last_send_stage == "conversation_post"
+
+
+def test_post_started_callback_success_sets_unknown_before_send():
+    observed = []
+
+    class FakeAPI:
+        is_anon = False
+        account = "acct1"
+
+        def requirements(self):
+            return "requirements", "proof"
+
+        def send(self, *_args, **_kwargs):
+            observed.append(self.last_send_certainty)
+            self.last_send_certainty = "NOT_SUBMITTED"
+            return 403, "permission denied"
+
+    api = FakeAPI()
+    result = sender._send_prompt_impl(
+        api, None, "prompt.md", new_chat=True, thinking=False,
+        text="prompt", _before_post_callback=lambda: observed.append("POST_STARTED"),
+    )
+    assert observed == ["POST_STARTED", "UNKNOWN"]
+    assert result[0] == 403
+    assert api.last_send_certainty == "NOT_SUBMITTED"
+
+
+def test_chatgpt_send_sets_unknown_before_invoking_request():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    observed = []
+
+    def inspect_request(*_args, **_kwargs):
+        observed.append(api.last_send_certainty)
+        return 500, "server error"
+
+    api.req = inspect_request
+    api.send("conversation-id", "prompt", "parent-id", "req", "proof")
+    assert observed == ["UNKNOWN"]
+    assert api.last_send_certainty == "UNKNOWN"

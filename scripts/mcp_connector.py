@@ -34,18 +34,24 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import sys
-import urllib.error
-import urllib.request
 from dataclasses import dataclass, field, asdict
 from urllib.parse import urlparse
 
 SKILL_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(SKILL_DIR)
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from src.session_ops.network_security import is_public_destination
+
 ACCOUNTS_DIR = os.path.join(SKILL_DIR, 'accounts')
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36')
@@ -72,8 +78,8 @@ class CheckError(Exception):
 
 # ---------------------------------------------------------------- url guard
 
-def assert_safe_url(url: str) -> None:
-    """Reject anything that could turn this CLI into an SSRF primitive."""
+def _validated_destination(url: str) -> tuple[str, int, list[str]]:
+    """Resolve once, validate every answer, and return immutable IP candidates."""
     p = urlparse(url)
     if p.scheme != 'https':
         raise CheckError('INVALID_URL', 'scheme must be https')
@@ -88,32 +94,81 @@ def assert_safe_url(url: str) -> None:
     except ValueError as e:
         raise CheckError('INVALID_URL', f'malformed URL: {url!r} has an invalid port') from e
     try:
-        infos = socket.getaddrinfo(p.hostname, port, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM,
+                                   proto=socket.IPPROTO_TCP)
     except socket.gaierror as e:
         raise CheckError('UNSAFE_ENDPOINT', f'dns resolution failed: {e}') from e
+    candidates = []
     for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if (ip in CGNAT_NETWORK or not ip.is_global or ip.is_private
-                or ip.is_loopback or ip.is_link_local
-                or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+        ip = ipaddress.ip_address(info[4][0].split('%', 1)[0])
+        if ip in CGNAT_NETWORK or not is_public_destination(ip):
             raise CheckError('UNSAFE_ENDPOINT', f'{p.hostname} resolves to {ip}')
+        value = str(ip)
+        if value not in candidates:
+            candidates.append(value)
+    if not candidates:
+        raise CheckError('UNSAFE_ENDPOINT', f'{p.hostname} has no usable address')
+    return p.hostname, port, candidates
+
+
+def assert_safe_url(url: str) -> None:
+    """Reject anything that could turn this CLI into an SSRF primitive."""
+    _validated_destination(url)
 
 
 # ---------------------------------------------------------------- http
 
 def _request(url: str, method: str = 'GET', body: bytes | None = None,
              headers: dict | None = None, timeout: int = 20) -> tuple[int, dict, str]:
-    h = {'User-Agent': UA, 'Accept': 'application/json'}
-    if headers:
-        h.update(headers)
-    req = urllib.request.Request(url, data=body, headers=h, method=method)
+    """Issue one HTTPS request over a validated, IP-pinned socket.
+
+    No urllib opener, proxy, redirect handler, or hostname-based connect path
+    is involved. TLS still authenticates the URL hostname (SNI + certificate).
+    """
+    conn = None
+    raw_sock = None
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return r.status, dict(r.headers), r.read().decode('utf-8', 'replace')
-    except urllib.error.HTTPError as e:
-        return e.code, dict(e.headers), e.read().decode('utf-8', 'replace')
+        hostname, port, candidates = _validated_destination(url)
+        parsed = urlparse(url)
+        path = parsed.path or '/'
+        if parsed.query:
+            path += '?' + parsed.query
+        request_headers = {'User-Agent': UA, 'Accept': 'application/json',
+                           'Host': parsed.netloc, 'Connection': 'close'}
+        if headers:
+            request_headers.update(headers)
+        context = ssl.create_default_context()
+        last_error = None
+        for address in candidates:
+            try:
+                # Numeric address only: this call cannot re-resolve hostname.
+                raw_sock = socket.create_connection((address, port), timeout=timeout)
+                tls_sock = context.wrap_socket(raw_sock, server_hostname=hostname)
+                raw_sock = None  # ownership transferred to TLS socket
+                conn = http.client.HTTPConnection(hostname, port, timeout=timeout)
+                conn.sock = tls_sock
+                conn.request(method, path, body=body, headers=request_headers)
+                response = conn.getresponse()
+                payload = response.read().decode('utf-8', 'replace')
+                # A 3xx is returned as-is. There is deliberately no redirect layer.
+                return response.status, dict(response.getheaders()), payload
+            except Exception as exc:  # try another already-validated address only
+                last_error = exc
+                if conn is not None:
+                    conn.close()
+                    conn = None
+                if raw_sock is not None:
+                    raw_sock.close()
+                    raw_sock = None
+        raise last_error or OSError('no validated destination could be connected')
     except Exception as e:  # noqa: BLE001 - transport faults must not abort the report
         return 0, {}, '<transport error: %s>' % str(e)[:120]
+    finally:
+        if conn is not None:
+            conn.close()
+        if raw_sock is not None:
+            raw_sock.close()
+
 
 
 def _parse_mcp_body(raw: str) -> dict | None:
@@ -194,16 +249,16 @@ def inspect(url: str) -> InspectResult:
     if status == 401:
         res.auth_required = True
         wa = headers.get('WWW-Authenticate', '') or headers.get('www-authenticate', '')
-        for part in wa.split(','):
-            part = part.strip()
-            if part.startswith('resource_metadata='):
-                res.resource_metadata = part.split('=', 1)[1].strip('"')
+        metadata_match = re.search(r'(?:^|[,\s])resource_metadata=("[^"]*"|[^,\s]+)', wa)
+        if metadata_match:
+            res.resource_metadata = metadata_match.group(1).strip('"')
         if not res.resource_metadata:
             res.notes.append('401 without resource_metadata; OAuth discovery unavailable')
 
     # 2. protected resource metadata
     if res.resource_metadata:
         try:
+            assert_safe_url(res.resource_metadata)
             st, _, body = _request(res.resource_metadata)
             if st == 200:
                 meta = json.loads(body)
@@ -216,7 +271,12 @@ def inspect(url: str) -> InspectResult:
     if not res.authorization_server:
         p = urlparse(url)
         guess = f'{p.scheme}://{p.netloc}/.well-known/oauth-authorization-server'
-        st, _, body = _request(guess)
+        try:
+            assert_safe_url(guess)
+            st, _, body = _request(guess)
+        except CheckError as e:
+            res.notes.append(f'authorization metadata URL: {e.code}')
+            st, body = 0, ''
         if st == 200:
             try:
                 res.authorization_server = json.loads(body).get('issuer', '')
@@ -225,11 +285,21 @@ def inspect(url: str) -> InspectResult:
 
     # 3. authorization server metadata
     if res.authorization_server:
-        st, _, body = _request(res.authorization_server.rstrip('/')
-                               + '/.well-known/openid-configuration')
+        openid_url = res.authorization_server.rstrip('/') + '/.well-known/openid-configuration'
+        oauth_url = res.authorization_server.rstrip('/') + '/.well-known/oauth-authorization-server'
+        try:
+            assert_safe_url(openid_url)
+            st, _, body = _request(openid_url)
+        except CheckError as e:
+            res.notes.append(f'authorization server URL: {e.code}')
+            st, body = 0, ''
         if st != 200:
-            st, _, body = _request(res.authorization_server.rstrip('/')
-                                   + '/.well-known/oauth-authorization-server')
+            try:
+                assert_safe_url(oauth_url)
+                st, _, body = _request(oauth_url)
+            except CheckError as e:
+                res.notes.append(f'authorization server URL: {e.code}')
+                st, body = 0, ''
         if st == 200:
             try:
                 asm = json.loads(body)

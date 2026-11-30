@@ -38,28 +38,107 @@ class SessionOpsError(RuntimeError):
         super().__init__(detail or code)
 
 
+def _require_secure_runtime_directory_support() -> None:
+    """Fail closed unless descriptor-relative, no-follow directory I/O is available."""
+    if (
+        not getattr(os, "O_DIRECTORY", 0)
+        or not getattr(os, "O_NOFOLLOW", 0)
+        or not getattr(os, "O_NONBLOCK", 0)
+        or os.open not in getattr(os, "supports_dir_fd", set())
+        or os.mkdir not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_dir_fd", set())
+        or os.stat not in getattr(os, "supports_follow_symlinks", set())
+        or not hasattr(os, "fchmod")
+        or not hasattr(os, "geteuid")
+    ):
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "secure runtime directories require O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, dir_fd, lstat-at, fchmod, and effective-UID support",
+        )
+
+
+def _open_private_runtime_directory(parent_fd: int, name: str) -> int:
+    """Create/open one private child directory without following symlinks."""
+    _require_secure_runtime_directory_support()
+    try:
+        try:
+            metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        else:
+            if not stat.S_ISDIR(metadata.st_mode):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must not be a symlink and must be a real directory: " + name,
+                )
+        child_fd = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            dir_fd=parent_fd,
+        )
+    except SessionOpsError:
+        raise
+    except OSError as exc:
+        raise SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "cannot safely create or open runtime directory " + name,
+        ) from exc
+    try:
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must be owned by the service user: " + name,
+            )
+        os.fchmod(child_fd, 0o700)
+        metadata = os.fstat(child_fd)
+        if not stat.S_ISDIR(metadata.st_mode) or stat.S_IMODE(metadata.st_mode) != 0o700:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must have mode 0700: " + name,
+            )
+        return child_fd
+    except BaseException:
+        os.close(child_fd)
+        raise
+
+
 # scripts.chatgpt_send exposes process-global configuration. Exactly one
 # DirectClient may own that module in a process, regardless of DB/runtime path.
 _PROCESS_CLI_OWNER_LOCK = threading.Lock()
 _ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet()
+_CLI_GLOBAL_STATE_LOCK = threading.RLock()
 
 
 def _release_process_lock_files(lock_files: Any, *, suppress_errors: bool = True) -> None:
-    first_error = None
+    first_os_error = None
+    first_non_os_error = None
     for lock_file in reversed(tuple(lock_files or ())):
         try:
             if not lock_file.closed:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         except (AttributeError, OSError, ValueError) as exc:
-            if first_error is None and isinstance(exc, OSError):
-                first_error = exc
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
         try:
             lock_file.close()
         except (AttributeError, OSError, ValueError) as exc:
-            if first_error is None and isinstance(exc, OSError):
-                first_error = exc
-    if first_error is not None and not suppress_errors:
-        raise first_error
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
+    # A non-OSError is never best-effort, even if an earlier OSError occurred.
+    if first_non_os_error is not None:
+        raise first_non_os_error
+    if first_os_error is not None and not suppress_errors:
+        raise first_os_error
 
 
 def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> None:
@@ -134,7 +213,7 @@ class ChatGPTDirectClient:
         self.max_workers = max_workers
         self.max_queue_size = max_queue_size
         self._db_lock = threading.RLock()
-        self._rotation_lock = threading.Lock()
+        self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._lifecycle_lock = threading.Lock()
         self._closed = False
         self._emergency_unavailable_accounts = set()
@@ -321,8 +400,13 @@ class ChatGPTDirectClient:
                     "runtime directory changed while process locks were being acquired",
                 )
             return tuple(lock_files)
-        except BaseException:
-            _release_process_lock_files(lock_files)
+        except BaseException as primary_error:
+            try:
+                _release_process_lock_files(lock_files)
+            except BaseException as cleanup_error:
+                # Preserve the acquisition failure as the primary exception,
+                # while retaining a non-OSError cleanup failure as its cause.
+                raise primary_error from cleanup_error
             raise
         finally:
             if runtime_dir_fd is not None:
@@ -351,6 +435,7 @@ class ChatGPTDirectClient:
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "SO-MCP process cannot enumerate the ChatGPT account vault")
+        _require_secure_runtime_directory_support()
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
             runtime_dir_fd = os.open(
@@ -382,43 +467,78 @@ class ChatGPTDirectClient:
                     "DEPENDENCY_UNAVAILABLE",
                     "runtime directory must be private (mode 0700)",
                 )
+            runtime_identity = (runtime_info.st_dev, runtime_info.st_ino)
         finally:
             os.close(runtime_dir_fd)
 
-        # Create children only after the runtime root is private.  Creating
-        # prompt_dir with parents=True first would implicitly create runtime_dir
-        # using pathlib's default parent mode (typically 0755).
-        self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
+        # Re-open and compare the root identity before creating any children.
+        # Both logs and prompts are created relative to this pinned descriptor;
+        # no unverified path-based mkdir/chmod is permitted here.
         try:
-            prompt_stat = self.prompt_dir.lstat()
-        except OSError as exc:
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory is unavailable") from exc
-        if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
-        prompt_dir_fd = os.open(
-            self.prompt_dir,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
         try:
-            if not stat.S_ISDIR(os.fstat(prompt_dir_fd).st_mode):
-                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
-            os.fchmod(prompt_dir_fd, 0o700)
+            reopened_info = os.fstat(runtime_dir_fd)
+            if (
+                not stat.S_ISDIR(reopened_info.st_mode)
+                or reopened_info.st_uid != os.geteuid()
+                or reopened_info.st_mode & 0o077
+                or (reopened_info.st_dev, reopened_info.st_ino) != runtime_identity
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory changed or lost its private service identity while preparing child directories",
+                )
+            for child_name in ("logs", "prompts"):
+                child_fd = _open_private_runtime_directory(runtime_dir_fd, child_name)
+                os.close(child_fd)
         finally:
-            os.close(prompt_dir_fd)
-        (self.runtime_dir / "logs").mkdir(exist_ok=True, mode=0o700)
+            os.close(runtime_dir_fd)
         self._sync_runtime_accounts()
 
     def _sync_runtime_accounts(self):
         """Mirror newly added read-only vault credentials into writable runtime dirs."""
+        _require_secure_runtime_directory_support()
         accounts_runtime = self.runtime_dir / "accounts"
-        if accounts_runtime.is_symlink():
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime accounts directory must not be a symlink")
-        accounts_runtime.mkdir(exist_ok=True, mode=0o700)
+        try:
+            runtime_dir_fd = os.open(
+                self.runtime_dir,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+            )
+        except (AttributeError, OSError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "runtime directory must support no-follow directory handles",
+            ) from exc
+        try:
+            runtime_info = os.fstat(runtime_dir_fd)
+            expected_identity = getattr(self, "_runtime_dir_identity", None)
+            if (
+                not stat.S_ISDIR(runtime_info.st_mode)
+                or runtime_info.st_uid != os.geteuid()
+                or runtime_info.st_mode & 0o077
+                or (expected_identity and (runtime_info.st_dev, runtime_info.st_ino) != expected_identity)
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime directory must remain the verified private service directory",
+                )
+            accounts_runtime_fd = _open_private_runtime_directory(runtime_dir_fd, "accounts")
+        finally:
+            os.close(runtime_dir_fd)
         try:
             entries = list(self.accounts_dir.iterdir())
         except FileNotFoundError:
             entries = []
         except OSError as exc:
+            os.close(accounts_runtime_fd)
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "cannot enumerate the ChatGPT account vault") from exc
         sources = [
             (entry.name, entry) for entry in entries
@@ -431,39 +551,44 @@ class ChatGPTDirectClient:
             if (legacy_root / "cookies.json").is_file() and (legacy_root / "access_token.txt").is_file():
                 sources.append(("acct1", legacy_root))
         sources.sort(key=lambda item: int(item[0][4:]))
-        for account_name, source in sources:
-            if source.is_symlink() or not source.is_dir():
-                continue
-            target = accounts_runtime / account_name
-            if target.is_symlink():
-                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime account directory must not be a symlink")
-            target.mkdir(exist_ok=True, mode=0o700)
-            for filename in ("cookies.json", "access_token.txt"):
-                link, credential = target / filename, source / filename
-                if credential.is_symlink():
-                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
-                if not credential.is_file() or not os.access(credential, os.R_OK):
+        try:
+            for account_name, source in sources:
+                if source.is_symlink() or not source.is_dir():
                     continue
-                if link.is_symlink():
-                    try:
-                        current_target = link.resolve(strict=True)
-                    except FileNotFoundError:
-                        # The canonical acct1 directory may have been removed
-                        # when migrating back to the legacy root credential pair.
-                        link.unlink()
-                        link.symlink_to(credential)
-                    else:
-                        if current_target != credential.resolve(strict=True):
-                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
-                elif link.exists():
-                    if not link.is_file():
-                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
-                    # Atomic cookie refresh replaces the symlink itself with a
-                    # writable runtime overlay; preserve it across later syncs.
-                else:
-                    link.symlink_to(credential)
-            for dirname in ("replies", "conv-api", "timeouts"):
-                (target / dirname).mkdir(exist_ok=True, mode=0o700)
+                target = accounts_runtime / account_name
+                target_fd = _open_private_runtime_directory(accounts_runtime_fd, account_name)
+                try:
+                    for filename in ("cookies.json", "access_token.txt"):
+                        link, credential = target / filename, source / filename
+                        if credential.is_symlink():
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
+                        if not credential.is_file() or not os.access(credential, os.R_OK):
+                            continue
+                        if link.is_symlink():
+                            try:
+                                current_target = link.resolve(strict=True)
+                            except FileNotFoundError:
+                                # The canonical acct1 directory may have been removed
+                                # when migrating back to the legacy root credential pair.
+                                link.unlink()
+                                link.symlink_to(credential)
+                            else:
+                                if current_target != credential.resolve(strict=True):
+                                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
+                        elif link.exists():
+                            if not link.is_file():
+                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
+                            # Atomic cookie refresh replaces the symlink itself with a
+                            # writable runtime overlay; preserve it across later syncs.
+                        else:
+                            link.symlink_to(credential)
+                    for dirname in ("replies", "conv-api", "timeouts"):
+                        child_fd = _open_private_runtime_directory(target_fd, dirname)
+                        os.close(child_fd)
+                finally:
+                    os.close(target_fd)
+        finally:
+            os.close(accounts_runtime_fd)
 
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1063,6 +1188,51 @@ class ChatGPTDirectClient:
             ).fetchone()
         return (row["state"], row["reason"]) if row else ("active", "")
 
+    def _mark_account_auth_unavailable(self, account: str, reason: str) -> bool:
+        """Durably exclude an account after an authoritative upstream 401."""
+        updated_at = _now()
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                       VALUES(?, 'auth_unavailable', ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           state=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                      THEN chatgpt_account_health.state ELSE 'auth_unavailable' END,
+                           reason=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                       THEN chatgpt_account_health.reason ELSE excluded.reason END,
+                           updated_at=excluded.updated_at""",
+                    (account, reason, updated_at),
+                )
+            return True
+        except Exception:
+            # A 401 is authoritative. If the durable health transition cannot
+            # be recorded, fail closed for all future account admissions.
+            self._emergency_unavailable_accounts.add(account)
+            self._quarantine_storage_failed = True
+            try:
+                self._persist_quarantine_fatal_marker(account, reason)
+            except Exception:
+                pass
+            print(
+                "CRITICAL: account auth failure could not be persisted; "
+                "all subsequent ChatGPT account admissions are disabled",
+                file=sys.stderr,
+                flush=True,
+            )
+            return False
+
+    def _retry_after_seconds(self, api, body=None) -> float:
+        retry_after = getattr(api, "_retry_after", None)
+        try:
+            value = retry_after(60, body) if callable(retry_after) else self._cli.COOLDOWN_429
+            value = float(value)
+        except Exception:
+            value = float(self._cli.COOLDOWN_429)
+        if not math.isfinite(value):
+            value = float(self._cli.COOLDOWN_429)
+        return max(5.0, min(value, 3600.0))
+
     def _quarantine_account(self, account: str, reason: str, *, cooldown_seconds=None):
         """Persist an emergency cooldown independently of rotation and SQLite state."""
         try:
@@ -1174,7 +1344,10 @@ class ChatGPTDirectClient:
         # The vault is intentionally read-only. Validate cookie/token structure
         # from the runtime mirror; writable state remains under runtime_dir.
         self._sync_runtime_accounts()
-        accounts = self._cli.discover_configured_accounts(str(self.runtime_dir))
+        # Validate the canonical vault paths, not the runtime mirror: runtime
+        # credential links intentionally point back to the vault, while the
+        # vault itself must contain real directories and regular files.
+        accounts = self._cli.discover_configured_accounts(str(self.accounts_dir.parent))
         rotation = self._load_rotation_state()
         operator_disabled = set(rotation.get("operator_disabled", []))
         with self._connect() as conn:
@@ -1222,7 +1395,7 @@ class ChatGPTDirectClient:
 
     def _available_credential_accounts(self):
         self._sync_runtime_accounts()
-        return tuple(self._cli.discover_configured_accounts(str(self.runtime_dir)))
+        return tuple(self._cli.discover_configured_accounts(str(self.accounts_dir.parent)))
 
     def _write_prompt(self, prompt: str):
         if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
@@ -2486,7 +2659,12 @@ class ChatGPTDirectClient:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
-            self._record_job_failure(job_id, exc.code, unknown=(exc.code == "OUTCOME_UNKNOWN"), retryable=exc.retryable)
+            self._record_job_failure(
+                job_id,
+                exc.code,
+                unknown=(exc.code == "OUTCOME_UNKNOWN"),
+                retryable=exc.retryable,
+            )
         except Exception:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
@@ -2593,7 +2771,8 @@ class ChatGPTDirectClient:
                         (next_state, job_id, state),
                     )
                     if next_state == "OUTCOME_UNKNOWN":
-                        final_code = "OUTCOME_UNKNOWN"
+                        if code != "COOLDOWN_PERSISTENCE_FAILED":
+                            final_code = "OUTCOME_UNKNOWN"
                         outcome_unknown = True
                         final_retryable = False
                     else:
@@ -2601,7 +2780,8 @@ class ChatGPTDirectClient:
                             final_code = "NOT_SUBMITTED"
                         outcome_unknown = False
                 elif state == "OUTCOME_UNKNOWN":
-                    final_code = "OUTCOME_UNKNOWN"
+                    if code != "COOLDOWN_PERSISTENCE_FAILED":
+                        final_code = "OUTCOME_UNKNOWN"
                     outcome_unknown = True
                     final_retryable = False
                 elif state == "NOT_SUBMITTED":
@@ -2657,6 +2837,13 @@ class ChatGPTDirectClient:
                         context["http_status"],
                     )
                 else:
+                    # Allocate the stable message identity before invoking the
+                    # callback. Modern CLI passes it to before_post(user_id);
+                    # legacy/test adapters may invoke before_post() without an
+                    # argument, but must still commit the same POST_STARTED id.
+                    if not context.get("user_message_id"):
+                        context["user_message_id"] = str(uuid.uuid4())
+                    api.last_user_message_id = context["user_message_id"]
                     try:
                         evidence = self._cli.execute_work_item_submit(
                             api,
@@ -2666,8 +2853,9 @@ class ChatGPTDirectClient:
                             context["session_link_id"],
                             row["prompt_path"],
                             context["_prompt_text"],
-                            before_post=lambda user_message_id: self.mark_work_item_submit_post_started(
-                                row["job_id"], context["attempt_id"], user_message_id
+                            before_post=lambda user_message_id=None: self.mark_work_item_submit_post_started(
+                                row["job_id"], context["attempt_id"],
+                                user_message_id or context["user_message_id"],
                             ),
                             on_submitted=lambda user_message_id, status, _headers: self.mark_work_item_submit_submitted(
                                 row["job_id"], context["attempt_id"], user_message_id, status
@@ -2691,6 +2879,10 @@ class ChatGPTDirectClient:
                         context["user_message_id"] = accepted["user_message_id"]
                         context["submitted_at"] = accepted["submitted_at"]
                         context["http_status"] = accepted["http_status"]
+                        # Collector-error recovery is another GET-only entrypoint.
+                        # Revalidate the original pinned account immediately
+                        # before GET; the post-GET identity check is not enough.
+                        self._validate_create_account(context["account"])
                         evidence = self._cli.reconcile_work_item_submit(
                             api,
                             context["attempt_id"],
@@ -2703,6 +2895,11 @@ class ChatGPTDirectClient:
                             context["http_status"],
                         )
             except Exception as exc:
+                if getattr(exc, "status", None) == 401:
+                    self._mark_account_auth_unavailable(
+                        context["account"],
+                        "WorkItem upstream HTTP 401; credentials rejected",
+                    )
                 if context["submitted_at"] is not None:
                     if getattr(exc, "status", None) == 429:
                         retry_after = getattr(api, "_retry_after", None)
@@ -2720,9 +2917,20 @@ class ChatGPTDirectClient:
                         cooldown_seconds = max(5.0, min(cooldown_seconds, 3600.0))
                         # This only cools the pinned account; accepted recovery
                         # remains GET-only and never falls back to a new POST.
-                        self._cooldown_bound_account_after_429(
+                        cooldown_persisted = self._cooldown_bound_account_after_429(
                             context["account"], cooldown_seconds=cooldown_seconds
                         )
+                        if not cooldown_persisted:
+                            raise SessionOpsError(
+                                "COOLDOWN_PERSISTENCE_FAILED",
+                                "Reconciliation GET returned HTTP 429; pinned-account cooldown persistence failed and the account was quarantined; accepted POST remains unreconciled and must not be resent",
+                                retryable=False,
+                            ) from exc
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "Reconciliation GET returned HTTP 429; pinned-account cooldown was recorded; accepted POST remains unreconciled and must not be resent",
+                            retryable=False,
+                        ) from exc
                     raise SessionOpsError(
                         "OUTCOME_UNKNOWN",
                         "ChatGPT accepted this WorkItem POST, but read-only reconciliation did not complete; no resend was attempted",
@@ -2794,7 +3002,74 @@ class ChatGPTDirectClient:
             session = getattr(api, "session", None)
             close = getattr(session, "close", None)
             if callable(close):
-                close()
+                try:
+                    close()
+                except Exception as cleanup_exc:
+                    # Cleanup must not replace a primary failure.
+                    print(
+                        "WARNING: WorkItem API session cleanup failed: %s: %s"
+                        % (type(cleanup_exc).__name__, cleanup_exc),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+
+    @staticmethod
+    def _is_known_not_submitted(api, status):
+        certainty = getattr(api, "last_send_certainty", None)
+        if certainty == "NOT_SUBMITTED":
+            return True
+        # Compatibility with adapters predating certainty tracking.
+        return certainty is None and status in (400, 401, 403, 404, 413, 422, 429)
+
+    @staticmethod
+    def _known_send_failure(api, status):
+        stage = getattr(api, "last_send_stage", None)
+        if stage == "requirements":
+            return ChatGPTDirectClient._requirements_failure(api)
+        if status == 413:
+            return SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the conversation POST with HTTP 413; no conversation was created")
+        if status == 429:
+            return SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rate-limited the conversation POST before accepting it", retryable=True)
+        if status == 401:
+            return SessionOpsError("UNAUTHENTICATED", "ChatGPT rejected the conversation POST authentication")
+        if status == 403:
+            return SessionOpsError("PERMISSION_DENIED", "ChatGPT rejected the conversation POST")
+        if status in (400, 422):
+            return SessionOpsError("INVALID_ARGUMENT", "ChatGPT rejected the conversation payload with HTTP %s" % status)
+        if status == 404:
+            return SessionOpsError("NOT_FOUND", "ChatGPT conversation endpoint returned HTTP 404")
+        return SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT request failed before submission at stage %s" % (stage or "unknown"), retryable=True)
+
+    @staticmethod
+    def _requirements_failure(api):
+        # The WorkItem preflight adapter normalizes malformed 200-without-token
+        # responses to last_failure_status=502 while retaining last_status for
+        # the raw upstream response. Prefer the durable classified status.
+        status = getattr(api, "last_failure_status", None)
+        if not isinstance(status, int) or isinstance(status, bool):
+            status = getattr(api, "last_status", 0)
+        if status == 429:
+            return SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "ChatGPT requirements endpoint rate-limited before conversation POST; request was not submitted",
+                retryable=True,
+            )
+        if status == 401:
+            return SessionOpsError(
+                "UNAUTHENTICATED",
+                "ChatGPT authentication failed before conversation POST; request was not submitted",
+            )
+        if status == 403:
+            return SessionOpsError(
+                "PERMISSION_DENIED",
+                "ChatGPT requirements endpoint denied permission before conversation POST; request was not submitted",
+                retryable=False,
+            )
+        return SessionOpsError(
+            "DEPENDENCY_UNAVAILABLE",
+            "ChatGPT requirements token unavailable before conversation POST; request was not submitted",
+            retryable=True,
+        )
 
     def _reconcile_session_create(self, row, conversation_id=None):
         """Recover an accepted create exclusively through GET and exact identity proof."""
@@ -2929,8 +3204,10 @@ class ChatGPTDirectClient:
                     # not mutate process-global environment for other callers.
                     previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
                     job_id = row["job_id"]
+                    create_result = {}
                     exit_code = self._cli.create_chat_rotating(
                         prompt_path,
+                        result_out=create_result,
                         work_item_context={
                             "job_id": job_id,
                             "tenant_id": tenant_id,
@@ -2972,34 +3249,89 @@ class ChatGPTDirectClient:
                             "no remote session create was submitted",
                             retryable=True,
                         )
-                    state = self._cli.load_rotation()
-                    last = state.get("last") or {}
-                    conversation_id = last.get("conv_id")
-                    account = last.get("account")
-                    if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
+                    conversation_id = create_result.get("conversation_id")
+                    account = create_result.get("account")
+                    terminal_cause = create_result.get("terminal_cause")
+                    outcomes = create_result.get("outcomes") or {}
+                    for failed_account in active:
+                        if outcomes.get(failed_account) == 401:
+                            self._mark_account_auth_unavailable(
+                                failed_account,
+                                "ChatGPT session.create upstream HTTP 401; credentials rejected",
+                            )
+                    if terminal_cause == "SUCCESS":
+                        if (
+                            not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
+                            or conversation_id == previous
+                            or account not in active
+                        ):
+                            raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
+                    elif terminal_cause == "HTTP_413":
+                        raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
+                    elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":
+                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no eligible account provided the required thinking model")
+                    elif terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED") or exit_code == 1:
+                        attempted_statuses = [outcomes.get(name) for name in active]
+                        state = self._cli.load_rotation()
                         unavailable = state.get("unavailable", {})
+                        for failed_account in active:
+                            failure_reason = str(unavailable.get(failed_account, {}).get("reason", ""))
+                            if outcomes.get(failed_account) is None and "401" in failure_reason:
+                                self._mark_account_auth_unavailable(
+                                    failed_account,
+                                    "ChatGPT session.create upstream HTTP 401; credentials rejected",
+                                )
                         if requested != "auto":
+                            status = outcomes.get(requested)
                             reason = str(unavailable.get(requested, {}).get("reason", ""))
-                            if "429" in reason:
+                            if status == 429 or (status is None and "429" in reason):
                                 raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
-                            if "401" in reason:
+                            if status == 401 or (status is None and "401" in reason):
                                 raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
-                            if "403" in reason:
+                            if status == 403 or (status is None and "403" in reason):
                                 raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
-                            if "requirements" in reason or "HTTP 5" in reason:
+                            if (isinstance(status, int) and status >= 500) or "requirements" in reason or "HTTP 5" in reason:
                                 raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
-                        elif exit_code == 1:
-                            reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
-                            if active and all("429" in reason for reason in reasons):
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
-                            if active and all("401" in reason for reason in reasons):
-                                raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
-                            if any("403" in reason for reason in reasons):
-                                raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
-                            if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
-                            raise SessionOpsError("RESOURCE_EXHAUSTED", "no active account could create a ChatGPT session")
+                        if attempted_statuses and all(status == 429 for status in attempted_statuses):
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "all eligible ChatGPT accounts were rate-limited before conversation POST",
+                                retryable=True,
+                            )
+                        if attempted_statuses and all(status == 401 for status in attempted_statuses):
+                            raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                        if any(status == 403 for status in attempted_statuses):
+                            raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                        if any(isinstance(status, int) and status >= 500 for status in attempted_statuses):
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                        reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
+                        if active and all("429" in reason for reason in reasons):
+                            raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
+                        if active and all("401" in reason for reason in reasons):
+                            raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                        if any("403" in reason for reason in reasons):
+                            raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                        if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
+                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "all account attempts failed before an accepted conversation POST; safe to retry after recovery",
+                            retryable=True,
+                        )
+                    elif terminal_cause == "OUTCOME_UNKNOWN" or exit_code == 2:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
+                    else:
+                        # Compatibility fallback for older CLI adapters that
+                        # only return the integer code and rotation state.
+                        state = self._cli.load_rotation()
+                        last = state.get("last") or {}
+                        if exit_code == 0:
+                            conversation_id = conversation_id or last.get("conv_id")
+                            account = account or last.get("account")
+                        if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
+                            raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified result; do not retry")
+                    if not conversation_id or conversation_id == previous or account not in active:
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified new conversation; do not retry")
                 finally:
                     self._cli.ROTATION_PRIMARY = previous_pool
             return self._reconcile_session_create(row, conversation_id=conversation_id)
@@ -3020,14 +3352,22 @@ class ChatGPTDirectClient:
                 retryable=True,
             )
         api = self._cli.ChatGPTAPI(account=account)
-        status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
-        send_certainty = getattr(api, "last_send_certainty", None)
-        if status == 429 and send_certainty == "NOT_SUBMITTED":
-            # A requirements-preflight 429 is known not-submitted because no
-            # conversation POST was made. A conversation-POST 429 remains UNKNOWN
-            # in ChatGPTAPI.send and never enters this branch. Cool only the bound
-            # account; existing conversations cannot rotate to another account.
-            cooldown_persisted = self._cooldown_bound_account_after_429(account)
+        try:
+            status, path, conv = self._cli.send_prompt(api, conversation_id, prompt_path)
+        except Exception as exc:
+            failure_status = getattr(api, "last_failure_status", None)
+            if failure_status is None:
+                failure_status = getattr(api, "last_status", 0)
+            if self._is_known_not_submitted(api, failure_status):
+                raise self._known_send_failure(api, failure_status) from exc
+            raise
+        if status == 429 and self._is_known_not_submitted(api, status):
+            # A requirements-preflight 429 is known not-submitted; existing
+            # conversations remain pinned, so cool only the bound account.
+            cooldown_persisted = self._cooldown_bound_account_after_429(
+                account,
+                cooldown_seconds=getattr(api, "last_failure_retry_after", None),
+            )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
@@ -3035,24 +3375,16 @@ class ChatGPTDirectClient:
                      "because cooldown persistence failed"
             )
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
-        if send_certainty == "NOT_SUBMITTED":
-            # Requirements failures and definitive upstream 4xx responses are
-            # known pre-POST outcomes. Never turn them into OUTCOME_UNKNOWN.
+        if self._is_known_not_submitted(api, status):
+            # API certainty is lower-level evidence only. Receipt/Attempt state
+            # is separately guarded by the Option A transition trigger; a
+            # POST_STARTED receipt is never downgraded by this classification.
             if status == 401:
-                raise SessionOpsError("UNAUTHENTICATED", "ChatGPT rejected the bound account credentials before conversation POST")
-            if status == 403:
-                raise SessionOpsError("PERMISSION_DENIED", "ChatGPT rejected the bound account before conversation POST")
-            if status == 413:
-                raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the prompt as too large before submission")
-            if status in (400, 422):
-                raise SessionOpsError("INVALID_ARGUMENT", "ChatGPT rejected the request before conversation POST")
-            if status == 404:
-                raise SessionOpsError("NOT_FOUND", "the bound ChatGPT conversation was not found")
-            raise SessionOpsError(
-                "DEPENDENCY_UNAVAILABLE",
-                "ChatGPT requirements preflight failed before conversation POST (HTTP %s)" % status,
-                retryable=True,
-            )
+                self._mark_account_auth_unavailable(
+                    account,
+                    "ChatGPT upstream HTTP 401 before conversation POST; credentials rejected",
+                )
+            raise self._known_send_failure(api, status)
         if (
             status != 200
             or getattr(conv, "send_truncated", False)
@@ -3123,9 +3455,22 @@ class ChatGPTDirectClient:
         if status != 200:
             detail = f"upstream conversation read returned HTTP {status}"
             if status == 401:
+                self._mark_account_auth_unavailable(
+                    owner["account"],
+                    "ChatGPT conversation read upstream HTTP 401; credentials rejected",
+                )
                 raise SessionOpsError("UNAUTHENTICATED", detail)
             if status == 429:
-                raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+                cooldown_seconds = self._retry_after_seconds(api, upstream_error)
+                cooldown_persisted = self._cooldown_bound_account_after_429(
+                    owner["account"], cooldown_seconds=cooldown_seconds
+                )
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    detail + ("; pinned account cooldown recorded" if cooldown_persisted
+                              else "; pinned account quarantined because cooldown persistence failed"),
+                    retryable=cooldown_persisted,
+                )
             if status == 404:
                 raise SessionOpsError("NOT_FOUND", detail)
             if status in (408, 504) or (
