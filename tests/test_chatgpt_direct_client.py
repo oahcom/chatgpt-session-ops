@@ -482,6 +482,7 @@ def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
     # SQLite file, which is the DB-level invariant under test.
     client2 = object.__new__(ChatGPTDirectClient)
     client2.database_path = client1.database_path
+    client2.prompt_dir = client1.prompt_dir
     client2._db_lock = threading.RLock()
 
     class DeferredExecutor:
@@ -1207,23 +1208,13 @@ def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pa
             assert replay["job_id"] == first["job_id"]
             assert replay["error"]["code"] == "RESOURCE_EXHAUSTED"
 
-            second_attempt = client.enqueue(
-                principal_id="principal-a", tenant_id="tenant-a",
-                operation="session.send", arguments=arguments,
-                idempotency_key="known-429-new-key",
-            )
-            deadline = time.time() + 2
-            while time.time() < deadline:
-                second_result = client.get_job(
+            with pytest.raises(SessionOpsError) as blocked:
+                client.enqueue(
                     principal_id="principal-a", tenant_id="tenant-a",
-                    job_id=second_attempt["job_id"],
+                    operation="session.send", arguments=arguments,
+                    idempotency_key="known-429-new-key",
                 )
-                if second_result["status"] in ("succeeded", "failed"):
-                    break
-                time.sleep(0.01)
-            assert second_result["status"] == "failed"
-            assert second_result["outcome_unknown"] is False
-            assert second_result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            assert blocked.value.code == "RESOURCE_EXHAUSTED"
             assert len(send_calls) == 1
     finally:
         client.stop()
@@ -1848,6 +1839,35 @@ def test_process_global_cli_runtime_rejects_second_client_instance(tmp_path):
         runtime_dir=tmp_path / "runtime",
     )
     second.stop()
+
+
+def test_stop_releases_process_cli_owner_when_flock_unlock_raises(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    runtime_dir = client.runtime_dir
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    database_path = tmp_path / "replacement-after-unlock-error.sqlite3"
+    original_flock = __import__("fcntl").flock
+
+    def fail_unlock(fd, operation):
+        if operation == __import__("fcntl").LOCK_UN:
+            raise OSError("injected flock unlock failure")
+        return original_flock(fd, operation)
+
+    monkeypatch.setattr("src.session_ops.chatgpt_direct_client.fcntl.flock", fail_unlock)
+    with pytest.raises(OSError, match="injected flock unlock failure"):
+        client.stop()
+
+    # Closing the old descriptor releases the kernel flock; the Python
+    # process-global owner must be released even though explicit unlock failed.
+    monkeypatch.undo()
+    replacement = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
+    replacement.stop()
 
 
 # Mainline regressions retained while preserving the PR-specific test suite.
@@ -2499,3 +2519,68 @@ def _assert_requirements_403_is_permission_denied(tmp_path, operation):
     assert job["error"]["code"] == "PERMISSION_DENIED"
     assert job["outcome_unknown"] is False
     assert job["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("suppress_errors", [True, False])
+def test_process_lock_cleanup_propagates_non_oserror_even_in_best_effort_mode(monkeypatch, suppress_errors):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            raise AttributeError("invalid lock object")
+
+        def close(self):
+            self.did_close = True
+
+    lock_file = BrokenLock()
+    with pytest.raises(AttributeError, match="invalid lock object"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=suppress_errors)
+    assert lock_file.did_close is True
+
+
+def test_process_lock_cleanup_keeps_only_oserror_best_effort(monkeypatch):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            return 123
+
+        def close(self):
+            self.did_close = True
+
+    lock_file = BrokenLock()
+    monkeypatch.setattr(
+        direct_client_module.fcntl, "flock",
+        lambda *_args: (_ for _ in ()).throw(OSError("unlock failed")),
+    )
+    direct_client_module._release_process_lock_files((lock_file,), suppress_errors=True)
+    assert lock_file.did_close is True
+
+    lock_file = BrokenLock()
+    with pytest.raises(OSError, match="unlock failed"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=False)
+    assert lock_file.did_close is True
+
+
+def test_process_lock_cleanup_does_not_hide_non_oserror_after_oserror(monkeypatch):
+    class BrokenLock:
+        closed = False
+        did_close = False
+
+        def fileno(self):
+            return 123
+
+        def close(self):
+            self.did_close = True
+            raise ValueError("invalid close state")
+
+    monkeypatch.setattr(
+        direct_client_module.fcntl, "flock",
+        lambda *_args: (_ for _ in ()).throw(OSError("unlock failed")),
+    )
+    lock_file = BrokenLock()
+    with pytest.raises(ValueError, match="invalid close state"):
+        direct_client_module._release_process_lock_files((lock_file,), suppress_errors=True)
+    assert lock_file.did_close is True

@@ -112,42 +112,23 @@ class WorkItemCliTests(unittest.TestCase):
         self.assertEqual(self.event_count(), 0)
         self.assertEqual(self.link_count(), 0)
 
-    def test_work_item_cli_new_send_records_consumed_event_and_active_link(self):
-        session_id = cid()
-        api = CountingFakeAPI([session_id], root=self.root)
-        trusted_root = Path(__file__).resolve().parents[1]
+    def test_work_item_cli_is_disabled_without_send_or_link(self):
+        api = CountingFakeAPI([cid()], root=self.root)
+        code, output, factory = self.run_main(
+            [
+                "--account", "acct1",
+                *self.cli_flags(),
+                "--new", str(self.prompt),
+            ],
+            api=api,
+        )
 
-        with patch.object(sender, "require_trusted_worktree_root",
-                          return_value=trusted_root):
-            with patch.object(sender, "record_conv") as record:
-                code, output, _ = self.run_main(
-                    [
-                        "--account", "acct1",
-                        *self.cli_flags(),
-                        "--new", str(self.prompt),
-                    ],
-                    api=api,
-                )
-
-        self.assertEqual(code, 0, output)
-        self.assertEqual(api.send_calls, 1)
-        self.assertEqual(self.event_count(), 1)
-        self.assertEqual(self.link_count(), 1)
-        record.assert_called_once_with(session_id, "acct1", str(self.prompt))
-
-        conn = SecureWorkItemStore(
-            self.db, principal_directory=DenyAllPrincipalDirectory()
-        )._connect()
-        try:
-            row = conn.execute(
-                "SELECT consumed_at FROM authority_landing_events "
-                "WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            self.assertIsNotNone(row)
-            self.assertIsNotNone(row["consumed_at"])
-        finally:
-            conn.close()
+        self.assertEqual(code, 2)
+        self.assertIn('"code": "WORK_ITEM_SUBMIT_DISABLED"', output)
+        self.assertEqual(api.send_calls, 0)
+        factory.assert_not_called()
+        self.assertEqual(self.event_count(), 0)
+        self.assertEqual(self.link_count(), 0)
 
     def test_mismatch_ambiguous_and_incomplete_never_create_event_or_link(self):
         cases = [
@@ -155,8 +136,6 @@ class WorkItemCliTests(unittest.TestCase):
             ("ambiguous", [cid(), cid()], True, False),
             ("incomplete", [cid()], False, False),
         ]
-        trusted_root = Path(__file__).resolve().parents[1]
-
         for name, ids, complete, mismatch in cases:
             with self.subTest(name=name):
                 case_db = self.root / (name + ".sqlite3")
@@ -182,22 +161,12 @@ class WorkItemCliTests(unittest.TestCase):
                     "--db", str(case_db),
                     target, str(self.prompt),
                 ]
-                quarantine_patch = patch.object(
-                    sender,
-                    "_quarantine_reply",
-                    return_value=(str(self.root / "quarantine"), True),
-                )
-                with patch.object(
-                    sender,
-                    "require_trusted_worktree_root",
-                    return_value=trusted_root,
-                ):
-                    with quarantine_patch:
-                        with patch.object(sender, "record_conv"):
-                            code, output, _ = self.run_main(argv, api=api)
+                code, output, factory = self.run_main(argv, api=api)
 
-                self.assertNotEqual(code, 0, output)
-                self.assertEqual(api.send_calls, 1)
+                self.assertEqual(code, 2, output)
+                self.assertIn('"code": "WORK_ITEM_SUBMIT_DISABLED"', output)
+                self.assertEqual(api.send_calls, 0)
+                factory.assert_not_called()
                 conn = store._connect()
                 try:
                     self.assertEqual(
@@ -236,29 +205,23 @@ class WorkItemCliTests(unittest.TestCase):
                 self.assertEqual(api.send_calls, 0)
                 factory.assert_not_called()
 
-    def test_evidence_and_match_flags_are_rejected(self):
-        trusted_root = Path(__file__).resolve().parents[1]
-        with patch.object(
-            sender,
-            "require_trusted_worktree_root",
-            return_value=trusted_root,
-        ):
-            for forbidden in ("--evidence", "--match", "--confirmed"):
-                with self.subTest(forbidden=forbidden):
-                    api = CountingFakeAPI([cid()], root=self.root)
-                    code, output, factory = self.run_main(
-                        [
-                            "--account", "acct1",
-                            *self.cli_flags(),
-                            forbidden, "confirmed",
-                            "--new", str(self.prompt),
-                        ],
-                        api=api,
-                    )
-                    self.assertEqual(code, 2, output)
-                    self.assertIn("usage:", output)
-                    self.assertEqual(api.send_calls, 0)
-                    factory.assert_not_called()
+    def test_work_item_cli_never_accepts_manual_evidence_flags(self):
+        for forbidden in ("--evidence", "--match", "--confirmed"):
+            with self.subTest(forbidden=forbidden):
+                api = CountingFakeAPI([cid()], root=self.root)
+                code, output, factory = self.run_main(
+                    [
+                        "--account", "acct1",
+                        *self.cli_flags(),
+                        forbidden, "confirmed",
+                        "--new", str(self.prompt),
+                    ],
+                    api=api,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn('"code": "WORK_ITEM_SUBMIT_DISABLED"', output)
+                self.assertEqual(api.send_calls, 0)
+                factory.assert_not_called()
 
 
 if __name__ == "__main__":

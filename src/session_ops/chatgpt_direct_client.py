@@ -113,17 +113,32 @@ _ACTIVE_DIRECT_CLIENTS: "weakref.WeakSet[ChatGPTDirectClient]" = weakref.WeakSet
 _CLI_GLOBAL_STATE_LOCK = threading.RLock()
 
 
-def _release_process_lock_files(lock_files: Any) -> None:
+def _release_process_lock_files(lock_files: Any, *, suppress_errors: bool = True) -> None:
+    first_os_error = None
+    first_non_os_error = None
     for lock_file in reversed(tuple(lock_files or ())):
         try:
             if not lock_file.closed:
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-        except (AttributeError, OSError, ValueError):
-            pass
+        except (AttributeError, OSError, ValueError) as exc:
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
         try:
             lock_file.close()
-        except (AttributeError, OSError, ValueError):
-            pass
+        except (AttributeError, OSError, ValueError) as exc:
+            if isinstance(exc, OSError):
+                if first_os_error is None:
+                    first_os_error = exc
+            elif first_non_os_error is None:
+                first_non_os_error = exc
+    # A non-OSError is never best-effort, even if an earlier OSError occurred.
+    if first_non_os_error is not None:
+        raise first_non_os_error
+    if first_os_error is not None and not suppress_errors:
+        raise first_os_error
 
 
 def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> None:
@@ -135,6 +150,21 @@ def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> 
             owner_lock.release()
         except RuntimeError:
             pass
+
+
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    """Close SQLite handles after context-managed commit/rollback.
+
+    sqlite3.Connection.__exit__ commits or rolls back but does not close.
+    DirectClient uses with self._connect() in its long-lived worker path;
+    returning this subclass prevents one leaked file descriptor per operation.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
 
 
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
@@ -213,6 +243,7 @@ class ChatGPTDirectClient:
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
             self._recover_queued_jobs()
+            self._recover_finalization_jobs()
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             try:
@@ -220,8 +251,10 @@ class ChatGPTDirectClient:
                 if executor is not None:
                     executor.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._release_process_lock()
-                self._release_process_cli_owner()
+                try:
+                    self._release_process_lock()
+                finally:
+                    self._release_process_cli_owner()
             raise
 
     @classmethod
@@ -255,9 +288,13 @@ class ChatGPTDirectClient:
         try:
             self._executor.shutdown(wait=True, cancel_futures=True)
         finally:
-            self._release_process_lock()
-            self._release_process_cli_owner()
-            _ACTIVE_DIRECT_CLIENTS.discard(self)
+            try:
+                self._release_process_lock()
+            finally:
+                try:
+                    self._release_process_cli_owner()
+                finally:
+                    _ACTIVE_DIRECT_CLIENTS.discard(self)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
@@ -363,8 +400,13 @@ class ChatGPTDirectClient:
                     "runtime directory changed while process locks were being acquired",
                 )
             return tuple(lock_files)
-        except BaseException:
-            _release_process_lock_files(lock_files)
+        except BaseException as primary_error:
+            try:
+                _release_process_lock_files(lock_files)
+            except BaseException as cleanup_error:
+                # Preserve the acquisition failure as the primary exception,
+                # while retaining a non-OSError cleanup failure as its cause.
+                raise primary_error from cleanup_error
             raise
         finally:
             if runtime_dir_fd is not None:
@@ -373,13 +415,16 @@ class ChatGPTDirectClient:
     def _release_process_lock(self) -> None:
         lock_files = self._process_lock_files
         self._process_lock_files = ()
-        _release_process_lock_files(lock_files)
+        _release_process_lock_files(lock_files, suppress_errors=False)
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(str(self.database_path), timeout=10)
+        conn = sqlite3.connect(
+            str(self.database_path), timeout=10, factory=_ClosingSQLiteConnection
+        )
         try:
             conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys=ON")
             conn.execute("PRAGMA busy_timeout=10000")
             secure_sqlite_artifacts(self.database_path)
             return conn
@@ -413,6 +458,8 @@ class ChatGPTDirectClient:
                     "runtime directory changed after process lock acquisition",
                 )
             if runtime_info.st_mode & 0o077:
+                # Tighten an existing legacy directory through its pinned FD;
+                # do not chmod a path that could be swapped for a symlink.
                 os.fchmod(runtime_dir_fd, 0o700)
                 runtime_info = os.fstat(runtime_dir_fd)
             if runtime_info.st_mode & 0o077:
@@ -424,12 +471,13 @@ class ChatGPTDirectClient:
         finally:
             os.close(runtime_dir_fd)
 
-        # Re-open and compare the root identity before any path-based prompt
-        # directory operation, then create logs relative to that pinned root.
+        # Re-open and compare the root identity before creating any children.
+        # Both logs and prompts are created relative to this pinned descriptor;
+        # no unverified path-based mkdir/chmod is permitted here.
         try:
             runtime_dir_fd = os.open(
                 self.runtime_dir,
-                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK,
             )
         except (AttributeError, OSError) as exc:
             raise SessionOpsError(
@@ -440,30 +488,19 @@ class ChatGPTDirectClient:
             reopened_info = os.fstat(runtime_dir_fd)
             if (
                 not stat.S_ISDIR(reopened_info.st_mode)
+                or reopened_info.st_uid != os.geteuid()
+                or reopened_info.st_mode & 0o077
                 or (reopened_info.st_dev, reopened_info.st_ino) != runtime_identity
             ):
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
-                    "runtime directory changed while preparing child directories",
+                    "runtime directory changed or lost its private service identity while preparing child directories",
                 )
-            logs_fd = _open_private_runtime_directory(runtime_dir_fd, "logs")
-            os.close(logs_fd)
+            for child_name in ("logs", "prompts"):
+                child_fd = _open_private_runtime_directory(runtime_dir_fd, child_name)
+                os.close(child_fd)
         finally:
             os.close(runtime_dir_fd)
-        self.prompt_dir.mkdir(exist_ok=True, mode=0o700)
-        prompt_stat = self.prompt_dir.lstat()
-        if stat.S_ISLNK(prompt_stat.st_mode) or not stat.S_ISDIR(prompt_stat.st_mode):
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
-        prompt_dir_fd = os.open(
-            self.prompt_dir,
-            os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
-        )
-        try:
-            if not stat.S_ISDIR(os.fstat(prompt_dir_fd).st_mode):
-                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory must be a real directory")
-            os.fchmod(prompt_dir_fd, 0o700)
-        finally:
-            os.close(prompt_dir_fd)
         self._sync_runtime_accounts()
 
     def _sync_runtime_accounts(self):
@@ -595,6 +632,96 @@ class ChatGPTDirectClient:
                 );
                 CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_owner
                     ON chatgpt_jobs(tenant_id, principal_id, created_at DESC);
+                CREATE TABLE IF NOT EXISTS chatgpt_work_item_attempts (
+                    attempt_id TEXT PRIMARY KEY NOT NULL
+                        CHECK(length(attempt_id)=40 AND substr(attempt_id,1,4)='att_'),
+                    job_id TEXT NOT NULL UNIQUE REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                    work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE RESTRICT,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    work_item_created_at TEXT NOT NULL,
+                    operation TEXT NOT NULL CHECK(operation = 'work_item.submit.v1'),
+                    request_digest TEXT NOT NULL CHECK(length(request_digest) = 64),
+                    conversation_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL CHECK(length(idempotency_key)=36),
+                    created_at TEXT NOT NULL,
+                    UNIQUE(tenant_id, principal_id, operation, idempotency_key),
+                    FOREIGN KEY(work_item_id) REFERENCES work_item_owners(work_item_id) ON DELETE RESTRICT
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_attempt_immutable
+                BEFORE UPDATE ON chatgpt_work_item_attempts
+                BEGIN SELECT RAISE(ABORT, 'WorkItem Attempt intent is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_attempt_no_delete
+                BEFORE DELETE ON chatgpt_work_item_attempts
+                BEGIN SELECT RAISE(ABORT, 'WorkItem Attempt intent cannot be deleted'); END;
+                CREATE TABLE IF NOT EXISTS chatgpt_work_item_submit_receipts (
+                    attempt_id TEXT PRIMARY KEY NOT NULL
+                        REFERENCES chatgpt_work_item_attempts(attempt_id) ON DELETE RESTRICT,
+                    job_id TEXT NOT NULL UNIQUE
+                        REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                    work_item_id TEXT NOT NULL,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    session_link_id TEXT NOT NULL REFERENCES session_links(link_id) ON DELETE RESTRICT,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'PREPARED','POST_STARTED','EVIDENCE_DURABLE',
+                        'FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED','REJECTED'
+                    )),
+                    evidence_json TEXT,
+                    evidence_sha256 TEXT,
+                    archive_path TEXT,
+                    archive_sha256 TEXT,
+                    archive_size INTEGER,
+                    created_at TEXT NOT NULL,
+                    post_started_at TEXT,
+                    evidence_durable_at TEXT,
+                    finalized_at TEXT,
+                    CHECK (
+                        state NOT IN ('EVIDENCE_DURABLE','FINALIZED') OR
+                        (evidence_json IS NOT NULL AND evidence_sha256 IS NOT NULL
+                         AND archive_path IS NOT NULL AND archive_sha256 IS NOT NULL
+                         AND archive_size IS NOT NULL AND archive_size > 0)
+                    ),
+                    CHECK (state NOT IN ('POST_STARTED','EVIDENCE_DURABLE','FINALIZED','OUTCOME_UNKNOWN')
+                           OR post_started_at IS NOT NULL)
+                );
+                CREATE INDEX IF NOT EXISTS idx_work_item_submit_receipts_recovery
+                    ON chatgpt_work_item_submit_receipts(state, created_at);
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_submit_receipt_identity_immutable
+                BEFORE UPDATE ON chatgpt_work_item_submit_receipts
+                WHEN OLD.attempt_id != NEW.attempt_id
+                  OR OLD.job_id != NEW.job_id
+                  OR OLD.work_item_id != NEW.work_item_id
+                  OR OLD.tenant_id != NEW.tenant_id
+                  OR OLD.principal_id != NEW.principal_id
+                  OR OLD.account != NEW.account
+                  OR OLD.conversation_id != NEW.conversation_id
+                  OR OLD.created_at != NEW.created_at
+                BEGIN SELECT RAISE(ABORT, 'WorkItem submit receipt identity is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_submit_receipt_state_transition
+                BEFORE UPDATE OF state ON chatgpt_work_item_submit_receipts
+                WHEN NOT (
+                    OLD.state = NEW.state OR
+                    (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR
+                    (OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR
+                    (OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))
+                )
+                BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_submit_receipt_evidence_immutable
+                BEFORE UPDATE ON chatgpt_work_item_submit_receipts
+                WHEN OLD.state IN ('EVIDENCE_DURABLE','FINALIZED','REJECTED')
+                  AND (OLD.evidence_json IS NOT NEW.evidence_json
+                    OR OLD.evidence_sha256 IS NOT NEW.evidence_sha256
+                    OR OLD.archive_path IS NOT NEW.archive_path
+                    OR OLD.archive_sha256 IS NOT NEW.archive_sha256
+                    OR OLD.archive_size IS NOT NEW.archive_size)
+                BEGIN SELECT RAISE(ABORT, 'WorkItem submit evidence is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_work_item_submit_receipt_no_delete
+                BEFORE DELETE ON chatgpt_work_item_submit_receipts
+                BEGIN SELECT RAISE(ABORT, 'WorkItem submit receipt cannot be deleted'); END;
                 CREATE TABLE IF NOT EXISTS chatgpt_migrations (
                     name TEXT PRIMARY KEY,
                     source_path TEXT NOT NULL,
@@ -603,6 +730,21 @@ class ChatGPTDirectClient:
                     health_migrated INTEGER NOT NULL
                 );
             """)
+            # CREATE TRIGGER IF NOT EXISTS leaves an older definition in place.
+            # Replace it on every initialization so existing DBs cannot downgrade
+            # POST_STARTED to NOT_SUBMITTED after a remote POST may have begun.
+            conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
+            conn.execute(
+                "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
+                "BEFORE UPDATE OF state ON chatgpt_work_item_submit_receipts "
+                "WHEN NOT ("
+                "OLD.state = NEW.state OR "
+                "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
+                "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
+                "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
+                ") "
+                "BEGIN SELECT RAISE(ABORT, 'invalid WorkItem submit receipt state transition'); END"
+            )
             conn.executemany(
                 "INSERT OR IGNORE INTO chatgpt_account_health(account,state,reason,updated_at) VALUES(?,?,?,?)",
                 [(account, state, reason, _now()) for account, state, reason in _DEFAULT_ACCOUNT_HEALTH],
@@ -610,12 +752,88 @@ class ChatGPTDirectClient:
             job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
             if "payload_hash" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN payload_hash TEXT")
-            # Queued jobs are durable and safe to resume. A running operation
-            # may already have reached ChatGPT, so its outcome is unknown and
-            # it must never be replayed automatically.
-            conn.execute("""UPDATE chatgpt_jobs SET status='failed', completed_at=?,
-                outcome_unknown=1, error_json=? WHERE status='running'""",
-                (_now(), json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})))
+            attempt_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
+            }
+            if "account" not in attempt_columns:
+                # Old intents cannot prove the originally resolved account.
+                # Leave them invalid rather than inferring from mutable rows.
+                conn.execute(
+                    "ALTER TABLE chatgpt_work_item_attempts "
+                    "ADD COLUMN account TEXT NOT NULL DEFAULT ''"
+                )
+            receipt_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_work_item_submit_receipts)")
+            }
+            if "session_link_id" not in receipt_columns:
+                conn.execute(
+                    "ALTER TABLE chatgpt_work_item_submit_receipts "
+                    "ADD COLUMN session_link_id TEXT REFERENCES session_links(link_id) ON DELETE RESTRICT"
+                )
+                # Backfill only when exactly one historical link identifies
+                # the original admission target. Ambiguous history stays NULL
+                # and fails closed instead of guessing.
+                conn.execute(
+                    "UPDATE chatgpt_work_item_submit_receipts AS r SET session_link_id=("
+                    "SELECT s.link_id FROM session_links s WHERE s.session_id=r.conversation_id "
+                    "AND s.work_item_id=r.work_item_id ORDER BY s.linked_at DESC LIMIT 1) "
+                    "WHERE (SELECT COUNT(*) FROM session_links s WHERE s.session_id=r.conversation_id "
+                    "AND s.work_item_id=r.work_item_id)=1"
+                )
+            # Recreate after the additive migration so the trigger always
+            # protects the session-link identity on old and new databases.
+            conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_identity_immutable")
+            conn.execute(
+                "CREATE TRIGGER trg_work_item_submit_receipt_identity_immutable "
+                "BEFORE UPDATE ON chatgpt_work_item_submit_receipts "
+                "WHEN OLD.attempt_id != NEW.attempt_id OR OLD.job_id != NEW.job_id "
+                "OR OLD.work_item_id != NEW.work_item_id OR OLD.tenant_id != NEW.tenant_id "
+                "OR OLD.principal_id != NEW.principal_id OR OLD.account != NEW.account "
+                "OR OLD.conversation_id != NEW.conversation_id "
+                "OR OLD.session_link_id IS NOT NEW.session_link_id OR OLD.created_at != NEW.created_at "
+                "BEGIN SELECT RAISE(ABORT, 'WorkItem submit receipt identity is immutable'); END"
+            )
+            # The durable POST marker divides safe pre-send recovery from an
+            # ambiguous remote side effect. PREPARED has not crossed the POST
+            # boundary and may be re-queued; POST_STARTED must never replay.
+            now = _now()
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                "outcome_unknown=0,error_json=NULL WHERE status='running' "
+                "AND operation='work_item.submit.v1' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='PREPARED')"
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
+                "WHERE status='running' AND operation='work_item.submit.v1' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
+                (now, json.dumps({"code": "FINALIZATION_PENDING", "retryable": False})),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=0,error_json=? "
+                "WHERE status='running' AND operation='work_item.submit.v1' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='NOT_SUBMITTED')",
+                (now, json.dumps({"code": "NOT_SUBMITTED", "retryable": False})),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='failed',completed_at=?,outcome_unknown=1,error_json=? "
+                "WHERE status='running' AND (operation!='work_item.submit.v1' OR NOT EXISTS ("
+                "SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                "WHERE r.job_id=chatgpt_jobs.job_id AND r.state IN "
+                "('PREPARED','EVIDENCE_DURABLE','NOT_SUBMITTED'))) ",
+                (now, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})),
+            )
+            conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET state='OUTCOME_UNKNOWN' "
+                "WHERE state='POST_STARTED' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_jobs j WHERE j.job_id=chatgpt_work_item_submit_receipts.job_id "
+                "AND j.status='failed' AND j.outcome_unknown=1)"
+            )
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -858,6 +1076,35 @@ class ChatGPTDirectClient:
                 flush=True,
             )
 
+    def _cooldown_bound_account_after_429(self, account: str) -> bool:
+        """Persist a definitive 429 cooldown for a pinned conversation account."""
+        reason = "HTTP 429 限速冷却"
+
+        def record_rate_limit(state):
+            failures = state.setdefault("failures", {})
+            failures[account] = int(failures.get(account, 0) or 0) + 1
+            self._cli.mark_unavailable(
+                state, account, reason, self._cli.COOLDOWN_429
+            )
+
+        cooldown_persisted = False
+        try:
+            rotation = self._cli.mutate_rotation(record_rate_limit)
+            cooldown = rotation.get("unavailable", {}).get(account)
+            cooldown_persisted = bool(
+                cooldown and cooldown.get("reason") == reason
+            )
+        except Exception:
+            # The upstream 429 is authoritative even if local state persistence fails.
+            cooldown_persisted = False
+        if not cooldown_persisted:
+            self._quarantine_account(
+                account,
+                "HTTP 429 received but rotation cooldown persistence failed; "
+                "manual account recovery required",
+            )
+        return cooldown_persisted
+
     def _load_rotation_state(self):
         """Read account rotation state before any send; failures are pre-submit."""
         try:
@@ -895,6 +1142,7 @@ class ChatGPTDirectClient:
             if health.get(account, "active") == "active"
             and account not in operator_disabled
             and account not in emergency_unavailable
+            and not self._cli.is_unavailable(rotation, account)
         )
 
     def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
@@ -927,10 +1175,35 @@ class ChatGPTDirectClient:
     def _write_prompt(self, prompt: str):
         if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
             raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
-        path = self.prompt_dir / (uuid.uuid4().hex + ".txt")
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(prompt)
+        filename = uuid.uuid4().hex + ".txt"
+        path = self.prompt_dir / filename
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(self.prompt_dir, dir_flags)
+        fd = None
+        try:
+            directory_stat = os.fstat(dir_fd)
+            if not stat.S_ISDIR(directory_stat.st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "prompt directory is not a directory")
+            os.fchmod(dir_fd, 0o700)
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(filename, flags, 0o600, dir_fd=dir_fd)
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fd = None
+                fh.write(prompt)
+        except BaseException:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(filename, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            os.close(dir_fd)
         return str(path)
 
     def _recover_queued_jobs(self):
@@ -941,6 +1214,136 @@ class ChatGPTDirectClient:
             ).fetchall()
         for row in rows:
             self._executor.submit(self._execute_job, row["job_id"])
+
+    def _recover_finalization_jobs(self):
+        """Replay only local finalization for already durable WorkItem evidence."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT r.job_id FROM chatgpt_work_item_submit_receipts r "
+                "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                "WHERE r.state='EVIDENCE_DURABLE' AND j.status='failed' "
+                "ORDER BY r.evidence_durable_at, r.job_id"
+            ).fetchall()
+        for row in rows:
+            with self._connect() as conn:
+                job = conn.execute(
+                    "SELECT error_json FROM chatgpt_jobs WHERE job_id=?",
+                    (row["job_id"],),
+                ).fetchone()
+            try:
+                code = json.loads(job["error_json"] or "{}").get("code") if job else None
+            except (TypeError, ValueError):
+                code = None
+            if code == "FINALIZATION_PENDING":
+                self._executor.submit(self._finalize_work_item_job, row["job_id"])
+
+    def _verify_work_item_submit_receipt_archive(self, job_id):
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT archive_path,archive_sha256,archive_size,state,account "
+                "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        if not row or row["state"] != "EVIDENCE_DURABLE":
+            raise SessionOpsError("CONFLICT", "durable WorkItem evidence receipt is unavailable")
+        archive_path = row["archive_path"]
+        base_dir = os.path.abspath(os.fspath(
+            self._cli._account_credentials_dir(row["account"], str(self.runtime_dir))
+        ))
+        replies_dir = os.path.join(base_dir, "replies")
+        if (
+            not isinstance(archive_path, str)
+            or os.path.dirname(os.path.abspath(archive_path)) != replies_dir
+            or not re.fullmatch(r"reply-[0-9a-f]{8}-[0-9]{6}(?:-[0-9]+)?\.md", os.path.basename(archive_path))
+        ):
+            raise SessionOpsError("CONFLICT", "durable WorkItem archive path is invalid")
+        directory_fd = archive_fd = None
+        try:
+            directory_fd = os.open(
+                replies_dir,
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            directory_stat = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(directory_stat.st_mode)
+                or directory_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(directory_stat.st_mode) != 0o700
+            ):
+                raise SessionOpsError("CONFLICT", "durable WorkItem archive directory is unsafe")
+            archive_fd = os.open(
+                os.path.basename(archive_path),
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+            info = os.fstat(archive_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != row["archive_size"]
+                or info.st_size <= 0
+                or info.st_size > 32 * 1024 * 1024
+            ):
+                raise SessionOpsError("CONFLICT", "durable WorkItem archive metadata changed")
+            digest = hashlib.sha256()
+            total = 0
+            while True:
+                chunk = os.read(archive_fd, 1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > 32 * 1024 * 1024:
+                    raise SessionOpsError("CONFLICT", "durable WorkItem archive exceeds the size limit")
+                digest.update(chunk)
+            if total != row["archive_size"] or digest.hexdigest() != row["archive_sha256"]:
+                raise SessionOpsError("CONFLICT", "durable WorkItem archive digest changed")
+        except OSError as exc:
+            raise SessionOpsError("CONFLICT", "durable WorkItem archive cannot be securely reopened") from exc
+        finally:
+            if archive_fd is not None:
+                os.close(archive_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
+        return True
+
+    def _finalize_work_item_job(self, job_id):
+        """Finalize an already durable receipt without any remote request."""
+        from src.session_ops.authority import Principal, SecureWorkItemStore
+
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT a.attempt_id,a.tenant_id,a.principal_id,r.state AS receipt_state "
+                "FROM chatgpt_work_item_attempts a "
+                "JOIN chatgpt_work_item_submit_receipts r ON r.attempt_id=a.attempt_id "
+                "WHERE r.job_id=? AND r.state IN ('EVIDENCE_DURABLE','FINALIZED','REJECTED')",
+                (job_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            if row["receipt_state"] == "EVIDENCE_DURABLE":
+                self._verify_work_item_submit_receipt_archive(job_id)
+            authority = SecureWorkItemStore(self.database_path)
+            authority.initialize()
+            return authority.finalize_work_item_submit(
+                Principal(tenant_id=row["tenant_id"], principal_id=row["principal_id"]),
+                job_id,
+                row["attempt_id"],
+            )
+        except Exception as exc:
+            if row["receipt_state"] != "EVIDENCE_DURABLE":
+                raise
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0,completed_at=? "
+                    "WHERE job_id=? AND status IN ('running','failed') "
+                    "AND EXISTS (SELECT 1 FROM chatgpt_work_item_submit_receipts r "
+                    "WHERE r.job_id=chatgpt_jobs.job_id AND r.state='EVIDENCE_DURABLE')",
+                    (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False,
+                                 "detail": type(exc).__name__}), _now(), job_id),
+                )
+            return None
 
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
         if getattr(self, "_closed", False):
@@ -1028,39 +1431,766 @@ class ChatGPTDirectClient:
             pass
         return {"job_id": job_id, "operation": operation, "status": "queued", "created_at": created, "conversation_id": args.get("conversation_id")}
 
-    def _claim_job(self, job_id):
-        """Atomically claim a queued job across all processes sharing SQLite.
+    @staticmethod
+    def _canonical_uuid4(value: str, field: str) -> str:
+        try:
+            parsed = uuid.UUID(value)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", f"{field} must be a canonical UUIDv4") from exc
+        if parsed.version != 4 or str(parsed) != value:
+            raise SessionOpsError("INVALID_ARGUMENT", f"{field} must be a canonical lowercase UUIDv4")
+        return value
 
-        The instance-local lock is only an in-process optimization. The
-        BEGIN IMMEDIATE transaction and conditional UPDATE are the actual
-        cross-process ownership boundary. A losing claimant must never run
-        the remote operation.
+    def _dispatch_queued_work_item_job(self, job_id):
+        """Best-effort in-process dispatch after the durable Job commit.
+
+        A crash between COMMIT and submit is recovered by _recover_queued_jobs.
+        Executor shutdown races leave the Job queued for the next process start;
+        they must never roll back or misreport the already durable Attempt.
         """
+        try:
+            self._executor.submit(self._execute_job, job_id)
+        except RuntimeError:
+            return False
+        return True
+
+    def prepare_work_item_submit_intent(
+        self, *, tenant_id, principal_id, work_item_id, conversation_id,
+        prompt, idempotency_key, account="auto", dispatch=True,
+    ):
+        """Serialize account-cooldown admission before entering the SQLite write transaction."""
+        if type(dispatch) is not bool:
+            raise SessionOpsError("INVALID_ARGUMENT", "dispatch must be a boolean")
+        try:
+            with self._cli._file_lock(
+                self._cli.ROTATION_FILE,
+                timeout=self._cli.LOCK_TIMEOUT_SEC,
+                strict=True,
+            ):
+                return self._prepare_work_item_submit_intent_locked(
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    work_item_id=work_item_id,
+                    conversation_id=conversation_id,
+                    prompt=prompt,
+                    idempotency_key=idempotency_key,
+                    account=account,
+                    dispatch=dispatch,
+                )
+        except self._cli.LockTimeout as exc:
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "account rotation state lock unavailable before WorkItem submit admission",
+            ) from exc
+
+    def _prepare_work_item_submit_intent_locked(
+        self, *, tenant_id, principal_id, work_item_id, conversation_id,
+        prompt, idempotency_key, account="auto", dispatch=True,
+    ):
+        """Persist v1 Attempt intent + its sole chatgpt_jobs row atomically.
+
+        This private v1 entrypoint backs the authenticated work_item.submit
+        MCP tool and persists the immutable Attempt/Job/receipt contract before
+        scheduling the committed Job on the in-process executor. The MCP
+        service requires session_ops.work_item.write and
+        session_ops.chatgpt.session.write and supplies tenant/principal from the
+        verified AuthContext. Never source those identities from tool arguments
+        or treat this as a generic enqueue API.
+        """
+        if self._closed:
+            raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
+        self._canonical_uuid4(idempotency_key, "idempotency_key")
+        if (
+            not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 128
+            or not isinstance(principal_id, str) or not principal_id or len(principal_id) > 128
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "tenant_id and principal_id must be non-empty bounded strings")
+        if not isinstance(work_item_id, str) or not re.fullmatch(
+            r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            work_item_id,
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "work_item_id must be a canonical wi_ UUIDv4")
+        try:
+            parsed_conversation = uuid.UUID(conversation_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be a canonical UUID") from exc
+        if str(parsed_conversation) != conversation_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be canonical")
+        if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
+            raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
+        if not isinstance(account, str) or (account != "auto" and not re.fullmatch(r"acct[1-9][0-9]*", account)):
+            raise SessionOpsError("INVALID_ARGUMENT", "account must be auto or a canonical acctN")
+
+        conn = self._connect()
+        prompt_path = None
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            owner = conn.execute(
+                "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
+                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            item = conn.execute(
+                "SELECT created_at, status FROM work_items WHERE work_item_id=?",
+                (work_item_id,),
+            ).fetchone()
+            if not item:
+                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+            session_owner = conn.execute(
+                "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            if (
+                not session_owner or session_owner["tenant_id"] != tenant_id
+                or session_owner["principal_id"] != principal_id
+            ):
+                raise SessionOpsError("NOT_FOUND", "conversation not found")
+            resolved_account = session_owner["account"]
+            if account != "auto" and account != resolved_account:
+                raise SessionOpsError("CONFLICT", "account does not match the recorded conversation owner")
+            operation = "work_item.submit.v1"
+            canonical_request = {
+                "operation": operation,
+                "work_item_id": work_item_id,
+                "tenant_id": tenant_id,
+                "principal_id": principal_id,
+                "work_item_created_at": item["created_at"],
+                "conversation_id": conversation_id,
+                "prompt": prompt,
+                "account": resolved_account,
+            }
+            request_digest = hashlib.sha256(json.dumps(
+                canonical_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+            ).encode("utf-8")).hexdigest()
+            # Match enqueue()'s cross-operation idempotency contract. The
+            # database's historical UNIQUE constraint includes operation,
+            # so this lookup is required to prevent another operation from
+            # reusing the same tenant/principal key.
+            existing_job = conn.execute(
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account "
+                "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+                (tenant_id, principal_id, idempotency_key),
+            ).fetchone()
+            if existing_job:
+                if existing_job["operation"] != operation or existing_job["payload_hash"] != request_digest:
+                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+                existing_attempt = conn.execute(
+                    "SELECT attempt_id, job_id, request_digest, account FROM chatgpt_work_item_attempts "
+                    "WHERE job_id=? AND tenant_id=? AND principal_id=? AND idempotency_key=?",
+                    (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
+                ).fetchone()
+                existing_receipt = conn.execute(
+                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id "
+                    "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
+                    (existing_attempt["attempt_id"],) if existing_attempt else ("",),
+                ).fetchone()
+                if (
+                    not existing_attempt
+                    or not existing_receipt
+                    or existing_attempt["job_id"] != existing_job["job_id"]
+                    or existing_attempt["request_digest"] != request_digest
+                    or existing_attempt["account"] != resolved_account
+                    or existing_job["requested_account"] != resolved_account
+                    or existing_receipt["job_id"] != existing_job["job_id"]
+                    or existing_receipt["work_item_id"] != work_item_id
+                    or existing_receipt["tenant_id"] != tenant_id
+                    or existing_receipt["principal_id"] != principal_id
+                    or existing_receipt["account"] != resolved_account
+                    or existing_receipt["conversation_id"] != conversation_id
+                    or not existing_receipt["session_link_id"]
+                ):
+                    raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
+                conn.execute("COMMIT")
+                scheduled = (
+                    self._dispatch_queued_work_item_job(existing_job["job_id"])
+                    if dispatch and existing_job["status"] == "queued"
+                    else False
+                )
+                return {
+                    "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
+                    "operation": operation, "status": existing_job["status"],
+                    "created_at": existing_job["created_at"], "conversation_id": conversation_id,
+                    "request_digest": request_digest, "scheduled": scheduled,
+                }
+
+            rotation = self._load_rotation_state()
+            if self._cli.is_unavailable(rotation, resolved_account):
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "pinned conversation account is in rotation cooldown; "
+                    "conversation ownership prevents account rotation",
+                )
+            if item["status"] != "active":
+                raise SessionOpsError("CONFLICT", "WorkItem is not active")
+            active_link = conn.execute(
+                "SELECT link_id FROM session_links WHERE session_id=? AND work_item_id=? "
+                "AND unlinked_at IS NULL",
+                (conversation_id, work_item_id),
+            ).fetchone()
+            if active_link is None:
+                raise SessionOpsError("NOT_FOUND", "conversation is not actively linked to this WorkItem")
+            session_link_id = active_link["link_id"]
+            # A new idempotency key must not bypass an unresolved side effect
+            # for this WorkItem. Same-key replay was handled above; all other
+            # admissions wait for reconciliation/finalization of the prior
+            # Attempt, including ambiguous POST outcomes.
+            unresolved = conn.execute(
+                "SELECT 1 FROM chatgpt_jobs j "
+                "JOIN chatgpt_work_item_attempts a ON a.job_id=j.job_id "
+                "JOIN chatgpt_work_item_submit_receipts r "
+                "ON r.job_id=j.job_id AND r.attempt_id=a.attempt_id "
+                "WHERE a.work_item_id=? AND a.operation='work_item.submit.v1' "
+                "AND (j.status IN ('queued','running') "
+                "OR (j.status='failed' AND j.outcome_unknown=1) "
+                "OR r.state IN ('POST_STARTED','EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) "
+                "LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if unresolved:
+                raise SessionOpsError(
+                    "CONFLICT",
+                    "WorkItem has an unresolved submit Attempt; reconcile it before creating another",
+                )
+            health = conn.execute(
+                "SELECT state FROM chatgpt_account_health WHERE account=?",
+                (resolved_account,),
+            ).fetchone()
+            if health and health["state"] != "active":
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "conversation account is not eligible for a new send")
+
+            outstanding = conn.execute(
+                "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+            ).fetchone()[0]
+            if outstanding >= self.max_queue_size:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT job queue is full")
+
+            now = _now()
+            job_id = "cgj_" + str(uuid.uuid4())
+            attempt_id = "att_" + str(uuid.uuid4())
+            prompt_path = self._write_prompt(prompt)
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,prompt_path,created_at,payload_hash) "
+                "VALUES(?,?,?,?,?,'queued',?,?,?,?,?)",
+                (job_id, tenant_id, principal_id, operation, idempotency_key,
+                 conversation_id, resolved_account, prompt_path, now, request_digest),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_work_item_attempts(attempt_id,job_id,work_item_id,tenant_id,principal_id,account,work_item_created_at,operation,request_digest,conversation_id,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (attempt_id, job_id, work_item_id, tenant_id, principal_id,
+                 resolved_account, item["created_at"], operation, request_digest, conversation_id,
+                 idempotency_key, now),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_work_item_submit_receipts "
+                "(attempt_id,job_id,work_item_id,tenant_id,principal_id,account,conversation_id,session_link_id,state,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,'PREPARED',?)",
+                (attempt_id, job_id, work_item_id, tenant_id, principal_id,
+                 resolved_account, conversation_id, session_link_id, now),
+            )
+            conn.execute("COMMIT")
+            scheduled = self._dispatch_queued_work_item_job(job_id) if dispatch else False
+            return {
+                "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
+                "status": "queued", "created_at": now,
+                "conversation_id": conversation_id, "request_digest": request_digest,
+                "scheduled": scheduled,
+            }
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            if prompt_path:
+                Path(prompt_path).unlink(missing_ok=True)
+            raise
+        finally:
+            conn.close()
+
+    def work_item_attempt_context(self, job_id):
+        """Return immutable Attempt context only after cross-checking its job row."""
+        conn = self._connect()
+        try:
+            return self._work_item_attempt_context(conn, job_id)
+        finally:
+            conn.close()
+
+    def _work_item_attempt_context(self, conn, job_id, allow_post_started=False):
+        """Validate and load a WorkItem Attempt using the caller's transaction."""
+        row = conn.execute(
+                "SELECT a.*, j.operation AS job_operation, j.tenant_id AS job_tenant_id, "
+                "j.principal_id AS job_principal_id, j.conversation_id AS job_conversation_id, "
+                "j.idempotency_key AS job_idempotency_key, j.payload_hash AS job_payload_hash, "
+                "j.prompt_path AS job_prompt_path, w.created_at AS current_work_item_created_at, "
+                "w.status AS current_work_item_status, o.tenant_id AS current_tenant_id, "
+                "o.owner_principal_id AS current_owner_principal_id, j.requested_account AS job_account, "
+                "so.tenant_id AS current_conversation_tenant_id, so.principal_id AS current_conversation_principal_id, "
+                "so.account AS current_conversation_account "
+                "FROM chatgpt_work_item_attempts a JOIN chatgpt_jobs j ON j.job_id=a.job_id "
+                "JOIN work_items w ON w.work_item_id=a.work_item_id "
+                "JOIN work_item_owners o ON o.work_item_id=a.work_item_id "
+                "JOIN chatgpt_session_owners so ON so.conversation_id=a.conversation_id "
+                "WHERE a.job_id=?", (job_id,),
+        ).fetchone()
+        if row is None:
+            raise SessionOpsError("NOT_FOUND", "WorkItem Attempt not found")
+        receipt = conn.execute(
+            "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
+            "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
+            (row["attempt_id"],),
+        ).fetchone()
+        if (
+            not receipt
+            or receipt["job_id"] != row["job_id"]
+            or receipt["work_item_id"] != row["work_item_id"]
+            or receipt["tenant_id"] != row["tenant_id"]
+            or receipt["principal_id"] != row["principal_id"]
+            or receipt["account"] != row["account"]
+            or receipt["conversation_id"] != row["conversation_id"]
+            or not receipt["session_link_id"]
+        ):
+            raise SessionOpsError("CONFLICT", "WorkItem submit receipt is missing or inconsistent")
+        if receipt["state"] == "OUTCOME_UNKNOWN" or (
+            receipt["state"] == "POST_STARTED" and not allow_post_started
+        ):
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "remote POST may have started; this Attempt must not be claimed or replayed",
+            )
+        allowed_receipt_states = {"PREPARED", "EVIDENCE_DURABLE"}
+        if allow_post_started:
+            allowed_receipt_states.add("POST_STARTED")
+        if receipt["state"] not in allowed_receipt_states:
+            raise SessionOpsError("CONFLICT", "WorkItem submit receipt is terminal and cannot be claimed")
+        if (
+            row["job_operation"] != row["operation"]
+            or row["job_tenant_id"] != row["tenant_id"]
+            or row["job_principal_id"] != row["principal_id"]
+            or row["job_conversation_id"] != row["conversation_id"]
+            or row["job_idempotency_key"] != row["idempotency_key"]
+            or row["job_payload_hash"] != row["request_digest"]
+            or not row["account"]
+            or row["job_account"] != row["account"]
+            or row["current_work_item_created_at"] != row["work_item_created_at"]
+            or row["current_work_item_status"] != "active"
+            or row["current_tenant_id"] != row["tenant_id"]
+            or row["current_owner_principal_id"] != row["principal_id"]
+            or row["current_conversation_tenant_id"] != row["tenant_id"]
+            or row["current_conversation_principal_id"] != row["principal_id"]
+            or row["current_conversation_account"] != row["account"]
+        ):
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt and job binding mismatch")
+        bound_link = conn.execute(
+            "SELECT link_id,session_id,work_item_id,unlinked_at FROM session_links WHERE link_id=?",
+            (receipt["session_link_id"],),
+        ).fetchone()
+        if (
+            bound_link is None
+            or bound_link["session_id"] != row["conversation_id"]
+            or bound_link["work_item_id"] != row["work_item_id"]
+            or (receipt["state"] != "EVIDENCE_DURABLE" and bound_link["unlinked_at"] is not None)
+        ):
+            raise SessionOpsError("CONFLICT", "WorkItem session link identity is missing or no longer active")
+        prompt = self._read_attempt_prompt(row["job_prompt_path"])
+        canonical_request = {
+            "operation": row["operation"],
+            "work_item_id": row["work_item_id"],
+            "tenant_id": row["tenant_id"],
+            "principal_id": row["principal_id"],
+            "work_item_created_at": row["work_item_created_at"],
+            "conversation_id": row["conversation_id"],
+            "prompt": prompt,
+            "account": row["account"],
+        }
+        actual_digest = hashlib.sha256(json.dumps(
+            canonical_request, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode("utf-8")).hexdigest()
+        if actual_digest != row["request_digest"] or actual_digest != row["job_payload_hash"]:
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt prompt digest mismatch")
+        context = {key: row[key] for key in (
+            "attempt_id", "job_id", "work_item_id", "tenant_id", "principal_id",
+            "work_item_created_at", "operation", "request_digest", "conversation_id",
+            "idempotency_key", "created_at",
+        )}
+        context["account"] = row["account"]
+        context["session_link_id"] = receipt["session_link_id"]
+        context["receipt_state"] = receipt["state"]
+        # The worker must send this exact verified text; reopening prompt_path
+        # after validation would reintroduce a time-of-check/time-of-use race.
+        context["_prompt_text"] = prompt
+        return context
+
+    def mark_work_item_submit_post_started(self, job_id, attempt_id):
+        """Durably cross the no-automatic-resend boundary before the remote POST."""
+        try:
+            # Rotation mutations (including operator-disable) use this same
+            # file lock. Hold it through account revalidation and the SQLite
+            # POST_STARTED commit so the authorization has one linearization point.
+            with self._cli._file_lock(
+                self._cli.ROTATION_FILE,
+                timeout=self._cli.LOCK_TIMEOUT_SEC,
+                strict=True,
+            ):
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    receipt = conn.execute(
+                        "SELECT r.state, r.attempt_id, r.job_id, j.status, j.operation "
+                        "FROM chatgpt_work_item_submit_receipts r "
+                        "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                        "WHERE r.job_id=? AND r.attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if not receipt or receipt["operation"] != "work_item.submit.v1":
+                        raise SessionOpsError("NOT_FOUND", "WorkItem submit receipt not found")
+                    if receipt["status"] != "running":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit job is not running")
+                    if receipt["state"] == "POST_STARTED":
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "WorkItem submit Attempt already crossed POST_STARTED; reconcile before retry",
+                        )
+                    if receipt["state"] != "PREPARED":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit is not eligible for a remote POST")
+                    account_row = conn.execute(
+                        "SELECT account FROM chatgpt_work_item_attempts WHERE job_id=? AND attempt_id=?",
+                        (job_id, attempt_id),
+                    ).fetchone()
+                    if account_row is None:
+                        raise SessionOpsError("NOT_FOUND", "WorkItem submit Attempt not found")
+                    # Revalidate under the same IMMEDIATE transaction that consumes
+                    # the POST_STARTED receipt. This serializes against account-health
+                    # writers so admission-time state cannot become stale in the gap.
+                    try:
+                        self._validate_create_account(account_row["account"])
+                    except SessionOpsError as exc:
+                        raise SessionOpsError(
+                            "NOT_SUBMITTED",
+                            "pinned WorkItem submit account is no longer active: %s" % exc,
+                        ) from exc
+                    context = self._work_item_attempt_context(conn, job_id)
+                    if context["attempt_id"] != attempt_id or context["receipt_state"] != "PREPARED":
+                        raise SessionOpsError("CONFLICT", "WorkItem submit Attempt binding changed before POST")
+                    now = _now()
+                    changed = conn.execute(
+                        "UPDATE chatgpt_work_item_submit_receipts "
+                        "SET state='POST_STARTED',post_started_at=? "
+                        "WHERE attempt_id=? AND job_id=? AND state='PREPARED'",
+                        (now, attempt_id, job_id),
+                    )
+                    if changed.rowcount != 1:
+                        raise SessionOpsError("CONFLICT", "WorkItem submit POST authorization was already consumed")
+                    conn.execute("COMMIT")
+                    return {"attempt_id": attempt_id, "job_id": job_id, "state": "POST_STARTED"}
+
+        except self._cli.LockTimeout as exc:
+            raise SessionOpsError(
+                "NOT_SUBMITTED",
+                "account rotation state lock unavailable before POST",
+            ) from exc
+
+    def persist_work_item_submit_evidence(self, job_id, attempt_id, api, evidence):
+        """Persist verified CLI evidence before any local finalization attempt."""
+        if not isinstance(evidence, dict):
+            raise SessionOpsError("CONFLICT", "WorkItem evidence must be an object")
         with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            context = self._work_item_attempt_context(
+                conn, job_id, allow_post_started=True
+            )
+            if context["attempt_id"] != attempt_id:
+                raise SessionOpsError("CONFLICT", "WorkItem evidence Attempt binding mismatch")
+            receipt = conn.execute(
+                "SELECT * FROM chatgpt_work_item_submit_receipts WHERE job_id=? AND attempt_id=?",
+                (job_id, attempt_id),
+            ).fetchone()
+            if not receipt:
+                raise SessionOpsError("CONFLICT", "WorkItem evidence receipt is missing")
+            if receipt["state"] == "EVIDENCE_DURABLE":
+                encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+                if digest != receipt["evidence_sha256"] or encoded != receipt["evidence_json"]:
+                    raise SessionOpsError("CONFLICT", "a different evidence payload is already durable")
+                conn.execute("COMMIT")
+                return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
+            if receipt["state"] != "POST_STARTED":
+                raise SessionOpsError("CONFLICT", "WorkItem evidence requires POST_STARTED state")
+
+            required = {
+                "evidence_version": 1,
+                "attempt_operation": "work_item.submit.v1",
+                "remote_operation": "session.send",
+                "attempt_id": attempt_id,
+                "work_item_id": context["work_item_id"],
+                "target_conversation_id": context["conversation_id"],
+                "conversation_id": context["conversation_id"],
+                "session_link_id": context["session_link_id"],
+                "account": context["account"],
+                "http_status": 200,
+                "send_certainty": "SUBMITTED",
+                "reply_complete": True,
+                "reply_state": "captured",
+                "prompt_chars": len(context["_prompt_text"]),
+                "prompt_sha256": hashlib.sha256(context["_prompt_text"].encode("utf-8")).hexdigest(),
+            }
+            if any(evidence.get(key) != value for key, value in required.items()):
+                raise SessionOpsError("CONFLICT", "WorkItem evidence does not match its immutable Attempt")
+            for key in ("user_message_id", "assistant_message_id"):
+                if not isinstance(evidence.get(key), str) or not evidence[key]:
+                    raise SessionOpsError("CONFLICT", "WorkItem evidence message identity is missing")
+            for key in ("reply_sha256", "mapping_sha256", "archive_sha256"):
+                if not isinstance(evidence.get(key), str) or not re.fullmatch(r"[0-9a-f]{64}", evidence[key]):
+                    raise SessionOpsError("CONFLICT", "WorkItem evidence digest is invalid")
+            if type(evidence.get("reply_chars")) is not int or evidence["reply_chars"] <= 0:
+                raise SessionOpsError("CONFLICT", "WorkItem evidence reply length is invalid")
+            archive_size = evidence.get("archive_size")
+            archive_path = evidence.get("archive_path")
+            if type(archive_size) is not int or archive_size <= 0 or not isinstance(archive_path, str):
+                raise SessionOpsError("CONFLICT", "WorkItem archive reference is invalid")
+            base_dir = os.path.abspath(os.fspath(api.base_dir))
+            replies_dir = os.path.join(base_dir, "replies")
+            archive_path = os.path.abspath(archive_path)
+            if (
+                os.path.dirname(archive_path) != replies_dir
+                or not re.fullmatch(r"reply-[0-9a-f]{8}-[0-9]{6}(?:-[0-9]+)?\.md", os.path.basename(archive_path))
+            ):
+                raise SessionOpsError("CONFLICT", "WorkItem archive path is outside the trusted replies directory")
+            directory_fd = archive_fd = None
             try:
-                conn.execute("BEGIN IMMEDIATE")
-                changed = conn.execute(
-                    """UPDATE chatgpt_jobs
-                       SET status='running', started_at=?
-                       WHERE job_id=? AND status='queued'""",
+                directory_fd = os.open(
+                    replies_dir,
+                    os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+                )
+                directory_stat = os.fstat(directory_fd)
+                if (
+                    not stat.S_ISDIR(directory_stat.st_mode)
+                    or directory_stat.st_uid != os.geteuid()
+                    or stat.S_IMODE(directory_stat.st_mode) != 0o700
+                ):
+                    raise SessionOpsError("CONFLICT", "WorkItem archive directory is unsafe")
+                archive_fd = os.open(
+                    os.path.basename(archive_path),
+                    os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=directory_fd,
+                )
+                archive_stat = os.fstat(archive_fd)
+                if (
+                    not stat.S_ISREG(archive_stat.st_mode)
+                    or archive_stat.st_uid != os.geteuid()
+                    or archive_stat.st_nlink != 1
+                    or stat.S_IMODE(archive_stat.st_mode) != 0o600
+                    or archive_stat.st_size != archive_size
+                    or archive_size > 32 * 1024 * 1024
+                ):
+                    raise SessionOpsError("CONFLICT", "WorkItem archive metadata is unsafe")
+                archive_hash = hashlib.sha256()
+                total = 0
+                while True:
+                    chunk = os.read(archive_fd, 1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > 32 * 1024 * 1024:
+                        raise SessionOpsError("CONFLICT", "WorkItem archive exceeds the size limit")
+                    archive_hash.update(chunk)
+                if total != archive_size or archive_hash.hexdigest() != evidence["archive_sha256"]:
+                    raise SessionOpsError("CONFLICT", "WorkItem archive digest does not match verified evidence")
+            except OSError as exc:
+                raise SessionOpsError("CONFLICT", "WorkItem archive could not be securely reopened") from exc
+            finally:
+                if archive_fd is not None:
+                    os.close(archive_fd)
+                if directory_fd is not None:
+                    os.close(directory_fd)
+
+            encoded = json.dumps(evidence, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            evidence_digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            changed = conn.execute(
+                "UPDATE chatgpt_work_item_submit_receipts SET state='EVIDENCE_DURABLE',"
+                "evidence_json=?,evidence_sha256=?,archive_path=?,archive_sha256=?,"
+                "archive_size=?,evidence_durable_at=? WHERE job_id=? AND attempt_id=? AND state='POST_STARTED'",
+                (encoded, evidence_digest, archive_path, evidence["archive_sha256"],
+                 archive_size, _now(), job_id, attempt_id),
+            ).rowcount
+            if changed != 1:
+                raise SessionOpsError("CONFLICT", "WorkItem evidence receipt changed concurrently")
+            conn.execute("COMMIT")
+            return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
+
+    def _read_attempt_prompt(self, prompt_path):
+        """Read a bounded regular prompt file from the private prompt directory."""
+        directory_fd = None
+        prompt_fd = None
+        try:
+            if not isinstance(prompt_path, str):
+                raise ValueError("prompt path is not a string")
+            candidate = Path(prompt_path)
+            if (
+                not candidate.is_absolute()
+                or candidate.parent != self.prompt_dir
+                or not re.fullmatch(r"[0-9a-f]{32}\.txt", candidate.name)
+            ):
+                raise ValueError("prompt path is outside the managed directory")
+            directory_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            directory_fd = os.open(self.prompt_dir, directory_flags)
+            directory_info = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(directory_info.st_mode)
+                or directory_info.st_uid != os.geteuid()
+                or stat.S_IMODE(directory_info.st_mode) != 0o700
+            ):
+                raise ValueError("prompt directory is not private")
+            file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+            prompt_fd = os.open(candidate.name, file_flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = None
+            info = os.fstat(prompt_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size < 1
+                or info.st_size > 131072
+            ):
+                raise ValueError("prompt file is not a bounded private regular file")
+            raw = bytearray()
+            while len(raw) <= 131072:
+                chunk = os.read(prompt_fd, min(16384, 131073 - len(raw)))
+                if not chunk:
+                    break
+                raw.extend(chunk)
+            if len(raw) > 131072:
+                raise ValueError("prompt file exceeds the byte limit")
+            prompt = bytes(raw).decode("utf-8", errors="strict")
+            if not prompt or len(prompt) > 32768:
+                raise ValueError("prompt file has an invalid character length")
+            return prompt
+        except (OSError, TypeError, ValueError, UnicodeError) as exc:
+            raise SessionOpsError("CONFLICT", "WorkItem Attempt prompt file is missing or invalid") from exc
+        finally:
+            if prompt_fd is not None:
+                os.close(prompt_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
+
+    def _claim_job(self, job_id):
+        """Claim a job; WorkItem authority validation shares the claim transaction."""
+        prompt_to_cleanup = None
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            queued = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='queued'",
+                (job_id,),
+            ).fetchone()
+            if queued is None:
+                conn.execute("COMMIT")
+                return None
+
+            attempt_context = None
+            if queued["operation"] == "work_item.submit.v1":
+                receipt_state = conn.execute(
+                    "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if receipt_state and receipt_state["state"] == "EVIDENCE_DURABLE":
+                    # Evidence is already durable. This is a finalize-only
+                    # recovery state; never send the prompt again.
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',error_json=?,"
+                        "outcome_unknown=0,completed_at=? WHERE job_id=? AND status='queued'",
+                        (json.dumps({"code": "FINALIZATION_PENDING", "retryable": False}), _now(), job_id),
+                    )
+                    conn.execute("COMMIT")
+                    self._executor.submit(self._finalize_work_item_job, job_id)
+                    return None
+                try:
+                    # This checks Attempt ↔ Job ↔ WorkItem ↔ owner ↔ session,
+                    # plus the exact prompt bytes and digest, while the same
+                    # IMMEDIATE transaction excludes finish/pause/admission.
+                    attempt_context = self._work_item_attempt_context(conn, job_id)
+                except SessionOpsError as exc:
+                    # Receipt state distinguishes pre-POST validation failure
+                    # from an already-started remote side effect. Preserve the
+                    # prompt and block WorkItem finish when the outcome is unknown.
+                    unknown = exc.code == "OUTCOME_UNKNOWN"
+                    prompt_to_cleanup = None if unknown else queued["prompt_path"]
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',error_json=?,"
+                        "outcome_unknown=?,completed_at=? "
+                        "WHERE job_id=? AND status='queued'",
+                        (json.dumps({"code": exc.code, "retryable": False}),
+                         int(unknown), _now(), job_id),
+                    )
+                    conn.execute("COMMIT")
+                    row = None
+                else:
+                    row = None
+            else:
+                row = None
+
+            if queued["operation"] != "work_item.submit.v1" or attempt_context is not None:
+                claimed = conn.execute(
+                    "UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=? AND status='queued'",
                     (_now(), job_id),
-                ).rowcount
-                if changed != 1:
-                    conn.execute("ROLLBACK")
+                )
+                if claimed.rowcount != 1:
+                    conn.execute("COMMIT")
                     return None
                 row = conn.execute(
                     "SELECT * FROM chatgpt_jobs WHERE job_id=? AND status='running'",
                     (job_id,),
                 ).fetchone()
-                if row is None:
-                    raise SessionOpsError("INTERNAL", "claimed ChatGPT job could not be read")
                 conn.execute("COMMIT")
+                if attempt_context is not None:
+                    claimed_row = dict(row)
+                    claimed_row["_work_item_attempt"] = attempt_context
+                    return claimed_row
                 return row
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+        if prompt_to_cleanup:
+            if self._cleanup_prompt_file(prompt_to_cleanup):
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
+                        (job_id, prompt_to_cleanup),
+                    )
+        return None
 
+    def _cleanup_prompt_file(self, prompt_path):
+        """Remove only canonical prompt files owned by this client's private directory."""
+        if not isinstance(prompt_path, str) or not prompt_path:
+            return False
+        candidate = Path(prompt_path)
+        if candidate.parent != self.prompt_dir or not re.fullmatch(r"[0-9a-f]{32}\.txt", candidate.name):
+            # A path outside the private namespace is untrusted metadata, not
+            # a file this client owns. Clear that stale/tampered reference
+            # without ever attempting to unlink its target.
+            return True
+        directory_fd = None
+        try:
+            directory_fd = os.open(
+                str(self.prompt_dir),
+                os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0),
+            )
+            directory_stat = os.fstat(directory_fd)
+            if (
+                not stat.S_ISDIR(directory_stat.st_mode)
+                or directory_stat.st_uid != os.geteuid()
+                or stat.S_IMODE(directory_stat.st_mode) != 0o700
+            ):
+                return
+            os.unlink(candidate.name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            # Never fall back to path-based unlink when directory validation fails.
+            return False
+        finally:
+            if directory_fd is not None:
+                os.close(directory_fd)
+        return True
     def _execute_job(self, job_id, claim_retry=0):
         try:
             row = self._claim_job(job_id)
@@ -1081,22 +2211,173 @@ class ChatGPTDirectClient:
         if row is None:
             return
         try:
-            result = self._run_operation(row)
-            with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+            if row["operation"] == "work_item.submit.v1":
+                # Public MCP admission is registered in mcp_server and reaches
+                # this worker only after authenticated durable Attempt admission.
+                result = self._run_work_item_submit(row)
+            else:
+                result = self._run_operation(row)
+            if row["operation"] == "work_item.submit.v1":
+                # The WorkItem finalizer owns the only success commit. The
+                # generic worker must never publish a second, non-atomic one.
+                with self._connect() as conn:
+                    state = conn.execute(
+                        "SELECT status FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                if state is None or state["status"] not in ("succeeded", "failed"):
+                    raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
+            else:
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
         except SessionOpsError as exc:
-            with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": exc.retryable}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
+            self._record_job_failure(
+                job_id,
+                exc.code,
+                unknown=(exc.code == "OUTCOME_UNKNOWN"),
+                retryable=exc.retryable,
+            )
         except Exception:
-            with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
+            self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
             with self._connect() as conn:
                 row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row and row["prompt_path"]:
-                Path(row["prompt_path"]).unlink(missing_ok=True)
-            with self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
+            if row and row["prompt_path"] and self._cleanup_prompt_file(row["prompt_path"]):
+                with self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
+                        (job_id, row["prompt_path"]),
+                    )
+
+    def _record_job_failure(self, job_id, code, *, unknown, retryable=False):
+        """Commit Job failure and WorkItem receipt outcome in one transaction."""
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = conn.execute(
+                "SELECT operation,status FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            if job is None or job["status"] != "running":
+                conn.execute("COMMIT")
+                return
+            outcome_unknown = bool(unknown)
+            final_code = code
+            if job["operation"] == "work_item.submit.v1":
+                receipt = conn.execute(
+                    "SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                state = receipt["state"] if receipt else None
+                if state == "EVIDENCE_DURABLE":
+                    final_code = "FINALIZATION_PENDING"
+                    outcome_unknown = False
+                elif state in ("PREPARED", "POST_STARTED"):
+                    # The durable checkpoint is the side-effect boundary.
+                    # Never trust a caller-provided `unknown=False` to downgrade
+                    # a post-started Attempt; only PREPARED is intrinsically safe
+                    # to classify as NOT_SUBMITTED here.
+                    next_state = "OUTCOME_UNKNOWN" if state == "POST_STARTED" else "NOT_SUBMITTED"
+                    conn.execute(
+                        "UPDATE chatgpt_work_item_submit_receipts SET state=? "
+                        "WHERE job_id=? AND state=?",
+                        (next_state, job_id, state),
+                    )
+                    if next_state == "OUTCOME_UNKNOWN":
+                        final_code = "OUTCOME_UNKNOWN"
+                        outcome_unknown = True
+                    else:
+                        if final_code == "OUTCOME_UNKNOWN":
+                            final_code = "NOT_SUBMITTED"
+                        outcome_unknown = False
+                elif state == "OUTCOME_UNKNOWN":
+                    final_code = "OUTCOME_UNKNOWN"
+                    outcome_unknown = True
+                elif state == "NOT_SUBMITTED":
+                    if final_code == "OUTCOME_UNKNOWN":
+                        final_code = "NOT_SUBMITTED"
+                    outcome_unknown = False
+                elif state in ("FINALIZED", "REJECTED"):
+                    conn.execute("COMMIT")
+                    return
+                else:
+                    final_code = "OUTCOME_UNKNOWN"
+                    outcome_unknown = True
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? "
+                "WHERE job_id=? AND status='running'",
+                (json.dumps({"code": final_code, "retryable": bool(retryable) and not outcome_unknown}), int(outcome_unknown), _now(), job_id),
+            )
+            conn.execute("COMMIT")
+
+    def _run_work_item_submit(self, row):
+        """Private Attempt-aware worker: CLI → durable receipt → atomic finalization.
+
+        It is reachable only through internal WorkItem worker dispatch after
+        the public MCP tool has authenticated and persisted the Attempt/Job.
+        """
+        context = row.get("_work_item_attempt") if isinstance(row, dict) else None
+        if not isinstance(context, dict):
+            raise SessionOpsError("CONFLICT", "claimed WorkItem Attempt context is missing")
+        api = self._cli.ChatGPTAPI(account=context["account"])
+        try:
+            try:
+                evidence = self._cli.execute_work_item_submit(
+                    api,
+                    context["attempt_id"],
+                    context["work_item_id"],
+                    context["conversation_id"],
+                    context["session_link_id"],
+                    row["prompt_path"],
+                    context["_prompt_text"],
+                    before_post=lambda: self.mark_work_item_submit_post_started(
+                        row["job_id"], context["attempt_id"]
+                    ),
+                )
+            except Exception as exc:
+                code = getattr(exc, "code", None)
+                if getattr(exc, "status", None) == 429:
+                    cooldown_persisted = self._cooldown_bound_account_after_429(
+                        context["account"]
+                    )
+                    detail = (
+                        "WorkItem HTTP 429; pinned account cooldown recorded"
+                        if cooldown_persisted
+                        else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
+                    )
+                    if code == "NOT_SUBMITTED":
+                        raise SessionOpsError("RESOURCE_EXHAUSTED", detail) from exc
+                    raise SessionOpsError(
+                        "OUTCOME_UNKNOWN",
+                        detail + "; conversation POST may have been accepted",
+                    ) from exc
+                if code not in ("NOT_SUBMITTED", "OUTCOME_UNKNOWN"):
+                    code = "OUTCOME_UNKNOWN"
+                raise SessionOpsError(code, "WorkItem CLI submission did not produce verified evidence") from exc
+            # The CLI has returned verified SUBMITTED evidence. From this
+            # point onward, *any* local validation/archive/SQLite failure is
+            # ambiguous with respect to the remote side effect. Never let a
+            # local CONFLICT downgrade POST_STARTED to NOT_SUBMITTED.
+            try:
+                self.persist_work_item_submit_evidence(
+                    row["job_id"], context["attempt_id"], api, evidence
+                )
+            except Exception as exc:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN",
+                    "remote WorkItem send returned evidence but local evidence persistence failed",
+                ) from exc
+            finalized = self._finalize_work_item_job(row["job_id"])
+            if finalized is None:
+                raise SessionOpsError(
+                    "FINALIZATION_PENDING",
+                    "verified WorkItem evidence is durable; only local finalization may be retried",
+                )
+            return finalized
+        finally:
+            session = getattr(api, "session", None)
+            close = getattr(session, "close", None)
+            if callable(close):
+                close()
 
     @staticmethod
     def _is_known_not_submitted(api, status):
@@ -1152,6 +2433,11 @@ class ChatGPTDirectClient:
         )
 
     def _run_operation(self, row):
+        if row["operation"] == "work_item.submit.v1":
+            raise SessionOpsError(
+                "WORK_ITEM_SUBMIT_DISABLED",
+                "WorkItem submit v1 must use the private Attempt-aware worker dispatch",
+            )
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
@@ -1252,32 +2538,7 @@ class ChatGPTDirectClient:
             # A definitive 429 from requirements preflight or the conversation
             # POST is known not-submitted. Preserve that outcome, cool down only
             # the bound account, and never rotate an existing conversation.
-            reason = "HTTP 429 限速冷却"
-
-            def record_rate_limit(state):
-                failures = state.setdefault("failures", {})
-                failures[account] = int(failures.get(account, 0) or 0) + 1
-                self._cli.mark_unavailable(
-                    state, account, reason, self._cli.COOLDOWN_429
-                )
-
-            cooldown_persisted = False
-            try:
-                rotation = self._cli.mutate_rotation(record_rate_limit)
-                cooldown = rotation.get("unavailable", {}).get(account)
-                cooldown_persisted = bool(
-                    cooldown and cooldown.get("reason") == reason
-                )
-            except Exception:
-                # The upstream 429 is already authoritative. A local state-file
-                # error must not turn NOT_SUBMITTED into OUTCOME_UNKNOWN.
-                cooldown_persisted = False
-            if not cooldown_persisted:
-                self._quarantine_account(
-                    account,
-                    "HTTP 429 received but rotation cooldown persistence failed; "
-                    "manual account recovery required",
-                )
+            cooldown_persisted = self._cooldown_bound_account_after_429(account)
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
