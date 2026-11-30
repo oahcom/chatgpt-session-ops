@@ -976,9 +976,10 @@ class MCPEventsStore:
                        'completed_at',NEW.completed_at,
                        'outcome_unknown',CASE WHEN NEW.outcome_unknown=1 THEN json('true') ELSE json('false') END
                      ),
-                     json_object('error_code',CASE WHEN json_valid(NEW.error_json)
-                                                        AND json_type(NEW.error_json,'$.code')='text'
-                                                    THEN json_extract(NEW.error_json,'$.code') END)
+                     CASE WHEN json_valid(NEW.error_json)
+                               AND json_type(NEW.error_json,'$.code')='text'
+                          THEN json_object('error_code',json_extract(NEW.error_json,'$.code'))
+                          ELSE '{}' END
                    ),
                    CAST(strftime('%s','now') AS REAL)
                  );

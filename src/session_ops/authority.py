@@ -262,7 +262,8 @@ def authorize_event_resources(
         db = store._connect()
         try:
             row = db.execute(
-                """SELECT job_id,tenant_id,principal_id,status,terminal_version,error_json
+                """SELECT job_id,tenant_id,principal_id,status,terminal_version,
+                          completed_at,outcome_unknown,error_json
                    FROM chatgpt_jobs WHERE job_id=?""",
                 (job_id,),
             ).fetchone()
@@ -274,21 +275,27 @@ def authorize_event_resources(
             or row["principal_id"] != principal_id
         ):
             return False
+        try:
+            error = json.loads(row["error_json"]) if row["error_json"] is not None else {}
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(error, dict):
+            return False
+        persisted_code = error.get("code")
+        expected_error_code = persisted_code if isinstance(persisted_code, str) else None
         if row["status"] == "succeeded":
             authoritative_event = "chatgpt.job.completed"
         elif row["status"] == "failed":
-            try:
-                error = json.loads(row["error_json"] or "{}")
-            except (TypeError, ValueError):
-                return False
             authoritative_event = (
-                "chatgpt.job.cancelled"
-                if isinstance(error, dict) and error.get("code") == "CANCELLED"
+                "chatgpt.job.cancelled" if persisted_code == "CANCELLED"
                 else "chatgpt.job.failed"
             )
         else:
             return False
         version = row["terminal_version"]
+        persisted_unknown = row["outcome_unknown"]
+        if type(persisted_unknown) is not int or persisted_unknown not in (0, 1):
+            return False
         if (
             authoritative_event != event_name
             or type(version) is not int or version < 1
@@ -296,6 +303,15 @@ def authorize_event_resources(
             or event_data.get("terminal_version") != version
             or event_data.get("job_id") != job_id
             or event_data.get("status") != job_event_status[event_name]
+            or "completed_at" not in event_data
+            or event_data["completed_at"] != row["completed_at"]
+            or type(event_data.get("outcome_unknown")) is not bool
+            or event_data["outcome_unknown"] is not bool(persisted_unknown)
+            or (expected_error_code is not None and (
+                "error_code" not in event_data
+                or event_data["error_code"] != expected_error_code
+            ))
+            or (expected_error_code is None and "error_code" in event_data)
         ):
             return False
     elif event_name in ("chatgpt.work_item.completed", "chatgpt.work_item.cancelled"):
@@ -309,10 +325,10 @@ def authorize_event_resources(
         if event_data.get("status") != expected_status:
             return False
         try:
-            store.get_work_item(principal, work_item_id)
+            work_item = store.get_work_item(principal, work_item_id)
         except (NotAuthorized, InvalidIdentifier):
             return False
-        except InvalidIdentifier:
+        if work_item.status != expected_status:
             return False
     else:
         return False
