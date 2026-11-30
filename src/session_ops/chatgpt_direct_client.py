@@ -195,6 +195,7 @@ class ChatGPTDirectClient:
         allow_multi_worker: bool = False,
         enable_async_harvest: bool = False,
         completion_event_publisher: Any | None = None,
+        submitting_timeout_seconds: float = 180.0,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -228,6 +229,9 @@ class ChatGPTDirectClient:
         self.allow_multi_worker = bool(allow_multi_worker)
         self.enable_async_harvest = bool(enable_async_harvest)
         self._completion_event_publisher = completion_event_publisher
+        self.submitting_timeout_seconds = max(1.0, float(submitting_timeout_seconds))
+        self._active_job_workers = set()
+        self._active_job_workers_lock = threading.RLock()
         self._db_lock = threading.RLock()
         self._job_waiters = threading.Condition()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
@@ -2865,24 +2869,48 @@ class ChatGPTDirectClient:
                 os.close(directory_fd)
         return True
     def _execute_job(self, job_id, claim_retry=0):
+        active_lock = getattr(self, "_active_job_workers_lock", None)
+        if active_lock is None:
+            active_lock = threading.RLock()
+            self._active_job_workers_lock = active_lock
+        with active_lock:
+            active_workers = getattr(self, "_active_job_workers", None)
+            if active_workers is None:
+                active_workers = set()
+                self._active_job_workers = active_workers
+            active_workers.add(job_id)
         try:
-            row = self._claim_job(job_id)
-        except sqlite3.OperationalError as exc:
-            # Claim acquisition is pre-POST. Busy/locked errors leave the Job
-            # queued and are safe to retry with bounded backoff. Other SQLite
-            # failures remain visible to the executor caller/diagnostics.
-            message = str(exc).lower()
-            if "locked" not in message and "busy" not in message:
+            try:
+                row = self._claim_job(job_id)
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+                retry_delays = (0.05, 0.1, 0.2)
+                if claim_retry < len(retry_delays):
+                    with active_lock:
+                        active_workers.discard(job_id)
+                    time.sleep(retry_delays[claim_retry])
+                    self._executor.submit(
+                        self._execute_job, job_id, claim_retry + 1
+                    )
+                else:
+                    with active_lock:
+                        active_workers.discard(job_id)
+                return
+            except Exception:
+                with active_lock:
+                    active_workers.discard(job_id)
                 raise
-            retry_delays = (0.05, 0.1, 0.2)
-            if claim_retry < len(retry_delays):
-                time.sleep(retry_delays[claim_retry])
-                self._executor.submit(
-                    self._execute_job, job_id, claim_retry + 1
-                )
-            return
-        if row is None:
-            return
+
+            if row is None:
+                with active_lock:
+                    active_workers.discard(job_id)
+                return
+        except BaseException:
+            with active_lock:
+                active_workers.discard(job_id)
+            raise
         t_start = time.monotonic()
         operation = row["operation"]
         requested_account = row["requested_account"] or "auto"
@@ -2970,7 +2998,7 @@ class ChatGPTDirectClient:
                 )
         except SessionOpsError as exc:
             logger.warning("chatgpt_job_failed job_id=%s op=%s code=%s retryable=%s", job_id, row["operation"], exc.code, exc.retryable)
-            self._record_job_failure(
+            self._record_job_failure_with_busy_retry(
                 job_id,
                 exc.code,
                 unknown=(exc.code == "OUTCOME_UNKNOWN"),
@@ -2979,7 +3007,7 @@ class ChatGPTDirectClient:
             )
         except Exception as exc:
             logger.exception("chatgpt_job_crashed job_id=%s op=%s exc_type=%s", job_id, row["operation"], type(exc).__name__)
-            self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
+            self._record_job_failure_with_busy_retry(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
         finally:
             with self._connect() as conn:
                 row = conn.execute(
@@ -3022,6 +3050,10 @@ class ChatGPTDirectClient:
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (job_id, row["prompt_path"]),
                     )
+            active_lock = getattr(self, "_active_job_workers_lock", None)
+            if active_lock is not None:
+                with active_lock:
+                    getattr(self, "_active_job_workers", set()).discard(job_id)
             self._notify_job_waiters()
 
     def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None):
@@ -3134,6 +3166,106 @@ class ChatGPTDirectClient:
                     outcome_unknown=outcome_unknown,
                 )
             conn.execute("COMMIT")
+            if cur.rowcount == 1:
+                self._notify_job_waiters()
+
+    def _record_job_failure_with_busy_retry(
+        self, job_id, code, *, unknown, retryable=False, attempt_id=None
+    ):
+        """Retry a terminal failure transaction on transient SQLite contention."""
+        delays = (0.025, 0.05, 0.1, 0.2, 0.4)
+        for attempt in range(len(delays) + 1):
+            try:
+                return self._record_job_failure(
+                    job_id,
+                    code,
+                    unknown=unknown,
+                    retryable=retryable,
+                    attempt_id=attempt_id,
+                )
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+                if attempt == len(delays):
+                    raise
+                time.sleep(delays[attempt])
+
+    def _sweep_stuck_submitting_jobs(self, now_epoch=None):
+        """Recover stale submitting jobs, preserving receipt uncertainty."""
+        active_lock = getattr(self, "_active_job_workers_lock", None)
+        if active_lock is None:
+            active_lock = threading.RLock()
+            self._active_job_workers_lock = active_lock
+
+        if not hasattr(self, "_active_job_workers"):
+            self._active_job_workers = set()
+
+        timeout = max(
+            1.0,
+            float(getattr(self, "submitting_timeout_seconds", 180.0)),
+        )
+        cutoff_epoch = (
+            float(now_epoch) if now_epoch is not None else time.time()
+        ) - timeout
+        cutoff = datetime.fromtimestamp(
+            cutoff_epoch, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        delays = (0.025, 0.05, 0.1, 0.2, 0.4)
+        rows = None
+
+        for attempt in range(len(delays) + 1):
+            try:
+                with self._db_lock, self._connect() as conn:
+                    rows = conn.execute(
+                        """SELECT job_id, operation, active_attempt_id
+                           FROM chatgpt_jobs
+                           WHERE status='running' AND phase='submitting'
+                             AND started_at IS NOT NULL AND started_at <= ?
+                           ORDER BY started_at ASC""",
+                        (cutoff,),
+                    ).fetchall()
+                break
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if "locked" not in message and "busy" not in message:
+                    raise
+                if attempt >= len(delays):
+                    logger.warning("chatgpt_stuck_job_sweep_busy")
+                    return 0
+                time.sleep(delays[attempt])
+
+        recovered = 0
+        for row in rows or []:
+            job_id = row["job_id"]
+            with active_lock:
+                if job_id in getattr(self, "_active_job_workers", set()):
+                    continue
+                is_session_create = row["operation"] == "session.create"
+                try:
+                    self._record_job_failure_with_busy_retry(
+                        job_id,
+                        (
+                            "DEPENDENCY_UNAVAILABLE"
+                            if is_session_create
+                            else "OUTCOME_UNKNOWN"
+                        ),
+                        unknown=not is_session_create,
+                        retryable=is_session_create,
+                        attempt_id=(
+                            row["active_attempt_id"]
+                            if is_session_create
+                            else None
+                        ),
+                    )
+                    recovered += 1
+                except sqlite3.OperationalError:
+                    logger.warning(
+                        "chatgpt_stuck_job_recovery_busy job_id=%s",
+                        job_id,
+                    )
+        return recovered
 
     def _run_work_item_submit(self, row):
         """Private Attempt-aware worker: CLI → durable receipt → atomic finalization.
@@ -3560,6 +3692,7 @@ class ChatGPTDirectClient:
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
+                self._sweep_stuck_submitting_jobs()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
                     due = conn.execute(
@@ -3815,6 +3948,19 @@ class ChatGPTDirectClient:
                                     failed_account,
                                     "ChatGPT session.create upstream HTTP 401; credentials rejected",
                                 )
+                        result_attempts = (
+                            create_result.get("attempts", [])
+                            if isinstance(create_result, dict)
+                            else []
+                        )
+                        strict_preflight_403 = bool(result_attempts) and all(
+                            isinstance(attempt, dict)
+                            and attempt.get("status") == 403
+                            and attempt.get("submitted") is False
+                            and attempt.get("failure_kind") == "REQUIREMENTS_PREFLIGHT_403"
+                            and attempt.get("stage") == "requirements"
+                            for attempt in result_attempts
+                        )
                         if requested != "auto":
                             status = outcomes.get(requested)
                             reason = str(unavailable.get(requested, {}).get("reason", ""))
@@ -3822,6 +3968,12 @@ class ChatGPTDirectClient:
                                 raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
                             if status == 401 or (status is None and "401" in reason):
                                 raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
+                            if status == 403 and strict_preflight_403:
+                                raise SessionOpsError(
+                                    "DEPENDENCY_UNAVAILABLE",
+                                    "ChatGPT requirements preflight rejected the pinned account before conversation POST",
+                                    retryable=True,
+                                )
                             if status == 403 or (status is None and "403" in reason):
                                 raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
                             if (isinstance(status, int) and status >= 500) or "requirements" in reason or "HTTP 5" in reason:
@@ -3834,6 +3986,21 @@ class ChatGPTDirectClient:
                             )
                         if attempted_statuses and all(status == 401 for status in attempted_statuses):
                             raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                        # A 403 is retryable only when the CLI explicitly
+                        # classified every attempted 403 as a requirements
+                        # preflight rejection before conversation POST.
+                        # Generic account 403s remain permission failures.
+                        strict_preflight_403 = strict_preflight_403 and all(
+                            status == 403
+                            for status in attempted_statuses
+                            if status is not None
+                        )
+                        if strict_preflight_403:
+                            raise SessionOpsError(
+                                "DEPENDENCY_UNAVAILABLE",
+                                "ChatGPT requirements preflight rejected all eligible accounts before conversation POST",
+                                retryable=True,
+                            )
                         if any(status == 403 for status in attempted_statuses):
                             raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
                         if any(isinstance(status, int) and status >= 500 for status in attempted_statuses):
