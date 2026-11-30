@@ -24,6 +24,26 @@ from typing import Any, Sequence
 
 CONTRACT_VERSION = "0.1"
 
+# Maximum accepted contract-version identifier length.
+# Current protocol identifiers are ASCII strings such as "0.1" and "0.2".
+MAX_CONTRACT_VERSION_BYTES = 16
+
+# Operations defined by each MA protocol version.
+# This is the protocol-level compatibility matrix, not an authorization
+# to invoke every operation from the SO client.
+CONTRACT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
+    "0.1": frozenset({"store", "retrieve"}),
+    "0.2": frozenset({"store", "retrieve", "compile_context"}),
+}
+
+# Operations that this SO client is actually allowed to invoke.
+# compile_context is intentionally excluded from v0.2 because the MA stdio
+# implementation does not yet support it.
+CLIENT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
+    "0.1": frozenset({"store", "retrieve"}),
+    "0.2": frozenset({"store", "retrieve"}),
+}
+
 # Unknown MA codes are never trusted as SO control-flow codes.
 # raw_code preserves the received value for diagnostics and contract review.
 UNKNOWN_ERROR_CODE = "UNKNOWN_ERROR_CODE"
@@ -529,10 +549,12 @@ class MemoryAdapterClient:
         command: Sequence[str],
         *,
         timeout_seconds: float = 10.0,
+        contract_version: str = CONTRACT_VERSION,
     ) -> None:
         if (not isinstance(command, (list, tuple)) or not command
                 or any(not isinstance(part, str) or not part for part in command)):
             raise ValueError("command must be a non-empty argv sequence of strings")
+
         try:
             timeout_value = float(timeout_seconds)
         except (TypeError, OverflowError, ValueError):
@@ -541,17 +563,45 @@ class MemoryAdapterClient:
                 or not isinstance(timeout_seconds, (int, float))
                 or not math.isfinite(timeout_value) or timeout_value <= 0):
             raise ValueError("timeout_seconds must be a finite positive number")
+
+        if not isinstance(contract_version, str) or not contract_version:
+            raise ValueError("contract_version must be a non-empty supported ASCII version")
+
+        try:
+            contract_version_bytes = contract_version.encode("ascii")
+        except UnicodeEncodeError:
+            raise ValueError("contract_version must be a supported ASCII version") from None
+
+        if len(contract_version_bytes) > MAX_CONTRACT_VERSION_BYTES:
+            raise ValueError("contract_version exceeds the maximum allowed length")
+
+        if contract_version not in CONTRACT_OPERATIONS_BY_VERSION:
+            raise ValueError("contract_version is not supported")
+
         self.command = tuple(command)
         self.timeout_seconds = timeout_value
+        self.contract_version = contract_version
 
     # -- protocol ---------------------------------------------------------
 
     def _invoke(
         self,
         operation: str,
-        payload: dict[str, Any],
+        payload: dict[str, object],
         request_id: str,
-    ) -> dict[str, Any]:
+    ) -> dict[str, object]:
+        contract_version = self.contract_version
+
+        # Reject unsupported version/operation combinations before encoding
+        # the request or starting the MA subprocess. Never silently downgrade.
+        supported_operations = CLIENT_OPERATIONS_BY_VERSION.get(contract_version)
+        if supported_operations is None or operation not in supported_operations:
+            raise MemoryAdapterError(
+                "UNSUPPORTED_VERSION",
+                request_id,
+                "contract_version and operation combination is not supported",
+            )
+
         if not _valid_nonempty_text(request_id, MAX_REQUEST_ID_BYTES):
             raise MemoryAdapterError("INVALID_REQUEST", None, "request_id must be a non-empty string")
         try:
@@ -561,7 +611,7 @@ class MemoryAdapterClient:
         if request_id_bytes > MAX_REQUEST_ID_BYTES:
             raise MemoryAdapterError("INVALID_REQUEST", request_id, "request_id exceeds the 128-byte limit")
         request = {
-            "contract_version": CONTRACT_VERSION,
+            "contract_version": contract_version,
             "request_id": request_id,
             "operation": operation,
             "payload": payload,
@@ -652,12 +702,11 @@ class MemoryAdapterClient:
                 request_id,
                 "memory adapter response request_id does not match request",
             )
-        if response.get("contract_version") != CONTRACT_VERSION:
+        if response.get("contract_version") != contract_version:
             raise MemoryAdapterError(
                 "UNSUPPORTED_VERSION",
                 request_id,
-                "memory adapter contract_version %r is not supported"
-                % (response.get("contract_version"),),
+                "memory adapter contract_version does not match the requested version",
             )
 
         if response.get("ok") is not True:

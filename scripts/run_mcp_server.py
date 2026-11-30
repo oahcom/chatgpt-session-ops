@@ -783,17 +783,30 @@ def create_application(
     events_store = None
     if events_key_file:
         encryption_key = _load_events_encryption_key(events_key_file)
-        if events_db_path and Path(os.path.abspath(os.path.expanduser(events_db_path))) != database_path:
-            raise RuntimeError(EVENTS_DB_ENV + " must use the WorkItem database for atomic completion events")
-        events_store = MCPEventsStore(str(database_path), encryption_key=encryption_key)
+        if (
+            events_db_path
+            and Path(os.path.abspath(os.path.expanduser(events_db_path)))
+            != database_path
+        ):
+            raise RuntimeError(
+                EVENTS_DB_ENV
+                + " must use the WorkItem database for atomic completion events"
+            )
+        events_store = MCPEventsStore(
+            str(database_path), encryption_key=encryption_key
+        )
 
     store = SecureWorkItemStore(
         database_path,
         principal_directory=config.get("principal_directory"),
         completion_event_publisher=(
-            events_store.publish_work_item_terminal_in_transaction if events_store is not None else None
+            events_store.publish_work_item_terminal_in_transaction
+            if events_store is not None
+            else None
         ),
-        completion_event_notifier=(events_store.notify_dispatcher if events_store is not None else None),
+        completion_event_notifier=(
+            events_store.notify_dispatcher if events_store is not None else None
+        ),
     )
     store.initialize()
 
@@ -809,7 +822,9 @@ def create_application(
         session_ops = ChatGPTDirectClient.from_env(
             store.database_path, events_store=events_store
         )
-    logging.getLogger("so-mcp").info("ChatGPT session engine: in-process repository adapter")
+    logging.getLogger("so-mcp").info(
+        "ChatGPT session engine: in-process repository adapter"
+    )
 
     service = MCPToolService(
         store,
@@ -822,34 +837,53 @@ def create_application(
     if isinstance(session_ops, ChatGPTDirectClient):
         background_tasks.append(session_ops)
     readiness_snapshot = None
+
     if events_store is not None:
+
         def authorize_event(
-            *, tenant_id: str, principal_id: str, event_name: str,
-            job_id: str | None, work_item_id: str | None,
+            *,
+            tenant_id: str,
+            principal_id: str,
+            event_name: str,
+            job_id: str | None,
+            work_item_id: str | None,
             event_data: dict[str, Any],
         ) -> bool:
             return _authorize_event_resource(
-                store, tenant_id=tenant_id, principal_id=principal_id,
-                event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+                store,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                event_name=event_name,
+                job_id=job_id,
+                work_item_id=work_item_id,
                 event_data=event_data,
             )
 
         consumer = None
+        reconciler = None
         if isinstance(session_ops, ChatGPTDirectClient):
+            from src.session_ops.event_reconciler import EventReconciler
+
             class _WorkItemEnqueueBridge:
                 def __init__(self, client: ChatGPTDirectClient) -> None:
                     self.client = client
 
-                def enqueue_locked(self, conn, *, created_prompt_paths, **kwargs):
+                def enqueue_locked(
+                    self, conn, *, created_prompt_paths, **kwargs
+                ):
                     with self.client._db_lock:
                         return self.client._enqueue_locked(
-                            conn, created_prompt_paths=created_prompt_paths, **kwargs
+                            conn,
+                            created_prompt_paths=created_prompt_paths,
+                            **kwargs,
                         )
 
                 def on_commit(self, job_ids: list[str]) -> None:
                     for job_id in job_ids:
                         try:
-                            self.client._executor.submit(self.client._execute_job, job_id)
+                            self.client._executor.submit(
+                                self.client._execute_job, job_id
+                            )
                         except RuntimeError:
                             # Durable queued jobs are recovered on restart.
                             pass
@@ -861,11 +895,19 @@ def create_application(
                     for prompt_path in prompt_paths:
                         Path(prompt_path).unlink(missing_ok=True)
 
-            events_store.set_enqueue_bridge(_WorkItemEnqueueBridge(session_ops))
+            events_store.set_enqueue_bridge(
+                _WorkItemEnqueueBridge(session_ops)
+            )
             consumer = events_store.consume_pending
+            reconciler = EventReconciler(
+                session_ops
+            ).reconcile_pending
 
         dispatcher = MCPEventDispatcher(
-            events_store, authorize=authorize_event, consumer=consumer
+            events_store,
+            authorize=authorize_event,
+            consumer=consumer,
+            reconciler=reconciler,
         )
         background_tasks.append(dispatcher)
 
@@ -875,7 +917,9 @@ def create_application(
                 "dispatcher": dispatcher.health_snapshot(),
             }
 
-    mcp_app = build_mcp_server(service, verifier, events_store=events_store)
+    mcp_app = build_mcp_server(
+        service, verifier, events_store=events_store
+    )
     return DeploymentASGI(
         mcp_app,
         issuer=config["issuer"],

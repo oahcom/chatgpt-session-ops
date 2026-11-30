@@ -59,6 +59,10 @@ class CapabilityTests(unittest.TestCase):
         )
 
     def test_six_shared_vectors(self):
+        # V6's SO expectation records the intended issuance/authority boundary:
+        # subject-to-session ownership must be established by the authority layer.
+        # This standalone verifier currently checks cryptographic and policy
+        # fields only; live authority wiring is intentionally deferred.
         expected = {
             "V1-valid": None,
             "V2-expired": "CAPABILITY_EXPIRED",
@@ -246,7 +250,7 @@ class CapabilityTests(unittest.TestCase):
                     NOW + ttl,
                 )
 
-        for ttl in (0, -1, 901):
+        for ttl in (0, -1, 901, True):
             with self.subTest(invalid_ttl=ttl):
                 with self.assertRaises(CapabilityError):
                     issue_capability(
@@ -298,23 +302,49 @@ class CapabilityTests(unittest.TestCase):
             self.vector("V1-valid")["capability"]
         )
 
-        capability["max_spawn_depth"] = 2
-        capability["signature"] = sign_capability(
-            capability,
-            KEY,
-        )
+        for field, value in (
+            ("max_spawn_depth", 1),
+            ("current_spawn_depth", 1),
+        ):
+            with self.subTest(field=field, value=value):
+                candidate = dict(capability)
+                candidate[field] = value
+                candidate["signature"] = sign_capability(
+                    candidate,
+                    KEY,
+                )
+
+                with self.assertRaises(CapabilityError) as context:
+                    verify_capability(
+                        candidate,
+                        KEY,
+                        now=NOW,
+                    )
+
+                self.assertEqual(
+                    context.exception.code,
+                    "CAPABILITY_DEPTH_EXCEEDED",
+                )
+
+    def test_unknown_role_is_rejected(self):
+        capability = dict(self.vector("V1-valid")["capability"])
+        capability["role"] = "Administrator"
+        capability["signature"] = sign_capability(capability, KEY)
 
         with self.assertRaises(CapabilityError) as context:
-            verify_capability(
-                capability,
-                KEY,
-                now=NOW,
-            )
+            verify_capability(capability, KEY, now=NOW)
 
-        self.assertEqual(
-            context.exception.code,
-            "CAPABILITY_DEPTH_EXCEEDED",
-        )
+        self.assertEqual(context.exception.code, "CAPABILITY_INVALID")
+
+    def test_unknown_operation_is_rejected(self):
+        capability = dict(self.vector("V1-valid")["capability"])
+        capability["operations"] = ["memory.delete"]
+        capability["signature"] = sign_capability(capability, KEY)
+
+        with self.assertRaises(CapabilityError) as context:
+            verify_capability(capability, KEY, now=NOW)
+
+        self.assertEqual(context.exception.code, "CAPABILITY_INVALID")
 
 
 if __name__ == "__main__":

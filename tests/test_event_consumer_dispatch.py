@@ -155,8 +155,8 @@ class DispatcherConsumerTests(unittest.TestCase):
         stop_event = threading.Event()
         original_record_loop = dispatcher._record_loop
 
-        def stop_after_loop(delivered, had_error, consumed=0):
-            original_record_loop(delivered, had_error, consumed)
+        def stop_after_loop(delivered, had_error, consumed=0, reconciled=0):
+            original_record_loop(delivered, had_error, consumed, reconciled)
             stop_event.set()
 
         dispatcher._record_loop = stop_after_loop

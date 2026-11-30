@@ -45,8 +45,25 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 6
+EVENT_SCHEMA_VERSION = 7
 DELIVERY_LEASE_SECONDS = 30
+
+SESSION_WAKEUP_PREPARED = "prepared"
+SESSION_WAKEUP_SENDING = "sending"
+SESSION_WAKEUP_ACCEPTED = "accepted"
+SESSION_WAKEUP_DELIVERED = "delivered"
+SESSION_WAKEUP_UNCERTAIN = "uncertain"
+SESSION_WAKEUP_DEAD = "dead"
+
+SESSION_FAILURE_STATUS = {
+    "AUTH_INVALID": 401,
+    "SESSION_NOT_FOUND": 404,
+    "RATE_LIMIT": 429,
+    "TIMEOUT": 599,
+    "CONTENT_TOO_LARGE": 413,
+    "CHAIN_DEPTH_EXCEEDED": 460,
+    "QUOTA_EXHAUSTED": 461,
+}
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
 _DELIVERY_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
@@ -223,7 +240,12 @@ def _post_public_https(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("callback request exceeded its total deadline")
-    request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    request_headers = dict(headers)
+    if not any(key.lower() == "user-agent" for key in request_headers):
+        request_headers["User-Agent"] = "chatgpt-session-ops-events/0.1"
+    request = urllib.request.Request(
+        url, data=body, headers=request_headers, method="POST"
+    )
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, response_headers, newurl):
@@ -367,6 +389,22 @@ class MCPEventsStore:
                     FOREIGN KEY(event_id) REFERENCES event_outbox(event_id),
                     FOREIGN KEY(subscription_id) REFERENCES event_subscriptions(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS session_wakeup_inflight (
+                    wakeup_id TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL,
+                    subscription_id TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'prepared', 'sending', 'accepted',
+                        'delivered', 'uncertain', 'dead'
+                    )),
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(event_id, subscription_id),
+                    FOREIGN KEY(event_id, subscription_id)
+                        REFERENCES event_deliveries(event_id, subscription_id)
+                        ON DELETE CASCADE
+                );
                 """
             )
             # Run all upgrades of an existing database under one explicit
@@ -475,6 +513,54 @@ class MCPEventsStore:
                 }
                 if "verification_fingerprint" not in verification_columns:
                     raise RuntimeError("MCP Events callback verification schema is incomplete")
+            # Version 6 adds session delivery targets and durable
+            # reconciliation records. Existing webhook subscriptions
+            # remain webhook subscriptions.
+            if current_schema_version < 6:
+                subscription_columns = {
+                    row["name"]
+                    for row in db.execute("PRAGMA table_info(event_subscriptions)")
+                }
+                for column, declaration in (
+                    ("target_kind", "TEXT NOT NULL DEFAULT 'webhook'"),
+                    ("target_account", "TEXT"),
+                    ("target_role", "TEXT"),
+                ):
+                    if column not in subscription_columns:
+                        db.execute(
+                            "ALTER TABLE event_subscriptions ADD COLUMN "
+                            + column + " " + declaration
+                        )
+
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS session_wakeup_inflight (
+                        wakeup_id TEXT PRIMARY KEY,
+                        event_id TEXT NOT NULL,
+                        subscription_id TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN (
+                            'prepared', 'sending', 'accepted',
+                            'delivered', 'uncertain', 'dead'
+                        )),
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(event_id, subscription_id),
+                        FOREIGN KEY(event_id, subscription_id)
+                            REFERENCES event_deliveries(event_id, subscription_id)
+                            ON DELETE CASCADE
+                    )
+                """)
+
+                db.execute("""
+                    CREATE INDEX IF NOT EXISTS
+                    idx_session_wakeup_recovery
+                    ON session_wakeup_inflight(state, updated_at)
+                """)
+
+                db.execute(
+                    "UPDATE event_schema_metadata SET version=6 WHERE singleton=1"
+                )
+
             # Version 5 adds stable logical identity without changing any
             # existing external event_id. Historical events are assigned a
             # non-replay namespace based on their already-persisted ID.
@@ -496,6 +582,56 @@ class MCPEventsStore:
                 "BEFORE INSERT ON event_outbox WHEN NEW.event_key IS NULL OR NEW.event_key='' "
                 "BEGIN SELECT RAISE(ABORT, 'event_outbox.event_key is required'); END"
             )
+            if current_schema_version < 7:
+                inflight_columns = {
+                    row["name"]
+                    for row in db.execute("PRAGMA table_info(session_wakeup_inflight)")
+                }
+                if "created_at" not in inflight_columns:
+                    db.execute(
+                        "ALTER TABLE session_wakeup_inflight "
+                        "ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"
+                    )
+
+                # Rebuild the legacy table: prompt_path, send_log_path and
+                # conversation_id are unused, and their NOT NULL constraints
+                # prevent inserting a durable wakeup intent.
+                db.execute("""
+                    CREATE TABLE session_wakeup_inflight_new (
+                        wakeup_id TEXT PRIMARY KEY,
+                        event_id TEXT NOT NULL,
+                        subscription_id TEXT NOT NULL,
+                        state TEXT NOT NULL CHECK(state IN (
+                            'prepared', 'sending', 'accepted',
+                            'delivered', 'uncertain', 'dead'
+                        )),
+                        last_error TEXT,
+                        created_at INTEGER NOT NULL,
+                        updated_at INTEGER NOT NULL,
+                        UNIQUE(event_id, subscription_id),
+                        FOREIGN KEY(event_id, subscription_id)
+                            REFERENCES event_deliveries(event_id, subscription_id)
+                            ON DELETE CASCADE
+                    )
+                """)
+                db.execute("""
+                    INSERT INTO session_wakeup_inflight_new
+                        (wakeup_id, event_id, subscription_id, state,
+                         last_error, created_at, updated_at)
+                    SELECT wakeup_id, event_id, subscription_id, state,
+                           last_error, created_at, updated_at
+                    FROM session_wakeup_inflight
+                """)
+                db.execute("DROP TABLE session_wakeup_inflight")
+                db.execute(
+                    "ALTER TABLE session_wakeup_inflight_new "
+                    "RENAME TO session_wakeup_inflight"
+                )
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_session_wakeup_recovery "
+                    "ON session_wakeup_inflight(state, updated_at)"
+                )
+
             db.execute(
                 "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
                 "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
@@ -808,16 +944,35 @@ class MCPEventsStore:
                 or owner["owner_principal_id"] != principal_id
             ):
                 raise ValueError("work_item_id filter must reference a WorkItem owned by the subscriber")
-        if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
-            raise ValueError("webhook delivery is required")
-        callback_url, secret = delivery.get("url"), delivery.get("secret")
-        if not isinstance(callback_url, str):
-            raise ValueError("delivery.url is required")
-        # _post_public_https resolves and validates under the callback's single
-        # absolute deadline, then pins that address through TCP/TLS/body I/O.
-        _secret_key(secret)
+        if not isinstance(delivery, dict):
+            raise ValueError("delivery is required")
+        target_kind = delivery.get("mode")
+        callback_url = None
+        secret = None
+        target_account = None
+        target_role = None
+        if target_kind == "webhook":
+            callback_url, secret = delivery.get("url"), delivery.get("secret")
+            if not isinstance(callback_url, str):
+                raise ValueError("delivery.url is required")
+            # _post_public_https resolves and validates under the callback's single
+            # absolute deadline, then pins that address through TCP/TLS/body I/O.
+            _secret_key(secret)
+            target_identity = ["webhook", callback_url]
+        elif target_kind == "session":
+            target_account = delivery.get("account")
+            target_role = delivery.get("target_role")
+            if not isinstance(target_account, str) or not target_account:
+                raise ValueError("delivery.account is required")
+            if not isinstance(target_role, str) or not target_role:
+                raise ValueError("delivery.target_role is required")
+            target_identity = ["session", target_account, target_role]
+        else:
+            raise ValueError("delivery.mode must be webhook or session")
         canonical_arguments = _canonical_json(arguments)
-        identity = _canonical_json([tenant_id, principal_id, name, canonical_arguments, callback_url])
+        identity = _canonical_json([
+            tenant_id, principal_id, name, canonical_arguments, target_identity
+        ])
         subscription_id = "sub_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
         ttl_ms = params.get("ttlMs", "__omitted__")
         if ttl_ms == "__omitted__":
@@ -828,7 +983,16 @@ class MCPEventsStore:
             if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) or not 60_000 <= ttl_ms <= MAX_TTL_SECONDS * 1000:
                 raise ValueError("ttlMs is outside the supported range")
             expires_at = int(self.clock()) + ttl_ms // 1000
-        self._verify_callback(tenant_id, principal_id, callback_url, secret, subscription_id)
+        if target_kind == "webhook":
+            self._verify_callback(tenant_id, principal_id, callback_url, secret, subscription_id)
+        else:
+            # callback_url is NOT NULL and participates in the existing UNIQUE
+            # constraint. A deterministic non-HTTPS sentinel preserves that
+            # schema and cannot collide with a validated webhook destination.
+            secret = ""
+            callback_url = "session://" + hashlib.sha256(
+                _canonical_json([target_account, target_role]).encode("utf-8")
+            ).hexdigest()
         encrypted_secret = self._encrypt_secret(subscription_id, secret)
         now = int(self.clock())
         previous_secret_enc = None
@@ -861,16 +1025,24 @@ class MCPEventsStore:
             db.execute(
                 """INSERT INTO event_subscriptions
                 (id, tenant_id, principal_id, name, arguments_json, callback_url, secret_enc,
-                 secret_prev_enc, secret_prev_until, expires_at, active, generation, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                 secret_prev_enc, secret_prev_until, expires_at, active, generation, created_at,
+                 target_kind, target_account, target_role)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(tenant_id, principal_id, name, arguments_json, callback_url)
                 DO UPDATE SET secret_enc=excluded.secret_enc,
                               secret_prev_enc=excluded.secret_prev_enc,
                               secret_prev_until=excluded.secret_prev_until,
                               expires_at=excluded.expires_at, active=1,
-                              generation=excluded.generation""",
-                (subscription_id, tenant_id, principal_id, name, canonical_arguments, callback_url,
-                 encrypted_secret, previous_secret_enc, previous_secret_until, expires_at, generation, now),
+                              generation=excluded.generation,
+                              target_kind=excluded.target_kind,
+                              target_account=excluded.target_account,
+                              target_role=excluded.target_role""",
+                (
+                    subscription_id, tenant_id, principal_id, name,
+                    canonical_arguments, callback_url, encrypted_secret,
+                    previous_secret_enc, previous_secret_until, expires_at,
+                    generation, now, target_kind, target_account, target_role,
+                ),
             )
             # Recover only completions racing with this subscribe request.
             recent_events = db.execute(
@@ -905,11 +1077,32 @@ class MCPEventsStore:
         tenant_id, principal_id = self._identity(auth)
         delivery = params.get("delivery") or {}
         arguments = _canonical_json(params.get("arguments") or {})
+        target_kind = delivery.get("mode", "webhook")
+        if target_kind == "session":
+            target_account = delivery.get("account")
+            target_role = delivery.get("target_role")
+            if not isinstance(target_account, str) or not target_account:
+                raise ValueError("delivery.account is required")
+            if not isinstance(target_role, str) or not target_role:
+                raise ValueError("delivery.target_role is required")
+            callback_url = "session://" + hashlib.sha256(
+                _canonical_json([target_account, target_role]).encode("utf-8")
+            ).hexdigest()
+        elif target_kind == "webhook":
+            callback_url = delivery.get("url")
+            if not isinstance(callback_url, str):
+                raise ValueError("delivery.url is required")
+        else:
+            raise ValueError("delivery.mode must be webhook or session")
         with self._db() as db:
             row = db.execute(
                 """SELECT id FROM event_subscriptions
-                   WHERE tenant_id=? AND principal_id=? AND name=? AND arguments_json=? AND callback_url=?""",
-                (tenant_id, principal_id, params.get("name"), arguments, delivery.get("url")),
+                   WHERE tenant_id=? AND principal_id=? AND name=? AND arguments_json=?
+                     AND callback_url=? AND target_kind=?""",
+                (
+                    tenant_id, principal_id, params.get("name"), arguments,
+                    callback_url, target_kind,
+                ),
             ).fetchone()
             if row is not None:
                 db.execute("UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id=?", (row["id"],))
@@ -1885,6 +2078,201 @@ class MCPEventsStore:
             "requeued_event_ids": sorted(set(requeued)),
             "requeued_delivery_count": len(requeued),
         }
+    def _deliver_session_wakeup(
+        self, row: Mapping[str, Any], event_data: Mapping[str, Any]
+    ) -> bool:
+        """Deliver one session wakeup with durable, fail-closed send reconciliation."""
+        from src.session_ops import wakeup
+
+        event_id = str(row["event_id"])
+        subscription_id = str(row["subscription_id"])
+        work_item_id = event_data.get("work_item_id")
+        if not isinstance(work_item_id, str) or not work_item_id:
+            self._finish_session_delivery(
+                row, status="failed", last_status=422, error_code="WORK_ITEM_ID_MISSING"
+            )
+            return False
+
+        chain_depth = event_data.get("chain_depth", 0)
+        if type(chain_depth) is not int or chain_depth >= wakeup.MAX_CHAIN_DEPTH:
+            self._finish_session_delivery(
+                row, status="dead", last_status=422, error_code="CHAIN_DEPTH_LIMIT"
+            )
+            return False
+
+        wakeup_id = str(uuid.uuid5(
+            uuid.NAMESPACE_URL,
+            "session-wakeup:%s:%s" % (event_id, subscription_id),
+        ))
+        created_at = datetime.fromtimestamp(
+            row["created_at"], timezone.utc
+        ).isoformat().replace("+00:00", "Z")
+        payload = {
+            "schema_version": wakeup.SCHEMA_VERSION,
+            "wakeup_id": wakeup_id,
+            "event_id": event_id,
+            "causation_id": event_data.get("causation_id") or event_id,
+            "event_type": row["name"],
+            "source_event_type": row["name"],
+            "created_at": created_at,
+            "work_item": {
+                "work_item_id": work_item_id,
+                "status": event_data.get("status"),
+                "summary": event_data.get("summary"),
+            },
+            "execution": event_data.get("execution") or {},
+            "github": event_data.get("github") or {},
+            "memory": event_data.get("memory") or {},
+            "routing": {
+                **(event_data.get("routing") or {}),
+                "chain_depth": chain_depth + 1,
+            },
+            "decision": event_data.get("decision") or {},
+        }
+
+        now = int(self.clock())
+        with self._db() as db:
+            db.execute(
+                """INSERT INTO session_wakeup_inflight
+                   (event_id, subscription_id, wakeup_id, state, created_at, updated_at)
+                   VALUES (?, ?, ?, 'prepared', ?, ?)
+                   ON CONFLICT(event_id, subscription_id) DO NOTHING""",
+                (event_id, subscription_id, wakeup_id, now, now),
+            )
+            inflight = db.execute(
+                """SELECT wakeup_id, state FROM session_wakeup_inflight
+                   WHERE event_id=? AND subscription_id=?""",
+                (event_id, subscription_id),
+            ).fetchone()
+            if inflight is None or inflight["wakeup_id"] != wakeup_id:
+                raise RuntimeError("session wakeup intent identity mismatch")
+            if inflight["state"] in ("sending", "accepted", "uncertain"):
+                return False
+            db.execute(
+                """UPDATE session_wakeup_inflight SET state='sending', updated_at=?
+                   WHERE event_id=? AND subscription_id=? AND state='prepared'""",
+                (now, event_id, subscription_id),
+            )
+
+        try:
+            wakeup.send_session_wakeup(
+                payload,
+                work_item_id=work_item_id,
+                account=row["target_account"],
+                target_role=row["target_role"],
+                artifact_dir=Path(self.database).parent / "session-wakeup" / wakeup_id,
+            )
+        except wakeup.TransportFailure as exc:
+            code = exc.code
+            failure_time = int(self.clock())
+            if code == wakeup.FAIL_RATE_LIMIT:
+                # Quota exhaustion is observable and paused, not terminal.
+                with self._db() as db:
+                    db.execute(
+                        """UPDATE session_wakeup_inflight
+                           SET state='prepared', last_error=?, updated_at=?
+                           WHERE event_id=? AND subscription_id=?""",
+                        (code, failure_time, event_id, subscription_id),
+                    )
+                    db.execute(
+                        """UPDATE event_deliveries
+                           SET status='pending', last_status=429, next_attempt_at=?,
+                               lease_until=NULL, lease_token=NULL
+                           WHERE event_id=? AND subscription_id=? AND generation=?
+                             AND status='sending' AND lease_token=?""",
+                        (failure_time + 3600, event_id, subscription_id,
+                         row["generation"], row["lease_token"]),
+                    )
+                return False
+
+            if code in (wakeup.FAIL_AUTH_INVALID, wakeup.FAIL_ARCHIVE_MISSING):
+                state = "dead" if not exc.retryable else "pending"
+                status_code = 401
+            elif code == wakeup.FAIL_CONTENT_TOO_LARGE:
+                state, status_code = "dead", 413
+            elif code in (wakeup.FAIL_NOT_SENT, wakeup.FAIL_TIMEOUT):
+                # Only a conclusive NOT_SENT may be retried. A timeout without
+                # proof that no request was submitted remains uncertain.
+                if code == wakeup.FAIL_NOT_SENT:
+                    state, status_code = "pending", 599
+                else:
+                    state, status_code = "uncertain", 599
+            elif code in (wakeup.FAIL_IN_FLIGHT, wakeup.FAIL_TRUNCATED):
+                state, status_code = "uncertain", 599
+            elif not exc.retryable:
+                state, status_code = "dead", 422
+            else:
+                state, status_code = "pending", 599
+
+            with self._db() as db:
+                db.execute(
+                    """UPDATE session_wakeup_inflight SET state=?, last_error=?, updated_at=?
+                       WHERE event_id=? AND subscription_id=?""",
+                    (state if state in ("dead", "uncertain") else "prepared",
+                     code, failure_time, event_id, subscription_id),
+                )
+                attempts = int(row["attempts"])
+                exhausted = attempts >= MAX_DELIVERY_ATTEMPTS
+                delivery_state = (
+                    "dead" if state == "dead" else
+                    "failed" if exhausted and state == "pending" else
+                    "pending" if state == "pending" else "sending"
+                )
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status=?, last_status=?, next_attempt_at=?,
+                           lease_until=?, lease_token=?
+                       WHERE event_id=? AND subscription_id=? AND generation=?
+                         AND status='sending' AND lease_token=?""",
+                    (
+                        delivery_state, status_code,
+                        failure_time + min(3600, 2 ** attempts)
+                        if delivery_state == "pending" else 0,
+                        row["lease_until"] if delivery_state == "sending" else None,
+                        row["lease_token"] if delivery_state == "sending" else None,
+                        event_id, subscription_id, row["generation"], row["lease_token"],
+                    ),
+                )
+            return False
+
+        accepted_at = int(self.clock())
+        with self._db() as db:
+            db.execute(
+                """UPDATE session_wakeup_inflight SET state='accepted', updated_at=?
+                   WHERE event_id=? AND subscription_id=?""",
+                (accepted_at, event_id, subscription_id),
+            )
+            updated = db.execute(
+                """UPDATE event_deliveries
+                   SET status='delivered', last_status=200, next_attempt_at=0,
+                       lease_until=NULL, lease_token=NULL
+                   WHERE event_id=? AND subscription_id=? AND generation=?
+                     AND status='sending' AND lease_token=?""",
+                (event_id, subscription_id, row["generation"], row["lease_token"]),
+            )
+        return updated.rowcount == 1
+
+    def _finish_session_delivery(
+        self, row: Mapping[str, Any], *, status: str,
+        last_status: int, error_code: str,
+    ) -> None:
+        with self._db() as db:
+            db.execute(
+                """UPDATE event_deliveries
+                   SET status=?, last_status=?, next_attempt_at=0,
+                       lease_until=NULL, lease_token=NULL
+                   WHERE event_id=? AND subscription_id=? AND generation=?
+                     AND status='sending' AND lease_token=?""",
+                (status, last_status, row["event_id"], row["subscription_id"],
+                 row["generation"], row["lease_token"]),
+            )
+            db.execute(
+                """UPDATE session_wakeup_inflight
+                   SET state='dead', last_error=?, updated_at=?
+                   WHERE event_id=? AND subscription_id=?""",
+                (error_code, int(self.clock()), row["event_id"], row["subscription_id"]),
+            )
+
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
@@ -1903,6 +2291,13 @@ class MCPEventsStore:
                 (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
             )
             db.execute(
+                """UPDATE event_deliveries
+                   SET status='failed', last_status=599,
+                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                   WHERE status='pending' AND attempts>=?""",
+                (MAX_DELIVERY_ATTEMPTS,),
+            )
+            db.execute(
                 """UPDATE event_deliveries SET status='failed', last_status=410,
                        next_attempt_at=0, lease_until=NULL, lease_token=NULL
                    WHERE status='pending' AND EXISTS (
@@ -1911,10 +2306,28 @@ class MCPEventsStore:
                               OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
                 (now,),
             )
+            # Expired webhook leases may be retried. Session deliveries are
+            # recovered only while their durable intent is still "prepared".
+            # A possibly submitted session send is deliberately never replayed.
+            db.execute(
+                """UPDATE event_deliveries
+                   SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
+                       last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
+                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                   WHERE status='sending' AND lease_until<=?
+                     AND NOT EXISTS (
+                         SELECT 1 FROM session_wakeup_inflight i
+                         WHERE i.event_id=event_deliveries.event_id
+                           AND i.subscription_id=event_deliveries.subscription_id
+                           AND i.state IN ('sending','accepted','uncertain')
+                     )""",
+                (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
+            )
             rows = db.execute(
                 """WITH candidates AS (
                      SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
                             s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
+                            s.target_kind, s.target_account, s.target_role,
                             e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
                             e.rowid AS outbox_rowid,
                             ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
@@ -1926,6 +2339,12 @@ class MCPEventsStore:
                      WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
                        AND d.generation=s.generation AND d.attempts<?
                        AND (s.expires_at IS NULL OR s.expires_at>?)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM session_wakeup_inflight i
+                           WHERE i.event_id=d.event_id
+                             AND i.subscription_id=d.subscription_id
+                             AND i.state IN ('sending','accepted','uncertain')
+                       )
                        AND NOT EXISTS (
                            SELECT 1 FROM event_deliveries earlier
                            JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
@@ -1959,8 +2378,13 @@ class MCPEventsStore:
 
         delivered = 0
         for row in claimed:
-            status = 599
             event_data = json.loads(row["data_json"])
+            if row["target_kind"] == "session":
+                if self._deliver_session_wakeup(row, event_data):
+                    delivered += 1
+                continue
+
+            status = 599
             # The ChatGPT-provided callback URL routes this event to the
             # subscribed Work chat. Payload fields are data, never routing.
             event = {
