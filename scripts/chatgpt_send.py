@@ -7690,8 +7690,13 @@ def _send_prompt_impl(
                 )
                 if not isinstance(failure_status, int) or isinstance(failure_status, bool):
                     failure_status = 0
-                if failure_status == 200:
-                    failure_status = 502
+                if failure_status == 200 or failure.get("kind") == "missing_token":
+                    # Preserve the main-branch sentinel for an HTTP 200
+                    # preflight that did not contain the required token.
+                    # requirements() keeps the structured missing_token
+                    # diagnostic (synthetic 502) separately; the send return
+                    # value remains 0 and cannot authorize a conversation POST.
+                    failure_status = 0
                 api.last_send_certainty = "NOT_SUBMITTED"
                 api.last_failure_stage = "requirements"
                 api.last_failure_submitted = False
@@ -7735,6 +7740,19 @@ def _send_prompt_impl(
                     retry_after = None
                 api.last_failure_retry_after = retry_after if retry_after and retry_after > 0 else None
                 return return_preflight_failure(429)
+            elif (
+                kind == "other"
+                and getattr(api, "last_status", 0) == 500
+                and attempt == 1
+            ):
+                # HTTP 500 retains the established one-shot requirements
+                # retry. Keep this narrow: other dependency failures remain
+                # durable terminal preflight outcomes, and the second result
+                # (including a terminal 401) is authoritative.
+                time.sleep(
+                    api._retry_after(5, getattr(api, "last_body", ""))
+                )
+                continue
             else:
                 # Requirements failures are durable, known pre-POST outcomes.
                 # The worker owns retry scheduling; do not block it on an
