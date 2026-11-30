@@ -65,13 +65,19 @@ def ensure_directory(path, mode, gid):
 
 
 def write_credential(path, content, mode, gid, newline):
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", None)
+    if nofollow is None:
+        die("platform cannot safely open credential files without following symlinks")
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nonblock is None or nonblock == 0:
+        die("platform cannot safely open credential files without O_NONBLOCK support")
+    flags = os.O_WRONLY | os.O_CREAT | nofollow | nonblock
+    fd = -1
+    truncated = False
     try:
         fd = os.open(path, flags, mode)
-    except OSError as exc:
-        die("cannot safely open credential file %s: %s" % (path, exc))
-    try:
         info = os.fstat(fd)
+        # Validate the opened inode before any destructive operation.
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             die("credential target must be a single-link regular file: " + path)
         if os.geteuid() != 0 and info.st_uid != os.geteuid():
@@ -79,9 +85,27 @@ def write_credential(path, content, mode, gid, newline):
         if info.st_gid != gid:
             os.fchown(fd, -1, gid)
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as handle:
-            fd = -1
-            handle.write(content)
+        payload = content
+        if newline and not payload.endswith("\n"):
+            payload += "\n"
+        encoded = payload.encode("utf-8")
+        os.ftruncate(fd, 0)
+        truncated = True
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write while installing credential")
+            view = view[written:]
+        os.fsync(fd)
+    except OSError as exc:
+        if fd >= 0 and truncated:
+            try:
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            except OSError:
+                pass
+        die("cannot safely write credential file %s: %s" % (path, exc))
     finally:
         if fd >= 0:
             os.close(fd)

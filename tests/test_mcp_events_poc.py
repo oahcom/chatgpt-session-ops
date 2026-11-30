@@ -1200,7 +1200,9 @@ class MCPEventsStoreTests(unittest.TestCase):
             event_id="evt_before_request",
             completed_at="2027-01-15T07:59:30Z",
         )
-        now[0] = float(__import__("datetime").datetime.fromisoformat("2027-01-15T08:00:00+00:00").timestamp()) + 0.5
+        # The event was ingested at 08:00:00.5; subscribe begins 30 seconds
+        # later. Backfill is based on ingestion time, never completed_at.
+        now[0] = float(__import__("datetime").datetime.fromisoformat("2027-01-15T08:00:00+00:00").timestamp()) + 30.5
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-before-request")
         with self.store._db() as db:

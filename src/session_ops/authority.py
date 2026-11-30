@@ -591,6 +591,16 @@ class SecureWorkItemStore:
                     "AND s.linked_at = e.consumed_at)"
                 )
 
+                orphaned_consumed_links = conn.execute(
+                    "SELECT COUNT(*) FROM authority_landing_events "
+                    "WHERE consumed_at IS NOT NULL AND link_id IS NULL"
+                ).fetchone()[0]
+                if orphaned_consumed_links:
+                    raise AuthorityError(
+                        "landing migration found %d consumed records without a SessionLink ID"
+                        % orphaned_consumed_links
+                    )
+
                 invalid_link_references = conn.execute(
                     "SELECT COUNT(*) FROM authority_landing_events AS e "
                     "WHERE e.link_id IS NOT NULL AND NOT EXISTS ("

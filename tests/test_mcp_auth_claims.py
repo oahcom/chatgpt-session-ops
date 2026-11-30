@@ -48,6 +48,7 @@ from src.session_ops.mcp_auth import (
 )
 from src.session_ops.mcp_server import TOOL_SCHEMAS
 from src.session_ops.scopes import (
+    CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
 )
 
@@ -82,11 +83,11 @@ class TestRequiredScopesForTool(unittest.TestCase):
 
     def test_chatgpt_tools_use_provisioned_session_scopes_and_submit_uses_dedicated_scope(self):
         expected = {
-            "chatgpt.session.create": ("session_ops.session.write",),
-            "chatgpt.session.send": ("session_ops.session.write",),
-            "chatgpt.session.list": ("session_ops.session.read",),
-            "chatgpt.session.read": ("session_ops.session.read",),
-            "chatgpt.job.get": ("session_ops.session.read",),
+            "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
+            "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
+            "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
             "work_item.submit": (
                 "session_ops.work_item.write",
                 CHATGPT_SESSION_WRITE_SCOPE,

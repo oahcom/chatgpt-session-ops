@@ -14,7 +14,7 @@
 **矩阵自身受回归保护**：`tests/test_hardening.py::TestEvidenceMatrix` 会校验「条款集合 = 矩阵行集合」「每个 `test:`/`code:` 引用都能解析」「每条至少一种证据」。也就是说，新增条款而不补证据行、或引用了不存在的用例，测试会直接红。
 
 
-> 最后更新：2026-11-29（v1.10）。当前回归 496 条（`tests/test_hardening.py`），Linux 验证：494 passed，2 条 Windows-only skip。
+> 最后更新：2026-11-29（v1.10）。当前回归 497 条（`tests/test_hardening.py`），Linux 验证：495 passed，2 条 Windows-only skip。
 
 ---
 

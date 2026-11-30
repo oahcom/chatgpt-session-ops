@@ -148,6 +148,7 @@ from unittest import mock
 
 from src.session_ops.authority import (
     NotAuthorized,
+    AuthorityError,
     Principal,
     SecureWorkItemStore,
 )
@@ -268,9 +269,22 @@ class _Base(unittest.TestCase):
         try:
             conn.execute("DROP TABLE authority_landing_events")
             conn.execute(LEGACY_DDL)
+            # This fixture represents the intermediate pre-link_id schema:
+            # consumed identity was already persisted, so the migration can
+            # deterministically backfill link_id from its exact SessionLink.
+            conn.execute("ALTER TABLE authority_landing_events ADD COLUMN work_item_id TEXT")
+            conn.execute("ALTER TABLE authority_landing_events ADD COLUMN attempt_id TEXT")
+            conn.execute("ALTER TABLE authority_landing_events ADD COLUMN rejected_at TEXT")
+            conn.execute("ALTER TABLE authority_landing_events ADD COLUMN rejection_reason TEXT")
             conn.executemany(
-                "INSERT INTO authority_landing_events VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO authority_landing_events "
+                "(event_id, session_id, match, evidence_complete, created_at, consumed_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 LEGACY_ROWS,
+            )
+            conn.execute(
+                "UPDATE authority_landing_events SET work_item_id=?, attempt_id=? WHERE event_id='le_consumed'",
+                (self.legacy_item.work_item_id, "att_11111111-1111-4111-8111-111111111111"),
             )
             # One historical link whose linked_at matches the consumed event,
             # so events_with_link / links_with_event are non-trivial.
@@ -417,6 +431,20 @@ class LandingMigrationInvariantTests(_Base):
         self.assertEqual(after["links_with_event"], self.before["links_with_event"])
         self.assertEqual(after["events_with_link"], 1)
         self.assertEqual(after["links_with_event"], 1)
+
+    def test_consumed_record_without_backfillable_link_aborts_and_rolls_back(self) -> None:
+        conn = self._raw()
+        try:
+            conn.execute("DELETE FROM session_links WHERE link_id = 'sl_legacy'")
+            conn.commit()
+        finally:
+            conn.close()
+        with self.assertRaisesRegex(AuthorityError, "1 consumed records without a SessionLink ID"):
+            self.store.initialize()
+        columns = {row["name"] for row in self._raw_all("PRAGMA table_info(authority_landing_events)")}
+        self.assertNotIn("link_id", columns, "failed migration left a partial schema change")
+        self.assertEqual(self._raw_scalar("SELECT COUNT(*) FROM authority_landing_events WHERE consumed_at IS NOT NULL"), 1)
+        self.assertEqual(self._raw_scalar("SELECT COUNT(*) FROM session_links WHERE link_id='sl_legacy'"), 0)
 
     def test_migration_is_idempotent(self) -> None:
         """A second initialize() must not move anything a second time."""
