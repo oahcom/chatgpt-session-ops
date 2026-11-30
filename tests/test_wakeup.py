@@ -11,7 +11,9 @@ if str(ROOT) not in sys.path:
 
 from src.session_ops.wakeup import (  # noqa: E402
     ALLOWED_DECISIONS,
+    FAIL_RECEIPT_INVALID,
     MAX_CHAIN_DEPTH,
+    TransportFailure,
     build_transport_input,
     build_wakeup_state,
     idempotency_key,
@@ -166,7 +168,7 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
     def test_send_rejects_mismatched_work_item_and_accepts_matching_receipt(self):
         state = make_state()
         mismatched = make_receipt(work_item_id="wi-other")
-        with self.assertRaisesRegex(ValueError, "work_item_id"):
+        with self.assertRaises(TransportFailure) as raised:
             send_session_wakeup(
                 state,
                 work_item_id="wi-1",
@@ -174,6 +176,8 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
                 target_role="implementer",
                 transport=lambda _: mismatched,
             )
+        self.assertEqual(raised.exception.code, FAIL_RECEIPT_INVALID)
+        self.assertIs(raised.exception.retryable, False)
 
         matching = make_receipt(work_item_id="wi-1")
         result = send_session_wakeup(
@@ -193,6 +197,26 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
                 expected_event_id="evt-1",
                 expected_work_item_id="wi-1",
             )
+
+
+    def test_injected_transport_failure_propagates_without_rewriting_code(self):
+        state = make_state()
+        original = TransportFailure("INJECTED_FAILURE", "injected failure", False)
+
+        def failing_transport(_):
+            raise original
+
+        with self.assertRaises(TransportFailure) as raised:
+            send_session_wakeup(
+                state,
+                work_item_id="wi-1",
+                account="acct1",
+                target_role="implementer",
+                transport=failing_transport,
+            )
+
+        self.assertIs(raised.exception, original)
+        self.assertEqual(raised.exception.code, "INJECTED_FAILURE")
 
 
 if __name__ == "__main__":
