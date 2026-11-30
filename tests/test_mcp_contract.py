@@ -103,13 +103,23 @@ class FakeStore:
         self.calls = []
         self.created = []
 
-    def create_work_item(self, principal, request_id=None, idempotency_key=None):
+    def create_work_item(self, principal, request_id=None, idempotency_key=None, issue_ref=None):
         self.calls.append(("create", principal))
         item = {
             "work_item_id": WORK_ITEM_ID,
             "status": "active",
             "created_at": "2026-01-01T00:00:00Z",
             "updated_at": "2026-01-01T00:00:00Z",
+            "github_issue_ref": (
+                {
+                    "repository_full_name": issue_ref.repository_full_name,
+                    "issue_number": issue_ref.issue_number,
+                    "issue_url": issue_ref.issue_url,
+                }
+                if issue_ref is not None
+                else None
+            ),
+            "github_ref_state": "linked" if issue_ref is not None else "legacy_unlinked",
         }
         self.created.append(item)
         return item
@@ -294,6 +304,15 @@ class MCPContractTests(unittest.TestCase):
 
     def dispatch(self, name, arguments=None, service=None):
         payload = dict(arguments or {})
+        if name == "work_item.create":
+            repository_full_name = "oahcom/chatgpt-session-ops"
+            issue_number = (uuid.uuid4().int % (2**31 - 1)) + 1
+            payload.setdefault("repository_full_name", repository_full_name)
+            payload.setdefault("issue_number", issue_number)
+            payload.setdefault(
+                "issue_url",
+                f"https://github.com/{repository_full_name}/issues/{issue_number}",
+            )
         if name in {
             "work_item.create", "work_item.update", "work_item.finish",
             "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
@@ -462,6 +481,7 @@ class MCPContractTests(unittest.TestCase):
         result = self.dispatch("work_item.create")
         self.assert_success(result)
         self.assertEqual(result["data"]["work_item_id"], WORK_ITEM_ID)
+        self.assertIsNotNone(result["data"]["github_issue_ref"])
 
     def test_work_item_get(self):
         result = self.dispatch(
@@ -1068,15 +1088,29 @@ class MCPContractTests(unittest.TestCase):
             original_create = store.create_work_item
 
             operation_key = str(uuid.uuid4())
-            mutation_args = {"idempotency_key": operation_key}
+            repository_full_name = "oahcom/chatgpt-session-ops"
+            issue_number = (uuid.uuid4().int % (2**31 - 1)) + 1
+            mutation_args = {
+                "idempotency_key": operation_key,
+                "repository_full_name": repository_full_name,
+                "issue_number": issue_number,
+                "issue_url": (
+                    f"https://github.com/{repository_full_name}/issues/{issue_number}"
+                ),
+            }
 
-            def delayed_create(principal, request_id=None, idempotency_key=None):
+            def delayed_create(
+                principal, request_id=None, idempotency_key=None, issue_ref=None
+            ):
                 started.set()
                 if not release.wait(2):
                     raise AssertionError("test did not release delayed mutation")
                 try:
                     return original_create(
-                        principal, request_id=request_id, idempotency_key=idempotency_key
+                        principal,
+                        request_id=request_id,
+                        idempotency_key=idempotency_key,
+                        issue_ref=issue_ref,
                     )
                 finally:
                     finished.set()
@@ -1165,12 +1199,25 @@ class MCPContractTests(unittest.TestCase):
             store.initialize()
             service = MCPToolService(store)
             key = str(uuid.uuid4())
+            repository_full_name = "oahcom/chatgpt-session-ops"
+            issue_number = (uuid.uuid4().int % (2**31 - 1)) + 1
+            issue_arguments = {
+                "repository_full_name": repository_full_name,
+                "issue_number": issue_number,
+                "issue_url": (
+                    f"https://github.com/{repository_full_name}/issues/{issue_number}"
+                ),
+            }
             first = service.dispatch(
-                "work_item.create", {"idempotency_key": key}, self.auth,
+                "work_item.create",
+                {"idempotency_key": key, **issue_arguments},
+                self.auth,
                 request_id="rpc-first", request_session_id="mcp-session-first",
             )
             replay = service.dispatch(
-                "work_item.create", {"idempotency_key": key}, self.auth,
+                "work_item.create",
+                {"idempotency_key": key, **issue_arguments},
+                self.auth,
                 request_id="rpc-after-reconnect",
                 request_session_id="mcp-session-after-reconnect",
             )
@@ -1185,9 +1232,21 @@ class MCPContractTests(unittest.TestCase):
             store = SecureWorkItemStore(Path(directory) / "authority.sqlite3")
             store.initialize()
             service = MCPToolService(store)
+            key = str(uuid.uuid4())
+            repository_full_name = "oahcom/chatgpt-session-ops"
+            issue_number = (uuid.uuid4().int % (2**31 - 1)) + 1
+            issue_arguments = {
+                "repository_full_name": repository_full_name,
+                "issue_number": issue_number,
+                "issue_url": (
+                    f"https://github.com/{repository_full_name}/issues/{issue_number}"
+                ),
+            }
             created = service.dispatch(
-                "work_item.create", {"idempotency_key": str(uuid.uuid4())},
-                self.auth, request_id="create-rpc", request_session_id="session-a",
+                "work_item.create",
+                {"idempotency_key": key, **issue_arguments},
+                self.auth,
+                request_id="create-rpc", request_session_id="session-a",
             )
             work_item_id = created["data"]["work_item_id"]
             key = str(uuid.uuid4())
@@ -1406,13 +1465,18 @@ class MCPContractTests(unittest.TestCase):
 
     def test_oversized_response_becomes_resource_exhausted(self):
         class OversizedStore(FakeStore):
-            def create_work_item(self, principal, request_id=None, idempotency_key=None):
+            def create_work_item(self, principal, request_id=None, idempotency_key=None, issue_ref=None):
                 return {"content": "x" * MAX_STRUCTURED_CONTENT_BYTES}
 
         service = MCPToolService(OversizedStore())
         result = service.dispatch(
             "work_item.create",
-            {"idempotency_key": IDEMPOTENCY_KEY},
+            {
+                "idempotency_key": IDEMPOTENCY_KEY,
+                "repository_full_name": "oahcom/chatgpt-session-ops",
+                "issue_number": 1234,
+                "issue_url": "https://github.com/oahcom/chatgpt-session-ops/issues/1234",
+            },
             self.auth,
             request_id="test-request",
         )
