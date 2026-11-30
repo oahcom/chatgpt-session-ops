@@ -1798,7 +1798,7 @@ class ChatGPTDirectClient:
 
     def _enqueue_locked(
         self, conn, *, principal_id, tenant_id, operation, arguments,
-        idempotency_key, created_prompt_paths,
+        idempotency_key, created_prompt_paths, existing_checked=False,
     ):
         """Admit one job inside the caller-owned SQLite transaction."""
         if not conn.in_transaction:
@@ -1855,7 +1855,8 @@ class ChatGPTDirectClient:
                 ).fetchone()
             return self._job_payload(existing)
         if operation == "session.create":
-            self._validate_create_account(requested_account)
+            if not existing_checked:
+                self._validate_create_account(requested_account)
         else:
             conversation_id = args.get("conversation_id")
             if not conversation_id:
@@ -1906,25 +1907,64 @@ class ChatGPTDirectClient:
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
         created_prompt_paths = []
         try:
+            # Phase 1: idempotency lookup under the lock. A hit must not re-run
+            # account preflight, and it returns the original job unchanged.
+            result = None
             with self._db_lock:
                 conn = self._connect()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
-                    result = self._enqueue_locked(
-                        conn, principal_id=principal_id, tenant_id=tenant_id,
-                        operation=operation, arguments=arguments,
-                        idempotency_key=idempotency_key,
-                        created_prompt_paths=created_prompt_paths,
-                    )
+                    existing = conn.execute(
+                        "SELECT 1 FROM chatgpt_jobs "
+                        "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+                        (tenant_id, principal_id, idempotency_key),
+                    ).fetchone()
+                    if existing:
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
                     conn.commit()
                 except BaseException:
-                    conn.rollback()
-                    for path in created_prompt_paths:
-                        Path(path).unlink(missing_ok=True)
+                    if conn.in_transaction:
+                        conn.rollback()
                     raise
                 finally:
                     conn.close()
+
+            if result is None:
+                # Phase 2: preflight outside _db_lock so concurrent creates can
+                # reach the account check together instead of serializing on it.
+                if operation == "session.create":
+                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+
+                # Phase 3: recheck idempotency and insert atomically. A job
+                # inserted by a racing caller is returned through the normal
+                # idempotent path instead of being duplicated.
+                with self._db_lock:
+                    conn = self._connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+                        result = self._enqueue_locked(
+                            conn, principal_id=principal_id, tenant_id=tenant_id,
+                            operation=operation, arguments=arguments,
+                            idempotency_key=idempotency_key,
+                            created_prompt_paths=created_prompt_paths,
+                            existing_checked=True,
+                        )
+                        conn.commit()
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
         except BaseException:
+            for path in created_prompt_paths:
+                Path(path).unlink(missing_ok=True)
             raise
         if result.get("status") == "queued":
             try:
