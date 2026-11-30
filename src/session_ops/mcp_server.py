@@ -804,9 +804,12 @@ def _request_scoped_idempotency_key(
     request_id: str,
     session_id: Optional[str] = None,
 ) -> str:
-    """Derive a stable UUIDv4 for replay of the same MCP JSON-RPC request.
+    """Derive a deterministic UUID-shaped opaque key for an exact RPC replay.
 
-    Explicit caller keys remain preferred. Legacy connectors that omit the key
+    The first 16 bytes of SHA-256 over the request tuple are formatted with
+    UUIDv4 version/variant bits for compatibility; the key is deterministic,
+    not a randomly generated standards UUIDv4. Explicit caller keys remain
+    preferred. Legacy connectors that omit the key
     still get transport-level deduplication: the same principal, MCP session,
     tool and JSON-RPC request id produce the same Sender idempotency key. A new
     JSON-RPC request id is a new user intent.
