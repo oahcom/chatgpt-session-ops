@@ -4255,9 +4255,14 @@ class ChatGPTDirectClient:
     def _job_payload(row):
         result = dict(row)
         return {
-            "job_id": result["job_id"], "operation": result["operation"], "status": result["status"],
-            "conversation_id": result["conversation_id"], "created_at": result["created_at"],
-            "started_at": result["started_at"], "completed_at": result["completed_at"],
+            "job_id": result["job_id"],
+            "operation": result["operation"],
+            "status": result["status"],
+            "terminal_version": int(result["terminal_version"]),
+            "conversation_id": result["conversation_id"],
+            "created_at": result["created_at"],
+            "started_at": result["started_at"],
+            "completed_at": result["completed_at"],
             "result": json.loads(result["result_json"]) if result["result_json"] else None,
             "error": json.loads(result["error_json"]) if result["error_json"] else None,
             "outcome_unknown": bool(result["outcome_unknown"]),
