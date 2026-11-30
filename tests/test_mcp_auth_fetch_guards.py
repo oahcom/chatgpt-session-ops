@@ -813,6 +813,10 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         from unittest.mock import patch
 
         handler = urllib.request.HTTPSHandler(context=ssl.create_default_context())
+        # Python 3.11–3.13 expose _check_hostname; Python 3.14 removes it.
+        # Simulate the Python 3.14 behavior independently of the CI version.
+        if hasattr(handler, "_check_hostname"):
+            del handler._check_hostname
         self.assertFalse(hasattr(handler, "_check_hostname"))
 
         from src.session_ops.mcp_auth import _PinnedHTTPSHandler
