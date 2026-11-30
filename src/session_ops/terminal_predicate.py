@@ -100,6 +100,48 @@ class MergeGateRecord:
     merge_commit_sha: str | None = None
     expires_at: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.state not in {"requested", "authorized", "rejected"}:
+            raise ValueError("invalid merge gate state")
+        if (
+            isinstance(self.requested_at, bool)
+            or not isinstance(self.requested_at, int)
+            or self.requested_at < 0
+        ):
+            raise ValueError("requested_at must be an epoch-seconds integer")
+
+        if self.state == "authorized":
+            if self.authority != "merge-gate":
+                raise ValueError("authorized gate requires merge-gate authority")
+            if not isinstance(self.merge_commit_sha, str) or not self.merge_commit_sha:
+                raise ValueError("authorized gate requires merge_commit_sha")
+            if (
+                self.expires_at is None
+                or isinstance(self.expires_at, bool)
+                or not isinstance(self.expires_at, int)
+                or self.expires_at < 0
+            ):
+                raise ValueError("authorized gate requires expires_at")
+            if (
+                self.decided_at is None
+                or isinstance(self.decided_at, bool)
+                or not isinstance(self.decided_at, int)
+                or self.decided_at < self.requested_at
+            ):
+                raise ValueError(
+                    "authorized gate decided_at must be at or after requested_at"
+                )
+
+        if self.state == "rejected":
+            if (
+                self.decided_at is None
+                or isinstance(self.decided_at, bool)
+                or not isinstance(self.decided_at, int)
+            ):
+                raise ValueError("rejected gate requires decided_at")
+            if not isinstance(self.authority, str) or not self.authority:
+                raise ValueError("rejected gate requires authority")
+
     def transition(
         self,
         new_state: str,
@@ -668,6 +710,7 @@ class ExecutionUnknownReconciler:
                 if not attempt_ids:
                     return 0
 
+                swept_count = 0
                 for attempt_id in attempt_ids:
                     cursor = conn.execute(
                         """
@@ -685,6 +728,7 @@ class ExecutionUnknownReconciler:
                         (now, attempt_id, now),
                     )
                     if cursor.rowcount == 1:
+                        swept_count += 1
                         conn.execute(
                             """
                             INSERT INTO execution_reconcile_audit (
@@ -697,20 +741,7 @@ class ExecutionUnknownReconciler:
                             """,
                             (attempt_id, now),
                         )
-                return conn.execute(
-                    """
-                    SELECT COUNT(*)
-                    FROM execution_attempts
-                    WHERE attempt_id IN (
-                        SELECT attempt_id
-                        FROM execution_reconcile_audit
-                        WHERE to_state = 'failed'
-                          AND resolution = 'unobservable_deadline_exceeded'
-                          AND recorded_at = ?
-                    )
-                    """,
-                    (now,),
-                ).fetchone()[0]
+                return swept_count
         finally:
             conn.close()
 
@@ -815,6 +846,24 @@ class ExecutionUnknownReconciler:
                     resolution = "unobservable_deadline_exceeded"
 
                 if target_state is None:
+                    conn.execute(
+                        """
+                        UPDATE execution_attempts
+                        SET next_reconcile_at = ?,
+                            updated_at = ?
+                        WHERE attempt_id = ?
+                          AND state = 'unknown'
+                          AND lease_owner = ?
+                          AND lease_token = ?
+                        """,
+                        (
+                            now + getattr(self, "_reconcile_interval", 30),
+                            now,
+                            attempt_id,
+                            owner,
+                            lease_token,
+                        ),
+                    )
                     return "unknown", lease_token
 
                 update_cursor = conn.execute(
