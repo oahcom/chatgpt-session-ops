@@ -442,6 +442,12 @@ TOOL_SCHEMAS = {
                     "type": "boolean",
                     "default": True,
                 },
+                "wait_cursor": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 512,
+                    "pattern": "^[A-Za-z0-9_-]+$",
+                },
             }
         ),
         "oneOf": [
@@ -500,7 +506,9 @@ TOOL_DESCRIPTIONS = {
         "Accepts exactly one of job_id or job_ids (1..16 unique jobs). "
         "wait_mode='all' waits for all jobs; wait_mode='any' returns when any job finishes. "
         "timeout_seconds defaults to 180 (max 240). When include_reply is true, succeeded jobs "
-        "include latest_reply (up to 32768 chars, best-effort)."
+        "include latest_reply (up to 32768 chars, best-effort). "
+        "To continue observing after a timeout, pass the same wait_cursor on the next call; "
+        "a timeout does not change Job state or resubmit the remote POST."
     ),
     "chatgpt.session.read": (
         "Read harvested messages from a remote ChatGPT session owned by the "
@@ -1095,6 +1103,14 @@ def _project_job_submission(
 def _project_job(payload: Any) -> Dict[str, Any]:
     payload = _require_object(payload)
 
+    terminal_version = payload.get("terminal_version")
+    if (
+        isinstance(terminal_version, bool)
+        or not isinstance(terminal_version, int)
+        or terminal_version < 0
+    ):
+        raise _ProtocolError("dependency job terminal_version is malformed")
+
     result = payload.get("result")
 
     if result is not None:
@@ -1144,6 +1160,7 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         "job_id": _require_text(payload, "job_id", max_chars=64),
         "operation": _require_text(payload, "operation", max_chars=32),
         "status": _job_status(payload),
+        "terminal_version": terminal_version,
         "conversation_id": _optional_text(
             payload, "conversation_id", max_chars=64
         ),
@@ -1748,6 +1765,7 @@ class MCPToolService:
                     timeout_seconds=args["timeout_seconds"],
                     wait_mode=args["wait_mode"],
                     include_reply=args["include_reply"],
+                    wait_cursor=args.get("wait_cursor"),
                 )
                 if not isinstance(result, Mapping):
                     raise _ProtocolError("dependency job wait response is malformed")
@@ -1755,6 +1773,8 @@ class MCPToolService:
                 elapsed_seconds = result.get("elapsed_seconds")
                 returned_mode = result.get("wait_mode")
                 returned_jobs = result.get("jobs")
+                wait_cursor = result.get("wait_cursor")
+                next_poll_after_ms = result.get("next_poll_after_ms")
                 if not isinstance(timed_out, bool):
                     raise _ProtocolError("dependency job wait timed_out is malformed")
                 if (
@@ -1768,11 +1788,26 @@ class MCPToolService:
                     raise _ProtocolError("dependency job wait wait_mode is malformed")
                 if not isinstance(returned_jobs, list) or len(returned_jobs) != len(job_ids):
                     raise _ProtocolError("dependency job wait jobs is malformed")
+                if (
+                    not isinstance(wait_cursor, str)
+                    or not 1 <= len(wait_cursor) <= 512
+                    or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
+                ):
+                    raise _ProtocolError("dependency job wait wait_cursor is malformed")
+                if (
+                    isinstance(next_poll_after_ms, bool)
+                    or not isinstance(next_poll_after_ms, int)
+                    or next_poll_after_ms not in (0, 1000)
+                    or next_poll_after_ms != (1000 if timed_out else 0)
+                ):
+                    raise _ProtocolError("dependency job wait next_poll_after_ms is malformed")
                 data = {
                     "timed_out": timed_out,
                     "wait_mode": returned_mode,
                     "elapsed_seconds": float(elapsed_seconds),
                     "jobs": [_project_job(job) for job in returned_jobs],
+                    "wait_cursor": wait_cursor,
+                    "next_poll_after_ms": next_poll_after_ms,
                 }
 
             elif name == "chatgpt.session.read":
