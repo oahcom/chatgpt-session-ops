@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 from mcp.shared.exceptions import MCPError
 
+from src.session_ops.authority import Principal
 from src.session_ops.mcp_auth import AuthContext, JWTVerifier
 from src.session_ops.mcp_events import build_event_request_models
 from src.session_ops.mcp_server import MCPToolService, build_mcp_server
@@ -65,23 +66,16 @@ class TestMCPProtocolCompatAndEventsAuth(unittest.TestCase):
             verifier,
             events_store=self.events_store,
         )
-        # Unwrap _BearerAuthASGIMiddleware -> Starlette/StreamableHTTPSessionManager -> MCP Server
-        inner = getattr(app, "app", getattr(app, "_app", app))
-        mgr = getattr(inner, "session_manager", None)
-        if mgr is None and hasattr(inner, "state"):
-            mgr = getattr(inner.state, "session_manager", None)
-        if mgr is None:
-            # Inspect closure/attributes for Server
-            for obj in (app, inner):
-                for v in vars(obj).values():
-                    if hasattr(v, "get_request_handler"):
-                        self.server = v
+        inner = getattr(app, "inner", app)
+        for route in getattr(inner, "routes", ()):
+            for root in (getattr(route, "endpoint", None), getattr(route, "app", None)):
+                sm = getattr(root, "session_manager", None)
+                if sm is not None:
+                    self.server = getattr(sm, "app", getattr(sm, "_app", None))
+                    if self.server is not None:
                         break
-                    if hasattr(v, "app") and hasattr(v.app, "get_request_handler"):
-                        self.server = v.app
-                        break
-        else:
-            self.server = mgr.app
+            if getattr(self, "server", None) is not None:
+                break
 
     def _ctx(self, auth):
         ctx = SimpleNamespace()
@@ -93,9 +87,8 @@ class TestMCPProtocolCompatAndEventsAuth(unittest.TestCase):
         return ctx
 
     def test_tool_success_returns_json_in_text_content_matching_structured_content(self):
-        handler = self.server.request_handlers[
-            __import__("mcp.types", fromlist=["CallToolRequest"]).CallToolRequest
-        ]
+        entry = self.server.get_request_handler("tools/call")
+        handler = entry.handler
         from mcp import types
 
         auth = AuthContext(
@@ -103,21 +96,18 @@ class TestMCPProtocolCompatAndEventsAuth(unittest.TestCase):
             realm_namespace="so-mcp",
             subject="user-1",
             scopes=frozenset({"session_ops.chatgpt.session.read"}),
-            tenant_id="tenant-1",
-            principal_id="tenant-1:user-1",
+            principal=Principal(tenant_id="tenant-1", principal_id="tenant-1:user-1"),
         )
         ctx = self._ctx(auth)
         req = types.CallToolRequest(
             method="tools/call",
             params=types.CallToolRequestParams(name="chatgpt.session.list", arguments={}),
         )
-        with patch.object(self.server, "request_context", ctx):
-            res = asyncio.run(handler(req))
-        result = res.root
-        self.assertFalse(result.isError)
+        result = asyncio.run(handler(ctx, req.params))
+        self.assertFalse(result.is_error)
         self.assertEqual(len(result.content), 1)
         parsed = json.loads(result.content[0].text)
-        self.assertEqual(parsed, result.structuredContent)
+        self.assertEqual(parsed, result.structured_content)
         self.assertTrue(parsed["ok"])
         self.assertEqual(parsed["data"]["items"][0]["conversation_id"], "conv-1")
 
@@ -138,13 +128,12 @@ class TestMCPProtocolCompatAndEventsAuth(unittest.TestCase):
             realm_namespace="so-mcp",
             subject="user-1",
             scopes=frozenset({"session_ops.work_item.read"}),
-            tenant_id="tenant-1",
-            principal_id="tenant-1:user-1",
+            principal=Principal(tenant_id="tenant-1", principal_id="tenant-1:user-1"),
         )
         for fn, params in (
             (list_h, EventsListParams()),
-            (sub_h, EventsSubscribeParams(name="chatgpt.job.completed", arguments={}, delivery={"type": "webhook", "url": "https://example.com/hook", "secret": "whsec_" + "a" * 32})),
-            (unsub_h, EventsUnsubscribeParams(subscription_id="sub_1")),
+            (sub_h, EventsSubscribeParams(name="chatgpt.job.completed", arguments={}, delivery={"mode": "webhook", "url": "https://example.com/hook", "secret": "whsec_" + "a" * 32})),
+            (unsub_h, EventsUnsubscribeParams(name="chatgpt.job.completed", arguments={}, delivery={"mode": "webhook", "url": "https://example.com/hook", "secret": "whsec_" + "a" * 32})),
         ):
             with self.assertRaises(MCPError) as cm_scope:
                 asyncio.run(fn(self._ctx(no_scope_auth), params))

@@ -10,6 +10,7 @@ import fcntl
 import hashlib
 import importlib
 import json
+import logging
 import math
 import os
 import re
@@ -136,6 +137,8 @@ def _finalize_process_cli_owner(lock_files: Any, owner_lock: threading.Lock) -> 
         except RuntimeError:
             pass
 
+
+logger = logging.getLogger(__name__)
 
 CHATGPT_READ_HTTP_TIMEOUT_SECONDS = 15.0
 
@@ -613,9 +616,21 @@ class ChatGPTDirectClient:
             # Queued jobs are durable and safe to resume. A running operation
             # may already have reached ChatGPT, so its outcome is unknown and
             # it must never be replayed automatically.
+            stale_rows = conn.execute(
+                "SELECT job_id, prompt_path FROM chatgpt_jobs WHERE status='running' OR (status IN ('succeeded','failed') AND prompt_path IS NOT NULL)"
+            ).fetchall()
             conn.execute("""UPDATE chatgpt_jobs SET status='failed', completed_at=?,
                 outcome_unknown=1, error_json=? WHERE status='running'""",
                 (_now(), json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})))
+            if stale_rows:
+                for stale in stale_rows:
+                    sp = stale["prompt_path"]
+                    if sp:
+                        try:
+                            Path(sp).unlink(missing_ok=True)
+                        except OSError as exc:
+                            logger.warning("prompt_cleanup_failed job_id=%s stage=startup_recovery exc=%s", stale["job_id"], type(exc).__name__)
+                conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL")
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -804,6 +819,21 @@ class ChatGPTDirectClient:
                 os.fsync(directory_fd)
             finally:
                 os.close(directory_fd)
+
+    def _mark_account_auth_unavailable(self, account: str, reason: str) -> None:
+        if not account or not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
+            return
+        with self._db_lock, self._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                   VALUES(?, 'auth_unavailable', ?, ?)
+                   ON CONFLICT(account) DO UPDATE SET
+                       state=CASE WHEN chatgpt_account_health.state='operator_disabled' THEN chatgpt_account_health.state ELSE excluded.state END,
+                       reason=CASE WHEN chatgpt_account_health.state='operator_disabled' THEN chatgpt_account_health.reason ELSE excluded.reason END,
+                       updated_at=excluded.updated_at""",
+                (account, reason, _now()),
+            )
+        logger.warning("chatgpt_account_marked_auth_unavailable account=%s reason=%s", account, reason)
 
     def _account_health(self, account: str) -> tuple[str, str]:
         with self._connect() as conn:
@@ -1080,23 +1110,53 @@ class ChatGPTDirectClient:
             return
         if row is None:
             return
+        t_start = time.monotonic()
+        operation = row["operation"]
+        requested_account = row["requested_account"] or "auto"
+        conv_id = row["conversation_id"]
+        logger.info(
+            "chatgpt_job_started job_id=%s op=%s requested_account=%s conv_id=%s",
+            job_id, operation, requested_account, conv_id or "-",
+        )
         try:
             result = self._run_operation(row)
+            elapsed_s = round(time.monotonic() - t_start, 2)
             with self._db_lock, self._connect() as conn:
                 conn.execute("UPDATE chatgpt_jobs SET status='succeeded',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running'", (result.get("conversation_id"), result.get("account"), json.dumps(result), _now(), job_id))
+            logger.info(
+                "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s elapsed_s=%.2f",
+                job_id, operation, result.get("account") or "-", result.get("conversation_id") or conv_id or "-", elapsed_s,
+            )
         except SessionOpsError as exc:
+            elapsed_s = round(time.monotonic() - t_start, 2)
+            stage = getattr(exc, "stage", None) or ("unknown" if exc.code == "OUTCOME_UNKNOWN" else "direct_client")
+            reason_code = getattr(exc, "reason_code", None) or exc.code
+            err_payload = {"code": exc.code, "retryable": exc.retryable}
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": exc.code, "retryable": exc.retryable}), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
-        except Exception:
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=?,completed_at=? WHERE job_id=? AND status='running'", (json.dumps(err_payload), int(exc.code == "OUTCOME_UNKNOWN"), _now(), job_id))
+            logger.warning(
+                "chatgpt_job_failed job_id=%s op=%s requested_account=%s conv_id=%s code=%s stage=%s reason_code=%s retryable=%s elapsed_s=%.2f",
+                job_id, operation, requested_account, conv_id or "-", exc.code, stage, reason_code, exc.retryable, elapsed_s,
+            )
+        except Exception as exc:
+            elapsed_s = round(time.monotonic() - t_start, 2)
+            exc_type = type(exc).__name__
+            err_payload = {"code": "OUTCOME_UNKNOWN", "retryable": False}
             with self._db_lock, self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), _now(), job_id))
+                conn.execute("UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'", (json.dumps(err_payload), _now(), job_id))
+            logger.exception(
+                "chatgpt_job_crashed job_id=%s op=%s requested_account=%s conv_id=%s exc_type=%s elapsed_s=%.2f",
+                job_id, operation, requested_account, conv_id or "-", exc_type, elapsed_s,
+            )
         finally:
-            with self._connect() as conn:
-                row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row and row["prompt_path"]:
-                Path(row["prompt_path"]).unlink(missing_ok=True)
-            with self._connect() as conn:
-                conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
+            with self._db_lock, self._connect() as conn:
+                cleanup_row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+                if cleanup_row and cleanup_row["prompt_path"]:
+                    try:
+                        Path(cleanup_row["prompt_path"]).unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("prompt_cleanup_failed job_id=%s exc=%s", job_id, type(exc).__name__)
+                    conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
 
     @staticmethod
     def _is_known_not_submitted(api, status):
@@ -1189,6 +1249,9 @@ class ChatGPTDirectClient:
                     elif terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED"):
                         outcomes = create_result.get("outcomes", {})
                         attempted_statuses = [outcomes.get(name) for name in active]
+                        for acct_name, acct_status in outcomes.items():
+                            if acct_status == 401:
+                                self._mark_account_auth_unavailable(acct_name, "upstream HTTP 401 on create; awaiting authorized reauthentication")
                         if requested != "auto":
                             status = outcomes.get(requested)
                             if status == 429:
@@ -1285,6 +1348,8 @@ class ChatGPTDirectClient:
                      "because cooldown persistence failed"
             )
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=True)
+        if status == 401 and self._is_known_not_submitted(api, status):
+            self._mark_account_auth_unavailable(account, "upstream HTTP 401 on send; awaiting authorized reauthentication")
         if self._is_known_not_submitted(api, status):
             # Preserve the shared certainty/stage classification for both
             # modern adapters and legacy adapters with authoritative HTTP codes.
