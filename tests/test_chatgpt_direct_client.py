@@ -3247,6 +3247,7 @@ def test_session_create_v0_migration_preserves_legacy_receipt_and_sets_active_at
         assert "job_id TEXT PRIMARY KEY" in legacy_sql
         assert conn.execute("PRAGMA table_info(chatgpt_session_create_receipts)").fetchall()[0][5] == 1
         conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,requested_account,created_at) VALUES('cgj_legacy','t1','p1','session.create','legacy-key','failed','acct1','2026-01-01T00:00:00Z')")
+        conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,requested_account,created_at) VALUES('cgj_no_receipt','t1','p1','session.create','no-receipt-key','failed','acct1','2026-01-02T00:00:00Z')")
         conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_legacy','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:00Z')")
         with pytest.raises(sqlite3.IntegrityError):
             conn.execute("INSERT INTO chatgpt_session_create_receipts VALUES('cgj_legacy','t1','p1','acct1',NULL,'NOT_SUBMITTED',NULL,NULL,NULL,NULL,NULL,NULL,NULL,'2026-01-01T00:00:01Z')")
@@ -3254,10 +3255,12 @@ def test_session_create_v0_migration_preserves_legacy_receipt_and_sets_active_at
     with client._connect() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
         job = conn.execute("SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id='cgj_legacy'").fetchone()
-        receipt = conn.execute("SELECT job_id,tenant_id,principal_id,requested_account,state,created_at FROM chatgpt_session_create_receipts WHERE attempt_id=?", (job["active_attempt_id"],)).fetchone()
+        receipt = conn.execute("SELECT job_id,tenant_id,principal_id,requested_account,account,state,user_message_id,submitted_at,http_status,conversation_id,archive_path,archive_sha256,archive_size,created_at FROM chatgpt_session_create_receipts WHERE attempt_id=?", (job["active_attempt_id"],)).fetchone()
         assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id='cgj_legacy'").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM chatgpt_session_create_attempts WHERE job_id='cgj_no_receipt'").fetchone()[0] == 0
+        assert conn.execute("SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id='cgj_no_receipt'").fetchone()[0] is None
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert tuple(receipt) == ("cgj_legacy", "t1", "p1", "acct1", "NOT_SUBMITTED", "2026-01-01T00:00:00Z")
+    assert tuple(receipt) == ("cgj_legacy", "t1", "p1", "acct1", None, "NOT_SUBMITTED", None, None, None, None, None, None, None, "2026-01-01T00:00:00Z")
     first_attempt = job["active_attempt_id"]
     client._initialize_database(None)
     with client._connect() as conn:
