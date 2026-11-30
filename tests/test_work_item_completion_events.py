@@ -483,6 +483,35 @@ class WorkItemCompletionEventTests(unittest.TestCase):
             ("delivered", self.principal.principal_id)
         ])
 
+    def test_outbox_ingestion_time_is_independent_of_business_completion_time(self):
+        now = 1_800_000_000
+        self.events.clock = lambda: now
+        self._subscribe()
+        completed_at = "2020-01-01T00:00:00Z"
+        conn = self.store._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self.events.publish_job_completed_in_transaction(
+                conn,
+                tenant_id=self.principal.tenant_id,
+                principal_id=self.principal.principal_id,
+                job_id="wi_12345678-1234-4234-8234-123456789abc",
+                summary="delayed completion",
+                event_id="evt_delayed_completion_0001",
+                completed_at=completed_at,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        with self.events._db() as db:
+            row = db.execute("SELECT created_at, data_json FROM event_outbox WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()
+        self.assertEqual(row["created_at"], now)
+        self.assertEqual(json.loads(row["data_json"])["completed_at"], completed_at)
+        self.events.cleanup_expired(retention_seconds=86400)
+        with self.events._db() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()["status"], "pending")
+
     def test_transactional_publisher_rejects_a_different_database(self):
         other_db = Path(self.tmp.name) / "other.sqlite3"
         other_events = MCPEventsStore(str(other_db), encryption_key=b"z" * 32)

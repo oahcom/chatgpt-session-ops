@@ -10,6 +10,7 @@ import time
 import threading
 import unittest
 import urllib.error
+import urllib.request
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -400,6 +401,19 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM callback_verifications").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM event_key_metadata").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id='evt_key_loss'").fetchone()[0], 1)
+
+    def test_health_snapshot_counts_events_without_matching_subscribers(self):
+        self.publish_job_completed(
+            "tenant-a", "issuer:user-a", "job-no-subscribers", "Finished",
+            event_id="evt_no_subscribers_private",
+        )
+
+        snapshot = self.store.health_snapshot()
+        self.assertEqual(snapshot["outbox"]["events"], 1)
+        self.assertEqual(snapshot["outbox"]["events_without_subscribers"], 1)
+        serialized = json.dumps(snapshot, sort_keys=True)
+        self.assertNotIn("evt_no_subscribers_private", serialized)
+        self.assertNotIn("job-no-subscribers", serialized)
 
     def test_health_snapshot_reports_aggregate_delivery_metrics_without_identifiers(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
@@ -1186,7 +1200,9 @@ class MCPEventsStoreTests(unittest.TestCase):
             event_id="evt_before_request",
             completed_at="2027-01-15T07:59:30Z",
         )
-        now[0] = float(__import__("datetime").datetime.fromisoformat("2027-01-15T08:00:00+00:00").timestamp()) + 0.5
+        # The event was ingested at 08:00:00.5; subscribe begins 30 seconds
+        # later. Backfill is based on ingestion time, never completed_at.
+        now[0] = float(__import__("datetime").datetime.fromisoformat("2027-01-15T08:00:00+00:00").timestamp()) + 30.5
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe(job_id="job-before-request")
         with self.store._db() as db:
@@ -1197,3 +1213,153 @@ class MCPEventsStoreTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDefaultPinnedTransportLifecycle(unittest.TestCase):
+    """Verification and delivery both use the guarded, pinned HTTPS transport."""
+
+    def test_callback_verification_and_event_delivery_use_pinned_transport(self):
+        tmp = tempfile.TemporaryDirectory(dir="/dev/shm")
+        self.addCleanup(tmp.cleanup)
+        database = str(Path(tmp.name) / "events.sqlite3")
+        auth = SimpleNamespace(
+            principal=SimpleNamespace(tenant_id="tenant-a", principal_id="issuer:user-a")
+        )
+        delivery = {
+            "mode": "webhook",
+            "url": "https://events.example.test/callback/abc",
+            "secret": "whsec_" + base64.b64encode(b"s" * 32).decode(),
+        }
+        resolved = []
+        pinned = []
+        requests = []
+
+        class Response:
+            status = 204
+
+            def __init__(self, url, body):
+                self.url = url
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def geturl(self):
+                return self.url
+
+            def read(self, limit):
+                return self.body[:limit]
+
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                payload = json.loads(request.data.decode("utf-8"))
+                if payload.get("type") == "verification":
+                    body = json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                else:
+                    body = b""
+                return Response(request.full_url, body)
+
+        class PinnedHandler:
+            def __init__(self, pinned_ip, *, deadline=None, total_timeout=None):
+                pinned.append((pinned_ip, deadline))
+
+            def cancel_deadlines(self):
+                pass
+
+        store = MCPEventsStore(database, encryption_key=b"k" * 32)
+        with (
+            patch(
+                "src.session_ops.mcp_events._resolve_validated_address",
+                side_effect=lambda url, description, deadline=None: (
+                    resolved.append((url, description, deadline)) or "93.184.216.34"
+                ),
+            ),
+            patch("src.session_ops.mcp_events._PinnedHTTPSHandler", PinnedHandler),
+            patch(
+                "src.session_ops.mcp_events.urllib.request.build_opener",
+                return_value=Opener(),
+            ),
+        ):
+            store.subscribe(auth, {
+                "name": "chatgpt.job.completed",
+                "arguments": {},
+                "delivery": delivery,
+            })
+            store.publish_job_completed(
+                "tenant-a", "issuer:user-a", "job-pinned-transport", "Finished",
+                event_id="evt_pinned_transport",
+            )
+            self.assertEqual(store.deliver_pending(limit=1), 1)
+
+        self.assertEqual(len(requests), 2, "one verification POST and one event POST expected")
+        self.assertEqual(len(resolved), 2, "both POST paths must resolve and validate")
+        self.assertEqual(len(pinned), 2, "both POST paths must install a pinned HTTPS handler")
+        self.assertTrue(all(ip == "93.184.216.34" for ip, _ in pinned))
+        self.assertEqual(
+            [json.loads(request.data.decode("utf-8")).get("type") for request in requests],
+            ["verification", None],
+        )
+
+
+class TestCallbackRedirectRejected(unittest.TestCase):
+    def test_callback_post_does_not_follow_redirect(self):
+        url = "https://callback.example.test/events"
+        redirected = "https://attacker.example.test/collect"
+        requests = []
+        captured = {}
+
+        class PinnedHandler:
+            def __init__(self, pinned_ip, *, deadline=None, total_timeout=None):
+                captured["pinned_ip"] = pinned_ip
+
+            def cancel_deadlines(self):
+                pass
+
+        class Opener:
+            def open(self, request, timeout):
+                requests.append(request)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    302,
+                    "Found",
+                    {"Location": redirected},
+                    io.BytesIO(b"redirect"),
+                )
+
+        def build_opener(*handlers):
+            captured["handlers"] = handlers
+            return Opener()
+
+        with (
+            patch(
+                "src.session_ops.mcp_events._resolve_validated_address",
+                return_value="93.184.216.34",
+            ),
+            patch("src.session_ops.mcp_events._PinnedHTTPSHandler", PinnedHandler),
+            patch(
+                "src.session_ops.mcp_events.urllib.request.build_opener",
+                side_effect=build_opener,
+            ),
+        ):
+            status, body = _post_public_https(
+                url, b'{"type":"verification"}', {"Content-Type": "application/json"}
+            )
+
+        self.assertEqual(status, 302)
+        self.assertEqual(body, b"redirect")
+        self.assertEqual(len(requests), 1, "the redirect target must never be requested")
+        self.assertEqual(captured["pinned_ip"], "93.184.216.34")
+        redirect_handler = next(
+            handler for handler in captured["handlers"]
+            if isinstance(handler, urllib.request.HTTPRedirectHandler)
+        )
+        self.assertIsNone(
+            redirect_handler.redirect_request(
+                requests[0], None, 302, "Found",
+                {"Location": redirected}, redirected,
+            )
+        )

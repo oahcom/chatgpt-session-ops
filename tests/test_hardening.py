@@ -6841,6 +6841,12 @@ class TestConversationLog(TmpBase):
         with self.assertRaises(RuntimeError):
             m.send_prompt(api, None, self._prompt(prompt), new_chat=True)
 
+        self.assertEqual(
+            api.last_send_certainty,
+            "NOT_SUBMITTED",
+            "requirements failure happens before conversation POST",
+        )
+
         pend = [n for n in os.listdir(m.log_pending_dir()) if n.endswith(".jsonl")]
         self.assertEqual(len(pend), 1, "整轮必须留在 pending")
         begin_path = os.path.join(m.log_pending_dir(), pend[0])
@@ -6856,6 +6862,27 @@ class TestConversationLog(TmpBase):
         except OSError:
             pass
         self.assertEqual(un, [], "不得再产生只有 end 的 unassigned 空壳")
+
+
+    def test_missing_requirements_token_is_not_submitted(self):
+        for upstream_status, expected_status in ((200, 0), (429, 429)):
+            with self.subTest(upstream_status=upstream_status):
+                api = FakeAPI(os.path.join(self.tmp, "auth"))
+                api.requirements = lambda: (None, None)
+                api.classify_failure = lambda status, body: "ratelimit" if status == 429 else "other"
+                api._retry_after = lambda *args: 0
+                api.last_status = upstream_status
+                api.last_body = '{"detail":"rate"}' if upstream_status == 429 else "{}"
+
+                status, path, conv = m.send_prompt(
+                    api, None, self._prompt("requirements token missing"), new_chat=True
+                )
+
+                self.assertEqual((status, path, conv), (expected_status, None, None))
+                self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
+                self.assertEqual(api.last_send_stage, "requirements")
+                self.assertEqual(api.sent, [], "conversation POST must not run without requirements token")
+
 
     def test_end_append_failure_keeps_prompt(self):
         """end 追加进 pending 失败时，原 begin 仍必须存在、prompt 可读。"""

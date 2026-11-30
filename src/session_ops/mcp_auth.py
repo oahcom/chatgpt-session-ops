@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlparse, urlunparse
 
 from src.session_ops.authority import InvalidPrincipal, Principal
+from src.session_ops.network_security import is_public_destination
 from src.session_ops.scopes import (
     CHATGPT_SESSION_READ_SCOPE,
     CHATGPT_SESSION_WRITE_SCOPE,
@@ -139,12 +140,8 @@ TOOL_REQUIRED_SCOPES = {
         "session_ops.session.read",
         "session_ops.work_item.read",
     ),
-    "chatgpt.session.send": (
-        CHATGPT_SESSION_WRITE_SCOPE,
-    ),
-    "chatgpt.session.read": (
-        CHATGPT_SESSION_READ_SCOPE,
-    ),
+    "chatgpt.session.send": (CHATGPT_SESSION_WRITE_SCOPE,),
+    "chatgpt.session.read": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
@@ -593,21 +590,26 @@ def _resolve_validated_address(
 
     # Fail closed if even one DNS answer is private, loopback, link-local,
     # reserved, multicast, unspecified, or otherwise non-global.
-    if any(not address.is_global for address in addresses):
+    if any(not is_public_destination(address) for address in addresses):
         raise AuthenticationError(
             "%s URL resolves to a non-public network address" % description
         )
     return str(addresses[0])
 
 
-def _validate_public_https_url(value: Any, description: str) -> str:
+def _validate_public_https_url(
+    value: Any,
+    description: str,
+    *,
+    deadline: float | None = None,
+) -> str:
     """Require HTTPS and reject destinations resolving to non-public IPs.
 
     Returns the URL unchanged. The address that was validated is discarded here;
     a call site that is about to open a connection must use
     _resolve_validated_address instead, so the check and the connect agree.
     """
-    _resolve_validated_address(value, description)
+    _resolve_validated_address(value, description, deadline=deadline)
     return value
 
 
@@ -905,22 +907,8 @@ def _default_json_fetcher(url: str, timeout: float, max_bytes: int) -> Dict[str,
     is used when a configured internal discovery URL maps the issuer's JWKS
     path onto the local Keycloak listener.
     """
-    _validate_fetch_url(url, "request")
-    original_scheme = urlparse(url).scheme
-    pinned_ip = None
-    if original_scheme == "https":
-        # Resolve once, here, and pin the connection to that answer. Validating
-        # and then letting the client resolve again leaves a rebinding window.
-        pinned_ip = _resolve_validated_address(url, "request")
-
-    request = urllib.request.Request(
-        url,
-        headers={
-            "Accept": "application/json",
-            "User-Agent": "Session-Ops-MCP/1.0",
-        },
-        method="GET",
-    )
+    deadline = time.monotonic() + timeout
+    handler = None
 
     class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         def redirect_request(
@@ -935,21 +923,41 @@ def _default_json_fetcher(url: str, timeout: float, max_bytes: int) -> Dict[str,
     # does -- so the address check above would describe a host the process never
     # contacts. Measured on this machine: validation resolved the hostname once,
     # and the actual connection went to 127.0.0.1:7000.
-    handlers = [
-        urllib.request.ProxyHandler({}),
-        _NoRedirectHandler(),
-    ]
-    if pinned_ip is not None:
-        handlers.append(_PinnedHTTPSHandler(pinned_ip))
-
-    opener = urllib.request.build_opener(*handlers)
-
     try:
-        with opener.open(request, timeout=timeout) as response:
+        _validate_fetch_url(url, "request")
+        original_scheme = urlparse(url).scheme
+        pinned_ip = None
+        if original_scheme == "https":
+            # DNS validation and the HTTPS watchdog share this request deadline.
+            pinned_ip = _resolve_validated_address(
+                url, "request", deadline=deadline
+            )
+
+        request = urllib.request.Request(
+            url,
+            headers={
+                "Accept": "application/json",
+                "User-Agent": "Session-Ops-MCP/1.0",
+            },
+            method="GET",
+        )
+        handlers = [
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        ]
+        if pinned_ip is not None:
+            handler = _PinnedHTTPSHandler(pinned_ip, deadline=deadline)
+            handlers.append(handler)
+        opener = urllib.request.build_opener(*handlers)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("identity endpoint request exceeded its total deadline")
+        with opener.open(request, timeout=remaining) as response:
             final_url = response.geturl()
             _validate_fetch_url(final_url, "response")
             if urlparse(final_url).scheme == "https":
-                _validate_public_https_url(final_url, "response")
+                _validate_public_https_url(final_url, "response", deadline=deadline)
 
             original = urlparse(url)
             final = urlparse(final_url)
@@ -977,6 +985,9 @@ def _default_json_fetcher(url: str, timeout: float, max_bytes: int) -> Dict[str,
         raise JWKSFetchError("identity endpoint request failed") from exc
     except Exception as exc:
         raise JWKSFetchError("identity endpoint request failed") from exc
+    finally:
+        if handler is not None:
+            handler.cancel_deadlines()
 
     if len(raw) > max_bytes:
         raise AuthenticationError("identity endpoint response is too large")
