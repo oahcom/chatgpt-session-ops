@@ -5325,15 +5325,16 @@ class ChatGPTAPI:
                 self.last_body = text
                 return resp.status, text
         except urllib.error.HTTPError as e:
-            if total_deadline is not None:
-                # Read-only callers need the status, not an unbounded error body.
-                # Closing the response also releases the socket immediately.
+            # HTTPError owns the response stream. Snapshot headers, read only
+            # the bounded diagnostic body when allowed, and always close it;
+            # never retain the exception object across retry attempts.
+            error_headers = dict(e.headers or {})
+            try:
+                rraw = b"" if total_deadline is not None else e.read(4096)
+            finally:
                 e.close()
-                rraw = b""
-            else:
-                rraw = e.read()
-            rraw = self._decompress(rraw, (e.headers or {}).get("Content-Encoding"))
-            self.last_headers = {k.lower(): v for k, v in (e.headers or {}).items()}
+            rraw = self._decompress(rraw, error_headers.get("Content-Encoding"))
+            self.last_headers = {k.lower(): v for k, v in error_headers.items()}
             self.quota = self._quota_from_headers(self.last_headers)
             text = rraw.decode("utf-8", "replace")[:300]
             self.last_body = text

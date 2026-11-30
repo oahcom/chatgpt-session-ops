@@ -27,6 +27,7 @@ from src.session_ops.authority import (
     Principal,
     PrincipalRecord,
     SecureWorkItemStore,
+    authorize_event_resources,
     StaticPrincipalDirectory,
 )
 from src.session_ops.mcp_auth import JWTVerifier
@@ -485,14 +486,16 @@ def _load_events_encryption_key(path_value: str) -> bytes:
 
 
 def _authorize_event_resource(
-    store: SecureWorkItemStore, *, tenant_id: str, principal_id: str, job_id: str
+    store: SecureWorkItemStore, *, tenant_id: str, principal_id: str,
+    event_name: str, job_id: str | None, work_item_id: str | None,
+    event_data: dict[str, Any],
 ) -> bool:
-    """Re-check owner read access immediately before callback I/O."""
-    try:
-        store.get_work_item(Principal(tenant_id, principal_id), job_id)
-        return True
-    except NotAuthorized:
-        return False
+    """Re-check each typed resource independently immediately before callback I/O."""
+    return authorize_event_resources(
+        store, tenant_id=tenant_id, principal_id=principal_id,
+        event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+        event_data=event_data,
+    )
 
 
 def _without_non_bearer_authorization(scope: dict[str, Any]) -> dict[str, Any]:
@@ -787,8 +790,9 @@ def create_application(
         database_path,
         principal_directory=config.get("principal_directory"),
         completion_event_publisher=(
-            events_store.publish_job_completed_in_transaction if events_store is not None else None
+            events_store.publish_work_item_terminal_in_transaction if events_store is not None else None
         ),
+        completion_event_notifier=(events_store.notify_dispatcher if events_store is not None else None),
     )
     store.initialize()
 
@@ -802,12 +806,7 @@ def create_application(
 
     if session_ops is None:
         session_ops = ChatGPTDirectClient.from_env(
-            store.database_path,
-            completion_event_publisher=(
-                events_store.publish_job_completed_in_transaction
-                if events_store is not None
-                else None
-            ),
+            store.database_path, events_store=events_store
         )
     logging.getLogger("so-mcp").info("ChatGPT session engine: in-process repository adapter")
 
@@ -822,9 +821,15 @@ def create_application(
         background_tasks.append(session_ops)
     readiness_snapshot = None
     if events_store is not None:
-        def authorize_event(*, tenant_id: str, principal_id: str, job_id: str) -> bool:
+        def authorize_event(
+            *, tenant_id: str, principal_id: str, event_name: str,
+            job_id: str | None, work_item_id: str | None,
+            event_data: dict[str, Any],
+        ) -> bool:
             return _authorize_event_resource(
-                store, tenant_id=tenant_id, principal_id=principal_id, job_id=job_id
+                store, tenant_id=tenant_id, principal_id=principal_id,
+                event_name=event_name, job_id=job_id, work_item_id=work_item_id,
+                event_data=event_data,
             )
         dispatcher = MCPEventDispatcher(events_store, authorize=authorize_event)
         background_tasks.append(dispatcher)
