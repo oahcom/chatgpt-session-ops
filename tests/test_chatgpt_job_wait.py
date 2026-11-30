@@ -137,13 +137,13 @@ class TestChatGPTJobWait(unittest.TestCase):
         self.assertTrue(valid["include_reply"])
     def test_terminal_version_matches_sqlite_get_and_wait_snapshots(self):
         jid = self._insert_job(status="running")
+
+        # This fixture constructs ChatGPTDirectClient without MCPEventsStore.
+        # The terminal-event trigger is therefore not installed, so a direct
+        # terminal transition leaves terminal_version at its schema default.
         with self.client._connect() as conn:
-            before = conn.execute(
-                "SELECT terminal_version FROM chatgpt_jobs WHERE job_id=?",
-                (jid,),
-            ).fetchone()["terminal_version"]
             conn.execute(
-                "UPDATE chatgpt_jobs SET status='succeeded',completed_at=? WHERE job_id=?",
+                "UPDATE chatgpt_jobs SET status='succeeded', completed_at=? WHERE job_id=?",
                 ("2026-11-30T12:00:01Z", jid),
             )
             sqlite_version = conn.execute(
@@ -151,7 +151,8 @@ class TestChatGPTJobWait(unittest.TestCase):
                 (jid,),
             ).fetchone()["terminal_version"]
 
-        self.assertGreater(sqlite_version, before)
+        self.assertEqual(sqlite_version, 0)
+
         fetched = self.client.get_job(
             principal_id="p1",
             tenant_id="t1",
@@ -165,6 +166,7 @@ class TestChatGPTJobWait(unittest.TestCase):
             wait_mode="all",
             include_reply=False,
         )
+
         self.assertEqual(fetched["terminal_version"], sqlite_version)
         self.assertEqual(waited["jobs"][0]["terminal_version"], sqlite_version)
 
