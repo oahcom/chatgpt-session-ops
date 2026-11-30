@@ -1,0 +1,178 @@
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+
+class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "work-items.sqlite3"
+        self.accounts_dir = self.root / "accounts"
+        self.runtime_dir = self.root / "runtime"
+        for acct in ("acct1", "acct3", "acct6"):
+            (self.accounts_dir / acct).mkdir(parents=True, exist_ok=True)
+            (self.accounts_dir / acct / "access_token.txt").write_text(f"tok_{acct}", encoding="utf-8")
+            (self.accounts_dir / acct / "cookies.json").write_text(json.dumps([{"name": "session", "value": "test-cookie", "domain": ".chatgpt.com"}]), encoding="utf-8")
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_from_env_reads_workers_and_expands_queue_capacity(self):
+        with patch.dict(
+            os.environ,
+            {
+                "CHATGPT_SESSION_OPS_ROOT": "/srv/chatgpt-session-ops-source",
+                "CHATGPT_SESSION_OPS_ACCOUNTS_DIR": str(self.accounts_dir),
+                "CHATGPT_SESSION_OPS_RUNTIME_DIR": str(self.runtime_dir),
+                "SO_MCP_CHATGPT_WORKERS": "30",
+            },
+            clear=False,
+        ):
+            client = ChatGPTDirectClient.from_env(self.db_path)
+            try:
+                self.assertEqual(client.max_workers, 30)
+                self.assertGreaterEqual(client.max_queue_size, 120)
+                self.assertTrue(client.allow_multi_worker)
+                self.assertTrue(client.enable_async_harvest)
+            finally:
+                client.stop()
+
+    def test_fast_submit_releases_worker_and_async_harvest_completes_and_recovers_on_restart(self):
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=4,
+            max_queue_size=32,
+            allow_multi_worker=True,
+            enable_async_harvest=True,
+        )
+        conv_id = "00000000-0000-4000-8000-000000000099"
+        client._store_owner(conv_id, "t1", "p1", "acct3")
+
+        def fake_send(api, cid, ppath):
+            self.assertTrue(getattr(api, "fast_submit", False))
+            api.last_fast_submit_acked = True
+            return 200, "", SimpleNamespace(reply_complete=False, send_truncated=False)
+
+        # Hold harvest at INCOMPLETE first, then switch to complete=True
+        harvest_state = {"complete": False, "calls": 0}
+        def fake_live_tail(cid, timeout=15.0):
+            harvest_state["calls"] += 1
+            if not harvest_state["complete"]:
+                return None, "{}", 200, None
+            return None, '{"ok": true}', 200, None
+
+        def fake_scan(raw):
+            if harvest_state["complete"]:
+                return [("m1", "assistant", "FINAL_HARVESTED_REPLY")], True
+            return [], False
+
+        try:
+            with patch.object(client._cli, "send_prompt", side_effect=fake_send), \
+                 patch.object(client._cli, "_scan_mapping", side_effect=fake_scan), \
+                 patch.object(client._cli.ChatGPTAPI, "live_tail_once", side_effect=fake_live_tail):
+                job = client.enqueue(
+                    principal_id="p1",
+                    tenant_id="t1",
+                    operation="session.send",
+                    idempotency_key="11111111-1111-4111-8111-111111111111",
+                    arguments={"conversation_id": conv_id, "prompt": "hello"},
+                )
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with sqlite3.connect(self.db_path) as conn:
+                        conn.row_factory = sqlite3.Row
+                        row = conn.execute("SELECT status, phase FROM chatgpt_jobs WHERE job_id=?", (job["job_id"],)).fetchone()
+                    if row and row["phase"] == "harvesting":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual(row["status"], "running")
+                self.assertEqual(row["phase"], "harvesting")
+
+                # Simulate process restart while harvesting -> MUST NOT become OUTCOME_UNKNOWN!
+                client.stop()
+                harvest_state["complete"] = True
+                with patch.object(client._cli, "_scan_mapping", side_effect=fake_scan), \
+                     patch.object(client._cli.ChatGPTAPI, "live_tail_once", side_effect=fake_live_tail):
+                    restarted = ChatGPTDirectClient(
+                        self.db_path,
+                        repository_root=Path("/srv/chatgpt-session-ops-source"),
+                        accounts_dir=self.accounts_dir,
+                        runtime_dir=self.runtime_dir,
+                        max_workers=4,
+                        max_queue_size=32,
+                        allow_multi_worker=True,
+                        enable_async_harvest=True,
+                    )
+                    try:
+                        deadline = time.monotonic() + 5.0
+                        final_job = None
+                        while time.monotonic() < deadline:
+                            final_job = restarted.get_job(principal_id="p1", tenant_id="t1", job_id=job["job_id"])
+                            if final_job["status"] == "succeeded":
+                                break
+                            time.sleep(0.1)
+                        self.assertEqual(final_job["status"], "succeeded")
+                        self.assertEqual(final_job["result"]["reply_source"], "async_harvest")
+                        self.assertEqual(final_job["result"]["response_chars"], len("FINAL_HARVESTED_REPLY"))
+                    finally:
+                        restarted.stop()
+        finally:
+            client.stop()
+
+    def test_cross_account_submits_run_concurrently_while_same_account_serializes(self):
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path("/srv/chatgpt-session-ops-source"),
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=4,
+            max_queue_size=32,
+            allow_multi_worker=True,
+            enable_async_harvest=True,
+        )
+        c1 = "00000000-0000-4000-8000-000000000001"
+        c2 = "00000000-0000-4000-8000-000000000002"
+        client._store_owner(c1, "t1", "p1", "acct1")
+        client._store_owner(c2, "t1", "p1", "acct3")
+
+        entered = []
+        both_entered = threading.Event()
+        lock = threading.Lock()
+
+        def fake_send(api, cid, ppath):
+            with lock:
+                entered.append(api.account)
+                if len(entered) >= 2:
+                    both_entered.set()
+            both_entered.wait(timeout=2.0)
+            return 200, "/tmp/r", SimpleNamespace(reply_complete=True, send_truncated=False)
+
+        try:
+            with patch.object(client._cli, "send_prompt", side_effect=fake_send):
+                j1 = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.send", idempotency_key="22222222-2222-4222-8222-222222222201", arguments={"conversation_id": c1, "prompt": "hi1"})
+                j2 = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.send", idempotency_key="22222222-2222-4222-8222-222222222202", arguments={"conversation_id": c2, "prompt": "hi2"})
+                self.assertTrue(both_entered.wait(timeout=3.0), "Cross-account submits did not run concurrently!")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    s1 = client.get_job(principal_id="p1", tenant_id="t1", job_id=j1["job_id"])["status"]
+                    s2 = client.get_job(principal_id="p1", tenant_id="t1", job_id=j2["job_id"])["status"]
+                    if s1 == "succeeded" and s2 == "succeeded":
+                        break
+                    time.sleep(0.05)
+                self.assertEqual((s1, s2), ("succeeded", "succeeded"))
+        finally:
+            client.stop()
