@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.event_reconciler import EventReconciler
+from scripts import chatgpt_send as cli
 
 
 class _Executor:
@@ -220,7 +221,18 @@ class TestEventReconciler(unittest.TestCase):
         second_entered = threading.Event()
         errors = []
 
+        # The production account lock is now a cross-process file lock keyed off
+        # ROTATION_FILE; point it at the test tempdir so no repo state is touched.
+        original_rotation_file = cli.ROTATION_FILE
+        cli.ROTATION_FILE = os.path.normcase(
+            os.path.abspath(os.path.join(self.tempdir.name, "account-rotation.json"))
+        )
+        self.addCleanup(lambda: setattr(cli, "ROTATION_FILE", original_rotation_file))
+
         class FakeCLI:
+            account_submit_lock = staticmethod(cli.account_submit_lock)
+            account_submit_lock_path = staticmethod(cli.account_submit_lock_path)
+
             def reconcile_work_item_submit(self, *args):
                 if threading.current_thread().name == "reconcile-first":
                     entered.set()
