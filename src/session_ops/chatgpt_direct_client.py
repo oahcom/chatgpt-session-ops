@@ -2212,8 +2212,9 @@ class ChatGPTDirectClient:
             return
         try:
             if row["operation"] == "work_item.submit.v1":
-                # Public MCP admission is registered in mcp_server and reaches
-                # this worker only after authenticated durable Attempt admission.
+                # The authenticated private v1 work_item.submit MCP admission
+                # tool is registered in mcp_server and reaches this worker only
+                # after durable Attempt admission. Production activation remains gated.
                 result = self._run_work_item_submit(row)
             else:
                 result = self._run_operation(row)
