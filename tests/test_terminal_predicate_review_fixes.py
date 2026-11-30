@@ -445,7 +445,7 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
         self.assertFalse(sweeper.health_snapshot()["running"])
         sweeper.stop()
 
-    def test_sweeper_sweeps_deadline_expired_attempt_to_failed(self) -> None:
+    def test_sweeper_forces_deadline_expired_attempt_failed_without_observer(self) -> None:
         import threading
         import time
 
@@ -501,13 +501,15 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
                 sweeper.start()
                 deadline = time.monotonic() + 2
                 while (
-                    sweeper.health_snapshot()["swept_total"] < 1
+                    sweeper.health_snapshot()["reconciled_total"]
+                    + sweeper.health_snapshot()["swept_total"] < 1
                     and time.monotonic() < deadline
                 ):
                     threading.Event().wait(0.01)
 
+                health = sweeper.health_snapshot()
                 self.assertGreaterEqual(
-                    sweeper.health_snapshot()["swept_total"],
+                    health["reconciled_total"] + health["swept_total"],
                     1,
                 )
                 check = connection_factory()
@@ -537,6 +539,8 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
         from src.session_ops.terminal_predicate import ExecutionReconcileSweeper
 
         class FailingReconciler:
+            def claim_due(self, now, limit):
+                return []
             def sweep(self, now: int, limit: int) -> int:
                 raise RuntimeError("failure details must not be logged")
 
@@ -559,6 +563,175 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
             self.assertEqual(snapshot["last_error_category"], "RuntimeError")
         finally:
             sweeper.stop()
+
+
+    def test_sweeper_reconciles_due_attempt_using_observer(self) -> None:
+        import threading
+        import time
+
+        from src.session_ops.terminal_predicate import (
+            ExecutionReconcileSweeper,
+            ExecutionUnknownReconciler,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "terminal.db"
+            connection_factory = lambda: sqlite3.connect(
+                database_path, isolation_level=None, timeout=3
+            )
+            now = int(time.time())
+            conn = connection_factory()
+            try:
+                initialize_terminal_schema(conn)
+                conn.execute(
+                    """
+                    INSERT INTO execution_attempts (
+                        attempt_id, work_item_id, operation, state,
+                        lease_token, attempt_count, unknown_since,
+                        next_reconcile_at, deadline_at, created_at,
+                        updated_at, resolution
+                    ) VALUES (?, ?, ?, 'unknown', 0, 1, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    ("due-completed", "work-item-1", "execution.start",
+                     now - 10, now - 1, now + 3600, now - 10, now - 10),
+                )
+            finally:
+                conn.close()
+
+            sweeper = ExecutionReconcileSweeper(
+                ExecutionUnknownReconciler(connection_factory),
+                observer=lambda attempt_id: "completed",
+                poll_seconds=1,
+            )
+            sweeper.start()
+            try:
+                deadline = time.monotonic() + 3
+                while sweeper.health_snapshot()["reconciled_total"] < 1 and time.monotonic() < deadline:
+                    threading.Event().wait(0.01)
+                self.assertGreaterEqual(sweeper.health_snapshot()["reconciled_total"], 1)
+                conn = connection_factory()
+                try:
+                    row = conn.execute(
+                        "SELECT state FROM execution_attempts WHERE attempt_id = ?",
+                        ("due-completed",),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(row, ("completed",))
+            finally:
+                sweeper.stop()
+
+    def test_sweeper_without_observer_leaves_due_attempt_unknown_but_advances_schedule(self) -> None:
+        import threading
+        import time
+
+        from src.session_ops.terminal_predicate import (
+            ExecutionReconcileSweeper,
+            ExecutionUnknownReconciler,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "terminal.db"
+            connection_factory = lambda: sqlite3.connect(
+                database_path, isolation_level=None, timeout=3
+            )
+            now = int(time.time())
+            conn = connection_factory()
+            try:
+                initialize_terminal_schema(conn)
+                conn.execute(
+                    """
+                    INSERT INTO execution_attempts (
+                        attempt_id, work_item_id, operation, state,
+                        lease_token, attempt_count, unknown_since,
+                        next_reconcile_at, deadline_at, created_at,
+                        updated_at, resolution
+                    ) VALUES (?, ?, ?, 'unknown', 0, 1, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    ("due-unobserved", "work-item-2", "execution.start",
+                     now - 10, now - 1, now + 3600, now - 10, now - 10),
+                )
+            finally:
+                conn.close()
+
+            sweeper = ExecutionReconcileSweeper(
+                ExecutionUnknownReconciler(connection_factory),
+                poll_seconds=1,
+            )
+            sweeper.start()
+            try:
+                deadline = time.monotonic() + 3
+                while sweeper.health_snapshot()["reconciled_total"] < 1 and time.monotonic() < deadline:
+                    threading.Event().wait(0.01)
+                self.assertGreaterEqual(sweeper.health_snapshot()["reconciled_total"], 1)
+                conn = connection_factory()
+                try:
+                    row = conn.execute(
+                        """
+                        SELECT state, next_reconcile_at
+                        FROM execution_attempts WHERE attempt_id = ?
+                        """,
+                        ("due-unobserved",),
+                    ).fetchone()
+                finally:
+                    conn.close()
+                self.assertEqual(row[0], "unknown")
+                self.assertGreater(row[1], now)
+            finally:
+                sweeper.stop()
+
+    def test_sweeper_observer_failure_does_not_kill_thread(self) -> None:
+        import threading
+        import time
+
+        from src.session_ops.terminal_predicate import (
+            ExecutionReconcileSweeper,
+            ExecutionUnknownReconciler,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "terminal.db"
+            connection_factory = lambda: sqlite3.connect(
+                database_path, isolation_level=None, timeout=3
+            )
+            now = int(time.time())
+            conn = connection_factory()
+            try:
+                initialize_terminal_schema(conn)
+                conn.execute(
+                    """
+                    INSERT INTO execution_attempts (
+                        attempt_id, work_item_id, operation, state,
+                        lease_token, attempt_count, unknown_since,
+                        next_reconcile_at, deadline_at, created_at,
+                        updated_at, resolution
+                    ) VALUES (?, ?, ?, 'unknown', 0, 1, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    ("due-observer-error", "work-item-3", "execution.start",
+                     now - 10, now - 1, now + 3600, now - 10, now - 10),
+                )
+            finally:
+                conn.close()
+
+            def fail_observation(attempt_id: str) -> str | None:
+                raise RuntimeError("observer unavailable")
+
+            sweeper = ExecutionReconcileSweeper(
+                ExecutionUnknownReconciler(connection_factory),
+                observer=fail_observation,
+                poll_seconds=1,
+            )
+            sweeper.start()
+            try:
+                deadline = time.monotonic() + 3
+                while sweeper.health_snapshot()["observation_errors"] < 1 and time.monotonic() < deadline:
+                    threading.Event().wait(0.01)
+                health = sweeper.health_snapshot()
+                self.assertTrue(health["running"])
+                self.assertGreaterEqual(health["observation_errors"], 1)
+                self.assertEqual(health["consecutive_errors"], 0)
+            finally:
+                sweeper.stop()
 
 
 if __name__ == "__main__":

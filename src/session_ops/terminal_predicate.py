@@ -998,7 +998,7 @@ def terminal_evidence_digest(evidence: TerminalEvidence) -> str:
 
 
 class ExecutionReconcileSweeper:
-    """Continuously sweep deadline-expired execution attempts in the background."""
+    """Reconcile due unknown attempts and sweep deadline-expired attempts."""
 
     def __init__(
         self,
@@ -1007,19 +1007,15 @@ class ExecutionReconcileSweeper:
         poll_seconds: int = 30,
         batch_size: int = 100,
         clock: Callable[[], float] | None = None,
+        observer: Callable[[str], str | None] | None = None,
+        owner: str = "execution-reconcile-sweeper",
     ) -> None:
-        if (
-            isinstance(poll_seconds, bool)
-            or not isinstance(poll_seconds, int)
-            or poll_seconds <= 0
-        ):
+        if isinstance(poll_seconds, bool) or not isinstance(poll_seconds, int) or poll_seconds <= 0:
             raise ValueError("poll_seconds must be a positive integer")
-        if (
-            isinstance(batch_size, bool)
-            or not isinstance(batch_size, int)
-            or batch_size <= 0
-        ):
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
+        if not isinstance(owner, str) or not owner:
+            raise ValueError("owner must be a non-empty string")
 
         import logging
         import threading
@@ -1028,7 +1024,9 @@ class ExecutionReconcileSweeper:
         self._reconciler = reconciler
         self._poll_seconds = poll_seconds
         self._batch_size = batch_size
-        self._clock = clock or time.time
+        self._clock = clock if clock is not None else time.time
+        self._observer = observer
+        self._owner = owner
         self._logging = logging
         self._threading = threading
         self._lock = threading.Lock()
@@ -1037,6 +1035,9 @@ class ExecutionReconcileSweeper:
         self._last_loop_at = None
         self._consecutive_errors = 0
         self._swept_total = 0
+        self._reconciled_total = 0
+        self._observation_errors = 0
+        self._reconcile_errors = 0
         self._last_error_category = None
 
     def start(self) -> None:
@@ -1058,9 +1059,38 @@ class ExecutionReconcileSweeper:
         while not stop_event.is_set():
             try:
                 now = int(self._clock())
-                swept = self._reconciler.sweep(now, self._batch_size)
                 with self._lock:
                     self._last_loop_at = now
+
+                due = self._reconciler.claim_due(now, self._batch_size)
+                for attempt_id in due:
+                    observed = None
+                    if self._observer is not None:
+                        try:
+                            observed = self._observer(attempt_id)
+                        except Exception:
+                            with self._lock:
+                                self._observation_errors += 1
+
+                    try:
+                        self._reconciler.reconcile(
+                            attempt_id,
+                            observed=observed,
+                            owner=self._owner,
+                            now=now,
+                        )
+                    except KeyError:
+                        continue
+                    except Exception:
+                        with self._lock:
+                            self._reconcile_errors += 1
+                        continue
+
+                    with self._lock:
+                        self._reconciled_total += 1
+
+                swept = self._reconciler.sweep(now, self._batch_size)
+                with self._lock:
                     self._swept_total += swept
                     self._consecutive_errors = 0
                     self._last_error_category = None
@@ -1073,6 +1103,7 @@ class ExecutionReconcileSweeper:
                     "Execution reconcile sweep failed (%s)",
                     category,
                 )
+
             if stop_event.wait(self._poll_seconds):
                 break
 
@@ -1101,5 +1132,8 @@ class ExecutionReconcileSweeper:
                 "last_loop_at": self._last_loop_at,
                 "consecutive_errors": self._consecutive_errors,
                 "swept_total": self._swept_total,
+                "reconciled_total": self._reconciled_total,
+                "observation_errors": self._observation_errors,
+                "reconcile_errors": self._reconcile_errors,
                 "last_error_category": self._last_error_category,
             }
