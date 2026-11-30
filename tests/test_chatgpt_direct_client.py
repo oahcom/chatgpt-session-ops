@@ -939,18 +939,39 @@ def test_session_create_reconciliation_holds_account_lock_against_session_send(t
             idempotency_key="reconcile-account-lock-test",
         )
 
+    # The deferred executor leaves the newly enqueued job queued. Move this
+    # test-owned job through the claim state before exercising the POST
+    # checkpoint; preserve the attempt identity created by enqueue.
+    with client._connect() as conn:
+        updated = conn.execute(
+            "UPDATE chatgpt_jobs "
+            "SET status='running',phase='submitting' "
+            "WHERE job_id=? AND status='queued'",
+            (intent["job_id"],),
+        )
+        assert updated.rowcount == 1
+        job = conn.execute(
+            "SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        assert job is not None
+        active_attempt_id = job["active_attempt_id"]
+        assert isinstance(active_attempt_id, str) and active_attempt_id
+
     user_message_id = "123e4567-e89b-42d3-a456-426614174098"
     client.mark_session_create_post_started(
         intent["job_id"],
         "acct1",
         user_message_id,
         allowed_accounts=("acct1", "acct2"),
+        attempt_id=active_attempt_id,
     )
     client.mark_session_create_submitted(
         intent["job_id"],
         "acct1",
         user_message_id,
         200,
+        attempt_id=active_attempt_id,
     )
     with client._connect() as conn:
         row = dict(conn.execute(
