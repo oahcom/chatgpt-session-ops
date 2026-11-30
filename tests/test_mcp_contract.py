@@ -94,6 +94,74 @@ class ToolScopeContractTests(unittest.TestCase):
         self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.send"], (CHATGPT_SESSION_WRITE_SCOPE,))
         for name in ("chatgpt.session.list", "chatgpt.session.read", "chatgpt.job.get"):
             self.assertEqual(TOOL_REQUIRED_SCOPES[name], (CHATGPT_SESSION_READ_SCOPE,))
+class DatabaseDeadlineContractTests(unittest.TestCase):
+    def test_db_capacity_deadlines_and_indeterminate_mutation(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        import src.session_ops.mcp_server as mcp_server_module
+
+        original_slots = mcp_server_module._DB_SLOTS
+        original_executor = mcp_server_module._DB_EXECUTOR
+        original_deadline = mcp_server_module.DB_DEADLINE_SECONDS
+
+        slots = threading.BoundedSemaphore(1)
+        executor = ThreadPoolExecutor(max_workers=2)
+        try:
+            mcp_server_module._DB_SLOTS = slots
+            mcp_server_module._DB_EXECUTOR = executor
+            mcp_server_module.DB_DEADLINE_SECONDS = 0.03
+
+            self.assertTrue(slots.acquire(blocking=False))
+            try:
+                with self.assertRaises(mcp_server_module._ResourceExhausted) as capacity_error:
+                    MCPToolService._run_db(lambda: "must not run")
+                self.assertEqual(_exception_code(capacity_error.exception)[0], "RESOURCE_EXHAUSTED")
+            finally:
+                slots.release()
+
+            read_started = threading.Event()
+            release_read = threading.Event()
+            read_completed = threading.Event()
+
+            def slow_read():
+                read_started.set()
+                self.assertTrue(release_read.wait(3))
+                read_completed.set()
+                return "read-result"
+
+            with self.assertRaises(mcp_server_module._DeadlineExceeded) as read_error:
+                MCPToolService._run_db(slow_read)
+            self.assertEqual(_exception_code(read_error.exception)[0], "TIMEOUT")
+            self.assertTrue(read_started.wait(1))
+            release_read.set()
+            self.assertTrue(read_completed.wait(2))
+
+            mutation_started = threading.Event()
+            release_mutation = threading.Event()
+            mutation_completed = threading.Event()
+
+            def slow_mutation():
+                mutation_started.set()
+                self.assertTrue(release_mutation.wait(3))
+                mutation_completed.set()
+                return "committed"
+
+            with self.assertRaises(mcp_server_module._IndeterminateOperation) as mutation_error:
+                MCPToolService._run_db(slow_mutation, mutation=True)
+            self.assertEqual(_exception_code(mutation_error.exception)[0], "INDETERMINATE")
+            self.assertTrue(mutation_started.wait(1))
+            self.assertFalse(mutation_completed.is_set())
+
+            # The caller's deadline does not cancel a mutation already running
+            # in the DB executor; it completes after the caller receives
+            # INDETERMINATE.
+            release_mutation.set()
+            self.assertTrue(mutation_completed.wait(2))
+        finally:
+            mcp_server_module._DB_SLOTS = original_slots
+            mcp_server_module._DB_EXECUTOR = original_executor
+            mcp_server_module.DB_DEADLINE_SECONDS = original_deadline
+            executor.shutdown(wait=True, cancel_futures=True)
 
 
 class FakeStore:

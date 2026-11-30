@@ -916,6 +916,172 @@ def test_enqueue_returns_while_remote_operation_is_blocked(tmp_path, monkeypatch
     finally:
         release_remote.set()
         remote_finished.wait(timeout=5)
+def test_session_create_reconciliation_holds_account_lock_against_session_send(tmp_path, monkeypatch):
+    client = make_client(tmp_path)
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    account_lock = client._get_account_submit_lock("acct1")
+    initial_receipt_read = threading.Event()
+    reconcile_entered = threading.Event()
+    release_reconcile = threading.Event()
+    send_entered = threading.Event()
+    release_send = threading.Event()
+    trace_observations = []
+    post_calls = []
+    reconcile_errors = []
+    send_errors = []
+
+    with patch.object(client._executor, "submit"):
+        intent = client.enqueue(
+            principal_id="p1",
+            tenant_id="t1",
+            operation="session.create",
+            arguments={"account": "acct1", "prompt": "reconcile lock test"},
+            idempotency_key="reconcile-account-lock-test",
+        )
+
+    user_message_id = "123e4567-e89b-42d3-a456-426614174098"
+    client.mark_session_create_post_started(
+        intent["job_id"],
+        "acct1",
+        user_message_id,
+        allowed_accounts=("acct1", "acct2"),
+    )
+    client.mark_session_create_submitted(
+        intent["job_id"],
+        "acct1",
+        user_message_id,
+        200,
+    )
+    with client._connect() as conn:
+        row = dict(conn.execute(
+            "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone())
+
+    original_connect = client._connect
+
+    def traced_connect():
+        conn = original_connect()
+
+        def trace(statement):
+            if (
+                "SELECT account,state,user_message_id,submitted_at,http_status" in statement
+                and "chatgpt_session_create_receipts" in statement
+            ):
+                acquired = account_lock.acquire(blocking=False)
+                trace_observations.append(acquired)
+                if acquired:
+                    account_lock.release()
+                initial_receipt_read.set()
+
+        conn.set_trace_callback(trace)
+        return conn
+
+    monkeypatch.setattr(client, "_connect", traced_connect)
+    fake_api = SimpleNamespace(session=SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: fake_api)
+    monkeypatch.setattr(client._cli, "load_prompt_text", lambda _path: "reconcile lock test")
+
+    def fake_reconcile(*_args, **_kwargs):
+        reconcile_entered.set()
+        assert release_reconcile.wait(3)
+        return {
+            "conversation_id": conversation_id,
+            "account": "acct1",
+            "archive_path": str(tmp_path / "reconciled.md"),
+            "archive_sha256": "a" * 64,
+            "archive_size": 10,
+            "reply_state": "captured",
+            "receipt_durable": True,
+        }
+
+    monkeypatch.setattr(client._cli, "reconcile_session_create", fake_reconcile)
+
+    def run_reconcile():
+        try:
+            client._reconcile_session_create(row)
+        except BaseException as exc:
+            reconcile_errors.append(exc)
+
+    def run_send():
+        try:
+            client._run_operation({
+                "tenant_id": "t1",
+                "principal_id": "p1",
+                "requested_account": "acct1",
+                "prompt_path": str(tmp_path / "send.txt"),
+                "operation": "session.send",
+                "conversation_id": conversation_id,
+            })
+        except BaseException as exc:
+            send_errors.append(exc)
+
+    monkeypatch.setattr(
+        client,
+        "_owner",
+        lambda _conversation_id, _tenant_id, _principal_id: {
+            "account": "acct1",
+        },
+    )
+    monkeypatch.setattr(client, "_active_accounts", lambda: ("acct1", "acct2"))
+    monkeypatch.setattr(client, "_load_rotation_state", lambda: {})
+    monkeypatch.setattr(client._cli, "is_unavailable", lambda _state, _account: False)
+
+    def fake_send_prompt(_api, _conversation_id, _prompt_path):
+        post_calls.append("session.send")
+        send_entered.set()
+        assert release_send.wait(3)
+        return (
+            200,
+            str(tmp_path / "send-receipt.json"),
+            SimpleNamespace(send_truncated=False, reply_complete=True),
+        )
+
+    monkeypatch.setattr(client._cli, "send_prompt", fake_send_prompt)
+
+    reconcile_thread = threading.Thread(target=run_reconcile)
+    send_thread = None
+    try:
+        account_lock.acquire()
+        reconcile_thread.start()
+
+        assert initial_receipt_read.wait(2), "reconcile did not perform its initial receipt read"
+        assert trace_observations == [False], "initial receipt read must complete while the account lock is held by another thread"
+
+        # B has completed the lock-free receipt read and is now blocked acquiring
+        # the same account lock used by session.send POST.
+        time.sleep(0.05)
+        assert not reconcile_entered.is_set()
+
+        account_lock.release()
+        assert reconcile_entered.wait(2), "reconciliation did not enter its account-locked section"
+
+        send_thread = threading.Thread(target=run_send)
+        send_thread.start()
+        time.sleep(0.1)
+        assert not send_entered.is_set()
+        assert post_calls == []
+
+        release_reconcile.set()
+        reconcile_thread.join(3)
+        assert not reconcile_thread.is_alive()
+        assert not reconcile_errors, reconcile_errors
+
+        assert send_entered.wait(2), "session.send did not proceed after reconciliation released the account lock"
+        assert post_calls == ["session.send"]
+        release_send.set()
+        send_thread.join(3)
+        assert not send_thread.is_alive()
+        assert not send_errors, send_errors
+    finally:
+        if account_lock.acquire(blocking=False):
+            account_lock.release()
+        release_reconcile.set()
+        release_send.set()
+        reconcile_thread.join(3)
+        if send_thread is not None:
+            send_thread.join(3)
+        client.stop()
 
 
 def test_two_client_instances_can_only_claim_one_queued_job(tmp_path):
