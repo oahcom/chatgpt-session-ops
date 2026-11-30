@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import sqlite3
 import tempfile
 import unittest
@@ -31,6 +30,7 @@ from src.session_ops.terminal_predicate import (
     MergeGateRecord,
     TerminalEvidence,
     assert_no_merge_action,
+    authorize_merge,
     evaluate,
     initialize_terminal_schema,
 )
@@ -50,8 +50,16 @@ class GitHubIssueRefTests(unittest.TestCase):
         )
 
     def test_parse_normalizes_repository_case_and_is_hashable(self) -> None:
-        upper = self.make_ref("Oahcom/X", 7, "https://github.com/Oahcom/X/issues/7")
-        lower = self.make_ref("oahcom/x", 7, "https://github.com/oahcom/x/issues/7")
+        upper = self.make_ref(
+            "Oahcom/X",
+            7,
+            "https://github.com/Oahcom/X/issues/7",
+        )
+        lower = self.make_ref(
+            "oahcom/x",
+            7,
+            "https://github.com/oahcom/x/issues/7",
+        )
 
         self.assertEqual(upper, lower)
         self.assertEqual(hash(upper), hash(lower))
@@ -227,27 +235,33 @@ class TerminalPredicateTests(unittest.TestCase):
             "issue_state": "open",
             "abandon_command": None,
             "escalation_command": None,
+            "observed_at": 150,
         }
         values.update(overrides)
         return TerminalEvidence(**values)
 
-    def authorized_gate(self, *, head_sha: str = "head-1") -> MergeGateRecord:
+    def authorized_gate(
+        self,
+        *,
+        head_sha: str = "head-1",
+        merge_commit_sha: str = "merge-sha",
+        expires_at: int = 200,
+    ) -> MergeGateRecord:
         requested = MergeGateRecord(
             pr_key="oahcom/x#12",
             state="requested",
             head_sha=head_sha,
             requested_at=100,
         )
-        authorized, _authorization = __import__(
-            "src.session_ops.terminal_predicate",
-            fromlist=["authorize_merge"],
-        ).authorize_merge(
+        authorized, _authorization = authorize_merge(
             requested,
             repository_full_name="oahcom/x",
             issue_number=7,
             pr_number=12,
             head_sha=head_sha,
             authorized_at=101,
+            merge_commit_sha=merge_commit_sha,
+            expires_at=expires_at,
         )
         return authorized
 
@@ -331,6 +345,8 @@ class TerminalPredicateTests(unittest.TestCase):
             "authorized",
             decided_at=101,
             authority="merge-gate",
+            merge_commit_sha="merge-sha",
+            expires_at=200,
         )
         rejected = requested.transition(
             "rejected",
@@ -350,6 +366,8 @@ class TerminalPredicateTests(unittest.TestCase):
                         target,
                         decided_at=102,
                         authority="merge-gate",
+                        merge_commit_sha="merge-sha",
+                        expires_at=200,
                     )
 
     def test_escalation_and_abandonment_commands_are_ambiguous_together(self) -> None:
@@ -358,10 +376,11 @@ class TerminalPredicateTests(unittest.TestCase):
                 actor="owner",
                 abandoned_at=200,
                 reason="explicitly abandoned",
+                authority="owner",
             ),
             escalation_command=EscalationCommand(
                 reason_code="owner_escalation",
-                issued_by="owner",
+                authority="deterministic-escalator",
             ),
         )
         with self.assertRaises(AmbiguousTerminalCommand):
@@ -374,6 +393,7 @@ class TerminalPredicateTests(unittest.TestCase):
                     actor="owner",
                     abandoned_at=200,
                     reason="no longer required",
+                    authority="owner",
                 )
             )
         )
@@ -387,7 +407,7 @@ class TerminalPredicateTests(unittest.TestCase):
             self.evidence(
                 escalation_command=EscalationCommand(
                     reason_code="policy_exception",
-                    issued_by="deterministic-escalator",
+                    authority="deterministic-escalator",
                 )
             )
         )
@@ -396,6 +416,88 @@ class TerminalPredicateTests(unittest.TestCase):
             escalated.writer,
             "deterministic-escalator.record_escalated",
         )
+
+    def test_terminal_command_authority_is_required_and_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            AbandonCommand(
+                actor="owner",
+                abandoned_at=200,
+                reason="stop",
+                authority="deterministic-escalator",
+            )
+        with self.assertRaises(ValueError):
+            EscalationCommand(
+                reason_code="deadline",
+                authority="owner",
+            )
+
+    def test_command_conflicts_with_complete_merge_evidence(self) -> None:
+        command = AbandonCommand(
+            actor="owner",
+            abandoned_at=120,
+            reason="stop",
+            authority="owner",
+        )
+        with self.assertRaises(AmbiguousTerminalCommand):
+            evaluate(
+                self.evidence(
+                    pr_merged=True,
+                    pr_merge_commit_sha="merge-sha",
+                    pr_head_sha="head-1",
+                    issue_state="closed",
+                    gate=self.authorized_gate(),
+                    abandon_command=command,
+                )
+            )
+
+
+class MergeAuthorizationValidationTests(unittest.TestCase):
+    def make_authorization(self, **overrides):
+        values = {
+            "repository_full_name": "oahcom/x",
+            "issue_number": 7,
+            "pr_number": 12,
+            "head_sha": "head-1",
+            "authorized_at": 100,
+            "merge_commit_sha": "merge-sha",
+            "expires_at": 200,
+        }
+        values.update(overrides)
+        gate = MergeGateRecord(
+            pr_key="oahcom/x#12",
+            state="requested",
+            head_sha=values["head_sha"],
+            requested_at=90,
+        )
+        return authorize_merge(gate, **values)[1]
+
+    def test_issue_and_pr_numbers_reject_bool_float_and_out_of_range(self) -> None:
+        for field in ("issue_number", "pr_number"):
+            for invalid in (True, 1.5, 0, -1, 2_147_483_648):
+                with self.subTest(field=field, value=invalid):
+                    with self.assertRaises(ValueError):
+                        self.make_authorization(**{field: invalid})
+
+    def test_repository_name_is_normalized_case_insensitively(self) -> None:
+        lower = self.make_authorization(
+            repository_full_name="oahcom/x"
+        )
+        upper = self.make_authorization(
+            repository_full_name="OAHCOM/X"
+        )
+        self.assertEqual(lower.repository_full_name, "oahcom/x")
+        self.assertEqual(
+            lower.repository_full_name,
+            upper.repository_full_name,
+        )
+
+    def test_invalid_repository_name_is_rejected(self) -> None:
+        for repository in ("", "owner/repo/extra", "owner/repo?"):
+            with self.subTest(repository=repository):
+                with self.assertRaises(ValueError):
+                    self.make_authorization(
+                        repository_full_name=repository
+                    )
 
 
 class ExecutionUnknownReconcilerTests(unittest.TestCase):
@@ -412,11 +514,11 @@ class ExecutionUnknownReconcilerTests(unittest.TestCase):
                 INSERT INTO execution_attempts (
                     attempt_id, work_item_id, operation, state,
                     lease_owner, lease_expires_at, attempt_count,
-                    unknown_since, deadline_at, created_at, updated_at,
-                    resolution
+                    unknown_since, next_reconcile_at, deadline_at,
+                    created_at, updated_at, resolution
                 ) VALUES (
                     'attempt-1', 'wi-1', 'send', 'in_flight',
-                    NULL, NULL, 0, NULL, NULL, 1, 1, NULL
+                    NULL, NULL, 0, NULL, NULL, NULL, 1, 1, NULL
                 )
                 """
             )
@@ -425,11 +527,11 @@ class ExecutionUnknownReconcilerTests(unittest.TestCase):
                 INSERT INTO execution_attempts (
                     attempt_id, work_item_id, operation, state,
                     lease_owner, lease_expires_at, attempt_count,
-                    unknown_since, deadline_at, created_at, updated_at,
-                    resolution
+                    unknown_since, next_reconcile_at, deadline_at,
+                    created_at, updated_at, resolution
                 ) VALUES (
                     'attempt-not-in-flight', 'wi-1', 'send', 'pending',
-                    NULL, NULL, 0, NULL, NULL, 1, 1, NULL
+                    NULL, NULL, 0, NULL, NULL, NULL, 1, 1, NULL
                 )
                 """
             )
@@ -453,7 +555,8 @@ class ExecutionUnknownReconcilerTests(unittest.TestCase):
             return conn.execute(
                 """
                 SELECT state, lease_owner, lease_expires_at,
-                       attempt_count, unknown_since, deadline_at, resolution
+                       attempt_count, unknown_since, deadline_at,
+                       resolution, lease_token, next_reconcile_at
                 FROM execution_attempts
                 WHERE attempt_id = ?
                 """,
@@ -483,80 +586,91 @@ class ExecutionUnknownReconcilerTests(unittest.TestCase):
                 now=10,
             )
         )
-        self.assertEqual(self.read_attempt("attempt-not-in-flight")[0], "pending")
+        self.assertEqual(
+            self.read_attempt("attempt-not-in-flight")[0],
+            "pending",
+        )
 
         self.assertTrue(self.mark_unknown())
-        self.assertEqual(self.read_attempt()[0], "unknown")
-        self.assertEqual(self.read_attempt()[4], 10)
-        self.assertEqual(self.read_attempt()[5], 250)
+        row = self.read_attempt()
+        self.assertEqual(row[0], "unknown")
+        self.assertEqual(row[4], 10)
+        self.assertEqual(row[5], 250)
+        self.assertEqual(row[8], 40)
 
     def test_observed_completed_is_idempotent_without_extra_audit_or_attempt(self) -> None:
         self.assertTrue(self.mark_unknown(now=10))
 
-        first = self.reconciler.reconcile(
+        first_state, first_token = self.reconciler.reconcile(
             "attempt-1",
             observed="completed",
             owner="worker-a",
             now=11,
         )
-        self.assertEqual(first, "completed")
+        self.assertEqual(first_state, "completed")
+        self.assertEqual(first_token, 1)
 
         attempt_after_first = self.read_attempt()
         audit_after_first = self.audit_count()
 
-        second = self.reconciler.reconcile(
+        second_state, second_token = self.reconciler.reconcile(
             "attempt-1",
             observed="completed",
             owner="worker-b",
             now=12,
         )
-        self.assertEqual(second, "completed")
+        self.assertEqual(second_state, "completed")
+        self.assertEqual(second_token, first_token)
         self.assertEqual(self.read_attempt()[3], attempt_after_first[3])
         self.assertEqual(self.audit_count(), audit_after_first)
 
     def test_lease_blocks_competing_owner_until_expiry_then_can_be_taken_over(self) -> None:
         self.assertTrue(self.mark_unknown(now=10))
 
-        first = self.reconciler.reconcile(
+        first_state, first_token = self.reconciler.reconcile(
             "attempt-1",
             observed=None,
             owner="worker-a",
             now=20,
         )
-        self.assertEqual(first, "unknown")
+        self.assertEqual(first_state, "unknown")
+        self.assertEqual(first_token, 1)
         self.assertEqual(self.read_attempt()[1], "worker-a")
         self.assertEqual(self.read_attempt()[2], 80)
         self.assertEqual(self.read_attempt()[3], 1)
 
-        blocked = self.reconciler.reconcile(
+        blocked_state, blocked_token = self.reconciler.reconcile(
             "attempt-1",
             observed=None,
-            owner="worker-a",
+            owner="worker-b",
             now=30,
         )
-        self.assertEqual(blocked, "unknown")
+        self.assertEqual(blocked_state, "unknown")
+        self.assertEqual(blocked_token, first_token)
         self.assertEqual(self.read_attempt()[3], 1)
 
-        takeover = self.reconciler.reconcile(
+        takeover_state, takeover_token = self.reconciler.reconcile(
             "attempt-1",
             observed=None,
             owner="worker-b",
             now=81,
         )
-        self.assertEqual(takeover, "unknown")
+        self.assertEqual(takeover_state, "unknown")
+        self.assertEqual(takeover_token, 2)
+        self.assertGreater(takeover_token, first_token)
         self.assertEqual(self.read_attempt()[1], "worker-b")
         self.assertEqual(self.read_attempt()[2], 141)
         self.assertEqual(self.read_attempt()[3], 2)
 
     def test_unknown_past_fixed_deadline_is_forced_to_failed(self) -> None:
         self.assertTrue(self.mark_unknown(now=10))
-        result = self.reconciler.reconcile(
+        state, _token = self.reconciler.reconcile(
             "attempt-1",
             observed=None,
             owner="worker-a",
             now=250,
         )
-        self.assertEqual(result, "failed")
+        self.assertEqual(state, "failed")
         row = self.read_attempt()
         self.assertEqual(row[0], "failed")
         self.assertEqual(row[6], "unobservable_deadline_exceeded")

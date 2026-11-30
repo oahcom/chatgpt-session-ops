@@ -3,6 +3,10 @@
 AI/agent self-reported completion is deliberately excluded from TerminalEvidence.
 It is not an observable evidence field accepted by evaluate(), and therefore
 cannot be used to forge a terminal outcome.
+
+initialize_terminal_schema() uses sqlite3.Connection.executescript(), which
+implicitly commits any pending transaction. Callers MUST NOT invoke it inside
+an outer transaction.
 """
 
 from __future__ import annotations
@@ -12,6 +16,8 @@ import json
 import sqlite3
 from dataclasses import dataclass, replace
 from typing import Callable
+
+from src.session_ops.github_issue_ref import GitHubIssueRef
 
 
 ACTIONS = frozenset(
@@ -31,6 +37,7 @@ ACTIONS = frozenset(
 )
 
 MERGE_REQUEST_ACTION = "merge.requested"
+COMMAND_AUTHORITIES = frozenset({"owner", "deterministic-escalator"})
 
 
 def assert_no_merge_action() -> None:
@@ -47,7 +54,7 @@ class InvalidMergeGateTransition(ValueError):
 
 
 class AmbiguousTerminalCommand(ValueError):
-    """Raised when more than one terminal command is present."""
+    """Raised when terminal commands conflict with each other or a merge."""
 
 
 ALLOWED_GATE_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -55,6 +62,30 @@ ALLOWED_GATE_TRANSITIONS: dict[str, frozenset[str]] = {
     "authorized": frozenset(),
     "rejected": frozenset(),
 }
+
+
+def _require_epoch(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer epoch")
+
+
+def _require_issue_number(value: int, name: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} must be an integer")
+    if not 1 <= value <= 2_147_483_647:
+        raise ValueError(f"{name} must be between 1 and 2147483647")
+
+
+def _normalize_repository_full_name(value: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError("repository_full_name must be owner/repository")
+    # Parse through the same URL/reference validator used by WorkItem linkage.
+    parsed = GitHubIssueRef.parse(
+        value,
+        1,
+        f"https://github.com/{value}/issues/1",
+    )
+    return parsed.repository_full_name
 
 
 @dataclass(frozen=True)
@@ -66,6 +97,8 @@ class MergeGateRecord:
     decided_at: int | None = None
     authority: str | None = None
     reason_code: str | None = None
+    merge_commit_sha: str | None = None
+    expires_at: int | None = None
 
     def transition(
         self,
@@ -74,22 +107,36 @@ class MergeGateRecord:
         decided_at: int,
         authority: str,
         reason_code: str | None = None,
+        merge_commit_sha: str | None = None,
+        expires_at: int | None = None,
     ) -> "MergeGateRecord":
         allowed = ALLOWED_GATE_TRANSITIONS.get(self.state)
         if allowed is None or new_state not in allowed:
             raise InvalidMergeGateTransition(
                 f"invalid merge-gate transition: {self.state!r} -> {new_state!r}"
             )
-        if new_state == "authorized" and authority != "merge-gate":
-            raise InvalidMergeGateTransition(
-                "only merge-gate authority may authorize a merge"
-            )
+        if new_state == "authorized":
+            if authority != "merge-gate":
+                raise InvalidMergeGateTransition(
+                    "only merge-gate authority may authorize a merge"
+                )
+            if not merge_commit_sha:
+                raise InvalidMergeGateTransition(
+                    "authorized merge requires merge_commit_sha"
+                )
+            if expires_at is None:
+                raise InvalidMergeGateTransition(
+                    "authorized merge requires expires_at"
+                )
+            _require_epoch(expires_at, "expires_at")
         return replace(
             self,
             state=new_state,
             decided_at=decided_at,
             authority=authority,
             reason_code=reason_code,
+            merge_commit_sha=merge_commit_sha,
+            expires_at=expires_at,
         )
 
 
@@ -100,19 +147,28 @@ class MergeAuthorization:
     pr_number: int
     head_sha: str
     authorized_at: int
+    merge_commit_sha: str
+    expires_at: int
     authority: str = "merge-gate"
 
     def __post_init__(self) -> None:
         if self.authority != "merge-gate":
             raise ValueError("MergeAuthorization authority must be 'merge-gate'")
-        if not self.repository_full_name or "/" not in self.repository_full_name:
-            raise ValueError("repository_full_name must be owner/repository")
-        if isinstance(self.issue_number, bool) or self.issue_number <= 0:
-            raise ValueError("issue_number must be a positive integer")
-        if isinstance(self.pr_number, bool) or self.pr_number <= 0:
-            raise ValueError("pr_number must be a positive integer")
-        if not self.head_sha:
+        object.__setattr__(
+            self,
+            "repository_full_name",
+            _normalize_repository_full_name(self.repository_full_name),
+        )
+        _require_issue_number(self.issue_number, "issue_number")
+        _require_issue_number(self.pr_number, "pr_number")
+        if not isinstance(self.head_sha, str) or not self.head_sha:
             raise ValueError("head_sha must not be empty")
+        if not isinstance(self.merge_commit_sha, str) or not self.merge_commit_sha:
+            raise ValueError("merge_commit_sha must not be empty")
+        _require_epoch(self.authorized_at, "authorized_at")
+        _require_epoch(self.expires_at, "expires_at")
+        if self.expires_at <= self.authorized_at:
+            raise ValueError("expires_at must be later than authorized_at")
 
 
 def authorize_merge(
@@ -123,6 +179,8 @@ def authorize_merge(
     pr_number: int,
     head_sha: str,
     authorized_at: int,
+    merge_commit_sha: str,
+    expires_at: int,
 ) -> tuple[MergeGateRecord, MergeAuthorization]:
     """Create the sole supported merge authorization decision."""
     authorization = MergeAuthorization(
@@ -131,12 +189,20 @@ def authorize_merge(
         pr_number=pr_number,
         head_sha=head_sha,
         authorized_at=authorized_at,
+        merge_commit_sha=merge_commit_sha,
+        expires_at=expires_at,
         authority="merge-gate",
     )
+    if record.head_sha != head_sha:
+        raise InvalidMergeGateTransition(
+            "authorization head_sha must match the requested gate head_sha"
+        )
     updated = record.transition(
         "authorized",
         decided_at=authorized_at,
         authority="merge-gate",
+        merge_commit_sha=merge_commit_sha,
+        expires_at=expires_at,
     )
     return updated, authorization
 
@@ -161,14 +227,16 @@ def reject_merge(
 @dataclass(frozen=True)
 class EscalationCommand:
     reason_code: str
-    issued_by: str
+    authority: str
 
     def __post_init__(self) -> None:
         if not self.reason_code:
             raise ValueError("reason_code must not be empty")
-        if self.issued_by not in {"owner", "deterministic-escalator"}:
+        if self.authority not in COMMAND_AUTHORITIES:
+            raise ValueError("authority must be owner or deterministic-escalator")
+        if self.authority != "deterministic-escalator":
             raise ValueError(
-                "issued_by must be 'owner' or 'deterministic-escalator'"
+                "EscalationCommand authority must be 'deterministic-escalator'"
             )
 
 
@@ -177,12 +245,18 @@ class AbandonCommand:
     actor: str
     abandoned_at: int
     reason: str
+    authority: str
 
     def __post_init__(self) -> None:
         if not self.actor:
             raise ValueError("actor must not be empty")
         if not self.reason:
             raise ValueError("reason must not be empty")
+        if self.authority not in COMMAND_AUTHORITIES:
+            raise ValueError("authority must be owner or deterministic-escalator")
+        if self.authority != "owner":
+            raise ValueError("AbandonCommand authority must be 'owner'")
+        _require_epoch(self.abandoned_at, "abandoned_at")
 
 
 @dataclass(frozen=True)
@@ -207,6 +281,7 @@ class TerminalEvidence:
     issue_state: str
     abandon_command: AbandonCommand | None
     escalation_command: EscalationCommand | None = None
+    observed_at: int = 0
 
 
 @dataclass(frozen=True)
@@ -216,45 +291,69 @@ class TerminalOutcome:
     reason: str
 
 
+def _merged_evidence_reason(evidence: TerminalEvidence) -> str | None:
+    """Return None only when the complete authorized MERGED chain is valid."""
+    gate = evidence.gate
+    if gate is None or gate.state != "authorized":
+        return "no_terminal_authority"
+    if gate.head_sha != evidence.pr_head_sha:
+        return "stale_merge_authorization"
+    if gate.merge_commit_sha != evidence.pr_merge_commit_sha:
+        return "merge_commit_mismatch"
+    if evidence.pr_merged is not True:
+        return "authorized_merge_not_confirmed"
+    if evidence.issue_state != "closed":
+        return "issue_not_closed"
+    if gate.expires_at is None or evidence.observed_at > gate.expires_at:
+        return "stale_merge_authorization"
+    if not evidence.pr_merge_commit_sha:
+        return "merge_commit_mismatch"
+    return None
+
+
 def evaluate(evidence: TerminalEvidence) -> TerminalOutcome:
     """Evaluate observable evidence only; never trust agent self-reports."""
-    commands = int(evidence.abandon_command is not None) + int(
-        evidence.escalation_command is not None
-    )
-    if commands > 1:
+    merged_reason = _merged_evidence_reason(evidence)
+    merged = merged_reason is None
+
+    has_abandon = evidence.abandon_command is not None
+    has_escalation = evidence.escalation_command is not None
+
+    if (has_abandon or has_escalation) and merged:
+        raise AmbiguousTerminalCommand(
+            "terminal command conflicts with authorized MERGED evidence"
+        )
+    if has_abandon and has_escalation:
         raise AmbiguousTerminalCommand(
             "multiple terminal commands are present"
         )
 
-    if evidence.abandon_command is not None:
+    if merged:
+        return TerminalOutcome(
+            terminal="MERGED",
+            writer="merge-gate.record_terminal_merged",
+            reason="authorized_merge_confirmed",
+        )
+
+    if has_abandon:
         return TerminalOutcome(
             terminal="ABANDONED",
             writer="abandonment-service.record_abandoned",
             reason="explicit_abandon_command",
         )
 
-    if evidence.escalation_command is not None:
+    if has_escalation:
         return TerminalOutcome(
             terminal="ESCALATED",
             writer="deterministic-escalator.record_escalated",
             reason=evidence.escalation_command.reason_code,
         )
 
-    gate_authorized = (
-        evidence.gate is not None and evidence.gate.state == "authorized"
-    )
-    if (
-        gate_authorized
-        and evidence.pr_merged is True
-        and bool(evidence.pr_merge_commit_sha)
-        and evidence.gate is not None
-        and evidence.gate.head_sha == evidence.pr_head_sha
-        and evidence.issue_state == "closed"
-    ):
+    if evidence.gate is not None and evidence.gate.state == "authorized":
         return TerminalOutcome(
-            terminal="MERGED",
-            writer="merge-gate.record_terminal_merged",
-            reason="authorized_merge_confirmed",
+            terminal=None,
+            writer=None,
+            reason=merged_reason or "authorized_merge_not_confirmed",
         )
 
     if evidence.ci_conclusion == "success":
@@ -278,13 +377,6 @@ def evaluate(evidence: TerminalEvidence) -> TerminalOutcome:
             reason="pr_closed_without_merge",
         )
 
-    if gate_authorized:
-        return TerminalOutcome(
-            terminal=None,
-            writer=None,
-            reason="authorized_merge_not_confirmed",
-        )
-
     return TerminalOutcome(
         terminal=None,
         writer=None,
@@ -302,8 +394,10 @@ CREATE TABLE IF NOT EXISTS execution_attempts (
     ),
     lease_owner TEXT,
     lease_expires_at INTEGER,
+    lease_token INTEGER NOT NULL DEFAULT 0,
     attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
     unknown_since INTEGER,
+    next_reconcile_at INTEGER,
     deadline_at INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -313,6 +407,9 @@ CREATE TABLE IF NOT EXISTS execution_attempts (
 
 CREATE INDEX IF NOT EXISTS ix_execution_attempts_state_deadline
     ON execution_attempts(state, deadline_at);
+
+CREATE INDEX IF NOT EXISTS ix_execution_attempts_due
+    ON execution_attempts(state, next_reconcile_at, lease_expires_at);
 
 CREATE INDEX IF NOT EXISTS ix_execution_attempts_work_item
     ON execution_attempts(work_item_id);
@@ -327,7 +424,9 @@ CREATE TABLE IF NOT EXISTS merge_gate_records (
     requested_at INTEGER NOT NULL,
     decided_at INTEGER,
     authority TEXT,
-    reason_code TEXT
+    reason_code TEXT,
+    merge_commit_sha TEXT,
+    expires_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS terminal_outcomes (
@@ -380,8 +479,76 @@ END;
 
 
 def initialize_terminal_schema(conn: sqlite3.Connection) -> None:
-    """Create terminal and reconciliation tables and indexes idempotently."""
+    """Create schema idempotently and verify required tables and columns.
+
+    sqlite3.Connection.executescript() implicitly commits pending transactions.
+    Callers MUST NOT wrap this function in an outer transaction.
+    """
     conn.executescript(TERMINAL_DDL)
+
+    required_columns = {
+        "execution_attempts": {
+            "attempt_id",
+            "state",
+            "lease_token",
+            "next_reconcile_at",
+            "deadline_at",
+        },
+        "merge_gate_records": {
+            "gate_id",
+            "pr_key",
+            "state",
+            "head_sha",
+            "merge_commit_sha",
+            "expires_at",
+        },
+        "terminal_outcomes": {
+            "work_item_id",
+            "terminal",
+            "writer",
+            "evidence_digest",
+            "recorded_at",
+        },
+        "execution_reconcile_audit": {
+            "audit_id",
+            "attempt_id",
+            "from_state",
+            "to_state",
+            "recorded_at",
+        },
+    }
+
+    for table_name, expected_columns in required_columns.items():
+        exists = conn.execute(
+            """
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table' AND name = ?
+            """,
+            (table_name,),
+        ).fetchone()
+        if exists is None:
+            raise RuntimeError(
+                f"terminal schema self-check failed: missing table {table_name}"
+            )
+        actual_columns = {
+            row[1]
+            for row in conn.execute(
+                f"PRAGMA table_info({table_name})"
+            ).fetchall()
+        }
+        missing = expected_columns - actual_columns
+        if missing:
+            raise RuntimeError(
+                f"terminal schema self-check failed: {table_name} "
+                f"missing columns {sorted(missing)}"
+            )
+
+
+@dataclass(frozen=True)
+class ReconcileResult:
+    state: str
+    lease_token: int
 
 
 class ExecutionUnknownReconciler:
@@ -391,20 +558,21 @@ class ExecutionUnknownReconciler:
         *,
         lease_seconds: int = 60,
         max_unknown_seconds: int = 240,
+        reconcile_interval: int = 30,
     ) -> None:
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
         if max_unknown_seconds <= 0:
             raise ValueError("max_unknown_seconds must be positive")
+        if reconcile_interval <= 0:
+            raise ValueError("reconcile_interval must be positive")
         self._conn_factory = conn_factory
         self._lease_seconds = lease_seconds
-        # chatgpt.job.wait has a 240-second single-hop upper bound. Reconciliation
-        # may run across multiple hops, but deadline_at is fixed by mark_unknown
-        # and is never extended by acquiring another lease.
         self._max_unknown_seconds = max_unknown_seconds
+        self._reconcile_interval = reconcile_interval
 
     def mark_unknown(self, attempt_id: str, *, now: int) -> bool:
-        """Move an in-flight attempt to unknown and establish its fixed deadline."""
+        """Move an in-flight attempt to unknown and establish its fixed schedule."""
         conn = self._conn_factory()
         try:
             with conn:
@@ -419,12 +587,12 @@ class ExecutionUnknownReconciler:
                 if row is None or row[0] != "in_flight":
                     return False
 
-                deadline_at = now + self._max_unknown_seconds
                 cursor = conn.execute(
                     """
                     UPDATE execution_attempts
                     SET state = 'unknown',
                         unknown_since = ?,
+                        next_reconcile_at = ?,
                         deadline_at = ?,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
@@ -432,7 +600,13 @@ class ExecutionUnknownReconciler:
                     WHERE attempt_id = ?
                       AND state = 'in_flight'
                     """,
-                    (now, deadline_at, now, attempt_id),
+                    (
+                        now,
+                        now + self._reconcile_interval,
+                        now + self._max_unknown_seconds,
+                        now,
+                        attempt_id,
+                    ),
                 )
                 if cursor.rowcount != 1:
                     return False
@@ -450,6 +624,96 @@ class ExecutionUnknownReconciler:
         finally:
             conn.close()
 
+    def claim_due(self, now: int, limit: int) -> list[str]:
+        """List due unknown attempts whose leases are available for claiming."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        conn = self._conn_factory()
+        try:
+            rows = conn.execute(
+                """
+                SELECT attempt_id
+                FROM execution_attempts
+                WHERE state = 'unknown'
+                  AND next_reconcile_at <= ?
+                  AND (lease_owner IS NULL OR lease_expires_at <= ?)
+                ORDER BY next_reconcile_at, attempt_id
+                LIMIT ?
+                """,
+                (now, now, limit),
+            ).fetchall()
+            return [row[0] for row in rows]
+        finally:
+            conn.close()
+
+    def sweep(self, now: int, limit: int) -> int:
+        """Force deadline-expired unknown attempts to failed without worker evidence."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError("limit must be a positive integer")
+        conn = self._conn_factory()
+        try:
+            with conn:
+                rows = conn.execute(
+                    """
+                    SELECT attempt_id
+                    FROM execution_attempts
+                    WHERE state = 'unknown'
+                      AND deadline_at <= ?
+                    ORDER BY deadline_at, attempt_id
+                    LIMIT ?
+                    """,
+                    (now, limit),
+                ).fetchall()
+                attempt_ids = [row[0] for row in rows]
+                if not attempt_ids:
+                    return 0
+
+                for attempt_id in attempt_ids:
+                    cursor = conn.execute(
+                        """
+                        UPDATE execution_attempts
+                        SET state = 'failed',
+                            resolution = 'unobservable_deadline_exceeded',
+                            lease_owner = NULL,
+                            lease_expires_at = NULL,
+                            next_reconcile_at = NULL,
+                            updated_at = ?
+                        WHERE attempt_id = ?
+                          AND state = 'unknown'
+                          AND deadline_at <= ?
+                        """,
+                        (now, attempt_id, now),
+                    )
+                    if cursor.rowcount == 1:
+                        conn.execute(
+                            """
+                            INSERT INTO execution_reconcile_audit (
+                                attempt_id, from_state, to_state, owner,
+                                resolution, recorded_at
+                            ) VALUES (
+                                ?, 'unknown', 'failed', NULL,
+                                'unobservable_deadline_exceeded', ?
+                            )
+                            """,
+                            (attempt_id, now),
+                        )
+                return conn.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM execution_attempts
+                    WHERE attempt_id IN (
+                        SELECT attempt_id
+                        FROM execution_reconcile_audit
+                        WHERE to_state = 'failed'
+                          AND resolution = 'unobservable_deadline_exceeded'
+                          AND recorded_at = ?
+                    )
+                    """,
+                    (now,),
+                ).fetchone()[0]
+        finally:
+            conn.close()
+
     def reconcile(
         self,
         attempt_id: str,
@@ -457,8 +721,8 @@ class ExecutionUnknownReconciler:
         observed: str | None,
         owner: str,
         now: int,
-    ) -> str:
-        """Reconcile one unknown attempt under a conditional, expiring lease."""
+    ) -> tuple[str, int]:
+        """Reconcile an unknown attempt using an expiring, fenced lease."""
         if observed not in {None, "completed", "failed"}:
             raise ValueError("observed must be None, 'completed', or 'failed'")
         if not owner:
@@ -469,7 +733,7 @@ class ExecutionUnknownReconciler:
             with conn:
                 row = conn.execute(
                     """
-                    SELECT state
+                    SELECT state, lease_token
                     FROM execution_attempts
                     WHERE attempt_id = ?
                     """,
@@ -478,19 +742,18 @@ class ExecutionUnknownReconciler:
                 if row is None:
                     raise KeyError(f"unknown execution attempt: {attempt_id}")
 
-                current_state = row[0]
+                current_state, current_token = row
                 if current_state in {"completed", "failed"}:
-                    return current_state
+                    return current_state, current_token
                 if current_state != "unknown":
-                    return current_state
+                    return current_state, current_token
 
-                # Conditional single-statement lease acquisition. A lease
-                # contender succeeds only when rowcount is exactly one.
                 lease_cursor = conn.execute(
                     """
                     UPDATE execution_attempts
                     SET lease_owner = ?,
                         lease_expires_at = ?,
+                        lease_token = lease_token + 1,
                         attempt_count = attempt_count + 1,
                         updated_at = ?
                     WHERE attempt_id = ?
@@ -511,7 +774,7 @@ class ExecutionUnknownReconciler:
                 if lease_cursor.rowcount != 1:
                     latest = conn.execute(
                         """
-                        SELECT state
+                        SELECT state, lease_token
                         FROM execution_attempts
                         WHERE attempt_id = ?
                         """,
@@ -521,11 +784,11 @@ class ExecutionUnknownReconciler:
                         raise KeyError(
                             f"unknown execution attempt: {attempt_id}"
                         )
-                    return latest[0]
+                    return latest[0], latest[1]
 
                 row = conn.execute(
                     """
-                    SELECT state, deadline_at
+                    SELECT state, deadline_at, lease_token
                     FROM execution_attempts
                     WHERE attempt_id = ?
                     """,
@@ -533,15 +796,13 @@ class ExecutionUnknownReconciler:
                 ).fetchone()
                 if row is None:
                     raise KeyError(f"unknown execution attempt: {attempt_id}")
+                current_state, deadline_at, lease_token = row
 
-                current_state, deadline_at = row
-                if current_state in {"completed", "failed"}:
-                    return current_state
                 if current_state != "unknown":
-                    return current_state
+                    return current_state, lease_token
 
-                resolution: str | None = None
                 target_state: str | None = None
+                resolution: str | None = None
 
                 if observed == "completed":
                     target_state = "completed"
@@ -554,7 +815,7 @@ class ExecutionUnknownReconciler:
                     resolution = "unobservable_deadline_exceeded"
 
                 if target_state is None:
-                    return "unknown"
+                    return "unknown", lease_token
 
                 update_cursor = conn.execute(
                     """
@@ -563,10 +824,13 @@ class ExecutionUnknownReconciler:
                         resolution = ?,
                         lease_owner = NULL,
                         lease_expires_at = NULL,
+                        next_reconcile_at = NULL,
                         updated_at = ?
                     WHERE attempt_id = ?
                       AND state = 'unknown'
                       AND lease_owner = ?
+                      AND lease_token = ?
+                      AND lease_expires_at > ?
                     """,
                     (
                         target_state,
@@ -574,18 +838,24 @@ class ExecutionUnknownReconciler:
                         now,
                         attempt_id,
                         owner,
+                        lease_token,
+                        now,
                     ),
                 )
                 if update_cursor.rowcount != 1:
                     latest = conn.execute(
                         """
-                        SELECT state
+                        SELECT state, lease_token
                         FROM execution_attempts
                         WHERE attempt_id = ?
                         """,
                         (attempt_id,),
                     ).fetchone()
-                    return latest[0] if latest is not None else "failed"
+                    if latest is None:
+                        raise KeyError(
+                            f"unknown execution attempt: {attempt_id}"
+                        )
+                    return latest[0], latest[1]
 
                 conn.execute(
                     """
@@ -596,7 +866,7 @@ class ExecutionUnknownReconciler:
                     """,
                     (attempt_id, target_state, owner, resolution, now),
                 )
-                return target_state
+                return target_state, lease_token
         finally:
             conn.close()
 
@@ -642,16 +912,20 @@ def terminal_evidence_digest(evidence: TerminalEvidence) -> str:
                 "decided_at": gate.decided_at,
                 "authority": gate.authority,
                 "reason_code": gate.reason_code,
+                "merge_commit_sha": gate.merge_commit_sha,
+                "expires_at": gate.expires_at,
             }
             if gate is not None
             else None
         ),
         "issue_state": evidence.issue_state,
+        "observed_at": evidence.observed_at,
         "abandon_command": (
             {
                 "actor": abandon.actor,
                 "abandoned_at": abandon.abandoned_at,
                 "reason": abandon.reason,
+                "authority": abandon.authority,
             }
             if abandon is not None
             else None
@@ -659,7 +933,7 @@ def terminal_evidence_digest(evidence: TerminalEvidence) -> str:
         "escalation_command": (
             {
                 "reason_code": escalation.reason_code,
-                "issued_by": escalation.issued_by,
+                "authority": escalation.authority,
             }
             if escalation is not None
             else None

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 
-class InvalidGitHubIssueRef(Exception):
+class InvalidGitHubIssueRef(ValueError):
     """A GitHub Issue reference is malformed or internally inconsistent."""
 
 
