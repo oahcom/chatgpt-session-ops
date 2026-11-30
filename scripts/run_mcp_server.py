@@ -445,11 +445,16 @@ def _load_events_encryption_key(path_value: str) -> bytes:
         raise RuntimeError(
             EVENTS_KEY_FILE_ENV + " cannot be loaded safely: platform lacks O_NOFOLLOW support"
         )
+    nonblock = getattr(os, "O_NONBLOCK", None)
+    if nonblock is None or nonblock == 0:
+        raise RuntimeError(
+            EVENTS_KEY_FILE_ENV + " cannot be loaded safely: platform lacks O_NONBLOCK support"
+        )
     try:
         path_metadata = path.lstat()
         if not stat.S_ISREG(path_metadata.st_mode):
             raise RuntimeError(EVENTS_KEY_FILE_ENV + " must reference a regular non-symlink file")
-        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | nofollow
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | nofollow | nonblock
         descriptor = os.open(str(path), flags)
     except OSError as exc:
         raise RuntimeError(EVENTS_KEY_FILE_ENV + " is unavailable") from exc
