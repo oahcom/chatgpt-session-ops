@@ -186,8 +186,8 @@ CREATE TABLE IF NOT EXISTS session_rotation_runs (
         CHECK (
             length(rotation_id) = 36
             AND substr(rotation_id, 9, 1) = '-'
-            AND substr(rotation_id, 14, 1) = '4'
-            AND substr(rotation_id, 19, 1) GLOB '[89ab]'
+            AND substr(rotation_id, 15, 1) = '4'
+            AND substr(rotation_id, 20, 1) GLOB '[89ab]'
             AND substr(rotation_id, 24, 1) = '-'
         ),
 
