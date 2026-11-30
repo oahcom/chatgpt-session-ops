@@ -1791,15 +1791,28 @@ def test_collector_error_after_http_acceptance_switches_to_get_reconciliation(tm
 def test_restart_retries_accepted_reconciliation_after_prior_unknown_failure(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     intent = submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
-    assert client._claim_job(intent["job_id"]) is not None
     user_message_id = str(uuid.uuid4())
-    client.mark_work_item_submit_post_started(
-        intent["job_id"], intent["attempt_id"], user_message_id
-    )
-    client.mark_work_item_submit_submitted(
-        intent["job_id"], intent["attempt_id"], user_message_id, 200
-    )
-    client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+
+    def fail_after_accepted_post(row):
+        client.mark_work_item_submit_post_started(
+            intent["job_id"], intent["attempt_id"], user_message_id
+        )
+        client.mark_work_item_submit_submitted(
+            intent["job_id"], intent["attempt_id"], user_message_id, 200
+        )
+        raise SessionOpsError("OUTCOME_UNKNOWN", "simulated accepted collector failure")
+
+    monkeypatch.setattr(client, "_run_work_item_submit", fail_after_accepted_post)
+    client._execute_job(intent["job_id"])
+    with db_connection(client._connect()) as conn:
+        failed_job = conn.execute(
+            "SELECT status,outcome_unknown,prompt_path FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert failed_job["status"] == "failed"
+    assert failed_job["outcome_unknown"] == 1
+    assert failed_job["prompt_path"]
+    assert Path(failed_job["prompt_path"]).is_file(), "accepted recovery must retain its exact prompt file"
     db_path = client.database_path
     accounts_dir = client.accounts_dir
     runtime_dir = client.runtime_dir
@@ -1872,6 +1885,116 @@ def test_restart_retries_accepted_reconciliation_after_prior_unknown_failure(tmp
         assert receipt["state"] == "FINALIZED"
     finally:
         restarted.stop()
+
+
+def test_same_key_replay_retries_accepted_reconciliation_after_incomplete_get_without_post(
+    tmp_path, monkeypatch
+):
+    client, principal, work_item, conversation_id = make_runtime(tmp_path)
+    idempotency_key = str(uuid.uuid4())
+    intent = submit(client, principal, work_item, conversation_id, idempotency_key)
+    assert client._claim_job(intent["job_id"]) is not None
+
+    user_message_id = str(uuid.uuid4())
+    client.mark_work_item_submit_post_started(
+        intent["job_id"], intent["attempt_id"], user_message_id
+    )
+    client.mark_work_item_submit_submitted(
+        intent["job_id"], intent["attempt_id"], user_message_id, 200
+    )
+    client._record_job_failure(intent["job_id"], "OUTCOME_UNKNOWN", unknown=True)
+
+    scheduled = []
+    monkeypatch.setattr(
+        client, "_dispatch_queued_work_item_job",
+        lambda job_id: scheduled.append(job_id) or True,
+    )
+
+    def replay_same_key():
+        return client.prepare_work_item_submit_intent(
+            tenant_id=principal.tenant_id,
+            principal_id=principal.principal_id,
+            work_item_id=work_item.work_item_id,
+            conversation_id=conversation_id,
+            prompt="hello",
+            idempotency_key=idempotency_key,
+            dispatch=True,
+        )
+
+    first_replay = replay_same_key()
+    assert first_replay["status"] == "queued"
+    assert first_replay["scheduled"] is True
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api1 = type("FakeAPI", (), {"session": FakeSession(), "account": "acct1"})()
+    calls = []
+
+    def incomplete_get(*_args):
+        calls.append("GET")
+        raise client._cli.WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "GET mapping is incomplete", True
+        )
+
+    def forbidden_post(*_args, **_kwargs):
+        calls.append("POST")
+        raise AssertionError("accepted checkpoint must never issue another POST")
+
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api1)
+    monkeypatch.setattr(
+        client._cli, "reconcile_work_item_submit", incomplete_get, raising=False
+    )
+    monkeypatch.setattr(client._cli, "execute_work_item_submit", forbidden_post)
+    with pytest.raises(SessionOpsError) as exc:
+        client._run_work_item_submit(row)
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    client._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
+
+    second_replay = replay_same_key()
+    assert second_replay["status"] == "queued"
+    assert second_replay["scheduled"] is True
+    row = client._claim_job(intent["job_id"])
+    assert row is not None
+
+    api2, evidence = make_durable_evidence(
+        client, intent, work_item, conversation_id
+    )
+    api2.account = "acct1"
+    api2.session = FakeSession()
+
+    def terminal_get(*_args):
+        calls.append("GET")
+        return evidence
+
+    monkeypatch.setattr(client._cli, "ChatGPTAPI", lambda account: api2)
+    monkeypatch.setattr(
+        client._cli, "reconcile_work_item_submit", terminal_get, raising=False
+    )
+    client._run_work_item_submit(row)
+
+    assert calls == ["GET", "GET"]
+    assert scheduled == [intent["job_id"], intent["job_id"]]
+    with db_connection(client._connect()) as conn:
+        job = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        receipt = conn.execute(
+            "SELECT state,user_message_id,submitted_at,http_status "
+            "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+    assert job["status"] == "succeeded"
+    assert job["outcome_unknown"] == 0
+    assert receipt["state"] == "FINALIZED"
+    assert receipt["user_message_id"] == user_message_id
+    assert receipt["submitted_at"]
+    assert receipt["http_status"] == 200
+    client.stop()
 
 
 def test_restart_recovers_evidence_durable_job_by_finalization_only(tmp_path):
@@ -2115,10 +2238,9 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
     client, _, _, _ = make_runtime(tmp_path)
     quarantines = []
 
-    def fail_rotation(_mutator):
-        raise OSError("simulated rotation-state write failure")
-
-    monkeypatch.setattr(client._cli, "mutate_rotation", fail_rotation)
+    # LockTimeout is swallowed by mutate_rotation and can surface as an
+    # empty state mapping rather than an exception; this is the critical path.
+    monkeypatch.setattr(client._cli, "mutate_rotation", lambda _mutator: {})
     monkeypatch.setattr(
         client,
         "_quarantine_account",
@@ -2137,6 +2259,49 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
         assert kwargs["cooldown_seconds"] == 75
     finally:
         client.stop()
+
+
+def test_work_item_429_quarantine_preserves_retry_after_on_real_rotation_lock_timeout(
+    tmp_path, monkeypatch,
+):
+    client, _, _, _ = make_runtime(tmp_path)
+    quarantines = []
+    cli = client._cli
+    original_file_lock = cli._file_lock
+    lock_attempts = []
+
+    @contextmanager
+    def fail_rotation_file_lock(path, *args, **kwargs):
+        if os.fspath(path) == os.fspath(cli.ROTATION_FILE):
+            lock_attempts.append(os.fspath(path))
+            raise cli.LockTimeout("injected rotation-file lock timeout")
+        with original_file_lock(path, *args, **kwargs):
+            yield
+
+    # Keep mutate_rotation and _update_json real. Fail only the underlying
+    # rotation-file lock so mutate_rotation exercises its swallowed-timeout
+    # path and returns an empty normalized mapping.
+    monkeypatch.setattr(cli, "_file_lock", fail_rotation_file_lock)
+    monkeypatch.setattr(
+        client,
+        "_quarantine_account",
+        lambda account, reason, **kwargs: quarantines.append(
+            (account, reason, kwargs)
+        ),
+    )
+    try:
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=3600
+        ) is False
+        assert len(lock_attempts) == 3
+        assert len(quarantines) == 1
+        account, reason, kwargs = quarantines[0]
+        assert account == "acct1"
+        assert "cooldown persistence failed" in reason
+        assert kwargs["cooldown_seconds"] == 3600
+    finally:
+        client.stop()
+
 
 
 def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):

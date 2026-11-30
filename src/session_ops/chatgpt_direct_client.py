@@ -1155,12 +1155,19 @@ class ChatGPTDirectClient:
                 state, account, reason, int(cooldown)
             )
 
+        # Keep the upstream-derived duration separate from the persisted
+        # rotation entry. mutate_rotation may return an empty mapping when its
+        # lock/write path fails without raising; that must not erase Retry-After.
+        requested_cooldown = cooldown
         cooldown_persisted = False
         try:
             rotation = self._cli.mutate_rotation(record_rate_limit)
-            cooldown = rotation.get("unavailable", {}).get(account)
+            persisted_entry = (
+                rotation.get("unavailable", {}).get(account)
+                if isinstance(rotation, dict) else None
+            )
             cooldown_persisted = bool(
-                cooldown and cooldown.get("reason") == reason
+                persisted_entry and persisted_entry.get("reason") == reason
             )
         except Exception:
             # The upstream 429 is authoritative even if local state persistence fails.
@@ -1170,7 +1177,7 @@ class ChatGPTDirectClient:
                 account,
                 "HTTP 429 received but rotation cooldown persistence failed; "
                 "manual account recovery required",
-                cooldown_seconds=cooldown,
+                cooldown_seconds=requested_cooldown,
             )
         return cooldown_persisted
 
@@ -1645,7 +1652,7 @@ class ChatGPTDirectClient:
             # so this lookup is required to prevent another operation from
             # reusing the same tenant/principal key.
             existing_job = conn.execute(
-                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json "
+                "SELECT job_id, operation, payload_hash, status, created_at, requested_account, error_json, outcome_unknown "
                 "FROM chatgpt_jobs WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
@@ -1658,7 +1665,8 @@ class ChatGPTDirectClient:
                     (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
                 ).fetchone()
                 existing_receipt = conn.execute(
-                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, state "
+                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, "
+                    "state, submitted_at, http_status, user_message_id "
                     "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
                     (existing_attempt["attempt_id"],) if existing_attempt else ("",),
                 ).fetchone()
@@ -1678,11 +1686,42 @@ class ChatGPTDirectClient:
                     or not existing_receipt["session_link_id"]
                 ):
                     raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
-                conn.execute("COMMIT")
-                scheduled = False
-                if dispatch and existing_job["status"] == "queued":
-                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
-                elif (
+                accepted_reconcile_retry = False
+                finalization_retry = False
+                if (
+                    dispatch
+                    and existing_job["status"] == "failed"
+                    and bool(existing_job["outcome_unknown"])
+                    and existing_receipt["state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+                    and existing_receipt["submitted_at"]
+                    and existing_receipt["http_status"] == 200
+                ):
+                    try:
+                        parsed_user_message_id = uuid.UUID(existing_receipt["user_message_id"])
+                        canonical_user_message_id = (
+                            parsed_user_message_id.version == 4
+                            and str(parsed_user_message_id) == existing_receipt["user_message_id"]
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        canonical_user_message_id = False
+                    if canonical_user_message_id:
+                        try:
+                            rotation = self._load_rotation_state()
+                            account_available = not self._cli.is_unavailable(
+                                rotation, resolved_account
+                            )
+                        except Exception:
+                            account_available = False
+                        if account_available:
+                            changed = conn.execute(
+                                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                                "outcome_unknown=0,error_json=NULL "
+                                "WHERE job_id=? AND status='failed' AND outcome_unknown=1",
+                                (existing_job["job_id"],),
+                            )
+                            accepted_reconcile_retry = changed.rowcount == 1
+
+                if (
                     dispatch
                     and existing_job["status"] == "failed"
                     and existing_receipt["state"] == "EVIDENCE_DURABLE"
@@ -1691,14 +1730,19 @@ class ChatGPTDirectClient:
                         prior_error = json.loads(existing_job["error_json"] or "{}")
                     except (TypeError, ValueError):
                         prior_error = {}
-                    if prior_error.get("code") == "FINALIZATION_PENDING":
-                        # Same-key replay may retry only the local finalizer.
-                        # The durable receipt is the source of truth; never
-                        # route this Job back through the conversation POST.
-                        scheduled = self._dispatch_finalization_job(existing_job["job_id"])
+                    finalization_retry = prior_error.get("code") == "FINALIZATION_PENDING"
+
+                conn.execute("COMMIT")
+                scheduled = False
+                if dispatch and (existing_job["status"] == "queued" or accepted_reconcile_retry):
+                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
+                elif finalization_retry:
+                    # Durable evidence can only be retried through local finalization.
+                    scheduled = self._dispatch_finalization_job(existing_job["job_id"])
+                result_status = "queued" if accepted_reconcile_retry else existing_job["status"]
                 return {
                     "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
-                    "operation": operation, "status": existing_job["status"],
+                    "operation": operation, "status": result_status,
                     "created_at": existing_job["created_at"], "conversation_id": conversation_id,
                     "request_digest": request_digest, "scheduled": scheduled,
                 }
@@ -2414,8 +2458,31 @@ class ChatGPTDirectClient:
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True)
         finally:
             with self._connect() as conn:
-                row = conn.execute("SELECT prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            if row and row["prompt_path"] and self._cleanup_prompt_file(row["prompt_path"]):
+                row = conn.execute(
+                    "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
+                    "r.submitted_at,r.http_status,r.user_message_id "
+                    "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
+                    "ON r.job_id=j.job_id WHERE j.job_id=?",
+                    (job_id,),
+                ).fetchone()
+            accepted_recovery_pending = bool(
+                row
+                and row["operation"] == "work_item.submit.v1"
+                and row["receipt_state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+                and row["submitted_at"]
+                and row["http_status"] == 200
+                and row["user_message_id"]
+            )
+            # The exact prompt is part of the recovery proof. Keep its private
+            # file while an accepted remote POST is awaiting GET-only recovery;
+            # deleting it here would make the next startup unable to verify the
+            # original Attempt and would strand the receipt as OUTCOME_UNKNOWN.
+            if (
+                row
+                and row["prompt_path"]
+                and not accepted_recovery_pending
+                and self._cleanup_prompt_file(row["prompt_path"])
+            ):
                 with self._connect() as conn:
                     conn.execute(
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
