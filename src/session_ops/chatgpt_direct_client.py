@@ -3774,9 +3774,65 @@ class ChatGPTDirectClient:
                 self._conv_locks[conversation_id] = lock
             return lock
 
+    @staticmethod
+    def _harvest_elapsed_seconds(
+        row: Any, now: datetime | None = None
+    ) -> float:
+        """Return elapsed wall-clock seconds since submission."""
+        keys = row.keys() if hasattr(row, "keys") else ()
+        value = (
+            (row["submitted_at"] if "submitted_at" in keys else None)
+            or (row["created_at"] if "created_at" in keys else None)
+        )
+        if not value:
+            return 0.0
+        try:
+            submitted = datetime.fromisoformat(
+                str(value).replace("Z", "+00:00")
+            )
+            if submitted.tzinfo is None:
+                submitted = submitted.replace(tzinfo=timezone.utc)
+            current = now or datetime.now(timezone.utc)
+            if current.tzinfo is None:
+                current = current.replace(tzinfo=timezone.utc)
+            return max(
+                0.0,
+                (current - submitted).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+
+    @staticmethod
+    def _compute_harvest_backoff_seconds(
+        attempts: int,
+        elapsed_seconds: float,
+        *,
+        is_error: bool = False,
+    ) -> float:
+        """Adaptive polling: dense early probes, bounded later retries."""
+        attempts = max(1, int(attempts))
+        elapsed = max(0.0, float(elapsed_seconds))
+
+        if elapsed < 60.0:
+            early = (2.0, 3.0, 4.0, 5.0, 5.0, 6.0)
+            delay = early[min(attempts - 1, len(early) - 1)]
+        elif elapsed < 120.0:
+            delay = min(12.0, 6.0 + (attempts - 6) * 0.5)
+        elif elapsed < 180.0:
+            delay = min(12.0, 8.0 + (attempts - 12) * 0.5)
+        else:
+            delay = min(20.0, 10.0 + (attempts - 18) * 0.5)
+
+        if is_error:
+            delay = min(25.0, delay + 5.0)
+
+        return max(2.0, min(25.0 if is_error else 20.0, delay))
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
+                # Clear before querying so a concurrent wakeup is not lost.
+                self._harvest_wakeup.clear()
                 self._sweep_stuck_submitting_jobs()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
@@ -3793,18 +3849,51 @@ class ChatGPTDirectClient:
                         if self._closed:
                             break
                         self._harvest_one(row)
-                self._harvest_wakeup.wait(timeout=1.5)
-                self._harvest_wakeup.clear()
+                if self._closed:
+                    break
+                if self._harvest_wakeup.is_set():
+                    continue
+
+                wait_seconds = 1.0
+                next_due = None
+                if not self._closed and not self._harvest_wakeup.is_set():
+                    with self._db_lock, self._connect() as conn:
+                        next_row = conn.execute(
+                            """SELECT MIN(harvest_after) AS next_due
+                               FROM chatgpt_jobs
+                               WHERE status='running' AND phase='harvesting'"""
+                        ).fetchone()
+                    next_due = next_row["next_due"] if next_row else None
+                if self._harvest_wakeup.is_set():
+                    continue
+                if next_due:
+                    try:
+                        due_at = datetime.fromisoformat(
+                            str(next_due).replace("Z", "+00:00")
+                        )
+                        if due_at.tzinfo is None:
+                            due_at = due_at.replace(tzinfo=timezone.utc)
+                        wait_seconds = min(
+                            1.0,
+                            max(
+                                0.05,
+                                (due_at - datetime.now(timezone.utc)).total_seconds(),
+                            ),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        wait_seconds = 0.25
+
+                self._harvest_wakeup.wait(timeout=wait_seconds)
             except Exception:
                 logger.exception("chatgpt_harvest_loop_error")
-                self._harvest_wakeup.wait(timeout=2.0)
-                self._harvest_wakeup.clear()
+                self._harvest_wakeup.wait(timeout=1.0)
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
         account = row["resolved_account"]
         attempts = int(row["harvest_attempts"] or 0) + 1
+        elapsed_seconds = self._harvest_elapsed_seconds(row)
         if not conversation_id or not account:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
@@ -3816,10 +3905,29 @@ class ChatGPTDirectClient:
                 self._notify_events_dispatcher()
             self._notify_job_waiters()
             return
-        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
-        if cooldown_until > time.time():
-            return
-        if attempts > 140:
+        try:
+            max_attempts = int(
+                getattr(
+                    self,
+                    "_harvest_max_attempts",
+                    os.getenv("SO_MCP_HARVEST_MAX_ATTEMPTS", "140"),
+                )
+            )
+        except (TypeError, ValueError):
+            max_attempts = 140
+        max_attempts = max(1, max_attempts)
+        try:
+            max_seconds = float(
+                getattr(
+                    self,
+                    "_harvest_max_seconds",
+                    os.getenv("SO_MCP_HARVEST_MAX_SECONDS", "1800"),
+                )
+            )
+        except (TypeError, ValueError):
+            max_seconds = 1800.0
+        max_seconds = max(1.0, max_seconds)
+        if attempts > max_attempts or elapsed_seconds >= max_seconds:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
                 cur = conn.execute(
@@ -3829,7 +3937,14 @@ class ChatGPTDirectClient:
             if cur.rowcount == 1:
                 self._notify_events_dispatcher()
             self._notify_job_waiters()
-            logger.warning("chatgpt_harvest_timeout job_id=%s account=%s conv_id=%s attempts=%d", job_id, account, conversation_id, attempts)
+            logger.warning(
+                "chatgpt_harvest_timeout job_id=%s account=%s "
+                "conv_id=%s attempts=%d elapsed_seconds=%.1f",
+                job_id, account, conversation_id, attempts, elapsed_seconds,
+            )
+            return
+        cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
+        if cooldown_until > time.time():
             return
         try:
             api = self._cli.ChatGPTAPI(account=account)
@@ -3873,7 +3988,9 @@ class ChatGPTDirectClient:
                     self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
-            backoff_s = min(20, 3 + attempts * 2)
+            backoff_s = self._compute_harvest_backoff_seconds(
+                attempts, elapsed_seconds
+            )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -3881,7 +3998,9 @@ class ChatGPTDirectClient:
                     (attempts, next_ts, job_id),
                 )
         except Exception as exc:
-            backoff_s = min(30, 5 + attempts * 2)
+            backoff_s = self._compute_harvest_backoff_seconds(
+                attempts, elapsed_seconds, is_error=True
+            )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -4101,14 +4220,18 @@ class ChatGPTDirectClient:
                 "conversation ownership prevents account rotation",
                 retryable=True,
             )
+        api = self._cli.ChatGPTAPI(account=account)
         if self.enable_async_harvest:
             try:
-                hist_api = self._cli.ChatGPTAPI(account=account)
-                _ht, hist_raw, hist_status, _he = hist_api.live_tail_once(
+                _ht, hist_raw, hist_status, _he = api.live_tail_once(
                     conversation_id,
                     timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
                 )
                 if hist_status == 200 and hist_raw:
+                    # Reuse this response inside send_prompt instead of
+                    # performing another conversation-history GET.
+                    api._prefetched_tail_conv_id = conversation_id
+                    api._prefetched_tail_raw = hist_raw
                     hist_rows, _hc = self._cli._scan_mapping(hist_raw)
                     base_asst_count = sum(
                         1 for _m, role, txt in hist_rows if role == "assistant" and isinstance(txt, str)
@@ -4120,7 +4243,6 @@ class ChatGPTDirectClient:
                         )
             except Exception:
                 pass
-        api = self._cli.ChatGPTAPI(account=account)
         if self.enable_async_harvest:
             api.fast_submit = True
             api.last_fast_submit_acked = False
