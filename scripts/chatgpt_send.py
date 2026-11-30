@@ -8159,7 +8159,15 @@ def _send_prompt_impl(
     # 但归档件必须自带可机器识别的不完整标记。
     reply_complete = bool(sse_complete and map_complete and reply)
     completeness_note = ""
-    if (not reply_complete or getattr(api, "last_truncated", False)) and real_conv:
+    if (
+        not (
+            getattr(api, "fast_submit", False)
+            and getattr(api, "last_fast_submit_acked", False)
+            and not mismatch
+        )
+        and (not reply_complete or getattr(api, "last_truncated", False))
+        and real_conv
+    ):
         # GET 的目标必须是**服务器实际写入的那个会话**（real_conv），
         # 不能用 conv_id —— 落点不一致时按目标会话拉回来的，是别的会话的内容。
         full = ""
@@ -8581,10 +8589,40 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
             "OUTCOME_UNKNOWN", "anonymous accounts cannot reconcile session.create", True
         )
     from src.session_ops.authority import validate_conversation_id
+
+    def _get_retry_delay(retry_index):
+        delay = (1.0, 2.0, 4.0)[retry_index]
+        try:
+            retry_after = float(getattr(api, "last_failure_retry_after", None))
+            if math.isfinite(retry_after):
+                delay = max(delay, min(10.0, max(0.0, retry_after)))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        return delay
+
+    def _is_retryable_get_status(status):
+        return type(status) is int and (
+            status in (429, 0) or 500 <= status < 600
+        )
+
     if conversation_id:
         candidates = [{"id": conversation_id}]
     else:
-        conversations, list_status, detail = api.list_conversations(page_size=100, max_pages=100)
+        for retry_index in range(4):
+            try:
+                api.last_failure_retry_after = None
+            except Exception:
+                pass
+            conversations, list_status, detail = api.list_conversations(
+                page_size=100, max_pages=100
+            )
+            if (
+                list_status == 200
+                or not _is_retryable_get_status(list_status)
+                or retry_index == 3
+            ):
+                break
+            time.sleep(_get_retry_delay(retry_index))
         if list_status != 200 or detail:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "conversation list is incomplete during session.create reconciliation", True
@@ -8625,10 +8663,22 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
             validate_conversation_id(candidate_id)
         except Exception:
             continue
-        status, raw_body = api.req(
-            "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
-            timeout=_cap_timeout(120),
-        )
+        for retry_index in range(4):
+            try:
+                api.last_failure_retry_after = None
+            except Exception:
+                pass
+            status, raw_body = api.req(
+                "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
+                timeout=_cap_timeout(120),
+            )
+            if (
+                status == 200
+                or not _is_retryable_get_status(status)
+                or retry_index == 3
+            ):
+                break
+            time.sleep(_get_retry_delay(retry_index))
         if status != 200:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "candidate conversation GET failed during session.create reconciliation", True
