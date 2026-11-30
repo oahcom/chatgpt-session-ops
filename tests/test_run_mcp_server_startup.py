@@ -1080,7 +1080,7 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
         build_server.assert_called_once()
         self.assertIs(build_server.call_args.kwargs["events_store"], events_store)
         self.assertIs(app.inner, mcp_app)
-        self.assertEqual(app.background_tasks, [direct_client, dispatcher, sweeper])
+        self.assertEqual(app.background_tasks, [direct_client, sweeper, dispatcher])
         self.assertIsNotNone(app.readiness_snapshot)
         self.assertIn("reconcile_sweeper", app.readiness_snapshot())
 
