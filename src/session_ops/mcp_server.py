@@ -1629,17 +1629,181 @@ class MCPToolService:
                 data = _record_dict(result)
 
             elif name == "work_item.finish":
+                finish_work_item_id = args["work_item_id"]
+                finish_status = args["status"]
+
+                memory_session_id = None
+                memory_degraded_code = None
+
+                # Resolve and authorize the transport Session before finish:
+                # finish_work_item atomically unlinks the active Session.
+                # request_session_id is the only available Session identifier
+                # because work_item.finish has no session_id argument.
+                if self.memory_adapter_command is None:
+                    memory_degraded_code = "ADAPTER_UNAVAILABLE"
+                elif (
+                    not isinstance(request_session_id, str)
+                    or not request_session_id.strip()
+                ):
+                    memory_degraded_code = "SCOPE_VIOLATION"
+                else:
+                    try:
+                        active_link = self._run_db(
+                            lambda: self.store.get_active_link(
+                                principal,
+                                request_session_id,
+                            )
+                        )
+
+                        if (
+                            active_link is not None
+                            and active_link.work_item_id
+                            == finish_work_item_id
+                        ):
+                            memory_session_id = request_session_id
+                        else:
+                            memory_degraded_code = "SCOPE_VIOLATION"
+
+                    except (OSError, ValueError):
+                        memory_degraded_code = "SCOPE_VIOLATION"
+
+                # WorkItem terminal state, audit, unlink, and event outbox
+                # remain governed exclusively by the existing transaction.
                 result = self._run_db(
                     lambda: self.store.finish_work_item(
                         principal,
-                        args["work_item_id"],
-                        args["status"],
+                        finish_work_item_id,
+                        finish_status,
                         request_id=request_id,
                         idempotency_key=args["idempotency_key"],
                     ),
                     mutation=True,
                 )
+
                 data = _record_dict(result)
+
+                # MA is deliberately called only after finish succeeds.
+                # Its receipt is a persistence receipt, not an authorization
+                # credential. MA failure does not change WorkItem state.
+                # SO does not provide cross-process atomicity with MA.
+                if memory_degraded_code is None:
+                    try:
+                        updated_at = result.updated_at
+
+                        if (
+                            not isinstance(updated_at, str)
+                            or not updated_at
+                            or len(updated_at) > 64
+                            or not (
+                                updated_at.endswith("Z")
+                                or updated_at.endswith("+00:00")
+                            )
+                        ):
+                            raise ValueError(
+                                "WorkItem updated_at is not bounded RFC3339 UTC"
+                            )
+
+                        # This is the complete evidence whitelist:
+                        # WorkItem ID, terminal status, and updated_at only.
+                        # Maximum UTF-8 size is below 256 bytes:
+                        # ID <= 39, status <= 9, updated_at <= 64,
+                        # plus fixed ASCII field names and separators.
+                        evidence_content = (
+                            "work_item_id=" + finish_work_item_id
+                            + "\nstatus=" + finish_status
+                            + "\nupdated_at=" + updated_at
+                        )
+
+                        # No request_id or retry-specific value participates
+                        # in either content or source_id. A replay therefore
+                        # produces identical evidence inputs.
+                        evidence_source_id = (
+                            "work-item-finish:"
+                            + finish_work_item_id
+                            + ":"
+                            + finish_status
+                            + ":"
+                            + updated_at
+                        )
+
+                        from src.session_ops.memory_adapter_client import (
+                            MemoryAdapterError,
+                            MemoryProvenance,
+                        )
+
+                        provenance = MemoryProvenance(
+                            source_type="execution_result",
+                            source_id=evidence_source_id,
+                            captured_at=updated_at,
+                        )
+
+                        receipt = self._store_memory(
+                            work_item_id=finish_work_item_id,
+                            session_id=memory_session_id,
+                            content=evidence_content,
+                            provenance=provenance,
+                        )
+
+                        data["memory_receipt"] = {
+                            "stored": True,
+                            "memory_id": receipt.memory_id,
+                        }
+
+                    except MemoryAdapterError as exc:
+                        adapter_code = exc.code
+
+                        allowed_adapter_codes = {
+                            "INVALID_REQUEST",
+                            "UNSUPPORTED_VERSION",
+                            "INVALID_OPERATION",
+                            "INVALID_ID",
+                            "INVALID_SCOPE",
+                            "SCOPE_VIOLATION",
+                            "INVALID_CONTENT",
+                            "INVALID_PROVENANCE",
+                            "STORAGE_ERROR",
+                            "SERIALIZATION_ERROR",
+                            "INTERNAL_ERROR",
+                            "ADAPTER_UNAVAILABLE",
+                            "ADAPTER_TIMEOUT",
+                            "ADAPTER_CRASHED",
+                            "UNKNOWN_ERROR_CODE",
+                        }
+
+                        if adapter_code not in allowed_adapter_codes:
+                            adapter_code = "UNKNOWN_ERROR_CODE"
+
+                        data["memory_receipt"] = {
+                            "stored": False,
+                            "degraded": True,
+                            "code": adapter_code,
+                            "message": (
+                                "memory persistence unavailable; "
+                                "WorkItem finish succeeded"
+                            ),
+                        }
+
+                    except (OSError, ValueError):
+                        data["memory_receipt"] = {
+                            "stored": False,
+                            "degraded": True,
+                            "code": "ADAPTER_UNAVAILABLE",
+                            "message": (
+                                "memory persistence unavailable; "
+                                "WorkItem finish succeeded"
+                            ),
+                        }
+
+                else:
+                    data["memory_receipt"] = {
+                        "stored": False,
+                        "degraded": True,
+                        "code": memory_degraded_code,
+                        "message": (
+                            "memory persistence unavailable; "
+                            "WorkItem finish succeeded"
+                        ),
+                    }
 
             elif name == "work_item.grant":
                 data = self._run_db(
@@ -1879,6 +2043,113 @@ class MCPToolService:
         if self.session_ops is not None:
             return self.session_ops
         raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "local ChatGPT session client was not configured at startup")
+
+    def _store_memory(
+        self,
+        *,
+        work_item_id: str,
+        session_id: str,
+        content: str,
+        provenance: "MemoryProvenance",
+        metadata: dict | None = None,
+    ) -> "StoredMemory":
+        """Store explicitly authorized, deterministic SO evidence in MA.
+
+        The caller must authorize the WorkItem/Session scope before invoking
+        this method. A receipt is a persistence receipt, not an authorization
+        credential. MA failure never changes WorkItem state. SO provides no
+        cross-process atomicity with MA.
+        """
+        from src.session_ops.memory_adapter_client import (
+            MemoryAdapterClient,
+            MemoryProvenance,
+        )
+
+        if self.memory_adapter_command is None:
+            raise ValueError("memory adapter is not configured")
+
+        if not isinstance(work_item_id, str):
+            raise ValueError("work_item_id must be a string")
+
+        if not work_item_id.startswith("wi_"):
+            raise ValueError("work_item_id must use the wi_ prefix")
+
+        try:
+            parsed_work_item_uuid = uuid.UUID(work_item_id[3:])
+        except (ValueError, AttributeError) as exc:
+            raise ValueError("work_item_id must contain a UUIDv4") from exc
+
+        if (
+            parsed_work_item_uuid.version != 4
+            or str(parsed_work_item_uuid) != work_item_id[3:].lower()
+        ):
+            raise ValueError("work_item_id must contain a canonical UUIDv4")
+
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("memory content must be non-empty")
+
+        try:
+            content_bytes = content.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("memory content must be valid UTF-8") from exc
+
+        if len(content_bytes) > 8192:
+            raise ValueError("memory content exceeds 8192 UTF-8 bytes")
+
+        if not isinstance(provenance, MemoryProvenance):
+            raise ValueError("provenance must be a MemoryProvenance")
+
+        if provenance.source_type not in (
+            "conversation",
+            "user_instruction",
+            "execution_result",
+            "external_reference",
+        ):
+            raise ValueError("provenance.source_type is invalid")
+
+        if (
+            not isinstance(provenance.source_id, str)
+            or not provenance.source_id.strip()
+        ):
+            raise ValueError("provenance.source_id must be non-empty")
+
+        if not isinstance(provenance.captured_at, str):
+            raise ValueError("provenance.captured_at must be RFC3339 UTC")
+
+        if not (
+            provenance.captured_at.endswith("Z")
+            or provenance.captured_at.endswith("+00:00")
+        ):
+            raise ValueError("provenance.captured_at must be RFC3339 UTC")
+
+        if metadata is not None:
+            if not isinstance(metadata, dict):
+                raise ValueError("metadata must be a dictionary")
+
+            if len(metadata) > 128:
+                raise ValueError("metadata exceeds 128 keys")
+
+            if any(not isinstance(key, str) for key in metadata):
+                raise ValueError("metadata keys must be strings")
+
+            if "_so_contract" in metadata:
+                raise ValueError("metadata contains a reserved key")
+
+        client = MemoryAdapterClient(
+            self.memory_adapter_command,
+            timeout_seconds=ADAPTER_DEADLINE_SECONDS,
+        )
+
+        return client.store(
+            work_item_id=work_item_id,
+            session_id=session_id,
+            content=content,
+            provenance=provenance,
+            metadata=metadata,
+        )
 
     def _session_context(
         self,
