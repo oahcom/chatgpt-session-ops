@@ -49,7 +49,7 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
             max_workers=1,
             max_queue_size=9,
             enable_async_harvest=async_harvest,
-            completion_event_publisher=self.events.publish_job_completed_in_transaction,
+            events_store=self.events,
         )
 
     def insert_job(
@@ -99,26 +99,32 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
     def event_rows(self):
         with self.events._db() as db:
             return db.execute(
-                "SELECT event_id, tenant_id, principal_id, name, data_json, created_at FROM event_outbox ORDER BY created_at, event_id"
+                "SELECT event_id, event_key, tenant_id, principal_id, name, data_json, created_at FROM event_outbox ORDER BY created_at, event_id"
             ).fetchall()
 
     def assert_event(self, job_id, *, status, error_code=None, outcome_unknown=False, conversation_id=None):
         rows = self.event_rows()
-        matching = [row for row in rows if row["event_id"] == f"evt_{job_id}"]
+        matching = [
+            row for row in rows
+            if row["event_key"] == f"chatgpt.job.terminal:{job_id}:1"
+        ]
         self.assertEqual(len(matching), 1)
         event = matching[0]
         self.assertEqual(event["tenant_id"], "tenant-test")
         self.assertEqual(event["principal_id"], "principal-test")
-        self.assertEqual(event["name"], "chatgpt.job.completed")
+        expected_name = {
+            "succeeded": "chatgpt.job.completed",
+            "failed": "chatgpt.job.failed",
+            "cancelled": "chatgpt.job.cancelled",
+        }[status]
+        self.assertEqual(event["name"], expected_name)
         data = json.loads(event["data_json"])
         self.assertEqual(data["job_id"], job_id)
         self.assertEqual(data["status"], status)
-        self.assertEqual(data.get("error_code"), error_code)
+        self.assertEqual(data["terminal_version"], 1)
         self.assertEqual(bool(data.get("outcome_unknown")), outcome_unknown)
-        if conversation_id is None:
-            self.assertFalse(data.get("source_conversation_ids"))
-        else:
-            self.assertEqual(data.get("source_conversation_ids"), [conversation_id])
+        self.assertNotIn("source_conversation_ids", data)
+        self.assertNotIn("error_code", data)
         return data
 
     def test_sync_success_persists_completion_event(self):
@@ -130,7 +136,7 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
             row = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
         self.assertEqual(row["status"], "succeeded")
         data = self.assert_event(job_id, status="succeeded", conversation_id=self.CONVERSATION_ID)
-        self.assertIn("response_chars=17", data["summary"])
+        self.assertEqual(data["summary"], "Job completed")
 
     def test_sync_failure_persists_failure_event(self):
         job_id = self.insert_job(operation="session.send", status="queued", phase=None, conversation_id=self.CONVERSATION_ID)
