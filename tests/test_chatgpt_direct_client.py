@@ -2827,9 +2827,12 @@ def test_requirements_401_is_unauthenticated_for_pinned_create_and_send(tmp_path
         _ACTIVE_DIRECT_CLIENTS.discard(client)
 
 
-def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path):
+@pytest.mark.parametrize("existing_owner", [False, True], ids=["new-owner", "same-account-idempotent-owner"])
+def test_auto_create_success_with_truncated_reply_still_registers_owner(tmp_path, existing_owner):
     client = make_client(tmp_path)
     conversation_id = "12345678-1234-4234-8234-123456789abc"
+    if existing_owner:
+        client._store_owner(conversation_id, "t1", "p1", "acct1")
     client._validate_create_account = lambda _requested: ("acct1",)
 
     class DeferredExecutor:
