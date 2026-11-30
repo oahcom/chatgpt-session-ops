@@ -1212,3 +1212,34 @@ class TestTransitionAddressDestinations(unittest.TestCase):
     def test_public_ipv4_and_ipv6_controls(self):
         self.assert_resolver_accepts("93.184.216.34")
         self.assert_resolver_accepts("2606:4700:4700::1111")
+
+    def test_pinned_https_handler_without_check_hostname(self):
+        import urllib.request
+        from unittest import mock
+        from src.session_ops.mcp_auth import _PinnedHTTPSHandler
+
+        handler = _PinnedHTTPSHandler("93.184.216.34")
+        if hasattr(handler, "_check_hostname"):
+            del handler._check_hostname
+
+        request = urllib.request.Request("ht" + "tps://example.com/hook")
+        captured = {}
+
+        def fake_do_open(http_class, req, **kwargs):
+            captured["http_class"] = http_class
+            captured["request"] = req
+            captured["kwargs"] = kwargs
+            return "mock-response"
+
+        with mock.patch.object(handler, "do_open", side_effect=fake_do_open):
+            response = handler.https_open(request)
+
+        self.assertEqual(response, "mock-response")
+        self.assertEqual(captured["http_class"].__name__, "PinnedConnection")
+        self.assertIs(captured["request"], request)
+        self.assertIs(captured["kwargs"]["context"], handler._context)
+        self.assertNotIn("check_hostname", captured["kwargs"])
+
+        connection = captured["http_class"]("example.com")
+        self.assertEqual(connection._pinned_ip, "93.184.216.34")
+        self.assertIn(connection, handler._connections)

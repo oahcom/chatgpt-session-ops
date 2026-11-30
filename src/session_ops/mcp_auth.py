@@ -893,11 +893,21 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
                 )
                 owner._connections.append(self)
 
+        http_class_args: dict[str, Any] = {
+            "context": self._context,
+        }
+
+        # Python 3.11-3.13: HTTPSHandler may expose _check_hostname.
+        # Python 3.14: hostname verification is carried by SSLContext.
+        check_hostname = getattr(self, "_check_hostname", None)
+
+        if check_hostname is not None:
+            http_class_args["check_hostname"] = check_hostname
+
         return self.do_open(
             PinnedConnection,
             request,
-            context=self._context,
-            check_hostname=self._check_hostname,
+            **http_class_args,
         )
 
 
