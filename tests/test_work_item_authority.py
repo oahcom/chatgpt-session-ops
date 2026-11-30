@@ -258,7 +258,11 @@ class OwnershipAndAtomicityTests(Base):
         now = "2026-01-01T00:00:00.000000Z"
         try:
             raw.execute(
-                "INSERT INTO work_items VALUES (?, 'active', ?, ?)",
+                """
+                INSERT INTO work_items (
+                    work_item_id, status, created_at, updated_at
+                ) VALUES (?, 'active', ?, ?)
+                """,
                 (orphan_id, now, now),
             )
         finally:
