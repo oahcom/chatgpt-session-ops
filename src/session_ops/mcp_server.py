@@ -1103,6 +1103,14 @@ def _project_job_submission(
 def _project_job(payload: Any) -> Dict[str, Any]:
     payload = _require_object(payload)
 
+    terminal_version = payload.get("terminal_version")
+    if (
+        isinstance(terminal_version, bool)
+        or not isinstance(terminal_version, int)
+        or terminal_version < 0
+    ):
+        raise _ProtocolError("dependency job terminal_version is malformed")
+
     result = payload.get("result")
 
     if result is not None:
@@ -1152,6 +1160,7 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         "job_id": _require_text(payload, "job_id", max_chars=64),
         "operation": _require_text(payload, "operation", max_chars=32),
         "status": _job_status(payload),
+        "terminal_version": terminal_version,
         "conversation_id": _optional_text(
             payload, "conversation_id", max_chars=64
         ),
