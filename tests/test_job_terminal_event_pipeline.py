@@ -248,6 +248,20 @@ class JobTerminalEventPipelineTests(unittest.TestCase):
             "SELECT terminal_version FROM chatgpt_jobs WHERE job_id='job-success'"
         ).fetchone()[0], 1)
 
+    def test_finalization_pending_recovery_emits_new_success_event_without_state_machine_rewrite(self):
+        self.transition("job-success", "failed", {"code": "FINALIZATION_PENDING", "retryable": True})
+        first = self.events_for("job-success")
+        self.assertEqual(len(first), 1)
+        self.conn.execute(
+            "UPDATE chatgpt_jobs SET status='succeeded',error_json=NULL,completed_at='2026-11-30T00:00:01Z' "
+            "WHERE job_id='job-success'"
+        )
+        self.conn.commit()
+        rows = self.events_for("job-success")
+        self.assertEqual([row["name"] for row in rows], ["chatgpt.job.failed", "chatgpt.job.completed"])
+        self.assertEqual([json.loads(row["data_json"])["terminal_version"] for row in rows], [1, 2])
+        self.assertEqual(json.loads(rows[1]["data_json"])["completed_at"], "2026-11-30T00:00:01Z")
+
     def test_terminal_transition_rollback_removes_event(self):
         self._subscribe_job()
         self.conn.execute("BEGIN IMMEDIATE")

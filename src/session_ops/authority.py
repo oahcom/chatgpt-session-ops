@@ -1900,18 +1900,10 @@ class SecureWorkItemStore:
                 "WHERE job_id=? AND attempt_id=? AND state='EVIDENCE_DURABLE'",
                 (now, job_id, attempt_id),
             ).rowcount
-            # FINALIZATION_PENDING is a recoverable terminal observation. Move
-            # it through the nonterminal state inside this same transaction so
-            # the trigger emits the new successful terminal transition once.
-            conn.execute(
-                "UPDATE chatgpt_jobs SET status='running' "
-                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status='failed'",
-                (job_id, principal.tenant_id, principal.principal_id),
-            )
             job_changed = conn.execute(
                 "UPDATE chatgpt_jobs SET status='succeeded',conversation_id=?,resolved_account=?,"
                 "result_json=?,error_json=NULL,outcome_unknown=0,completed_at=? "
-                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status='running'",
+                "WHERE job_id=? AND tenant_id=? AND principal_id=? AND status IN ('running','failed')",
                 (row["attempt_conversation_id"], row["attempt_account"],
                  json.dumps(result, ensure_ascii=False, sort_keys=True), now,
                  job_id, principal.tenant_id, principal.principal_id),

@@ -942,7 +942,13 @@ class MCPEventsStore:
         db.execute(
             """CREATE TRIGGER trg_chatgpt_jobs_terminal_event
                AFTER UPDATE OF status ON chatgpt_jobs
-               WHEN OLD.status NOT IN ('succeeded','failed') AND NEW.status IN ('succeeded','failed')
+               WHEN NEW.status IN ('succeeded','failed') AND (
+                 OLD.status NOT IN ('succeeded','failed') OR (
+                   OLD.status='failed' AND NEW.status='succeeded'
+                   AND json_valid(OLD.error_json)
+                   AND json_extract(OLD.error_json,'$.code')='FINALIZATION_PENDING'
+                 )
+               )
                BEGIN
                  UPDATE chatgpt_jobs
                     SET terminal_version=OLD.terminal_version+1
