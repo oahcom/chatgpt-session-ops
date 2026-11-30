@@ -7690,7 +7690,18 @@ def _send_prompt_impl(
                 )
                 if not isinstance(failure_status, int) or isinstance(failure_status, bool):
                     failure_status = 0
-                if failure_status == 200 or failure.get("kind") == "missing_token":
+                has_requirements_token = (
+                    isinstance(req_token, str) and bool(req_token.strip())
+                )
+                has_pow_proof = isinstance(proof, str) and bool(proof.strip())
+                if has_requirements_token and not has_pow_proof:
+                    # A token without its PoW proof is an incomplete preflight,
+                    # not the missing-token sentinel case.
+                    failure_status = 502
+                elif failure_status == 200 or (
+                    failure.get("kind") == "missing_token"
+                    and not has_requirements_token
+                ):
                     # Preserve the main-branch sentinel for an HTTP 200
                     # preflight that did not contain the required token.
                     # requirements() keeps the structured missing_token
