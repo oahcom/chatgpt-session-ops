@@ -49,18 +49,18 @@ There is no re-encryption migration, so interrupted rotation and rotation rollba
 - On restart, queued jobs are resubmitted. A job that was `running` at process death is marked `OUTCOME_UNKNOWN` and is never replayed automatically because the remote side effect may already have happened.
 - New-session account availability is checked before enqueue and again before execution. Existing-session sends require the conversation to belong to the authenticated tenant/principal and remain pinned to its recorded account. Anonymous fallback is disabled for the direct MCP runtime.
 - A send that is not positively confirmed is reported as `OUTCOME_UNKNOWN`; the queue does not rotate to another account or automatically repeat the remote POST. `chatgpt.session.read` reads only sessions owned by the authenticated tenant/principal.
-- ChatGPT execution jobs and WorkItem lifecycle are distinct. The `chatgpt.job.completed` MCP Event currently reports immutable-owner WorkItem terminal transitions; its `job_id` is a WorkItem ID. It is not emitted when a `chatgpt_jobs` queue entry completes.
+- ChatGPT execution Jobs and WorkItem lifecycle are distinct. Job terminal events use `chatgpt.job.completed`, `chatgpt.job.failed`, or `chatgpt.job.cancelled`; WorkItem lifecycle uses `chatgpt.work_item.completed` or `chatgpt.work_item.cancelled` with `work_item_id`.
 
 ## Reliability and security
 
 - Event creation and terminal WorkItem state commit or roll back together. A process crash cannot leave a completed WorkItem without its outbox event.
 - Tenant and principal identity come from verified MCP authentication, never from event payload arguments. Subscription identity is the authenticated tenant/principal, event name, callback URL, and optional WorkItem filter; there is no caller-supplied destination conversation ID. Owner-level aggregation is strictly scoped by the authenticated tenant/principal in the outbox query; another owner’s events cannot enter the subscription. Before each callback, current WorkItem read/write access for the event owner is rechecked; an authorization failure is terminal for that delivery and sends no callback.
 - Subscription secrets are AES-GCM encrypted. Callback challenge verification and per-delivery Standard Webhooks signatures are enforced. Subscribe challenge I/O and unsubscribe database mutations run off the ASGI event loop.
-- Every `MCPEventsStore` instance for the same canonical database path shares one process-wide lifecycle lock. Unsubscribe waits for an in-flight callback to finish before deactivating the subscription; after it returns, no callback from that process can still start. Multi-process MCP delivery remains unsupported and requires a cross-process barrier.
+- Every `MCPEventsStore` instance for the same canonical database path shares a process-wide reader/writer delivery barrier. Up to eight global callbacks and two callbacks per subscription may run concurrently; unsubscribe takes the exclusive side and waits for every in-flight callback before deactivating the subscription. Lease tokens and subscription generations fence stale workers. This unsubscribe barrier is process-local; the SQLite leases still coordinate claims across processes.
 - Callback destinations require public HTTPS; DNS is validated and the selected public address is pinned for the request. Redirects and ambient proxies are not used.
 - DNS resolution is bounded to 5 seconds; the pinned HTTPS callback connection has a 5-second wall-clock watchdog that interrupts TCP connect, TLS handshake, response headers, and response-body reads. The socket timeout remains an additional inactivity guard.
-- Delivery uses leases, bounded retry/backoff, idempotent event IDs, and retention cleanup. A single dispatcher thread is supervised by the MCP ASGI lifespan.
-- Dispatcher shutdown waits at most 30 seconds for an in-flight operation and 3 seconds for thread exit. Uvicorn has a 5-second graceful request-shutdown budget. The 1900-second systemd stop budget covers in-flight ChatGPT sends (up to 1800 seconds), request drain, and bounded event drain.
+- Delivery uses persistent leases, bounded retry/backoff, idempotent event IDs, and retention cleanup. One dispatcher coordinator supervised by the MCP ASGI lifespan uses at most eight bounded delivery workers, batch size 32 by default (maximum 128), per-subscription concurrency two, and a five-second fallback scan. Post-commit wakeup notifications accelerate scans but are not authoritative.
+- Dispatcher shutdown waits at most 30 seconds for an in-flight batch and up to 30 seconds for worker/coordinator termination. Uvicorn has a 5-second graceful request-shutdown budget. The 1900-second systemd stop budget covers in-flight ChatGPT sends (up to 1800 seconds), request drain, and bounded event drain.
 
 ## Verification
 
@@ -68,3 +68,26 @@ There is no re-encryption migration, so interrupted rotation and rotation rollba
 - Python compilation and `git diff --check` passed. The SO-MCP unit has no unit-specific `systemd-analyze verify` errors; the host may emit unrelated warnings for other installed system units.
 - GitHub Actions run **#908** on ancestor head `091ca8a` passed all four jobs, including direct-client pytest, real MCP SDK integration, and real memory-stdio E2E. Run **#910** is validating parent head `90b9dc3`; the new exact PR head must receive its own green CI run before merge.
 - These checks do not replace real ChatGPT Work callback/resumption acceptance, actual OAuth scope verification, production deployment preflight, or the staged `TimeoutStopSec=1900` migration. PR #163 remains Draft until those external gates are closed.
+
+## Phase 2A terminal-event convergence
+
+`event_outbox` is the sole authoritative outbound event source, and `MCPEventDispatcher` is the sole outbound delivery dispatcher. The persistent outbox is authoritative; wakeup notifications are hints only and periodic scans recover missed wakeups. Delivery remains at-least-once; receivers deduplicate by stable `eventId`.
+
+Job terminal transitions are emitted atomically with the `chatgpt_jobs` status update in the same SQLite transaction. `chatgpt_jobs.terminal_version` advances for each distinct terminal status transition. The logical event key is `chatgpt.job.terminal:<job_id>:<terminal_version>`. External `eventId` retains the `evt_` prefix contract. Event names are distinct: `chatgpt.job.completed` for succeeded Jobs, `chatgpt.job.failed` for failed Jobs, and `chatgpt.job.cancelled` when `error_json.code` is `CANCELLED` (without changing the existing Job status CHECK contract).
+
+WorkItem lifecycle notifications use separate `chatgpt.work_item.completed` / `chatgpt.work_item.cancelled` names, `work_item_id`, and `chatgpt.work_item.terminal:<work_item_id>` identity. They are never represented as Job events. Manually finalizing a WorkItem does not imply Job success.
+
+The historical table is `job_event_outbox` and appears in legacy inspection/archive tooling only. Historical inspection is read-only; historical `no_subscribers` rows are not replayed, unknown production rows are not migrated, archive snapshots are preserved, and no historical drain is claimed without database evidence.
+
+The repository's A10 target-conversation-ID and A27 thinking-model-selection requirements retain their existing definitions and regression tests. They do not establish separate original Phase-2 A10/A27 definitions.
+
+## Phase 2A dispatcher implementation
+
+The dispatcher uses a fixed eight-worker executor and submits one durable claim per worker per wave, up to the configured batch bound. The store claims under `BEGIN IMMEDIATE`; per-subscription in-flight counts cap claims at two, and a same-entity earlier-pending check prevents later events for a Job/WorkItem from overtaking an earlier event. Remote I/O occurs after the claim transaction commits. The shared reader/writer barrier allows concurrent deliveries while making unsubscribe wait for in-flight callbacks. Metrics expose pending queue depth, oldest pending event age, retry count, expired leases, subscribers with backlog, maximum subscriber backlog, and total subscriber backlog.
+
+### Phase 2A final verification (2026-11-30)
+
+- `git diff --check`: passed.
+- `python3 -m pytest -q tests tools/tests --disable-warnings`: **1,984 passed, 14 skipped, 1,694 subtests passed**.
+- `python3 -m unittest discover -s tests -q`: **1,573 tests ran, 14 skipped; OK**.
+- Targeted dispatcher/outbox coverage includes global eight-worker bounding, per-subscriber two-in-flight enforcement, slow-subscriber isolation, same-entity ordering, unsubscribe waiting for in-flight deliveries, post-commit wakeup, periodic lost-wakeup recovery, and delivery metrics.

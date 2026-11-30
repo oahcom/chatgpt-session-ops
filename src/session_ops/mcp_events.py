@@ -40,20 +40,61 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 4
+EVENT_SCHEMA_VERSION = 5
 DELIVERY_LEASE_SECONDS = 30
 _KEY_CHECK_CONTEXT = b"chatgpt-session-ops:mcp-events:encryption-key-check:v1"
 _DELIVERY_LOCKS_GUARD = threading.Lock()
 _DELIVERY_LOCKS: weakref.WeakValueDictionary[str, Any] = weakref.WeakValueDictionary()
 
 
-def _delivery_lock_for_database(database: str) -> threading.RLock:
-    """Return one lifecycle lock shared by all store instances for this DB."""
+class _DeliveryBarrier:
+    """Shared-reader delivery barrier; unsubscribe waits for all in-flight callbacks."""
+
+    def __init__(self) -> None:
+        self._condition = threading.Condition()
+        self._readers = 0
+        self._writer = False
+        self._waiting_writers = 0
+
+    @contextmanager
+    def delivery(self):
+        with self._condition:
+            while self._writer or self._waiting_writers:
+                self._condition.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._condition.notify_all()
+
+    @contextmanager
+    def unsubscribe(self):
+        with self._condition:
+            self._waiting_writers += 1
+            try:
+                while self._writer or self._readers:
+                    self._condition.wait()
+                self._writer = True
+            finally:
+                self._waiting_writers -= 1
+        try:
+            yield
+        finally:
+            with self._condition:
+                self._writer = False
+                self._condition.notify_all()
+
+
+def _delivery_lock_for_database(database: str) -> _DeliveryBarrier:
+    """Return one shared delivery/unsubscribe barrier for this database."""
     key = os.path.realpath(os.path.abspath(database))
     with _DELIVERY_LOCKS_GUARD:
         lock = _DELIVERY_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _DeliveryBarrier()
             _DELIVERY_LOCKS[key] = lock
         return lock
 
@@ -173,6 +214,7 @@ class MCPEventsStore:
         # barrier. This guarantee is process-local; multi-process MCP is not
         # supported until a cross-process barrier exists.
         self._delivery_lock = _delivery_lock_for_database(database)
+        self._dispatcher_wakeup: threading.Event | None = None
         self.post_json = post_json or _post_public_https
         self.clock = clock
         self._metrics_lock = threading.Lock()
@@ -240,6 +282,7 @@ class MCPEventsStore:
                 );
                 CREATE TABLE IF NOT EXISTS event_outbox (
                     event_id TEXT PRIMARY KEY,
+                    event_key TEXT,
                     tenant_id TEXT NOT NULL,
                     principal_id TEXT NOT NULL,
                     name TEXT NOT NULL,
@@ -262,6 +305,10 @@ class MCPEventsStore:
                 );
                 """
             )
+            # Run all upgrades of an existing database under one explicit
+            # transaction. executescript() is limited to the idempotent
+            # bootstrap above; it is not used for transactional migrations.
+            db.execute("BEGIN IMMEDIATE")
             subscription_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_subscriptions)")}
             if "generation" not in subscription_columns:
                 db.execute("ALTER TABLE event_subscriptions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
@@ -341,7 +388,7 @@ class MCPEventsStore:
                 db.execute(
                     "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
                     "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
-                    (EVENT_SCHEMA_VERSION,),
+                    (4,),
                 )
             else:
                 verification_columns = {
@@ -349,6 +396,33 @@ class MCPEventsStore:
                 }
                 if "verification_fingerprint" not in verification_columns:
                     raise RuntimeError("MCP Events callback verification schema is incomplete")
+            # Version 5 adds stable logical identity without changing any
+            # existing external event_id. Historical events are assigned a
+            # non-replay namespace based on their already-persisted ID.
+            outbox_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(event_outbox)")
+            }
+            if "event_key" not in outbox_columns:
+                db.execute("ALTER TABLE event_outbox ADD COLUMN event_key TEXT")
+            db.execute(
+                "UPDATE event_outbox SET event_key='legacy:event:' || event_id "
+                "WHERE event_key IS NULL OR event_key=''"
+            )
+            db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_event_outbox_event_key "
+                "ON event_outbox(event_key)"
+            )
+            db.execute(
+                "CREATE TRIGGER IF NOT EXISTS trg_event_outbox_event_key_required "
+                "BEFORE INSERT ON event_outbox WHEN NEW.event_key IS NULL OR NEW.event_key='' "
+                "BEGIN SELECT RAISE(ABORT, 'event_outbox.event_key is required'); END"
+            )
+            db.execute(
+                "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
+                (EVENT_SCHEMA_VERSION,),
+            )
+            db.commit()
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database)
         db = sqlite3.connect(self.database, timeout=5)
@@ -523,32 +597,45 @@ class MCPEventsStore:
 
     @staticmethod
     def event_catalog() -> list[dict[str, Any]]:
-        return [{
-            "name": "chatgpt.job.completed",
-            "description": "A WorkItem owned by the connected account has reached a terminal state. ChatGPT delivers the webhook to the Work chat that created the subscription.",
-            "delivery": ["webhook"],
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "job_id": {"type": "string", "description": "Optional WorkItem ID filter. Omit it to receive all WorkItem completion events owned by this authenticated principal in the subscribed Work chat."}
-                },
-                "additionalProperties": False,
-            },
-            "payloadSchema": {
-                "type": "object",
-                "properties": {
-                    "job_id": {"type": "string"},
-                    "source_conversation_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
-                    "status": {"type": "string", "enum": ["succeeded", "failed"]},
+        job_events = []
+        for name, status, description in (
+            ("chatgpt.job.completed", "succeeded", "A ChatGPT execution Job succeeded."),
+            ("chatgpt.job.failed", "failed", "A ChatGPT execution Job failed."),
+            ("chatgpt.job.cancelled", "cancelled", "A ChatGPT execution Job was cancelled."),
+        ):
+            job_events.append({
+                "name": name,
+                "description": description + " Delivery is to the Work chat that created the subscription.",
+                "delivery": ["webhook"],
+                "inputSchema": {"type": "object", "properties": {
+                    "job_id": {"type": "string", "description": "Optional ChatGPT Job ID filter."}
+                }, "additionalProperties": False},
+                "payloadSchema": {"type": "object", "properties": {
+                    "job_id": {"type": "string"}, "status": {"type": "string", "enum": [status]},
+                    "terminal_version": {"type": "integer", "minimum": 1},
                     "summary": {"type": "string"},
                     "completed_at": {"type": "string", "format": "date-time"},
-                    "error_code": {"type": "string"},
-                    "outcome_unknown": {"type": "boolean"},
-                },
-                "required": ["job_id", "status", "summary", "completed_at"],
-                "additionalProperties": False,
-            },
-        }]
+                    "error_code": {"type": "string"}, "outcome_unknown": {"type": "boolean"},
+                }, "required": ["job_id", "status", "terminal_version", "summary", "completed_at"],
+                    "additionalProperties": False},
+            })
+        for status in ("completed", "cancelled"):
+            job_events.append({
+                "name": "chatgpt.work_item." + status,
+                "description": "An independently terminal WorkItem notification; it is not a ChatGPT Job event. ChatGPT delivers the webhook to the Work chat that created the subscription.",
+                "delivery": ["webhook"],
+                "inputSchema": {"type": "object", "properties": {
+                    "work_item_id": {"type": "string", "description": "Optional WorkItem ID filter."}
+                }, "additionalProperties": False},
+                "payloadSchema": {"type": "object", "properties": {
+                    "work_item_id": {"type": "string"}, "status": {"type": "string", "enum": [status]},
+                    "summary": {"type": "string"},
+                    "completed_at": {"type": "string", "format": "date-time"},
+                    "source_conversation_ids": {"type": "array", "items": {"type": "string"}, "uniqueItems": True},
+                }, "required": ["work_item_id", "status", "summary", "completed_at"],
+                    "additionalProperties": False},
+            })
+        return job_events
 
     def _verify_callback(self, tenant_id: str, principal_id: str, callback_url: str, secret: str, subscription_id: str) -> None:
         now = int(self.clock())
@@ -608,19 +695,22 @@ class MCPEventsStore:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         delivery = params.get("delivery")
-        if name != "chatgpt.job.completed" or not isinstance(arguments, dict):
+        if name not in {
+            "chatgpt.job.completed", "chatgpt.job.failed", "chatgpt.job.cancelled",
+            "chatgpt.work_item.completed", "chatgpt.work_item.cancelled",
+        } or not isinstance(arguments, dict):
             raise ValueError("unsupported event or invalid arguments")
-        if set(arguments) - {"job_id"} or (
-            "job_id" in arguments
-            and (not isinstance(arguments["job_id"], str) or not arguments["job_id"])
+        work_item_event = name.startswith("chatgpt.work_item.")
+        filter_key = "work_item_id" if work_item_event else "job_id"
+        if set(arguments) - {filter_key} or (
+            filter_key in arguments
+            and (not isinstance(arguments[filter_key], str) or not arguments[filter_key])
         ):
-            raise ValueError("only an optional job_id filter is supported for chatgpt.job.completed")
-        job_id = arguments.get("job_id")
-        if job_id is not None:
-            # Completion events are owned and published by the WorkItem
-            # owner. A delegate may subscribe to its own events, but a
-            # job-specific filter for someone else's WorkItem would never
-            # receive a delivery and must be rejected before callback I/O.
+            raise ValueError("only an optional %s filter is supported for this event" % filter_key)
+        resource_id = arguments.get(filter_key)
+        if work_item_event and resource_id is not None:
+            # WorkItem terminal events are owner-scoped; delegated writers
+            # cannot subscribe to another owner's terminal notifications.
             with self._db() as db:
                 authority_schema = db.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'"
@@ -628,7 +718,7 @@ class MCPEventsStore:
                 owner = (
                     db.execute(
                         "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
-                        (job_id,),
+                        (resource_id,),
                     ).fetchone()
                     if authority_schema is not None else None
                 )
@@ -637,7 +727,7 @@ class MCPEventsStore:
                 or owner["tenant_id"] != tenant_id
                 or owner["owner_principal_id"] != principal_id
             ):
-                raise ValueError("job_id filter must reference a WorkItem owned by the subscriber")
+                raise ValueError("work_item_id filter must reference a WorkItem owned by the subscriber")
         if not isinstance(delivery, dict) or delivery.get("mode") != "webhook":
             raise ValueError("webhook delivery is required")
         callback_url, secret = delivery.get("url"), delivery.get("secret")
@@ -715,7 +805,8 @@ class MCPEventsStore:
                 # event arguments are filters only, never routing instructions.
                 # With no job_id filter, this subscription receives every
                 # completion event for the authenticated principal.
-                if arguments.get("job_id") not in (None, event_data.get("job_id")):
+                filter_key = "work_item_id" if name.startswith("chatgpt.work_item.") else "job_id"
+                if arguments.get(filter_key) not in (None, event_data.get(filter_key)):
                     continue
                 db.execute(
                     """INSERT OR IGNORE INTO event_deliveries(event_id, subscription_id, status, generation)
@@ -727,7 +818,7 @@ class MCPEventsStore:
         return {"id": subscription_id, "refreshBefore": (datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z") if expires_at is not None else None), "cursor": None, "truncated": False}
 
     def unsubscribe(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
-        with self._delivery_lock:
+        with self._delivery_lock.unsubscribe():
             return self._unsubscribe_locked(auth, params)
 
     def _unsubscribe_locked(self, auth: Any, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -767,7 +858,7 @@ class MCPEventsStore:
         """Persist one completion event in its own transaction."""
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            return self.publish_job_completed_in_transaction(
+            event_id = self.publish_job_completed_in_transaction(
                 db,
                 tenant_id,
                 principal_id,
@@ -780,6 +871,8 @@ class MCPEventsStore:
                 error_code=error_code,
                 outcome_unknown=outcome_unknown,
             )
+        self.notify_dispatcher()
+        return event_id
 
     def publish_job_completed_in_transaction(
         self,
@@ -856,9 +949,11 @@ class MCPEventsStore:
         if outcome_unknown is not None:
             data["outcome_unknown"] = outcome_unknown
         canonical_data = _canonical_json(data)
+        event_key = "legacy:event:" + event_id
         existing = db.execute(
-            "SELECT tenant_id, principal_id, name, data_json FROM event_outbox WHERE event_id=?",
-            (event_id,),
+            "SELECT tenant_id, principal_id, name, data_json FROM event_outbox "
+            "WHERE event_id=? OR event_key=?",
+            (event_id, event_key),
         ).fetchone()
         if existing is not None:
             if (existing["tenant_id"], existing["principal_id"], existing["name"], existing["data_json"]) != (
@@ -868,8 +963,9 @@ class MCPEventsStore:
             return event_id
         outbox_created_at = float(self.clock())
         db.execute(
-            "INSERT INTO event_outbox VALUES (?, ?, ?, ?, ?, ?)",
-            (event_id, tenant_id, principal_id, "chatgpt.job.completed", canonical_data, outbox_created_at),
+            "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (event_id, event_key, tenant_id, principal_id, "chatgpt.job.completed", canonical_data, outbox_created_at),
         )
         # The callback URL is the ChatGPT-supplied destination bound to the
         # subscribed Work chat. Subscriptions are owner-scoped; job_id is the
@@ -885,6 +981,213 @@ class MCPEventsStore:
             db.execute(
                 "INSERT INTO event_deliveries(event_id, subscription_id, status, generation) VALUES (?, ?, 'pending', ?)",
                 (event_id, sub["id"], sub["generation"]),
+            )
+        return event_id
+
+    def publish_job_terminal_in_transaction(
+        self,
+        db: sqlite3.Connection,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        job_id: str,
+        terminal_version: int,
+        status: str,
+        completed_at: str,
+        summary: str = "",
+        error_code: str | None = None,
+        outcome_unknown: bool = False,
+    ) -> str:
+        """Insert a versioned Job terminal event in the caller's transaction."""
+        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+            raise ValueError("an active SQLite transaction is required")
+        main_path = next(
+            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        )
+        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
+            raise ValueError("Job terminal event and Job must share the same SQLite database")
+        if status not in ("succeeded", "failed", "cancelled"):
+            raise ValueError("invalid Job terminal status")
+        if type(terminal_version) is not int or terminal_version < 1:
+            raise ValueError("terminal_version must be a positive integer")
+        if not all(isinstance(value, str) and value for value in (tenant_id, principal_id, job_id, completed_at)):
+            raise ValueError("Job terminal event identity and timestamp are required")
+        event_key = "chatgpt.job.terminal:%s:%d" % (job_id, terminal_version)
+        event_name = {
+            "succeeded": "chatgpt.job.completed",
+            "failed": "chatgpt.job.failed",
+            "cancelled": "chatgpt.job.cancelled",
+        }[status]
+        event_id = "evt_" + uuid.uuid5(uuid.NAMESPACE_URL, event_key).hex
+        data = {
+            "job_id": job_id,
+            "status": status,
+            "terminal_version": terminal_version,
+            "summary": summary[:4000],
+            "completed_at": completed_at,
+            "outcome_unknown": bool(outcome_unknown),
+        }
+        if error_code:
+            data["error_code"] = error_code
+        canonical_data = _canonical_json(data)
+        existing = db.execute(
+            "SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?",
+            (event_key,),
+        ).fetchone()
+        if existing is not None:
+            if (existing["tenant_id"], existing["principal_id"], existing["name"], existing["data_json"]) != (
+                tenant_id, principal_id, event_name, canonical_data
+            ):
+                raise ValueError("Job terminal event key was reused with different data")
+            return existing["event_id"]
+        now = float(self.clock())
+        db.execute(
+            "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (event_id, event_key, tenant_id, principal_id, event_name, canonical_data, now),
+        )
+        subscriptions = db.execute(
+            "SELECT id,arguments_json,generation FROM event_subscriptions "
+            "WHERE tenant_id=? AND principal_id=? AND name=? AND active=1 "
+            "AND (expires_at IS NULL OR expires_at>?)",
+            (tenant_id, principal_id, event_name, int(now)),
+        ).fetchall()
+        for subscription in subscriptions:
+            filters = json.loads(subscription["arguments_json"])
+            if filters.get("job_id") not in (None, job_id):
+                continue
+            db.execute(
+                "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                "VALUES(?,?,'pending',?)",
+                (event_id, subscription["id"], subscription["generation"]),
+            )
+        return event_id
+
+    def install_job_terminal_event_triggers_in_transaction(
+        self, db: sqlite3.Connection
+    ) -> None:
+        """Install database-enforced atomic Job terminal event publication."""
+        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+            raise ValueError("an active SQLite transaction is required")
+        main_path = next(
+            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        )
+        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
+            raise ValueError("Job terminal trigger and event outbox must share one SQLite database")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(chatgpt_jobs)")}
+        if not {"terminal_version", "job_id", "tenant_id", "principal_id", "status", "completed_at", "error_json", "outcome_unknown"}.issubset(columns):
+            raise RuntimeError("chatgpt_jobs terminal event schema is incomplete")
+        db.execute("DROP TRIGGER IF EXISTS trg_chatgpt_jobs_terminal_event")
+        db.execute(
+            """CREATE TRIGGER trg_chatgpt_jobs_terminal_event
+               AFTER UPDATE OF status ON chatgpt_jobs
+               WHEN OLD.status IS NOT NEW.status AND NEW.status IN ('succeeded','failed')
+               BEGIN
+                 UPDATE chatgpt_jobs
+                    SET terminal_version=OLD.terminal_version+1
+                  WHERE job_id=NEW.job_id;
+                 INSERT OR IGNORE INTO event_outbox(
+                   event_id,event_key,tenant_id,principal_id,name,data_json,created_at
+                 ) VALUES (
+                   'evt_' || lower(hex(randomblob(16))),
+                   'chatgpt.job.terminal:' || NEW.job_id || ':' || (OLD.terminal_version+1),
+                   NEW.tenant_id,NEW.principal_id,
+                   CASE WHEN NEW.status='succeeded' THEN 'chatgpt.job.completed'
+                        WHEN json_valid(NEW.error_json) AND json_extract(NEW.error_json,'$.code')='CANCELLED'
+                          THEN 'chatgpt.job.cancelled'
+                        ELSE 'chatgpt.job.failed' END,
+                   json_object(
+                     'job_id',NEW.job_id,
+                     'status',CASE WHEN NEW.status='failed' AND json_valid(NEW.error_json)
+                                        AND json_extract(NEW.error_json,'$.code')='CANCELLED'
+                                   THEN 'cancelled' ELSE NEW.status END,
+                     'terminal_version',OLD.terminal_version+1,
+                     'summary',CASE WHEN NEW.status='succeeded' THEN 'Job completed'
+                                    WHEN json_valid(NEW.error_json) AND json_extract(NEW.error_json,'$.code')='CANCELLED'
+                                      THEN 'Job cancelled' ELSE 'Job failed' END,
+                     'completed_at',NEW.completed_at,
+                     'outcome_unknown',NEW.outcome_unknown
+                   ),
+                   CAST(strftime('%s','now') AS REAL)
+                 );
+                 INSERT OR IGNORE INTO event_deliveries(event_id,subscription_id,status,generation)
+                 SELECT e.event_id,s.id,'pending',s.generation
+                   FROM event_outbox e
+                   JOIN event_subscriptions s
+                     ON s.tenant_id=e.tenant_id AND s.principal_id=e.principal_id
+                    AND s.name=e.name AND s.active=1
+                    AND (s.expires_at IS NULL OR s.expires_at>CAST(strftime('%s','now') AS INTEGER))
+                  WHERE e.event_key='chatgpt.job.terminal:' || NEW.job_id || ':' || (OLD.terminal_version+1)
+                    AND (json_extract(s.arguments_json,'$.job_id') IS NULL
+                         OR json_extract(s.arguments_json,'$.job_id')=NEW.job_id);
+               END"""
+        )
+
+    def publish_work_item_terminal_in_transaction(
+        self,
+        db: sqlite3.Connection,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        work_item_id: str,
+        status: str,
+        completed_at: str,
+        source_conversation_ids: list[str] | None = None,
+    ) -> str:
+        """Persist a WorkItem event with its own identity, never as a Job event."""
+        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+            raise ValueError("an active SQLite transaction is required")
+        main_path = next(
+            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        )
+        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
+            raise ValueError("WorkItem event and WorkItem must share the same SQLite database")
+        if status not in ("completed", "cancelled"):
+            raise ValueError("invalid WorkItem terminal status")
+        event_name = "chatgpt.work_item." + status
+        event_key = "chatgpt.work_item.terminal:" + work_item_id
+        event_id = "evt_" + uuid.uuid5(
+            uuid.NAMESPACE_URL, "chatgpt-session-ops:%s" % work_item_id
+        ).hex
+        data = {
+            "work_item_id": work_item_id,
+            "status": status,
+            "summary": "Work item " + status,
+            "completed_at": completed_at,
+        }
+        if source_conversation_ids:
+            data["source_conversation_ids"] = source_conversation_ids
+        canonical_data = _canonical_json(data)
+        existing = db.execute(
+            "SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?",
+            (event_key,),
+        ).fetchone()
+        if existing is not None:
+            if (existing["event_id"], existing["tenant_id"], existing["principal_id"], existing["name"], existing["data_json"]) != (
+                event_id, tenant_id, principal_id, event_name, canonical_data
+            ):
+                raise ValueError("WorkItem terminal event key was reused with different data")
+            return event_id
+        now = float(self.clock())
+        db.execute(
+            "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (event_id, event_key, tenant_id, principal_id, event_name, canonical_data, now),
+        )
+        subscriptions = db.execute(
+            "SELECT id,arguments_json,generation FROM event_subscriptions "
+            "WHERE tenant_id=? AND principal_id=? AND name=? AND active=1 "
+            "AND (expires_at IS NULL OR expires_at>?)",
+            (tenant_id, principal_id, event_name, int(now)),
+        ).fetchall()
+        for subscription in subscriptions:
+            filters = json.loads(subscription["arguments_json"])
+            if filters.get("work_item_id") not in (None, work_item_id):
+                continue
+            db.execute(
+                "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                "VALUES(?,?,'pending',?)",
+                (event_id, subscription["id"], subscription["generation"]),
             )
         return event_id
 
@@ -943,13 +1246,51 @@ class MCPEventsStore:
         }
 
     def deliver_pending(self, *, limit: int = 100, authorize: Any = None) -> int:
-        with self._delivery_lock:
+        with self._delivery_lock.delivery():
             return self._deliver_pending_locked(limit=limit, authorize=authorize)
+
+    def set_dispatcher_wakeup(self, wakeup: threading.Event | None) -> None:
+        self._dispatcher_wakeup = wakeup
+
+    def notify_dispatcher(self) -> None:
+        """Wake the dispatcher after the caller's outbox transaction commits."""
+        wakeup = self._dispatcher_wakeup
+        if wakeup is not None:
+            wakeup.set()
+
+    def delivery_metrics_snapshot(self) -> dict[str, int | float]:
+        now = int(self.clock())
+        with self._db() as db:
+            row = db.execute(
+                """SELECT
+                     SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS queue_depth,
+                     MIN(CASE WHEN status='pending' THEN e.created_at END) AS oldest_event_at,
+                     SUM(CASE WHEN status='pending' AND attempts>0 THEN 1 ELSE 0 END) AS retry_count,
+                     SUM(CASE WHEN status='sending' AND lease_until<=? THEN 1 ELSE 0 END) AS expired_lease_count
+                   FROM event_deliveries d JOIN event_outbox e ON e.event_id=d.event_id""",
+                (now,),
+            ).fetchone()
+            backlog = db.execute(
+                """SELECT COUNT(*) AS subscribers, COALESCE(MAX(n),0) AS max_backlog,
+                          COALESCE(SUM(n),0) AS total_backlog
+                   FROM (SELECT subscription_id, COUNT(*) AS n FROM event_deliveries
+                         WHERE status IN ('pending','sending') GROUP BY subscription_id)"""
+            ).fetchone()
+        oldest = row["oldest_event_at"]
+        return {
+            "queue_depth": int(row["queue_depth"] or 0),
+            "oldest_event_age_seconds": max(0, now - int(oldest)) if oldest is not None else 0,
+            "retry_count": int(row["retry_count"] or 0),
+            "expired_lease_count": int(row["expired_lease_count"] or 0),
+            "subscriber_count_with_backlog": int(backlog["subscribers"] or 0),
+            "max_subscriber_backlog": int(backlog["max_backlog"] or 0),
+            "total_subscriber_backlog": int(backlog["total_backlog"] or 0),
+        }
 
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
-        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
-            raise ValueError("limit must be a positive integer")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
+            raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
         now = int(self.clock())
         claimed: list[dict[str, Any]] = []
@@ -973,16 +1314,36 @@ class MCPEventsStore:
                 (now,),
             )
             rows = db.execute(
-                """SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
-                          s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
-                          e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id
-                   FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
-                   JOIN event_outbox e ON e.event_id=d.event_id
-                   WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
-                     AND d.generation=s.generation AND d.attempts<?
-                     AND (s.expires_at IS NULL OR s.expires_at>?)
-                   ORDER BY e.created_at LIMIT ?""",
-                (now, MAX_DELIVERY_ATTEMPTS, now, min(limit, 2)),
+                """WITH candidates AS (
+                     SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
+                            s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
+                            e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
+                            e.rowid AS outbox_rowid,
+                            ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
+                            (SELECT COUNT(*) FROM event_deliveries inflight
+                             WHERE inflight.subscription_id=d.subscription_id
+                               AND inflight.status='sending') AS in_flight
+                     FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
+                     JOIN event_outbox e ON e.event_id=d.event_id
+                     WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
+                       AND d.generation=s.generation AND d.attempts<?
+                       AND (s.expires_at IS NULL OR s.expires_at>?)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM event_deliveries earlier
+                           JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
+                           WHERE earlier.subscription_id=d.subscription_id
+                             AND earlier.status IN ('pending','sending')
+                             AND earlier_event.rowid<e.rowid
+                             AND COALESCE(json_extract(earlier_event.data_json,'$.job_id'),
+                                          json_extract(earlier_event.data_json,'$.work_item_id'),
+                                          earlier.event_id)
+                                 = COALESCE(json_extract(e.data_json,'$.job_id'),
+                                            json_extract(e.data_json,'$.work_item_id'),d.event_id)
+                       )
+                   )
+                   SELECT * FROM candidates WHERE subscriber_rank <= 2-in_flight
+                   ORDER BY outbox_rowid, subscription_id LIMIT ?""",
+                (now, MAX_DELIVERY_ATTEMPTS, now, limit),
             ).fetchall()
             for row in rows:
                 token = uuid.uuid4().hex
@@ -1016,7 +1377,7 @@ class MCPEventsStore:
                 try:
                     if authorize is not None and authorize(
                         tenant_id=row["tenant_id"], principal_id=row["principal_id"],
-                        job_id=event["data"].get("job_id"),
+                        job_id=event["data"].get("job_id") or event["data"].get("work_item_id"),
                     ) is not True:
                         raise PermissionError("event resource is no longer accessible")
                     current_time = int(self.clock())

@@ -189,12 +189,12 @@ class ChatGPTDirectClient:
         runtime_dir: str | Path,
         legacy_database_path: str | Path | None = None,
         max_workers: int = 1,
+        events_store: Any = None,
         # Capacity includes the active job: one executor slot plus eight
         # durable queued jobs. Keep this aligned with the MCP admission bound.
         max_queue_size: int = 9,
         allow_multi_worker: bool = False,
         enable_async_harvest: bool = False,
-        completion_event_publisher: Any | None = None,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -202,6 +202,7 @@ class ChatGPTDirectClient:
         self.database_path = Path(
             os.path.abspath(os.path.expanduser(raw_database_path))
         )
+        self.events_store = events_store
         prepare_private_sqlite_path(self.database_path)
         self.repository_root = Path(repository_root).resolve()
         self.accounts_dir = Path(accounts_dir).resolve()
@@ -227,7 +228,6 @@ class ChatGPTDirectClient:
         self.max_queue_size = max_queue_size
         self.allow_multi_worker = bool(allow_multi_worker)
         self.enable_async_harvest = bool(enable_async_harvest)
-        self._completion_event_publisher = completion_event_publisher
         self._db_lock = threading.RLock()
         self._job_waiters = threading.Condition()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
@@ -288,12 +288,7 @@ class ChatGPTDirectClient:
             raise
 
     @classmethod
-    def from_env(
-        cls,
-        database_path: str | Path,
-        *,
-        completion_event_publisher: Any | None = None,
-    ):
+    def from_env(cls, database_path: str | Path, *, events_store: Any = None):
         root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
         raw_workers = os.environ.get("SO_MCP_CHATGPT_WORKERS", "6").strip()
         try:
@@ -317,61 +312,12 @@ class ChatGPTDirectClient:
             max_queue_size=qsize,
             allow_multi_worker=True,
             enable_async_harvest=True,
-            completion_event_publisher=completion_event_publisher,
+            events_store=events_store,
         )
 
-    def _publish_terminal_event_in_tx(
-        self,
-        conn,
-        *,
-        job_id,
-        tenant_id,
-        principal_id,
-        operation,
-        status,
-        completed_at,
-        conversation_id=None,
-        account=None,
-        response_chars=None,
-        error_code=None,
-        outcome_unknown=None,
-    ):
-        publisher = getattr(self, "_completion_event_publisher", None)
-        if publisher is None:
-            return
-        canonical_conversation_id = None
-        if isinstance(conversation_id, str) and re.fullmatch(
-            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-            conversation_id,
-        ):
-            canonical_conversation_id = conversation_id
-        summary_parts = [f"{operation} {status}"]
-        if account:
-            summary_parts.append(f"account={account}")
-        if canonical_conversation_id:
-            summary_parts.append(f"conversation_id={canonical_conversation_id}")
-        if response_chars is not None:
-            summary_parts.append(f"response_chars={int(response_chars)}")
-        if error_code:
-            summary_parts.append(f"error_code={error_code}")
-        summary = "; ".join(summary_parts)[:4000]
-        publisher(
-            conn,
-            tenant_id,
-            principal_id,
-            job_id,
-            summary,
-            event_id=f"evt_{job_id}",
-            completed_at=completed_at,
-            source_conversation_ids=(
-                [canonical_conversation_id]
-                if canonical_conversation_id is not None
-                else None
-            ),
-            status=status,
-            error_code=error_code if status == "failed" else None,
-            outcome_unknown=bool(outcome_unknown),
-        )
+    def _publish_terminal_event_in_tx(self, *args: Any, **kwargs: Any) -> None:
+        """Legacy hook retained as a no-op; Job events are emitted by SQLite triggers."""
+        return None
 
     def start(self) -> None:
         """ASGI lifespan hook; the durable executor is initialized in __init__."""
@@ -537,6 +483,11 @@ class ChatGPTDirectClient:
         except BaseException:
             conn.close()
             raise
+
+    def _notify_events_dispatcher(self) -> None:
+        events_store = getattr(self, "events_store", None)
+        if events_store is not None:
+            events_store.notify_dispatcher()
 
     def _prepare_runtime(self):
         if not self.accounts_dir.is_dir() or not os.access(self.accounts_dir, os.R_OK | os.X_OK):
@@ -730,6 +681,7 @@ class ChatGPTDirectClient:
                     result_json TEXT,
                     error_json TEXT,
                     outcome_unknown INTEGER NOT NULL DEFAULT 0,
+                    terminal_version INTEGER NOT NULL DEFAULT 0 CHECK(terminal_version >= 0),
                     UNIQUE(tenant_id, principal_id, operation, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS chatgpt_session_create_receipts (
@@ -944,6 +896,25 @@ class ChatGPTDirectClient:
                 "INSERT OR IGNORE INTO chatgpt_account_health(account,state,reason,updated_at) VALUES(?,?,?,?)",
                 [(account, state, reason, _now()) for account, state, reason in _DEFAULT_ACCOUNT_HEALTH],
             )
+            # Additive Job terminal-event migration. SAVEPOINT is used because
+            # this initializer may already own an outer migration transaction;
+            # it still gives this schema change an explicit rollback boundary.
+            conn.execute("SAVEPOINT job_terminal_event_schema")
+            try:
+                job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
+                if "terminal_version" not in job_columns:
+                    conn.execute(
+                        "ALTER TABLE chatgpt_jobs ADD COLUMN terminal_version INTEGER NOT NULL DEFAULT 0 "
+                        "CHECK(terminal_version >= 0)"
+                    )
+                events_store = getattr(self, "events_store", None)
+                if events_store is not None:
+                    events_store.install_job_terminal_event_triggers_in_transaction(conn)
+                conn.execute("RELEASE SAVEPOINT job_terminal_event_schema")
+            except BaseException:
+                conn.execute("ROLLBACK TO SAVEPOINT job_terminal_event_schema")
+                conn.execute("RELEASE SAVEPOINT job_terminal_event_schema")
+                raise
             job_columns = {row["name"] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")}
             if "payload_hash" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN payload_hash TEXT")
@@ -1781,6 +1752,10 @@ class ChatGPTDirectClient:
                                  "detail": type(exc).__name__}), _now(), job_id),
                 )
             return None
+        finally:
+            # The authority finalizer may transition the linked Job through
+            # the terminal-event trigger in its own committed transaction.
+            self._notify_events_dispatcher()
 
     def _retry_not_submitted_create(self, conn, existing, prompt, prompt_path=None):
         """Append a fresh Attempt inside the caller-owned admission transaction."""
@@ -2768,6 +2743,7 @@ class ChatGPTDirectClient:
                         (json.dumps({"code": "FINALIZATION_PENDING", "retryable": True}), _now(), job_id),
                     )
                     conn.execute("COMMIT")
+                    self._notify_events_dispatcher()
                     self._executor.submit(self._finalize_work_item_job, job_id)
                     return None
                 try:
@@ -2798,6 +2774,7 @@ class ChatGPTDirectClient:
                          int(unknown), _now(), job_id),
                     )
                     conn.execute("COMMIT")
+                    self._notify_events_dispatcher()
                     row = None
                 else:
                     row = None
@@ -2981,6 +2958,11 @@ class ChatGPTDirectClient:
             logger.exception("chatgpt_job_crashed job_id=%s op=%s exc_type=%s", job_id, row["operation"], type(exc).__name__)
             self._record_job_failure(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
         finally:
+            # Job terminal triggers insert into event_outbox inside the Job
+            # transaction. This hint is emitted only after the terminal
+            # operation/failure helper has returned and committed; the
+            # periodic scan remains the durable recovery mechanism.
+            self._notify_events_dispatcher()
             with self._connect() as conn:
                 row = conn.execute(
                     "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"

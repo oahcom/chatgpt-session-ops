@@ -787,8 +787,9 @@ def create_application(
         database_path,
         principal_directory=config.get("principal_directory"),
         completion_event_publisher=(
-            events_store.publish_job_completed_in_transaction if events_store is not None else None
+            events_store.publish_work_item_terminal_in_transaction if events_store is not None else None
         ),
+        completion_event_notifier=(events_store.notify_dispatcher if events_store is not None else None),
     )
     store.initialize()
 
@@ -802,12 +803,7 @@ def create_application(
 
     if session_ops is None:
         session_ops = ChatGPTDirectClient.from_env(
-            store.database_path,
-            completion_event_publisher=(
-                events_store.publish_job_completed_in_transaction
-                if events_store is not None
-                else None
-            ),
+            store.database_path, events_store=events_store
         )
     logging.getLogger("so-mcp").info("ChatGPT session engine: in-process repository adapter")
 

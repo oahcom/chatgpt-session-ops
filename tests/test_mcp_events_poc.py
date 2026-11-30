@@ -224,12 +224,15 @@ class MCPEventsStoreTests(unittest.TestCase):
         return self.store.publish_job_completed(*args, **kwargs)
 
     def test_event_catalog_uses_job_filter_and_callback_as_destination(self):
-        definition = self.store.event_catalog()[0]
+        definition = next(
+            event for event in self.store.event_catalog()
+            if event["name"] == "chatgpt.work_item.completed"
+        )
         properties = definition["payloadSchema"]["properties"]
         self.assertNotIn("conversation_id", properties)
         self.assertIn("source_conversation_ids", properties)
         input_properties = definition["inputSchema"]["properties"]
-        self.assertEqual(set(input_properties), {"job_id"})
+        self.assertEqual(set(input_properties), {"work_item_id"})
         self.assertNotIn("required", definition["inputSchema"])
         self.assertIn("Work chat that created the subscription", definition["description"])
 
@@ -472,7 +475,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertIn("verification_fingerprint", columns)
-        self.assertEqual(schema_version, 4)
+        self.assertEqual(schema_version, 5)
 
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             reopened.subscribe(self.auth, {
@@ -521,7 +524,7 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertIn("verification_fingerprint", columns)
         self.assertEqual(row["secret_fingerprint"], legacy_fingerprint)
         self.assertEqual(row["verification_fingerprint"], "")
-        self.assertEqual(schema_version, 4)
+        self.assertEqual(schema_version, 5)
 
         # The legacy secret-only cache must not bypass the subscription-bound
         # verification challenge after the schema upgrade.
@@ -560,7 +563,7 @@ class MCPEventsStoreTests(unittest.TestCase):
             ).fetchone()["version"]
         self.assertEqual(active, 1)
         self.assertEqual(migrated, original)
-        self.assertEqual(schema_version, 4)
+        self.assertEqual(schema_version, 5)
 
         reopened._verify_callback(
             "tenant-a",
@@ -870,6 +873,147 @@ class MCPEventsStoreTests(unittest.TestCase):
                 event_id=event_id, completed_at="2026-11-27T12:00:00Z",
             )
 
+    def test_committed_outbox_publish_notifies_dispatcher(self):
+        wakeup = threading.Event()
+        self.store.set_dispatcher_wakeup(wakeup)
+        self.publish_job_completed("tenant-a", "issuer:user-a", "job-wakeup-after-commit", "wake")
+        self.assertTrue(wakeup.is_set())
+
+    def test_same_job_events_preserve_outbox_order(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        with self.store._db() as db:
+            sub = db.execute("SELECT id,generation FROM event_subscriptions WHERE active=1").fetchone()
+            for suffix in ("first", "second"):
+                event_id = "evt-order-" + suffix
+                db.execute(
+                    "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) "
+                    "VALUES(?,?,?,?,?,?,?)",
+                    (event_id, "test-order:" + suffix, "tenant-a", "issuer:user-a",
+                     "chatgpt.job.completed", json.dumps({"job_id": "same-job", "status": "succeeded"}),
+                     1_800_000_000 + (0 if suffix == "first" else 1)),
+                )
+                db.execute(
+                    "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES(?,?,'pending',?)",
+                    (event_id, sub["id"], sub["generation"]),
+                )
+        calls = []
+        self.store.post_json = lambda _url, body, _headers: (calls.append(json.loads(body)["eventId"]) or 204, b"")
+        self.assertEqual(self.store.deliver_pending(limit=10), 1)
+        self.assertEqual(calls, ["evt-order-first"])
+        self.assertEqual(self.store.deliver_pending(limit=10), 1)
+        self.assertEqual(calls, ["evt-order-first", "evt-order-second"])
+
+    def test_slow_subscriber_does_not_block_another_subscriber(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+            other_delivery = dict(self.delivery)
+            other_delivery["url"] = "https://events.example.test/callback/other"
+            self.store.subscribe(self.auth, {
+                "name": "chatgpt.job.completed", "arguments": {}, "delivery": other_delivery,
+            })
+        self.publish_job_completed("tenant-a", "issuer:user-a", "job-slow-isolation", "isolate")
+        first_entered = threading.Event()
+        second_completed = threading.Event()
+        release_first = threading.Event()
+        calls_lock = threading.Lock()
+        calls = []
+
+        def callback(url, body, _headers):
+            if b'"eventId"' not in body:
+                payload = json.loads(body)
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+            with calls_lock:
+                calls.append(url)
+                first = len(calls) == 1
+            if first:
+                first_entered.set()
+                release_first.wait(timeout=3)
+            else:
+                second_completed.set()
+            return 204, b""
+
+        self.store.post_json = callback
+        first_result = []
+        second_result = []
+        first = threading.Thread(target=lambda: first_result.append(self.store.deliver_pending(limit=1)))
+        second = threading.Thread(target=lambda: second_result.append(self.store.deliver_pending(limit=1)))
+        first.start()
+        self.assertTrue(first_entered.wait(1))
+        second.start()
+        try:
+            self.assertTrue(second_completed.wait(1), "slow subscriber blocked an independent subscriber")
+        finally:
+            release_first.set()
+        first.join(timeout=2)
+        second.join(timeout=2)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(first_result, [1])
+        self.assertEqual(second_result, [1])
+        self.assertEqual(len(calls), 2)
+
+    def test_per_subscriber_concurrency_is_two_and_backlog_is_observable(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        for suffix in ("a", "b", "c"):
+            self.publish_job_completed("tenant-a", "issuer:user-a", f"job-parallel-{suffix}", suffix)
+        entered = threading.Condition()
+        release = threading.Event()
+        active = [0]
+        peak = [0]
+
+        def callback(_url, body, _headers):
+            if b'"eventId"' not in body:
+                payload = json.loads(body)
+                return 200, json.dumps({"challenge": payload["challenge"]}).encode()
+            with entered:
+                active[0] += 1
+                peak[0] = max(peak[0], active[0])
+                entered.notify_all()
+            release.wait(timeout=3)
+            with entered:
+                active[0] -= 1
+                entered.notify_all()
+            return 204, b""
+
+        self.store.post_json = callback
+        results = []
+        workers = [threading.Thread(target=lambda: results.append(self.store.deliver_pending(limit=1))) for _ in range(3)]
+        workers[0].start()
+        workers[1].start()
+        with entered:
+            self.assertTrue(entered.wait_for(lambda: active[0] == 2, timeout=1))
+        workers[2].start()
+        workers[2].join(timeout=1)
+        self.assertFalse(workers[2].is_alive())
+        self.assertLessEqual(peak[0], 2)
+        self.assertEqual(results, [0])
+        release.set()
+        for worker in workers[:2]:
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(sorted(results), [0, 1, 1])
+        metrics = self.store.delivery_metrics_snapshot()
+        self.assertEqual(metrics["queue_depth"], 1)
+        self.assertGreaterEqual(metrics["subscriber_count_with_backlog"], 1)
+        self.assertEqual(metrics["max_subscriber_backlog"], 1)
+
+    def test_delivery_metrics_report_retry_and_expired_lease_counts(self):
+        with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
+            self.subscribe()
+        event_id = self.publish_job_completed("tenant-a", "issuer:user-a", "job-metrics", "metrics")
+        with self.store._db() as db:
+            db.execute("UPDATE event_deliveries SET attempts=1, lease_until=0, status='sending' WHERE event_id=?", (event_id,))
+        metrics = self.store.delivery_metrics_snapshot()
+        self.assertEqual(metrics["expired_lease_count"], 1)
+        with self.store._db() as db:
+            db.execute("UPDATE event_deliveries SET status='pending', attempts=1, next_attempt_at=0 WHERE event_id=?", (event_id,))
+        metrics = self.store.delivery_metrics_snapshot()
+        self.assertEqual(metrics["retry_count"], 1)
+        self.assertEqual(metrics["queue_depth"], 1)
+        self.assertIn("oldest_event_age_seconds", metrics)
+
     def test_concurrent_delivery_workers_claim_each_event_once(self):
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.subscribe()
@@ -904,11 +1048,11 @@ class MCPEventsStoreTests(unittest.TestCase):
             self.assertTrue(entered.wait(timeout=1))
             second.start()
             self.assertTrue(second_started.wait(timeout=1))
-            # The first worker already owns the in-process delivery barrier.
-            # The second call must not race another callback while it is held.
+            # Claims are transactionally exclusive. A second worker may scan
+            # concurrently but cannot claim the same already-leased event.
             time.sleep(0.05)
             self.assertEqual(calls and len(calls), 1)
-            self.assertEqual(second_result, [])
+            self.assertEqual(second_result, [0])
         finally:
             release.set()
         first.join(timeout=2)

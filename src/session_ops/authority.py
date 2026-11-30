@@ -432,6 +432,7 @@ class SecureWorkItemStore:
         store: Optional[WorkItemStore] = None,
         principal_directory: Optional[PrincipalDirectory] = None,
         completion_event_publisher: Optional[Callable[..., Any]] = None,
+        completion_event_notifier: Optional[Callable[[], Any]] = None,
     ) -> None:
         raw_path = str(database_path)
         self.database_path = (
@@ -442,6 +443,7 @@ class SecureWorkItemStore:
         self._store = store or WorkItemStore(self.database_path)
         self._principal_directory = principal_directory or DenyAllPrincipalDirectory()
         self._completion_event_publisher = completion_event_publisher
+        self._completion_event_notifier = completion_event_notifier
 
     def initialize(self) -> None:
         self._store.initialize()
@@ -1414,6 +1416,10 @@ class SecureWorkItemStore:
                 "ORDER BY linked_at, link_id",
                 (work_item_id,),
             ).fetchall()
+            # A WorkItem terminal transition is not a ChatGPT Job terminal
+            # transition. Do not manufacture a Job event using work_item_id
+            # as job_id; Job events are emitted only by chatgpt_jobs status
+            # transitions in the shared database transaction.
             if self._completion_event_publisher is not None:
                 owner = conn.execute(
                     "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id = ?",
@@ -1421,24 +1427,14 @@ class SecureWorkItemStore:
                 ).fetchone()
                 if owner is None:
                     raise AuthorityError("WorkItem owner is missing")
-                event_id = "evt_" + uuid.uuid5(
-                    uuid.NAMESPACE_URL, "chatgpt-session-ops:%s" % work_item_id
-                ).hex
-                source_conversations = [link["session_id"] for link in active_links]
-                event_conversation = (
-                    {"source_conversation_ids": source_conversations}
-                    if source_conversations else {}
-                )
                 self._completion_event_publisher(
                     conn,
                     tenant_id=owner["tenant_id"],
                     principal_id=owner["owner_principal_id"],
-                    job_id=work_item_id,
-                    summary="Work item completed" if status == "completed" else "Work item cancelled",
-                    event_id=event_id,
+                    work_item_id=work_item_id,
+                    status=status,
                     completed_at=changed_at,
-                    status="succeeded" if status == "completed" else "failed",
-                    **event_conversation,
+                    source_conversation_ids=[link["session_id"] for link in active_links],
                 )
             for link in active_links:
                 changed = conn.execute(
@@ -1466,6 +1462,8 @@ class SecureWorkItemStore:
             }
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
+            if self._completion_event_notifier is not None:
+                self._completion_event_notifier()
             return _row_to_work_item(stored)
         except BaseException:
             if conn.in_transaction:

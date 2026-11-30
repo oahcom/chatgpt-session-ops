@@ -42,7 +42,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
             principal_directory=StaticPrincipalDirectory([
                 PrincipalRecord("delegate-a", "tenant-a"),
             ]),
-            completion_event_publisher=self.events.publish_job_completed_in_transaction,
+            completion_event_publisher=self.events.publish_work_item_terminal_in_transaction,
+            completion_event_notifier=self.events.notify_dispatcher,
         )
         self.store.initialize()
 
@@ -64,8 +65,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         }
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             subscription = self.events.subscribe(auth, {
-                "name": "chatgpt.job.completed",
-                "arguments": ({"job_id": job_id} if job_id else {}),
+                "name": "chatgpt.work_item.completed",
+                "arguments": ({"work_item_id": job_id} if job_id else {}),
                 "delivery": delivery,
             })
         return subscription["id"]
@@ -84,6 +85,26 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.store.link_session(self.principal, session_id, item.work_item_id, attempt_id)
         return item, session_id
 
+    def test_work_item_commit_wakes_dispatcher_only_after_outbox_is_durable(self):
+        item, _session_id = self._create_linked_item()
+        wakeup = __import__("threading").Event()
+        self.events.set_dispatcher_wakeup(wakeup)
+        notified = []
+
+        def notify_after_commit():
+            with self.events._db() as db:
+                row = db.execute(
+                    "SELECT count(*) AS n FROM event_outbox WHERE event_key=?",
+                    (f"chatgpt.work_item.terminal:{item.work_item_id}",),
+                ).fetchone()
+            notified.append(row["n"])
+            wakeup.set()
+
+        self.store._completion_event_notifier = notify_after_commit
+        self.store.finish_work_item(self.principal, item.work_item_id, status="completed")
+        self.assertEqual(notified, [1])
+        self.assertTrue(wakeup.is_set())
+
     def test_terminal_transition_atomically_enqueues_one_event_for_work_item(self):
         self._subscribe()
         item, source_session = self._create_linked_item()
@@ -99,8 +120,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         payload = json.loads(event["data_json"])
         self.assertEqual(event["tenant_id"], self.principal.tenant_id)
         self.assertEqual(event["principal_id"], self.principal.principal_id)
-        self.assertEqual(payload["job_id"], item.work_item_id)
-        self.assertEqual(payload["status"], "succeeded")
+        self.assertEqual(payload["work_item_id"], item.work_item_id)
+        self.assertEqual(payload["status"], "completed")
         self.assertEqual(payload["source_conversation_ids"], [source_session])
         self.assertNotIn("conversation_id", payload)
         self.assertEqual(delivery["status"], "pending")
@@ -109,7 +130,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
             delivered = db.execute("SELECT status FROM event_deliveries").fetchone()["status"]
         self.assertEqual(delivered, "delivered")
         callback_event = json.loads(self.callback.requests[-1][1])
-        self.assertEqual(callback_event["data"]["job_id"], item.work_item_id)
+        self.assertEqual(callback_event["data"]["work_item_id"], item.work_item_id)
         self.assertEqual(self.callback.requests[-1][0], "https://events.example.test/work-item-completed")
     def test_multiple_linked_sessions_are_payload_context_not_delivery_routes(self):
         first_session = "12345678-1234-4234-8234-123456789abc"
@@ -151,19 +172,27 @@ class WorkItemCompletionEventTests(unittest.TestCase):
                      if json.loads(body).get("type") != "verification"]
         self.assertEqual({url for url, _data in delivered}, {
             "https://events.example.test/first", "https://events.example.test/other"})
-        self.assertTrue(all(data["job_id"] == item.work_item_id for _url, data in delivered))
+        self.assertTrue(all(data["work_item_id"] == item.work_item_id for _url, data in delivered))
         self.assertTrue(all("conversation_id" not in data for _url, data in delivered))
     def test_replay_backfill_targets_subscribed_work_chats_not_source_sessions(self):
         first_session = "12345678-1234-4234-8234-123456789abc"
         self.events.clock = lambda: 1000.0
-        self.events.publish_job_completed(self.principal.tenant_id, self.principal.principal_id,
-            "wi_replay", "replay event", event_id="evt_replay_scoped",
-            completed_at="1970-01-01T00:16:41Z", source_conversation_ids=[first_session])
+        conn = self.store._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            replay_event_id = self.events.publish_work_item_terminal_in_transaction(
+                conn, tenant_id=self.principal.tenant_id,
+                principal_id=self.principal.principal_id, work_item_id="wi_replay",
+                status="completed", completed_at="1970-01-01T00:16:41Z",
+                source_conversation_ids=[first_session])
+            conn.commit()
+        finally:
+            conn.close()
         self._subscribe("https://events.example.test/replay-first")
         self._subscribe("https://events.example.test/replay-other")
         with self.events._db() as db:
             rows = db.execute("SELECT s.callback_url FROM event_deliveries d JOIN event_subscriptions s "
-                "ON s.id=d.subscription_id WHERE d.event_id='evt_replay_scoped'").fetchall()
+                "ON s.id=d.subscription_id WHERE d.event_id=?", (replay_event_id,)).fetchall()
         self.assertEqual({row["callback_url"] for row in rows}, {
             "https://events.example.test/replay-first", "https://events.example.test/replay-other"})
     def test_empty_filter_subscription_uses_callback_as_destination(self):
@@ -185,7 +214,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.assertEqual(self.events.deliver_pending(), 2)
         payloads = [json.loads(body)["data"] for _url, body, _headers in self.callback.requests
                     if json.loads(body).get("type") != "verification"]
-        self.assertEqual({payload["job_id"] for payload in payloads}, {first.work_item_id, second.work_item_id})
+        self.assertEqual({payload["work_item_id"] for payload in payloads}, {first.work_item_id, second.work_item_id})
     def test_owner_callback_does_not_receive_another_principals_workitems(self):
         self._subscribe()
         other = Principal("tenant-a", "another-owner")
@@ -201,7 +230,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.store.finish_work_item(self.principal, first.work_item_id, "completed")
         self.store.finish_work_item(other, second.work_item_id, "completed")
         self.assertEqual(self.events.deliver_pending(), 2)
-        delivered = [(url, json.loads(body)["data"]["job_id"]) for url, body, _headers in self.callback.requests
+        delivered = [(url, json.loads(body)["data"]["work_item_id"]) for url, body, _headers in self.callback.requests
                      if json.loads(body).get("type") != "verification"]
         self.assertEqual(dict(delivered), {
             "https://events.example.test/owner-a": first.work_item_id,
@@ -227,7 +256,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         self.assertEqual(len(delivered), 2)
         self.assertEqual({url for url, _event in delivered}, {shared_callback})
         self.assertEqual(
-            {event["data"]["job_id"] for _url, event in delivered},
+            {event["data"]["work_item_id"] for _url, event in delivered},
             {first.work_item_id, second.work_item_id},
         )
 
@@ -310,8 +339,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         with self.events._db() as db:
             event = db.execute("SELECT data_json FROM event_outbox").fetchone()
         payload = json.loads(event["data_json"])
-        self.assertEqual(payload["job_id"], item.work_item_id)
-        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["work_item_id"], item.work_item_id)
+        self.assertEqual(payload["status"], "cancelled")
         self.assertEqual(payload["summary"], "Work item cancelled")
 
     def test_repeated_terminal_status_does_not_duplicate_completion_event(self):
@@ -325,7 +354,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         item, _session_id = self._create_linked_item()
 
         def fail_after_insert(db, **kwargs):
-            self.events.publish_job_completed_in_transaction(db, **kwargs)
+            self.events.publish_work_item_terminal_in_transaction(db, **kwargs)
             raise RuntimeError("injected outbox failure")
 
         store = SecureWorkItemStore(
@@ -368,8 +397,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
             patch.object(self.events, "_verify_callback") as owner_verify,
         ):
             self.events.subscribe(owner_auth, {
-                "name": "chatgpt.job.completed",
-                "arguments": {"job_id": item.work_item_id},
+                "name": "chatgpt.work_item.completed",
+                "arguments": {"work_item_id": item.work_item_id},
                 "delivery": owner_delivery,
             })
         owner_verify.assert_called_once()
@@ -386,8 +415,8 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         with patch.object(self.events, "_verify_callback") as verify:
             with self.assertRaisesRegex(ValueError, "owned by the subscriber"):
                 self.events.subscribe(delegate_auth, {
-                    "name": "chatgpt.job.completed",
-                    "arguments": {"job_id": item.work_item_id},
+                    "name": "chatgpt.work_item.completed",
+                    "arguments": {"work_item_id": item.work_item_id},
                     "delivery": delivery,
                 })
         verify.assert_not_called()
@@ -442,7 +471,7 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         }
         with patch("src.session_ops.mcp_events._resolve_validated_address", return_value="93.184.216.34"):
             self.events.subscribe(writer_auth, {
-                "name": "chatgpt.job.completed",
+                "name": "chatgpt.work_item.completed",
                 "arguments": {},
                 "delivery": writer_delivery,
             })
@@ -491,26 +520,25 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         conn = self.store._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
-            self.events.publish_job_completed_in_transaction(
+            self.events.publish_work_item_terminal_in_transaction(
                 conn,
                 tenant_id=self.principal.tenant_id,
                 principal_id=self.principal.principal_id,
-                job_id="wi_12345678-1234-4234-8234-123456789abc",
-                summary="delayed completion",
-                event_id="evt_delayed_completion_0001",
+                work_item_id="wi_12345678-1234-4234-8234-123456789abc",
+                status="completed",
                 completed_at=completed_at,
             )
             conn.commit()
         finally:
             conn.close()
         with self.events._db() as db:
-            row = db.execute("SELECT created_at, data_json FROM event_outbox WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()
+            row = db.execute("SELECT created_at, data_json FROM event_outbox WHERE event_key=?", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()
         self.assertEqual(row["created_at"], now)
         self.assertEqual(json.loads(row["data_json"])["completed_at"], completed_at)
         self.events.cleanup_expired(retention_seconds=86400)
         with self.events._db() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=?", ("evt_delayed_completion_0001",)).fetchone()["status"], "pending")
+            self.assertEqual(db.execute("SELECT count(*) FROM event_outbox WHERE event_key=?", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT status FROM event_deliveries WHERE event_id=(SELECT event_id FROM event_outbox WHERE event_key=?)", ("chatgpt.work_item.terminal:wi_12345678-1234-4234-8234-123456789abc",)).fetchone()["status"], "pending")
 
     def test_transactional_publisher_rejects_a_different_database(self):
         other_db = Path(self.tmp.name) / "other.sqlite3"
@@ -519,13 +547,12 @@ class WorkItemCompletionEventTests(unittest.TestCase):
         try:
             conn.execute("BEGIN IMMEDIATE")
             with self.assertRaisesRegex(ValueError, "same SQLite database"):
-                other_events.publish_job_completed_in_transaction(
+                other_events.publish_work_item_terminal_in_transaction(
                     conn,
                     tenant_id=self.principal.tenant_id,
                     principal_id=self.principal.principal_id,
-                    job_id="wi_12345678-1234-4234-8234-123456789abc",
-                    summary="done",
-                    event_id="evt_1234567890abcdef1234567890abcdef",
+                    work_item_id="wi_12345678-1234-4234-8234-123456789abc",
+                    status="completed",
                     completed_at="2026-11-28T12:00:00Z",
                 )
         finally:
