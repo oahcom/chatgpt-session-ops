@@ -199,6 +199,7 @@ class ChatGPTDirectClient:
         self.enable_async_harvest = bool(enable_async_harvest)
         self._completion_event_publisher = completion_event_publisher
         self._db_lock = threading.RLock()
+        self._job_waiters = threading.Condition()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._lifecycle_lock = threading.Lock()
         self._closed = False
@@ -1119,6 +1120,10 @@ class ChatGPTDirectClient:
             fh.write(prompt)
         return str(path)
 
+    def _notify_job_waiters(self) -> None:
+        with self._job_waiters:
+            self._job_waiters.notify_all()
+
     def _recover_queued_jobs(self):
         """Resubmit durable jobs accepted before the previous process stopped."""
         with self._connect() as conn:
@@ -1379,6 +1384,7 @@ class ChatGPTDirectClient:
                     except OSError as exc:
                         logger.warning("prompt_cleanup_failed job_id=%s exc=%s", job_id, type(exc).__name__)
                     conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=?", (job_id,))
+            self._notify_job_waiters()
 
     @staticmethod
     def _is_known_not_submitted(api, status):
@@ -1500,6 +1506,7 @@ class ChatGPTDirectClient:
                         error_code="OUTCOME_UNKNOWN",
                         outcome_unknown=True,
                     )
+            self._notify_job_waiters()
             return
         cooldown_until = self._harvest_account_cooldowns.get(account, 0.0)
         if cooldown_until > time.time():
@@ -1525,6 +1532,7 @@ class ChatGPTDirectClient:
                         error_code="OUTCOME_UNKNOWN",
                         outcome_unknown=True,
                     )
+            self._notify_job_waiters()
             logger.warning("chatgpt_harvest_timeout job_id=%s account=%s conv_id=%s attempts=%d", job_id, account, conversation_id, attempts)
             return
         try:
@@ -1578,6 +1586,7 @@ class ChatGPTDirectClient:
                                 response_chars=len(reply),
                                 outcome_unknown=False,
                             )
+                    self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
             backoff_s = min(20, 3 + attempts * 2)
@@ -1822,6 +1831,99 @@ class ChatGPTDirectClient:
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "job not found")
         return self._job_payload(row)
+
+    def wait_jobs(
+        self,
+        *,
+        principal_id,
+        tenant_id,
+        job_ids,
+        timeout_seconds=180,
+        wait_mode="all",
+        include_reply=True,
+    ):
+        started = time.monotonic()
+        if (
+            isinstance(job_ids, (str, bytes))
+            or not isinstance(job_ids, (list, tuple))
+            or not 1 <= len(job_ids) <= 16
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "job_ids must contain between 1 and 16 job IDs")
+        job_id_pattern = r"cgj_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+        if any(not isinstance(jid, str) or re.fullmatch(job_id_pattern, jid) is None for jid in job_ids):
+            raise SessionOpsError("INVALID_ARGUMENT", "job_ids contains an invalid job ID")
+        if len(set(job_ids)) != len(job_ids):
+            raise SessionOpsError("INVALID_ARGUMENT", "job_ids must contain unique job IDs")
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int) or not 1 <= timeout_seconds <= 240:
+            raise SessionOpsError("INVALID_ARGUMENT", "timeout_seconds must be an integer between 1 and 240")
+        if wait_mode not in ("all", "any"):
+            raise SessionOpsError("INVALID_ARGUMENT", "wait_mode must be all or any")
+        if not isinstance(include_reply, bool):
+            raise SessionOpsError("INVALID_ARGUMENT", "include_reply must be a boolean")
+
+        for jid in job_ids:
+            self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
+
+        deadline = started + timeout_seconds
+        terminal_states = frozenset(("succeeded", "failed"))
+        timed_out = False
+
+        with self._job_waiters:
+            while True:
+                snapshots = [
+                    self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
+                    for jid in job_ids
+                ]
+                terminal_count = sum(1 for j in snapshots if j["status"] in terminal_states)
+                completed = (terminal_count >= 1) if wait_mode == "any" else (terminal_count == len(job_ids))
+                if completed:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                self._job_waiters.wait(timeout=min(remaining, 1.0))
+
+        if include_reply and not timed_out:
+            for job in snapshots:
+                if job["status"] != "succeeded" or not job.get("conversation_id"):
+                    continue
+                if time.monotonic() - started >= 245.0:
+                    break
+                try:
+                    conversation = self.read_session(
+                        principal_id=principal_id,
+                        tenant_id=tenant_id,
+                        conversation_id=job["conversation_id"],
+                        limit=50,
+                    )
+                    messages = conversation.get("messages", [])
+                    if not isinstance(messages, list):
+                        continue
+                    latest_reply = None
+                    for message in reversed(messages):
+                        if (
+                            isinstance(message, dict)
+                            and message.get("role") == "assistant"
+                            and isinstance(message.get("content"), str)
+                        ):
+                            latest_reply = message["content"]
+                            break
+                    if latest_reply is None:
+                        continue
+                    truncated = len(latest_reply) > 32768
+                    job["latest_reply"] = latest_reply[:32768] if truncated else latest_reply
+                    job["reply_truncated"] = truncated
+                except Exception:
+                    continue
+
+        elapsed = time.monotonic() - started
+        return {
+            "timed_out": timed_out,
+            "wait_mode": wait_mode,
+            "elapsed_seconds": round(elapsed, 3),
+            "jobs": snapshots,
+        }
 
     @staticmethod
     def _job_payload(row):

@@ -145,6 +145,7 @@ TOOL_REQUIRED_SCOPES = {
     "chatgpt.session.create": (CHATGPT_SESSION_WRITE_SCOPE,),
     "chatgpt.session.list": (CHATGPT_SESSION_READ_SCOPE,),
     "chatgpt.job.get": (CHATGPT_SESSION_READ_SCOPE,),
+    "chatgpt.job.wait": (CHATGPT_SESSION_READ_SCOPE,),
 }
 
 
