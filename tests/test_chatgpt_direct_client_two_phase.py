@@ -81,9 +81,11 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             return [], False
 
         try:
+            def fake_api(account="acct1"):
+                return SimpleNamespace(account=account, live_tail_once=fake_live_tail, last_status=200, last_failure_status=None)
             with patch.object(client._cli, "send_prompt", side_effect=fake_send), \
                  patch.object(client._cli, "_scan_mapping", side_effect=fake_scan), \
-                 patch.object(client._cli.ChatGPTAPI, "live_tail_once", side_effect=fake_live_tail):
+                 patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api):
                 job = client.enqueue(
                     principal_id="p1",
                     tenant_id="t1",
@@ -106,7 +108,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 client.stop()
                 harvest_state["complete"] = True
                 with patch.object(client._cli, "_scan_mapping", side_effect=fake_scan), \
-                     patch.object(client._cli.ChatGPTAPI, "live_tail_once", side_effect=fake_live_tail):
+                     patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api):
                     restarted = ChatGPTDirectClient(
                         self.db_path,
                         repository_root=Path(__file__).resolve().parents[1],
@@ -162,7 +164,9 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             return 200, "/tmp/r", SimpleNamespace(reply_complete=True, send_truncated=False)
 
         try:
-            with patch.object(client._cli, "send_prompt", side_effect=fake_send), patch.object(client._cli.ChatGPTAPI, "live_tail_once", return_value=(None, None, 0, "skip")):
+            def fake_api2(account="acct1"):
+                return SimpleNamespace(account=account, live_tail_once=lambda *a, **k: (None, None, 0, "skip"), last_status=200, last_failure_status=None)
+            with patch.object(client._cli, "send_prompt", side_effect=fake_send), patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api2):
                 j1 = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.send", idempotency_key="22222222-2222-4222-8222-222222222201", arguments={"conversation_id": c1, "prompt": "hi1"})
                 j2 = client.enqueue(principal_id="p1", tenant_id="t1", operation="session.send", idempotency_key="22222222-2222-4222-8222-222222222202", arguments={"conversation_id": c2, "prompt": "hi2"})
                 self.assertTrue(both_entered.wait(timeout=3.0), "Cross-account submits did not run concurrently!")
