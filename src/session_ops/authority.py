@@ -517,7 +517,7 @@ def _row_to_work_item(row: sqlite3.Row) -> WorkItem:
     return item
 
 
-def _work_item_from_create_receipt(result: dict) -> WorkItem:
+def _work_item_from_receipt(result: dict) -> WorkItem:
     """Rebuild a WorkItem from the JSON-safe create operation receipt."""
     repository_full_name = result.get("github_repository_full_name")
     issue_number = result.get("github_issue_number")
@@ -1236,7 +1236,7 @@ class SecureWorkItemStore:
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return _work_item_from_create_receipt(replay)
+                return _work_item_from_receipt(replay)
 
             # Keep WorkItem and owner creation in this same transaction.
             # Calling the raw store here would open a second SQLite connection
@@ -1435,7 +1435,7 @@ class SecureWorkItemStore:
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return WorkItem(**replay)
+                return _work_item_from_receipt(replay)
             row = conn.execute(
                 "SELECT status, updated_at FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
@@ -1626,7 +1626,7 @@ class SecureWorkItemStore:
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
-                return WorkItem(**replay)
+                return _work_item_from_receipt(replay)
             row = conn.execute(
                 "SELECT status FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
