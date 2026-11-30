@@ -164,7 +164,12 @@ def _post_public_https(
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError("callback request exceeded its total deadline")
-    request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+    request_headers = dict(headers)
+    if not any(key.lower() == "user-agent" for key in request_headers):
+        request_headers["User-Agent"] = "chatgpt-session-ops-events/0.1"
+    request = urllib.request.Request(
+        url, data=body, headers=request_headers, method="POST"
+    )
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, response_headers, newurl):
