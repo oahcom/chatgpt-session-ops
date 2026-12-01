@@ -133,6 +133,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
           CREATE TABLE chatgpt_session_owners(conversation_id TEXT,tenant_id TEXT,principal_id TEXT,account TEXT,created_at TEXT);
           CREATE TABLE session_links(link_id TEXT,session_id TEXT,work_item_id TEXT,unlinked_at TEXT);
           CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT,principal_id TEXT,operation TEXT,status TEXT,phase TEXT,conversation_id TEXT,resolved_account TEXT,harvest_attempts INTEGER,base_asst_count INTEGER,result_json TEXT,completed_at TEXT,arguments_json TEXT,harvest_after TEXT);
+          CREATE TABLE chatgpt_session_send_attempts(job_id TEXT PRIMARY KEY, state TEXT, updated_at TEXT);
           CREATE TABLE chatgpt_memory_harvests(job_id TEXT PRIMARY KEY,work_item_id TEXT,session_id TEXT,idempotency_key TEXT UNIQUE,payload_digest TEXT,payload_json TEXT,status TEXT,memory_id TEXT,request_id TEXT,updated_at TEXT);
         ''')
         conn.execute('INSERT INTO work_item_owners VALUES(?,?,?)', (self.wid,self.tenant,self.principal))
