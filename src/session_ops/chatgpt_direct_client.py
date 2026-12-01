@@ -365,6 +365,7 @@ class ChatGPTDirectClient:
         self._harvest_rate_limit_lock = threading.Lock()
         self._harvest_get_locks: dict[str, threading.Lock] = {}
         self._harvest_account_cooldowns: dict[str, float] = {}
+        self._harvest_account_last_get: dict[str, float] = {}
         self._harvest_account_429_strikes: dict[str, int] = {}
         # Generation counts 429 events, allowing stale successful GETs to be ignored.
         self._harvest_account_429_generations: dict[str, int] = {}
@@ -3186,14 +3187,22 @@ class ChatGPTDirectClient:
                 ack_conv_id = result["conversation_id"]
                 ack_account = result["account"]
                 now_ts = _now()
+                now_epoch = time.time()
                 cooldown_until = self._get_harvest_cooldown_until(ack_account)
-                harvest_after = (
-                    self._format_harvest_after(
+                if cooldown_until > now_epoch:
+                    harvest_after = self._format_harvest_after(
                         cooldown_until + self._jitter_fn(0.5, 3.0)
                     )
-                    if cooldown_until > time.time()
-                    else now_ts
-                )
+                else:
+                    initial_delay = self._get_harvest_initial_delay_seconds()
+                    pacing_until = self._get_harvest_pacing_until(ack_account)
+                    target_epoch = max(now_epoch + initial_delay, pacing_until)
+                    if target_epoch > now_epoch:
+                        if pacing_until > now_epoch + initial_delay:
+                            target_epoch += self._jitter_fn(0.2, 1.0)
+                        harvest_after = self._format_harvest_after(target_epoch)
+                    else:
+                        harvest_after = now_ts
                 with self._db_lock, self._connect() as conn:
                     conn.execute(
                         """UPDATE chatgpt_jobs
@@ -4102,12 +4111,12 @@ class ChatGPTDirectClient:
         elapsed = max(0.0, float(elapsed_seconds))
 
         if elapsed < 60.0:
-            early = (2.0, 3.0, 4.0, 5.0, 5.0, 6.0)
+            early = (4.0, 5.0, 6.0, 7.0, 8.0, 10.0)
             delay = early[min(attempts - 1, len(early) - 1)]
         elif elapsed < 120.0:
-            delay = min(12.0, 6.0 + (attempts - 6) * 0.5)
+            delay = min(14.0, 8.0 + (attempts - 6) * 0.5)
         elif elapsed < 180.0:
-            delay = min(12.0, 8.0 + (attempts - 12) * 0.5)
+            delay = min(15.0, 10.0 + (attempts - 12) * 0.5)
         else:
             delay = min(20.0, 10.0 + (attempts - 18) * 0.5)
 
@@ -4141,8 +4150,60 @@ class ChatGPTDirectClient:
         return cooldown_until, cooldown_seconds
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
+        lock = getattr(self, "_harvest_rate_limit_lock", None)
+        cooldowns = getattr(self, "_harvest_account_cooldowns", None)
+        if lock is None or cooldowns is None:
+            return 0.0
+        with lock:
+            return cooldowns.get(account, 0.0)
+
+    def _get_harvest_account_min_interval_seconds(self) -> float:
+        raw = getattr(
+            self,
+            "_harvest_account_min_interval_seconds",
+            os.getenv("SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC", "4.5"),
+        )
+        try:
+            value = float(raw)
+            if not math.isfinite(value):
+                return 4.5
+        except (TypeError, ValueError, OverflowError):
+            return 4.5
+        return max(0.0, min(value, 60.0))
+
+    def _get_harvest_initial_delay_seconds(self) -> float:
+        raw = getattr(
+            self,
+            "_harvest_initial_delay_seconds",
+            os.getenv("SO_MCP_HARVEST_INITIAL_DELAY_SEC", "4.0"),
+        )
+        try:
+            value = float(raw)
+            if not math.isfinite(value):
+                return 4.0
+        except (TypeError, ValueError, OverflowError):
+            return 4.0
+        return max(0.0, min(value, 60.0))
+
+    def _record_harvest_account_get(
+        self, account: str, at_epoch: float | None = None
+    ) -> float:
+        ts = time.time() if at_epoch is None else float(at_epoch)
         with self._harvest_rate_limit_lock:
-            return self._harvest_account_cooldowns.get(account, 0.0)
+            prev = self._harvest_account_last_get.get(account, 0.0)
+            if ts > prev:
+                self._harvest_account_last_get[account] = ts
+            return self._harvest_account_last_get[account]
+
+    def _get_harvest_pacing_until(self, account: str) -> float:
+        min_interval = self._get_harvest_account_min_interval_seconds()
+        if min_interval <= 0.0:
+            return 0.0
+        with self._harvest_rate_limit_lock:
+            last_get = self._harvest_account_last_get.get(account, 0.0)
+        if last_get <= 0.0:
+            return 0.0
+        return last_get + min_interval
 
     def _get_harvest_get_lock(self, account: str) -> threading.Lock:
         with self._locks_guard:
@@ -4183,7 +4244,9 @@ class ChatGPTDirectClient:
                         """SELECT * FROM chatgpt_jobs
                            WHERE status='running' AND phase='harvesting'
                              AND (harvest_after IS NULL OR harvest_after <= ?)
-                           ORDER BY submitted_at ASC, created_at ASC
+                           ORDER BY COALESCE(harvest_after, submitted_at, created_at) ASC,
+                                    submitted_at ASC,
+                                    created_at ASC
                            LIMIT 10""",
                         (now_ts,),
                     ).fetchall()
@@ -4316,32 +4379,55 @@ class ChatGPTDirectClient:
                     (next_ts, job_id),
                 )
             return
+        pacing_until = self._get_harvest_pacing_until(account)
+        if pacing_until > time.time():
+            next_ts = self._format_harvest_after(
+                pacing_until + self._jitter_fn(0.2, 1.0)
+            )
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                    (next_ts, job_id),
+                )
+            logger.debug(
+                "chatgpt_harvest_paced job_id=%s account=%s conv_id=%s next=%s",
+                job_id, account, conversation_id, next_ts,
+            )
+            return
         if is_session_create:
             self._harvest_session_create_one(row, attempts, elapsed_seconds)
             return
         try:
             api = self._cli.ChatGPTAPI(account=account)
             deferred_cooldown_until = None
+            deferred_pacing_until = None
             rate_limit_result = None
             with self._get_harvest_get_lock(account):
                 cooldown_until = self._get_harvest_cooldown_until(account)
                 if cooldown_until > time.time():
                     deferred_cooldown_until = cooldown_until
                 else:
-                    rate_limit_gen = self._get_harvest_rate_limit_generation(account)
-                    _tail, raw, status, _err = api.live_tail_once(
-                        conversation_id,
-                        timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-                    )
-                    if status == 429:
-                        # Publish the cooldown before releasing the per-account GET lock.
-                        rate_limit_result = self._record_harvest_rate_limit(
-                            account, getattr(api, "last_failure_retry_after", None)
-                        )
-                    elif status == 200:
-                        self._clear_harvest_rate_limit_strikes(
-                            account, rate_limit_gen
-                        )
+                    pacing_until = self._get_harvest_pacing_until(account)
+                    if pacing_until > time.time():
+                        deferred_pacing_until = pacing_until
+                    else:
+                        rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                        try:
+                            _tail, raw, status, _err = api.live_tail_once(
+                                conversation_id,
+                                timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                            )
+                        finally:
+                            self._record_harvest_account_get(account)
+                        if status == 429:
+                            # Publish the cooldown before releasing the per-account GET lock.
+                            rate_limit_result = self._record_harvest_rate_limit(
+                                account, getattr(api, "last_failure_retry_after", None)
+                            )
+                        elif status == 200:
+                            self._clear_harvest_rate_limit_strikes(
+                                account, rate_limit_gen
+                            )
 
             if deferred_cooldown_until is not None:
                 next_ts = self._format_harvest_after(
@@ -4352,6 +4438,21 @@ class ChatGPTDirectClient:
                         "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
                         (next_ts, job_id),
                     )
+                return
+
+            if deferred_pacing_until is not None:
+                next_ts = self._format_harvest_after(
+                    deferred_pacing_until + self._jitter_fn(0.2, 1.0)
+                )
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                        (next_ts, job_id),
+                    )
+                logger.debug(
+                    "chatgpt_harvest_paced job_id=%s account=%s conv_id=%s next=%s",
+                    job_id, account, conversation_id, next_ts,
+                )
                 return
 
             if rate_limit_result is not None:
@@ -4890,10 +4991,13 @@ class ChatGPTDirectClient:
                 with self._get_harvest_get_lock(account):
                     if self._get_harvest_cooldown_until(account) <= time.time():
                         rate_limit_gen = self._get_harvest_rate_limit_generation(account)
-                        _ht, hist_raw, hist_status, _he = api.live_tail_once(
-                            conversation_id,
-                            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-                        )
+                        try:
+                            _ht, hist_raw, hist_status, _he = api.live_tail_once(
+                                conversation_id,
+                                timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                            )
+                        finally:
+                            self._record_harvest_account_get(account)
                         if hist_status == 429:
                             hist_cooldown_until, _cooldown_seconds = (
                                 self._record_harvest_rate_limit(
