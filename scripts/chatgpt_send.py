@@ -4451,6 +4451,131 @@ _PROXY_CACHE = {}
 _PROXY_CACHE_FILE_SIGNATURE = object()
 _UNSET = object()
 
+# Multi-proxy failover state is deliberately process-local.  monotonic()
+# prevents wall-clock adjustments from extending or shortening cooldowns.
+import threading as _proxy_threading
+import time as _proxy_time
+import math as _proxy_math
+
+_PROXY_COOLDOWN_SECONDS = 300.0
+_PROXY_COOLDOWN_MAX_SECONDS = 3600.0
+_PROXY_COOLDOWNS = {}
+_PROXY_COOLDOWNS_LOCK = _proxy_threading.RLock()
+
+
+def _sanitize_proxy_url(url):
+    """Return a proxy URL without username/password credentials."""
+    if not isinstance(url, str):
+        return "<invalid-proxy-url>"
+    try:
+        parts = urllib.parse.urlsplit(
+            url if "://" in url else "http://" + url
+        )
+        hostname = parts.hostname
+        if not hostname:
+            return "<invalid-proxy-url>"
+        if ":" in hostname and not hostname.startswith("["):
+            hostname = "[" + hostname + "]"
+        try:
+            port = parts.port
+        except ValueError:
+            port = None
+        netloc = hostname
+        if port is not None:
+            netloc += ":%d" % port
+        scheme = parts.scheme.lower()
+        if scheme == "http" and "://" not in url:
+            return netloc
+        return urllib.parse.urlunsplit(
+            (scheme, netloc, parts.path, parts.query, parts.fragment)
+        )
+    except Exception:
+        return "<invalid-proxy-url>"
+
+
+def _proxy_cooldown_reset():
+    """Clear failover state. Intended for tests and controlled recovery."""
+    with _PROXY_COOLDOWNS_LOCK:
+        _PROXY_COOLDOWNS.clear()
+    _invalidate_proxy_cache()
+
+
+def _proxy_cooldown_remaining(url, now=None):
+    """Return remaining cooldown seconds, or zero when the URL is healthy."""
+    if not url:
+        return 0.0
+    if now is None:
+        now = _proxy_time.monotonic()
+    with _PROXY_COOLDOWNS_LOCK:
+        expires = _PROXY_COOLDOWNS.get(url)
+        if expires is None:
+            return 0.0
+        remaining = expires - now
+        if remaining <= 0:
+            _PROXY_COOLDOWNS.pop(url, None)
+            return 0.0
+        return remaining
+
+
+def _proxy_mark_cooldown(url, reason="proxy failure", duration=None):
+    """Temporarily suppress a failed proxy and invalidate its cached choice."""
+    if not url:
+        return
+    if (
+        duration is None
+        or isinstance(duration, bool)
+    ):
+        duration = _PROXY_COOLDOWN_SECONDS
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError, OverflowError):
+        duration = _PROXY_COOLDOWN_SECONDS
+    if not _proxy_math.isfinite(duration):
+        duration = _PROXY_COOLDOWN_SECONDS
+    duration = max(0.0, duration)
+    duration = min(duration, _PROXY_COOLDOWN_MAX_SECONDS)
+    if duration <= 0:
+        return
+    with _PROXY_COOLDOWNS_LOCK:
+        _PROXY_COOLDOWNS[url] = _proxy_time.monotonic() + duration
+    _invalidate_proxy_cache()
+    print(
+        "代理进入冷却 %.0f 秒：%s（%s）"
+        % (duration, _sanitize_proxy_url(url), reason),
+        file=sys.stderr,
+        flush=True,
+    )
+
+
+def _proxy_config_candidates(cfg):
+    """Validate and return the ordered proxy.json candidate list."""
+    primary = normalize_proxy(cfg.get("url") or "")
+    fallback = cfg.get("fallback_urls", [])
+    if not isinstance(fallback, list):
+        raise ValueError("proxy.json 的 fallback_urls 必须是字符串数组")
+    candidates = [primary] if primary else []
+    seen = set(candidates)
+    for index, raw in enumerate(fallback):
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(
+                "proxy.json 的 fallback_urls[%d] 必须是非空字符串" % index
+            )
+        try:
+            candidate = normalize_proxy(raw)
+        except ValueError as exc:
+            raise ValueError(
+                "proxy.json 的 fallback_urls[%d] 非法：%s"
+                % (index, _sanitize_proxy_url(raw))
+            ) from None
+        if not candidate:
+            raise ValueError(
+                "proxy.json 的 fallback_urls[%d] 不能为空" % index
+            )
+        if candidate not in seen:
+            candidates.append(candidate)
+            seen.add(candidate)
+    return candidates
+
 
 def _proxy_file_signature():
     try:
@@ -4553,10 +4678,16 @@ def resolve_proxy_info(refresh=False):
     signature = _proxy_file_signature()
     if refresh or signature != _PROXY_CACHE_FILE_SIGNATURE:
         _invalidate_proxy_cache(signature)
-    if _PROXY_CACHE and not refresh:
-        return dict(_PROXY_CACHE)
+    if _PROXY_CACHE and not refresh and not _PROXY_CACHE.get("_multi_proxy"):
+        cached_url = _PROXY_CACHE.get("url") or ""
+        if (
+            cached_url
+            and _proxy_cooldown_remaining(cached_url) == 0
+        ):
+            return dict(_PROXY_CACHE)
     cfg = load_proxy_config()
     url, source = "", ""
+    multi_proxy = False
     for key in ("CHATGPT_PROXY", "CHATGPT_PROXY_URL"):
         if os.environ.get(key):
             try:
@@ -4566,8 +4697,57 @@ def resolve_proxy_info(refresh=False):
                 raise SystemExit(3)
             break
     if not url and cfg.get("url"):
-        url, source = normalize_proxy(cfg["url"]), "proxy.json"
-    if not url:
+        candidates = _proxy_config_candidates(cfg)
+        multi_proxy = len(candidates) > 1
+        if not multi_proxy:
+            # Backwards compatibility: the historical single-URL path must
+            # not perform an additional TCP/TLS probe.
+            if candidates:
+                candidate = candidates[0]
+                remaining = _proxy_cooldown_remaining(candidate)
+                if remaining > 0:
+                    print(
+                        "跳过冷却中的代理 %s（剩余 %.0f 秒）"
+                        % (_sanitize_proxy_url(candidate), remaining),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    url, source = candidate, "proxy.json"
+        else:
+            now = _proxy_time.monotonic()
+            for candidate in candidates:
+                remaining = _proxy_cooldown_remaining(candidate, now)
+                if remaining > 0:
+                    print(
+                        "跳过冷却中的代理 %s（剩余 %.0f 秒）"
+                        % (_sanitize_proxy_url(candidate), remaining),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                ok, why = _proxy_alive(
+                    candidate, timeout=cfg.get("autodetect_timeout", 5)
+                )
+                if not ok:
+                    _proxy_mark_cooldown(
+                        candidate, "TCP/TLS 探测失败：%s" % why
+                    )
+                    continue
+                # A concurrent repair/403 handler may have cooled this
+                # candidate while the network probe was running. Recheck
+                # using a fresh monotonic timestamp before selecting it.
+                if _proxy_cooldown_remaining(candidate) > 0:
+                    continue
+                url, source = candidate, "proxy.json"
+                break
+    # An explicit proxy.json URL is authoritative. If every configured
+    # candidate is unhealthy or cooling down, do not silently resurrect the
+    # primary through inherited proxy environment variables or autodetect.
+    # This is particularly important for geo-blocked egress: autodetect may
+    # discover the same local listener that produced the original 403.
+    file_proxy_configured = bool(cfg.get("url"))
+    if not url and not file_proxy_configured:
         for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY",
                     "all_proxy", "ALL_PROXY"):
             v = os.environ.get(key)
@@ -4577,7 +4757,7 @@ def resolve_proxy_info(refresh=False):
                 except ValueError:
                     continue
                 break
-    if not url and cfg.get("autodetect", True):
+    if not url and not file_proxy_configured and cfg.get("autodetect", True):
         ports = cfg.get("autodetect_ports") or PROXY_AUTODETECT_PORTS
         probe = cfg.get("autodetect_probe", True)
         for p in ports:
@@ -4597,7 +4777,12 @@ def resolve_proxy_info(refresh=False):
                     continue
             url, source = cand, "autodetect:%d" % p
             break
-    _PROXY_CACHE.update({"url": url, "source": source, "config": cfg})
+    _PROXY_CACHE.update({
+        "url": url,
+        "source": source,
+        "config": cfg,
+        "_multi_proxy": multi_proxy,
+    })
     return _PROXY_CACHE
 
 
@@ -5463,6 +5648,9 @@ class ChatGPTAPI:
     def repair_proxy(self):
         """代理问题跟进修复：重新探测出口并重建 opener。返回新出口 url（可能为空）。"""
         print("定性=代理/网络问题 —— 重新探测出口并重建连接（不盲等）", flush=True)
+        failed_url = self.proxy or ""
+        if failed_url:
+            _proxy_mark_cooldown(failed_url, "repair_proxy transport failure")
         try:
             info = resolve_proxy_info(refresh=True)
             url = info.get("url") or ""
@@ -5471,7 +5659,11 @@ class ChatGPTAPI:
         self.proxy = url
         if url:
             self._opener = build_opener_for(url, CTX)
-            print("代理已切换/恢复：%s（%s）" % (url, info.get("source")), flush=True)
+            print(
+                "代理已切换/恢复：%s（%s）"
+                % (_sanitize_proxy_url(url), info.get("source")),
+                flush=True,
+            )
         else:
             print("代理探测仍无可用出口，需人工跟进代理工具（--proxy-check 诊断）", flush=True)
         return url
@@ -9617,6 +9809,20 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         return "PRE_SUBMIT_DEPENDENCY_UNAVAILABLE", None
 
     if failure_stage == "requirements" and status == 403:
+        # Requirements preflight 403 is an egress-level signal: the current
+        # proxy may be geo-blocked even when its TCP/TLS probe succeeds.
+        # Cool down this URL so the next account/create attempt can use the
+        # next configured candidate. Invalid-PoW failures never reach here.
+        failed_proxy = getattr(api, "proxy", "") or ""
+        if not failed_proxy:
+            try:
+                failed_proxy = resolve_proxy_info().get("url") or ""
+            except (SystemExit, ValueError):
+                failed_proxy = ""
+        if failed_proxy:
+            _proxy_mark_cooldown(
+                failed_proxy, "REQUIREMENTS_PREFLIGHT_403"
+            )
         _invalidate_proxy_cache()
         # L1 decision B: a requirements preflight 403 is an attempted
         # account for this create only. Record the pre-POST failure and let
