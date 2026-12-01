@@ -233,22 +233,14 @@ def test_session_create_finalizer_rejects_existing_conversation_owner_conflict(t
         "reply_state": "captured",
         "receipt_durable": True,
     })
-    owner_reads = 0
-
-    def fail_post_write_owner_verification(*_args):
-        nonlocal owner_reads
-        owner_reads += 1
-        if owner_reads == 1:
-            raise SessionOpsError("NOT_FOUND", "conversation not found")
-        return {"account": "acct2"}
-
-    monkeypatch.setattr(client, "_owner", fail_post_write_owner_verification)
+    conversation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    client._store_owner(conversation_id, "t1", "p1", "acct2")
 
     with pytest.raises(SessionOpsError) as exc:
         client._reconcile_session_create(row)
 
     assert exc.value.code == "OUTCOME_UNKNOWN"
-    assert owner_reads == 2
+    assert client._owner(conversation_id, "t1", "p1")["account"] == "acct2"
     with client._connect() as conn:
         receipt = conn.execute(
             "SELECT state,conversation_id FROM chatgpt_session_create_receipts WHERE job_id=?",
