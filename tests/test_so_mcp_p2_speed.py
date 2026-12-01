@@ -259,6 +259,113 @@ class TestHarvestTermination(ClientTestCase):
         self.assertFalse(loop_thread.is_alive())
         self.assertGreaterEqual(harvest_calls, 2)
 
+    def test_harvest_due_partial_index_exists(self):
+        client = self.make_client(enable_async_harvest=False)
+        with client._connect() as conn:
+            row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_chatgpt_jobs_harvest_due'"
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertIn("WHERE status='running' AND phase='harvesting'", row["sql"])
+
+    def test_harvest_loop_runs_multiple_accounts_concurrently_without_starvation(self):
+        import threading
+
+        client = self.make_client(enable_async_harvest=False)
+        base = datetime.now(timezone.utc) - timedelta(seconds=120)
+        with client._db_lock, client._connect() as conn:
+            # Insert 12 earlier due jobs on acct1 (> old LIMIT 10) plus 1 later due job on acct2.
+            for idx in range(12):
+                ts = (base + timedelta(seconds=idx)).isoformat(timespec="seconds").replace("+00:00", "Z")
+                conn.execute(
+                    """INSERT INTO chatgpt_jobs (
+                        job_id, tenant_id, principal_id, operation,
+                        idempotency_key, status, conversation_id,
+                        requested_account, resolved_account, created_at,
+                        started_at, submitted_at, harvest_after,
+                        harvest_attempts, phase, outcome_unknown
+                    ) VALUES (
+                        ?, 't1', 'p1', 'session.send',
+                        ?, 'running', ?, 'auto', 'acct1', ?,
+                        ?, ?, ?, 0, 'harvesting', 0
+                    )""",
+                    (
+                        f"job-acct1-{idx:02d}",
+                        f"key-acct1-{idx:02d}",
+                        self.CONV,
+                        ts,
+                        ts,
+                        ts,
+                        ts,
+                    ),
+                )
+            ts_acct2 = (base + timedelta(seconds=30)).isoformat(timespec="seconds").replace("+00:00", "Z")
+            conn.execute(
+                """INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, conversation_id,
+                    requested_account, resolved_account, created_at,
+                    started_at, submitted_at, harvest_after,
+                    harvest_attempts, phase, outcome_unknown
+                ) VALUES (
+                    'job-acct2-00', 't1', 'p1', 'session.send',
+                    'key-acct2-00', 'running', ?, 'auto', 'acct2', ?,
+                    ?, ?, ?, 0, 'harvesting', 0
+                )""",
+                (self.CONV, ts_acct2, ts_acct2, ts_acct2, ts_acct2),
+            )
+
+        acct1_entered = threading.Event()
+        release_acct1 = threading.Event()
+        acct2_entered = threading.Event()
+        state_lock = threading.Lock()
+        acct1_active = 0
+        acct1_max_concurrent = 0
+
+        def fake_harvest_one(row):
+            nonlocal acct1_active, acct1_max_concurrent
+            account = row["resolved_account"]
+            job_id = row["job_id"]
+            if account == "acct1":
+                with state_lock:
+                    acct1_active += 1
+                    acct1_max_concurrent = max(acct1_max_concurrent, acct1_active)
+                try:
+                    acct1_entered.set()
+                    release_acct1.wait(timeout=3.0)
+                    with client._db_lock, client._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET status='succeeded', phase='completed' WHERE job_id=?",
+                            (job_id,),
+                        )
+                finally:
+                    with state_lock:
+                        acct1_active -= 1
+            elif account == "acct2":
+                with client._db_lock, client._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='succeeded', phase='completed' WHERE job_id=?",
+                        (job_id,),
+                    )
+                acct2_entered.set()
+
+        client._harvest_one = fake_harvest_one
+        loop_thread = threading.Thread(target=client._harvest_loop, daemon=True)
+        loop_thread.start()
+        try:
+            self.assertTrue(acct1_entered.wait(timeout=2.0), "acct1 harvest did not start")
+            self.assertTrue(
+                acct2_entered.wait(timeout=2.0),
+                "acct2 harvest was starved or blocked by acct1",
+            )
+            self.assertEqual(acct1_max_concurrent, 1)
+        finally:
+            release_acct1.set()
+            client.stop(wait_timeout=3.0)
+            loop_thread.join(timeout=3.0)
+        self.assertFalse(loop_thread.is_alive())
+        self.assertFalse(client.shutdown_timed_out)
+
 
 def time_value():
     import time

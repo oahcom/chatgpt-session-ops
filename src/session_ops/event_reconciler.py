@@ -7,27 +7,79 @@ GET-only reconciliation path after revalidating the durable receipt.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import logging
+import math
+import os
 import sqlite3
 from typing import Any
 
 
 logger = logging.getLogger("so-mcp.event-reconciler")
 
+DEFAULT_RECONCILE_MAX_AGE_SECONDS = 7200.0
+
+
+def _resolve_reconcile_max_age_seconds(override: float | None = None) -> float:
+    """Return max age in seconds for reconciling OUTCOME_UNKNOWN jobs (<=0 disables)."""
+    if override is not None:
+        try:
+            value = float(override)
+        except (TypeError, ValueError, OverflowError):
+            return DEFAULT_RECONCILE_MAX_AGE_SECONDS
+        if not math.isfinite(value):
+            return DEFAULT_RECONCILE_MAX_AGE_SECONDS
+        return max(0.0, value)
+    raw = os.environ.get("SO_MCP_RECONCILE_MAX_AGE_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_RECONCILE_MAX_AGE_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_RECONCILE_MAX_AGE_SECONDS
+    if not math.isfinite(value):
+        return DEFAULT_RECONCILE_MAX_AGE_SECONDS
+    return max(0.0, value)
+
 
 class EventReconciler:
     """Requeue only fully checkpointed OUTCOME_UNKNOWN submissions."""
 
-    def __init__(self, client: Any, *, batch_size: int = 32) -> None:
+    def __init__(
+        self,
+        client: Any,
+        *,
+        batch_size: int = 32,
+        max_age_seconds: float | None = None,
+    ) -> None:
         if isinstance(batch_size, bool) or not isinstance(batch_size, int):
             raise ValueError("batch_size must be an integer")
         if not 1 <= batch_size <= 256:
             raise ValueError("batch_size must be in 1..256")
+        if max_age_seconds is not None:
+            if isinstance(max_age_seconds, bool) or not isinstance(
+                max_age_seconds, (int, float)
+            ):
+                raise ValueError("max_age_seconds must be a number")
+            if not math.isfinite(float(max_age_seconds)) or float(max_age_seconds) < 0:
+                raise ValueError("max_age_seconds must be >= 0")
         self.client = client
         self.batch_size = batch_size
+        self.max_age_seconds = max_age_seconds
 
     @staticmethod
-    def _eligible_job_ids(conn: sqlite3.Connection, limit: int) -> list[str]:
+    def _eligible_job_ids(
+        conn: sqlite3.Connection,
+        limit: int,
+        *,
+        max_age_seconds: float | None = None,
+    ) -> list[str]:
+        effective_max_age = _resolve_reconcile_max_age_seconds(max_age_seconds)
+        cutoff_ts: str | None = None
+        if effective_max_age > 0.0:
+            cutoff_ts = (
+                datetime.now(timezone.utc) - timedelta(seconds=effective_max_age)
+            ).isoformat(timespec="seconds").replace("+00:00", "Z")
         rows = conn.execute(
             """
             SELECT candidates.job_id
@@ -41,6 +93,7 @@ class EventReconciler:
                   AND j.status = 'failed'
                   AND j.outcome_unknown = 1
                   AND j.prompt_path IS NOT NULL
+                  AND (? IS NULL OR j.created_at >= ?)
                   AND r.state = 'OUTCOME_UNKNOWN'
                   AND r.account IS NOT NULL
                   AND r.account != ''
@@ -63,6 +116,7 @@ class EventReconciler:
                   AND j.status = 'failed'
                   AND j.outcome_unknown = 1
                   AND j.prompt_path IS NOT NULL
+                  AND (? IS NULL OR j.created_at >= ?)
                   AND r.state = 'OUTCOME_UNKNOWN'
                   AND r.account IS NOT NULL
                   AND r.account != ''
@@ -76,7 +130,7 @@ class EventReconciler:
             ORDER BY candidates.created_at, candidates.job_id
             LIMIT ?
             """,
-            (limit,),
+            (cutoff_ts, cutoff_ts, cutoff_ts, cutoff_ts, limit),
         ).fetchall()
         return [row["job_id"] for row in rows]
 
@@ -153,7 +207,11 @@ class EventReconciler:
                 conn = client._connect()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
-                    candidates = self._eligible_job_ids(conn, self.batch_size)
+                    candidates = self._eligible_job_ids(
+                        conn,
+                        self.batch_size,
+                        max_age_seconds=self.max_age_seconds,
+                    )
                     for job_id in candidates:
                         if self._requeue_if_still_eligible(conn, job_id):
                             job_ids.append(job_id)

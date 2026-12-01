@@ -370,6 +370,9 @@ class ChatGPTDirectClient:
         self._harvest_account_429_strikes: dict[str, int] = {}
         # Generation counts 429 events, allowing stale successful GETs to be ignored.
         self._harvest_account_429_generations: dict[str, int] = {}
+        self._harvest_in_flight_lock = threading.Lock()
+        self._harvest_in_flight_accounts: set[str] = set()
+        self._harvest_executor: ThreadPoolExecutor | None = None
         self._harvest_thread: threading.Thread | None = None
         self._emergency_unavailable_accounts = set()
         self._emergency_quarantine_deadlines = {}
@@ -398,6 +401,10 @@ class ChatGPTDirectClient:
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
             if self.enable_async_harvest:
+                self._harvest_executor = ThreadPoolExecutor(
+                    max_workers=min(8, max(2, int(self.max_workers))),
+                    thread_name_prefix="chatgpt-harvest-worker",
+                )
                 self._harvest_thread = threading.Thread(
                     target=self._harvest_loop,
                     name="chatgpt-harvest",
@@ -412,6 +419,9 @@ class ChatGPTDirectClient:
                 executor = getattr(self, "_executor", None)
                 if executor is not None:
                     executor.shutdown(wait=True, cancel_futures=True)
+                harvest_executor = getattr(self, "_harvest_executor", None)
+                if harvest_executor is not None:
+                    harvest_executor.shutdown(wait=True, cancel_futures=True)
             finally:
                 try:
                     self._release_process_lock()
@@ -508,6 +518,30 @@ class ChatGPTDirectClient:
                         "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
                         bounded_timeout,
                     )
+            with self._lifecycle_lock:
+                harvest_executor = self._harvest_executor
+            if harvest_executor is not None:
+                if wait_timeout is None:
+                    harvest_executor.shutdown(wait=True, cancel_futures=True)
+                else:
+                    harvest_executor.shutdown(wait=False, cancel_futures=True)
+                    harvest_threads = list(getattr(harvest_executor, "_threads", ()))
+                    for thread in harvest_threads:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        if thread.is_alive():
+                            thread.join(timeout=remaining)
+                    alive_harvest_workers = [
+                        t for t in harvest_threads if t.is_alive()
+                    ]
+                    if alive_harvest_workers:
+                        self._shutdown_timed_out = True
+                        logger.warning(
+                            "chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d",
+                            bounded_timeout,
+                            len(alive_harvest_workers),
+                        )
         finally:
             try:
                 self._release_process_lock()
@@ -1128,6 +1162,11 @@ class ChatGPTDirectClient:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN submitted_at TEXT")
             if "base_asst_count" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN base_asst_count INTEGER")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_harvest_due "
+                "ON chatgpt_jobs(status, phase, harvest_after, created_at) "
+                "WHERE status='running' AND phase='harvesting'"
+            )
 
             attempt_columns = {
                 row["name"]
@@ -4384,6 +4423,32 @@ class ChatGPTDirectClient:
             math.ceil(target_epoch), tz=timezone.utc
         ).isoformat(timespec="seconds").replace("+00:00", "Z")
 
+    def _get_harvest_executor(self) -> ThreadPoolExecutor | None:
+        with self._lifecycle_lock:
+            if self._closed:
+                return None
+            if self._harvest_executor is None:
+                self._harvest_executor = ThreadPoolExecutor(
+                    max_workers=min(8, max(2, int(self.max_workers))),
+                    thread_name_prefix="chatgpt-harvest-worker",
+                )
+            return self._harvest_executor
+
+    def _run_harvest_one(self, account_key: str, row: Any) -> None:
+        try:
+            if not self._closed:
+                self._harvest_one(row)
+        except Exception:
+            logger.exception(
+                "chatgpt_harvest_worker_error job_id=%s account=%s",
+                row["job_id"],
+                row["resolved_account"],
+            )
+        finally:
+            with self._harvest_in_flight_lock:
+                self._harvest_in_flight_accounts.discard(account_key)
+            self._harvest_wakeup.set()
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
@@ -4399,14 +4464,47 @@ class ChatGPTDirectClient:
                            ORDER BY COALESCE(harvest_after, submitted_at, created_at) ASC,
                                     submitted_at ASC,
                                     created_at ASC
-                           LIMIT 10""",
+                           LIMIT 50""",
                         (now_ts,),
                     ).fetchall()
                 if due:
-                    for row in due:
-                        if self._closed:
-                            break
-                        self._harvest_one(row)
+                    dispatch_batch: list[tuple[str, Any]] = []
+                    with self._harvest_in_flight_lock:
+                        seen_accounts = set(self._harvest_in_flight_accounts)
+                        for row in due:
+                            account = row["resolved_account"]
+                            account_key = (
+                                str(account)
+                                if account
+                                else f"__no_account__:{row['job_id']}"
+                            )
+                            if account_key in seen_accounts:
+                                continue
+                            seen_accounts.add(account_key)
+                            self._harvest_in_flight_accounts.add(account_key)
+                            dispatch_batch.append((account_key, row))
+                    if dispatch_batch:
+                        executor = self._get_harvest_executor()
+                        if executor is None:
+                            with self._harvest_in_flight_lock:
+                                for account_key, _row in dispatch_batch:
+                                    self._harvest_in_flight_accounts.discard(account_key)
+                        else:
+                            for idx, (account_key, row) in enumerate(dispatch_batch):
+                                if self._closed:
+                                    with self._harvest_in_flight_lock:
+                                        for rem_key, _rem_row in dispatch_batch[idx:]:
+                                            self._harvest_in_flight_accounts.discard(rem_key)
+                                    break
+                                try:
+                                    executor.submit(
+                                        self._run_harvest_one, account_key, row
+                                    )
+                                except RuntimeError:
+                                    with self._harvest_in_flight_lock:
+                                        for rem_key, _rem_row in dispatch_batch[idx:]:
+                                            self._harvest_in_flight_accounts.discard(rem_key)
+                                    break
                 if self._closed:
                     break
                 if self._harvest_wakeup.is_set():
@@ -4415,12 +4513,29 @@ class ChatGPTDirectClient:
                 wait_seconds = 1.0
                 next_due = None
                 if not self._closed and not self._harvest_wakeup.is_set():
+                    with self._harvest_in_flight_lock:
+                        in_flight_real_accounts = sorted(
+                            acc
+                            for acc in self._harvest_in_flight_accounts
+                            if not acc.startswith("__no_account__:")
+                        )
                     with self._db_lock, self._connect() as conn:
-                        next_row = conn.execute(
-                            """SELECT MIN(harvest_after) AS next_due
-                               FROM chatgpt_jobs
-                               WHERE status='running' AND phase='harvesting'"""
-                        ).fetchone()
+                        if in_flight_real_accounts:
+                            placeholders = ",".join("?" for _ in in_flight_real_accounts)
+                            next_row = conn.execute(
+                                f"""SELECT MIN(harvest_after) AS next_due
+                                   FROM chatgpt_jobs
+                                   WHERE status='running' AND phase='harvesting'
+                                     AND (resolved_account IS NULL
+                                          OR resolved_account NOT IN ({placeholders}))""",
+                                tuple(in_flight_real_accounts),
+                            ).fetchone()
+                        else:
+                            next_row = conn.execute(
+                                """SELECT MIN(harvest_after) AS next_due
+                                   FROM chatgpt_jobs
+                                   WHERE status='running' AND phase='harvesting'"""
+                            ).fetchone()
                     next_due = next_row["next_due"] if next_row else None
                 if self._harvest_wakeup.is_set():
                     continue

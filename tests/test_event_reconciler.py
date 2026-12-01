@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import os
 import sqlite3
 import tempfile
@@ -7,6 +8,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.event_reconciler import EventReconciler
@@ -105,7 +107,14 @@ class TestEventReconciler(unittest.TestCase):
                 pass
         self.tempdir.cleanup()
 
-    def _insert_session_create(self, job_id, *, complete=True):
+    @staticmethod
+    def _utc_stamp(offset_seconds: float = 0.0) -> str:
+        return (
+            datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)
+        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def _insert_session_create(self, job_id, *, complete=True, created_at=None):
+        stamp = created_at or self._utc_stamp(-60)
         conn = self.client._connect()
         try:
             conn.execute(
@@ -114,9 +123,9 @@ class TestEventReconciler(unittest.TestCase):
                     job_id, operation, status, outcome_unknown, prompt_path,
                     phase, created_at, active_attempt_id
                 ) VALUES (?, 'session.create', 'failed', 1, '/private/prompt',
-                          'completed', '2026-01-01T00:00:00Z', ?)
+                          'completed', ?, ?)
                 """,
-                (job_id, "attempt-" + job_id),
+                (job_id, stamp, "attempt-" + job_id),
             )
             conn.execute(
                 """
@@ -130,7 +139,7 @@ class TestEventReconciler(unittest.TestCase):
                     "attempt-" + job_id,
                     "acct1" if complete else None,
                     "message-" + job_id if complete else None,
-                    "2026-01-01T00:00:00Z" if complete else None,
+                    stamp if complete else None,
                     200 if complete else None,
                 ),
             )
@@ -138,7 +147,8 @@ class TestEventReconciler(unittest.TestCase):
         finally:
             conn.close()
 
-    def _insert_work_item(self, job_id):
+    def _insert_work_item(self, job_id, *, created_at=None):
+        stamp = created_at or self._utc_stamp(-59)
         conn = self.client._connect()
         try:
             conn.execute(
@@ -147,9 +157,9 @@ class TestEventReconciler(unittest.TestCase):
                     job_id, operation, status, outcome_unknown, prompt_path,
                     phase, created_at
                 ) VALUES (?, 'work_item.submit.v1', 'failed', 1, '/private/prompt',
-                          'completed', '2026-01-01T00:00:01Z')
+                          'completed', ?)
                 """,
-                (job_id,),
+                (job_id, stamp),
             )
             attempt_id = "attempt-" + job_id
             conn.execute(
@@ -167,8 +177,8 @@ class TestEventReconciler(unittest.TestCase):
                     job_id,
                     attempt_id,
                     "message-" + job_id,
-                    "2026-01-01T00:00:00Z",
-                    "2026-01-01T00:00:00Z",
+                    stamp,
+                    stamp,
                 ),
             )
             conn.commit()
@@ -214,6 +224,40 @@ class TestEventReconciler(unittest.TestCase):
 
         self.assertEqual(EventReconciler(self.client).reconcile_pending(), 0)
         self.assertEqual(self.client._executor.submitted, [])
+
+    def test_stale_zombie_jobs_beyond_max_age_are_not_requeued(self):
+        stale_stamp = self._utc_stamp(-3 * 3600)
+        fresh_stamp = self._utc_stamp(-300)
+        self._insert_session_create("zombie-create", created_at=stale_stamp)
+        self._insert_work_item("zombie-work", created_at=stale_stamp)
+        self._insert_session_create("fresh-create", created_at=fresh_stamp)
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SO_MCP_RECONCILE_MAX_AGE_SECONDS", None)
+            reconciler = EventReconciler(self.client)
+            self.assertEqual(reconciler.reconcile_pending(), 1)
+            self.assertEqual(reconciler.reconcile_pending(), 0)
+
+        conn = self.client._connect()
+        try:
+            states = {
+                row["job_id"]: (row["status"], row["outcome_unknown"])
+                for row in conn.execute(
+                    "SELECT job_id, status, outcome_unknown FROM chatgpt_jobs"
+                )
+            }
+        finally:
+            conn.close()
+
+        self.assertEqual(states["fresh-create"], ("queued", 0))
+        self.assertEqual(states["zombie-create"], ("failed", 1))
+        self.assertEqual(states["zombie-work"], ("failed", 1))
+        self.assertEqual(len(self.client._executor.submitted), 1)
+
+        # Setting SO_MCP_RECONCILE_MAX_AGE_SECONDS=0 disables the age cap.
+        with patch.dict(os.environ, {"SO_MCP_RECONCILE_MAX_AGE_SECONDS": "0"}):
+            self.assertEqual(EventReconciler(self.client).reconcile_pending(), 2)
+        self.assertEqual(len(self.client._executor.submitted), 3)
 
     def test_same_account_work_item_gets_are_serialized_by_production_helper(self):
         entered = threading.Event()
