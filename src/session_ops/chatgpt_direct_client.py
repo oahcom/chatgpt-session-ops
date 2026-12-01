@@ -4494,6 +4494,30 @@ class ChatGPTDirectClient:
             cooldown_seconds += self._jitter_fn(0.0, 5.0)
             cooldown_until = time.time() + cooldown_seconds
             self._harvest_account_cooldowns[account] = cooldown_until
+        # A concurrent harvest worker may have already written a shorter
+        # exponential retry before this 429 was observed. Clamp durable due
+        # times here as well, so a later observer cannot see a probe scheduled
+        # inside the newly extended account cooldown.
+        try:
+            target = self._format_harvest_after(cooldown_until + self._jitter_fn(0.5, 3.0))
+            with self._db_lock, self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT job_id,harvest_after FROM chatgpt_jobs WHERE status='running' "
+                    "AND operation='session.create' AND resolved_account=? AND phase='harvesting'",
+                    (account,),
+                ).fetchall()
+                target_epoch = datetime.fromisoformat(target.replace("Z", "+00:00")).timestamp()
+                for row in rows:
+                    current = row["harvest_after"]
+                    try:
+                        current_epoch = datetime.fromisoformat(current.replace("Z", "+00:00")).timestamp() if current else 0.0
+                    except (TypeError, ValueError, AttributeError):
+                        current_epoch = 0.0
+                    if current_epoch < target_epoch:
+                        conn.execute("UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                                     (target, row["job_id"]))
+        except Exception:
+            logger.exception("chatgpt_harvest_429_schedule_clamp_failed account=%s", account)
         return cooldown_until, cooldown_seconds
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
@@ -5259,6 +5283,21 @@ class ChatGPTDirectClient:
             return
         if is_session_create:
             self._harvest_session_create_one(row, attempts, elapsed_seconds)
+            # Re-read after the worker returns: a concurrent 429 observer may
+            # have extended cooldown while this attempt was finalizing its retry.
+            cooldown_until = self._get_harvest_cooldown_until(account)
+            if cooldown_until > time.time():
+                target = self._format_harvest_after(cooldown_until + self._jitter_fn(0.5, 3.0))
+                target_epoch = datetime.fromisoformat(target.replace("Z", "+00:00")).timestamp()
+                with self._db_lock, self._connect() as conn:
+                    saved = conn.execute("SELECT harvest_after FROM chatgpt_jobs WHERE job_id=? AND status='running'", (job_id,)).fetchone()
+                    if saved:
+                        try:
+                            current_epoch = datetime.fromisoformat(saved["harvest_after"].replace("Z", "+00:00")).timestamp() if saved["harvest_after"] else 0.0
+                        except (TypeError, ValueError, AttributeError):
+                            current_epoch = 0.0
+                        if current_epoch < target_epoch:
+                            conn.execute("UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'", (target, job_id))
             return
         try:
             api = self._cli.ChatGPTAPI(account=account)
