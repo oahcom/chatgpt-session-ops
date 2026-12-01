@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -82,7 +83,7 @@ def create_report_database(path: Path) -> None:
             """
         )
 
-        now = "2026-11-30T06:00:00+00:00"
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
         jobs = [
             # session.create: known pre-submit dependency failure

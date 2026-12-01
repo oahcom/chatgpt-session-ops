@@ -4549,7 +4549,13 @@ def _proxy_mark_cooldown(url, reason="proxy failure", duration=None):
 
 def _proxy_config_candidates(cfg):
     """Validate and return the ordered proxy.json candidate list."""
-    primary = normalize_proxy(cfg.get("url") or "")
+    try:
+        primary = normalize_proxy(cfg.get("url") or "")
+    except ValueError:
+        raise ValueError(
+            "proxy.json 的 url 非法：%s"
+            % _sanitize_proxy_url(cfg.get("url") or "")
+        ) from None
     fallback = cfg.get("fallback_urls", [])
     if not isinstance(fallback, list):
         raise ValueError("proxy.json 的 fallback_urls 必须是字符串数组")

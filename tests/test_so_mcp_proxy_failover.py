@@ -396,6 +396,22 @@ class ProxyFailoverTests(unittest.TestCase):
         self.assertEqual(info["source"], "env:CHATGPT_PROXY")
         alive.assert_not_called()
 
+    def test_malformed_primary_url_invalid_port_does_not_leak_credentials(self):
+        with self.assertRaises(ValueError) as ctx:
+            send._proxy_config_candidates({
+                "url": "http://alice:super-secret@proxy.example:notaport",
+            })
+        self.assertNotIn("alice", str(ctx.exception))
+        self.assertNotIn("super-secret", str(ctx.exception))
+
+    def test_malformed_primary_url_missing_hostname_does_not_leak_credentials(self):
+        with self.assertRaises(ValueError) as ctx:
+            send._proxy_config_candidates({
+                "url": "http://alice:super-secret@:8080",
+            })
+        self.assertNotIn("alice", str(ctx.exception))
+        self.assertNotIn("super-secret", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
