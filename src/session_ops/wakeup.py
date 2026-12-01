@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -292,7 +293,8 @@ def parse_decision_receipt(
                 or len(value[field]) > MAX_PROTOCOL_STRING
                 or any(ord(char) < 32 for char in value[field]) or value[field] != expected):
             raise ValueError("receipt %s does not match request" % field)
-    if value.get("decision") not in ALLOWED_DECISIONS:
+    decision = value.get("decision")
+    if not isinstance(decision, str) or decision not in ALLOWED_DECISIONS:
         raise ValueError("receipt decision is invalid")
     if (type(value.get("reason")) is not str or not value["reason"].strip()
             or len(value["reason"]) > MAX_PROTOCOL_STRING
@@ -405,6 +407,22 @@ def classify_send_failure(stdout, returncode, verdict=None):
     )
 
 
+def _open_artifact_file(dir_fd: int, name: str, flags: int, mode: int = 0o600) -> int:
+    """Open a single regular artifact relative to a validated directory fd."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(name, flags | nofollow | cloexec, mode, dir_fd=dir_fd)
+    try:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode):
+            raise PermissionError("wakeup artifact must be a regular file")
+        os.fchmod(fd, mode)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def _run_session_transport(
     transport_input, *, runner=subprocess.run, reply_reader=None,
     artifact_dir: str | Path | None = None,
@@ -424,31 +442,43 @@ def _run_session_transport(
     owned_temp = artifact_dir is None
     if owned_temp:
         temp_dir = Path(tempfile.mkdtemp(prefix="session-wakeup-"))
-        os.chmod(temp_dir, 0o700)
     else:
         temp_dir = Path(artifact_dir)
         temp_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        metadata = temp_dir.lstat()
-        if not stat.S_ISDIR(metadata.st_mode) or stat.S_ISLNK(metadata.st_mode):
-            raise PermissionError("wakeup artifact path must be a real directory")
-        if metadata.st_uid != (os.geteuid() if hasattr(os, "geteuid") else os.getuid()):
-            raise PermissionError("wakeup artifact directory must be service-owned")
-        os.chmod(temp_dir, 0o700)
 
+    dir_fd = None
+    prompt_name = None
+    log_name = None
     prompt_path = None
     log_path = None
     try:
-        prompt_fd, prompt_name = tempfile.mkstemp(prefix="wakeup-", suffix=".txt", dir=temp_dir)
-        prompt_path = Path(prompt_name)
-        os.fchmod(prompt_fd, 0o600)
+        directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(temp_dir, directory_flags)
+        directory_stat = os.fstat(dir_fd)
+        if not stat.S_ISDIR(directory_stat.st_mode):
+            raise PermissionError("wakeup artifact path must be a directory")
+        effective_uid = os.geteuid() if hasattr(os, "geteuid") else os.getuid()
+        if directory_stat.st_uid != effective_uid:
+            raise PermissionError("wakeup artifact directory must be service-owned")
+        os.fchmod(dir_fd, 0o700)
+
+        candidate_prompt_name = "wakeup-" + secrets.token_hex(16) + ".txt"
+        prompt_fd = _open_artifact_file(
+            dir_fd, candidate_prompt_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        prompt_name = candidate_prompt_name
+        prompt_path = temp_dir / prompt_name
         with os.fdopen(prompt_fd, "wb") as prompt_file:
             prompt_file.write(encoded)
             prompt_file.flush()
             os.fsync(prompt_file.fileno())
 
-        log_fd, log_name = tempfile.mkstemp(prefix="send-", suffix=".log", dir=temp_dir)
-        log_path = Path(log_name)
-        os.fchmod(log_fd, 0o600)
+        candidate_log_name = "send-" + secrets.token_hex(16) + ".log"
+        log_fd = _open_artifact_file(
+            dir_fd, candidate_log_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+        log_name = candidate_log_name
+        log_path = temp_dir / log_name
         os.close(log_fd)
 
         command = [
@@ -493,12 +523,26 @@ def _run_session_transport(
             stdout = stdout.decode("utf-8", "replace")
         if isinstance(stderr, bytes):
             stderr = stderr.decode("utf-8", "replace")
-        # The log is private and short-lived. It is consumed only by the CLI's
-        # local, read-only classifier; prompt content is never logged here.
-        with os.fdopen(os.open(log_path, os.O_WRONLY | os.O_TRUNC), "w", encoding="utf-8") as log_file:
-            log_file.write(stdout + "\n" + stderr)
-            log_file.flush()
-            os.fsync(log_file.fileno())
+        # The log is opened relative to the already validated directory fd;
+        # O_NOFOLLOW prevents a swapped symlink from redirecting the write.
+        log_fd = os.open(
+            log_name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) |
+            getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd,
+        )
+        try:
+            log_stat = os.fstat(log_fd)
+            if not stat.S_ISREG(log_stat.st_mode) or log_stat.st_nlink != 1:
+                raise PermissionError("wakeup log target must be a private regular file")
+            os.fchmod(log_fd, 0o600)
+            os.ftruncate(log_fd, 0)
+            with os.fdopen(log_fd, "w", encoding="utf-8") as log_file:
+                log_fd = -1
+                log_file.write(stdout + "\n" + stderr)
+                log_file.flush()
+                os.fsync(log_file.fileno())
+        finally:
+            if log_fd >= 0:
+                os.close(log_fd)
 
         verdict = None
         try:
@@ -560,12 +604,16 @@ def _run_session_transport(
             ) from exc
         return conversation_id, reply
     finally:
-        for path in (prompt_path, log_path):
-            if path is not None:
-                try:
-                    path.unlink()
-                except FileNotFoundError:
-                    pass
+        if dir_fd is not None:
+            try:
+                for name in (prompt_name, log_name):
+                    if name is not None:
+                        try:
+                            os.unlink(name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            pass
+            finally:
+                os.close(dir_fd)
         if owned_temp:
             try:
                 temp_dir.rmdir()

@@ -143,6 +143,16 @@ class UpstreamDeliveryContractCrossAssertions(unittest.TestCase):
         dead_letter_states = {"dead_letter", "failed"}
         self.assertTrue(accepted_states.isdisjoint(dead_letter_states))
 
+    def test_receipt_rejects_non_string_decision_values_cleanly(self):
+        for decision in ([], {}, 7, True, None):
+            receipt = make_receipt()
+            receipt["decision"] = decision
+            with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, "decision"):
+                parse_decision_receipt(
+                    receipt, expected_wakeup_id="wu-1", expected_event_id="evt-1",
+                    expected_work_item_id="wi-1",
+                )
+
     def test_receipt_schema_rejects_extra_fields(self):
         receipt = make_receipt()
         receipt["extra"] = True

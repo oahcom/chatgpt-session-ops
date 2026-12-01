@@ -1,6 +1,9 @@
 import json
+import os
 import subprocess
+import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -102,6 +105,65 @@ class SessionTransportTests(unittest.TestCase):
         self.assertIn('"wakeup_id":"wake-1"', runner.prompt_content)
         self.assertEqual(runner.prompt_mode, 0o600)
         self.assertFalse(runner.prompt_path.exists())
+
+    def test_symlinked_artifact_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            real_dir = Path(temp) / "real"
+            real_dir.mkdir()
+            linked_dir = Path(temp) / "linked"
+            linked_dir.symlink_to(real_dir, target_is_directory=True)
+            runner = FakeRunner()
+            transport = wakeup.build_transport_input(
+                make_state(), work_item_id="WI-1", account="acct1", target_role="Implementer",
+            )
+            with self.assertRaises(OSError):
+                wakeup._run_session_transport(transport, runner=runner, artifact_dir=linked_dir)
+            self.assertEqual(runner.calls, [])
+
+    def test_symlinked_log_target_is_rejected_without_unlinking_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            artifact_dir = Path(temp) / "artifacts"
+            artifact_dir.mkdir(mode=0o700)
+            target = Path(temp) / "outside.log"
+            target.write_text("do not modify", encoding="utf-8")
+            transport = wakeup.build_transport_input(
+                make_state(), work_item_id="WI-1", account="acct1", target_role="Implementer",
+            )
+            calls = []
+
+            def replace_log_then_return(command, **kwargs):
+                calls.append(list(command))
+                if "--check-send-log" in command:
+                    return SimpleNamespace(stdout=json.dumps({"verdict": "SENT"}), stderr="", returncode=0)
+                log_files = list(artifact_dir.glob("send-*.log"))
+                self.assertEqual(len(log_files), 1)
+                log_files[0].unlink()
+                log_files[0].symlink_to(target)
+                return SimpleNamespace(
+                    stdout=("SEND wakeup.txt -> 200 respLen=100 in 2s\n"
+                            "NEW_CONV 6b0da60a-f54c-83ec-9220-a4b51925953c account=acct1"),
+                    stderr="", returncode=0,
+                )
+
+            with self.assertRaises(OSError):
+                wakeup._run_session_transport(
+                    transport, runner=replace_log_then_return, artifact_dir=artifact_dir,
+                )
+            self.assertEqual(target.read_text(encoding="utf-8"), "do not modify")
+            self.assertEqual(len(calls), 1)  # classifier was never invoked on a replaced log
+
+    def test_artifact_file_helper_rejects_unexpected_file_type(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fifo = Path(temp) / "artifact.fifo"
+            os.mkfifo(fifo, 0o600)
+            dir_fd = os.open(temp, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                with self.assertRaisesRegex(PermissionError, "regular file"):
+                    wakeup._open_artifact_file(
+                        dir_fd, fifo.name, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0), 0o600,
+                    )
+            finally:
+                os.close(dir_fd)
 
     def test_200_without_saved_reply(self):
         runner = FakeRunner("SEND wakeup.txt -> 200 respLen=100 in 2s")

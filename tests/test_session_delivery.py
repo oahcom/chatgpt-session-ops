@@ -396,6 +396,64 @@ class SessionDeliveryTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+    def test_terminal_reconciliation_checkpoints_are_immutable_after_disposition(self):
+        self.subscription_id = self._subscribe()
+        self._event("evt-terminal-immutable", "wi-terminal-immutable")
+        calls = []
+        with patch.object(wakeup, "send_session_wakeup", self._fake_success(calls)):
+            self.store._deliver_pending_locked()
+        with self.store._db() as db:
+            db.execute(
+                """UPDATE so_wakeup_hops SET
+                   session_create_state='RECONCILED', session_send_state='RECONCILED',
+                   execution_state='SAFE_TERMINATED', so_lease_state='NO_STALE_WRITER',
+                   scheduler_lease_state='NO_STALE_WRITER', publication_state='BLOCKED',
+                   ci_state='NOT_APPLICABLE', github_reconciliation_state='NOT_APPLICABLE',
+                   expected_work_item_version=1, work_item_version_verified=1, work_item_eligible=0,
+                   objective_digest='sha256:objective', fresh_authority_available=0, eligibility_hold=1,
+                   reconciliation_state='RECONCILED', terminal_disposition='PUBLICATION_RECONCILIATION_BLOCKED',
+                   terminal_reason='publication held',
+                   terminal_evidence_json='{"evidence_ref":"sha256:evidence"}'
+                   WHERE event_id='evt-terminal-immutable'"""
+            )
+            hop = db.execute("SELECT hop_id FROM so_wakeup_hops WHERE event_id='evt-terminal-immutable'").fetchone()
+            mutations = {
+                "execution_state": "COMPLETED",
+                "so_lease_state": "STALE_WRITER",
+                "scheduler_lease_state": "STALE_WRITER",
+                "publication_state": "NOT_APPLICABLE",
+                "ci_state": "RECONCILED",
+                "github_reconciliation_state": "RECONCILED",
+                "expected_work_item_version": 2,
+                "work_item_version_verified": 0,
+                "work_item_eligible": 1,
+                "objective_digest": "sha256:substituted",
+                "fresh_authority_available": 1,
+                "eligibility_hold": 0,
+                "reconciliation_state": "PENDING",
+                "terminal_disposition": "FAILED_EXECUTION",
+                "terminal_reason": "rewritten",
+                "terminal_evidence_json": '{"evidence_ref":"sha256:substituted"}',
+            }
+            for column, value in mutations.items():
+                with self.subTest(column=column), self.assertRaises(sqlite3.IntegrityError):
+                    db.execute(
+                        "UPDATE so_wakeup_hops SET " + column + "=? WHERE hop_id=?",
+                        (value, hop["hop_id"]),
+                    )
+            # In particular, a terminal held Hop cannot be made eligible by
+            # changing its checkpoint after the terminal decision.
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(
+                    "UPDATE so_wakeup_hops SET work_item_eligible=1 WHERE hop_id=?",
+                    (hop["hop_id"],),
+                )
+        self._event("evt-after-terminal-checkpoint", "wi-terminal-immutable")
+        followup_calls = []
+        with patch.object(wakeup, "send_session_wakeup", self._fake_success(followup_calls)):
+            self.store._deliver_pending_locked()
+        self.assertEqual(followup_calls, [])
+
     def test_terminal_disposition_requires_complete_reconciliation(self):
         self.subscription_id = self._subscribe()
         self._event("evt-terminal-guard", "wi-terminal-guard")

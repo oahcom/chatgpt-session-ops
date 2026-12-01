@@ -766,6 +766,29 @@ class MCPEventsStore:
             """
             db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_terminal_update")
             db.execute("CREATE TRIGGER trg_so_wakeup_hop_terminal_update BEFORE UPDATE OF terminal_disposition ON so_wakeup_hops BEGIN " + terminal_guard + " END")
+            # Once terminal disposition is committed, its reconciliation
+            # checkpoints are immutable. Otherwise a later UPDATE could
+            # rewrite the evidence that originally justified terminality.
+            terminal_checkpoint_fields = (
+                "execution_state", "so_lease_state", "scheduler_lease_state",
+                "publication_state", "ci_state", "github_reconciliation_state",
+                "expected_work_item_version", "work_item_version_verified",
+                "work_item_eligible", "objective_digest", "fresh_authority_available",
+                "eligibility_hold", "reconciliation_state", "terminal_disposition",
+                "terminal_reason", "terminal_evidence_json",
+            )
+            terminal_checkpoint_changed = " OR ".join(
+                "OLD.{0} IS NOT NEW.{0}".format(column)
+                for column in terminal_checkpoint_fields
+            )
+            db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_terminal_checkpoint_immutable")
+            db.execute(
+                "CREATE TRIGGER trg_so_wakeup_hop_terminal_checkpoint_immutable "
+                "BEFORE UPDATE ON so_wakeup_hops "
+                "WHEN OLD.terminal_disposition IS NOT NULL AND (" +
+                terminal_checkpoint_changed + ") "
+                "BEGIN SELECT RAISE(ABORT, 'terminal Hop reconciliation checkpoints are immutable'); END"
+            )
             db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_terminal_insert")
             db.execute("CREATE TRIGGER trg_so_wakeup_hop_terminal_insert BEFORE INSERT ON so_wakeup_hops BEGIN " + terminal_guard + " END")
             db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_dispatch_transition")
