@@ -56,6 +56,14 @@ SCOPES = ("read", "write")
 PRINCIPAL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 WORK_ITEM_ID_RE = re.compile(r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 LINK_ID_RE = re.compile(r"sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+ASSIGNMENT_ROLES = ("coordinator", "worker", "reviewer")
+ASSIGNMENT_STATUSES = ("active", "revoked", "completed", "superseded")
+
+ASSIGNMENT_ID_RE = re.compile(
+    r"asg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+
+LINK_CLASSIFICATION_UNASSIGNED_LEGACY = "unassigned_legacy"
 
 DEFAULT_PAGE_SIZE = 25
 MAX_PAGE_SIZE = 50
@@ -100,6 +108,10 @@ CREATE TABLE IF NOT EXISTS authority_landing_events (
     work_item_id TEXT,
     attempt_id TEXT,
     link_id TEXT,
+    tenant_id TEXT,
+    principal_id TEXT,
+    assignment_id TEXT,
+    assignment_generation INTEGER,
     match TEXT NOT NULL
         CHECK (match IN ('confirmed', 'mismatch', 'ambiguous')),
     evidence_complete INTEGER NOT NULL
@@ -116,6 +128,25 @@ CREATE TABLE IF NOT EXISTS authority_landing_events (
             AND length(trim(work_item_id)) > 0
             AND attempt_id IS NOT NULL
             AND length(trim(attempt_id)) > 0
+        )
+    ),
+    CHECK (
+        (
+            tenant_id IS NULL
+            AND principal_id IS NULL
+            AND assignment_id IS NULL
+            AND assignment_generation IS NULL
+        )
+        OR
+        (
+            tenant_id IS NOT NULL
+            AND length(trim(tenant_id)) > 0
+            AND principal_id IS NOT NULL
+            AND length(trim(principal_id)) > 0
+            AND assignment_id IS NOT NULL
+            AND length(trim(assignment_id)) > 0
+            AND assignment_generation IS NOT NULL
+            AND assignment_generation > 0
         )
     ),
     CHECK (
@@ -214,6 +245,123 @@ CREATE TRIGGER IF NOT EXISTS trg_authority_audit_no_delete
 BEFORE DELETE ON authority_audit_events
 BEGIN
     SELECT RAISE(ABORT, 'authority audit is append-only');
+END;
+
+CREATE TABLE IF NOT EXISTS session_assignments (
+    assignment_id TEXT PRIMARY KEY NOT NULL
+        CHECK (
+            length(assignment_id) = 40
+            AND substr(assignment_id, 1, 4) = 'asg_'
+        ),
+    tenant_id TEXT NOT NULL
+        CHECK (length(trim(tenant_id)) > 0),
+    work_item_id TEXT NOT NULL,
+    assignee_principal_id TEXT NOT NULL
+        CHECK (length(trim(assignee_principal_id)) > 0),
+    role TEXT NOT NULL
+        CHECK (role IN ('coordinator', 'worker', 'reviewer')),
+    generation INTEGER NOT NULL
+        CHECK (generation > 0),
+    status TEXT NOT NULL
+        CHECK (status IN ('active', 'revoked', 'completed', 'superseded')),
+    created_at TEXT NOT NULL,
+    revoked_at TEXT,
+    session_id TEXT,
+    link_id TEXT,
+    FOREIGN KEY (work_item_id) REFERENCES work_items(work_item_id)
+        ON UPDATE RESTRICT ON DELETE RESTRICT,
+    CHECK (
+        (session_id IS NULL AND link_id IS NULL)
+        OR
+        (
+            session_id IS NOT NULL
+            AND length(trim(session_id)) > 0
+            AND link_id IS NOT NULL
+            AND length(trim(link_id)) > 0
+        )
+    ),
+    CHECK (
+        (status = 'revoked' AND revoked_at IS NOT NULL)
+        OR
+        (status != 'revoked' AND revoked_at IS NULL)
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+ux_session_assignments_one_active_slot
+ON session_assignments(work_item_id, assignee_principal_id, role)
+WHERE status = 'active';
+
+CREATE UNIQUE INDEX IF NOT EXISTS
+ux_session_assignments_slot_generation
+ON session_assignments(
+    work_item_id, assignee_principal_id, role, generation
+);
+
+CREATE INDEX IF NOT EXISTS
+ix_session_assignments_assignee
+ON session_assignments(
+    tenant_id, assignee_principal_id, status, work_item_id, role
+);
+
+CREATE INDEX IF NOT EXISTS
+ix_session_assignments_work_item
+ON session_assignments(
+    tenant_id, work_item_id, status, role, assignee_principal_id
+);
+
+CREATE INDEX IF NOT EXISTS
+ix_session_assignments_session_link
+ON session_assignments(
+    tenant_id, session_id, link_id, status
+);
+
+CREATE TRIGGER IF NOT EXISTS
+trg_session_assignments_identity_immutable
+BEFORE UPDATE OF
+    assignment_id,
+    tenant_id,
+    work_item_id,
+    assignee_principal_id,
+    role,
+    generation,
+    created_at
+ON session_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'session assignment identity is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+trg_session_assignments_binding_immutable
+BEFORE UPDATE OF session_id, link_id
+ON session_assignments
+WHEN
+    (OLD.session_id IS NOT NULL OR OLD.link_id IS NOT NULL)
+    AND (
+        NEW.session_id IS NOT OLD.session_id
+        OR NEW.link_id IS NOT OLD.link_id
+    )
+BEGIN
+    SELECT RAISE(ABORT, 'session assignment binding is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+trg_session_assignments_status_transition
+BEFORE UPDATE OF status
+ON session_assignments
+WHEN NOT (
+    OLD.status = 'active'
+    AND NEW.status IN ('revoked', 'completed', 'superseded')
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid session assignment status transition');
+END;
+
+CREATE TRIGGER IF NOT EXISTS
+trg_session_assignments_no_delete
+BEFORE DELETE ON session_assignments
+BEGIN
+    SELECT RAISE(ABORT, 'session assignment history cannot be deleted');
 END;
 """
 
@@ -469,6 +617,31 @@ def validate_link_id(link_id: str) -> str:
     return link_id
 
 
+def validate_assignment_id(assignment_id: str) -> str:
+    if (
+        not isinstance(assignment_id, str)
+        or not ASSIGNMENT_ID_RE.fullmatch(assignment_id)
+    ):
+        raise InvalidIdentifier("assignment_id is malformed")
+    return assignment_id
+
+
+def validate_assignment_generation(generation: int) -> int:
+    if isinstance(generation, bool) or not isinstance(generation, int):
+        raise InvalidIdentifier("assignment_generation must be a positive integer")
+    if generation < 1:
+        raise InvalidIdentifier("assignment_generation must be a positive integer")
+    return generation
+
+
+def _validate_assignment_role(role: str) -> str:
+    if not isinstance(role, str) or role not in ASSIGNMENT_ROLES:
+        raise AuthorityError(
+            "role must be 'coordinator', 'worker', or 'reviewer'"
+        )
+    return role
+
+
 def _validate_scope(scope: str) -> str:
     if scope not in SCOPES:
         raise AuthorityError("scope must be 'read' or 'write'")
@@ -565,6 +738,37 @@ def _row_to_session_link(row: sqlite3.Row) -> SessionLink:
         work_item_id=row["work_item_id"],
         linked_at=row["linked_at"],
         unlinked_at=row["unlinked_at"],
+    )
+
+
+@dataclass(frozen=True)
+class SessionAssignment:
+    assignment_id: str
+    tenant_id: str
+    work_item_id: str
+    assignee_principal_id: str
+    role: str
+    generation: int
+    status: str
+    created_at: str
+    revoked_at: Optional[str] = None
+    session_id: Optional[str] = None
+    link_id: Optional[str] = None
+
+
+def _row_to_assignment(row: sqlite3.Row) -> SessionAssignment:
+    return SessionAssignment(
+        assignment_id=row["assignment_id"],
+        tenant_id=row["tenant_id"],
+        work_item_id=row["work_item_id"],
+        assignee_principal_id=row["assignee_principal_id"],
+        role=row["role"],
+        generation=row["generation"],
+        status=row["status"],
+        created_at=row["created_at"],
+        revoked_at=row["revoked_at"],
+        session_id=row["session_id"],
+        link_id=row["link_id"],
     )
 
 
@@ -709,6 +913,30 @@ class SecureWorkItemStore:
                         "ADD COLUMN link_id TEXT"
                     )
 
+                if "tenant_id" not in landing_columns:
+                    conn.execute(
+                        "ALTER TABLE authority_landing_events "
+                        "ADD COLUMN tenant_id TEXT"
+                    )
+
+                if "principal_id" not in landing_columns:
+                    conn.execute(
+                        "ALTER TABLE authority_landing_events "
+                        "ADD COLUMN principal_id TEXT"
+                    )
+
+                if "assignment_id" not in landing_columns:
+                    conn.execute(
+                        "ALTER TABLE authority_landing_events "
+                        "ADD COLUMN assignment_id TEXT"
+                    )
+
+                if "assignment_generation" not in landing_columns:
+                    conn.execute(
+                        "ALTER TABLE authority_landing_events "
+                        "ADD COLUMN assignment_generation INTEGER"
+                    )
+
                 # Backfill the resulting link for historical consumed events
                 # only when the old session/work-item/timestamp relationship
                 # identifies exactly one SessionLink. Ambiguous history is
@@ -794,6 +1022,33 @@ class SecureWorkItemStore:
                 if malformed_state:
                     raise AuthorityError(
                         "landing evidence contains an inconsistent consumption state"
+                    )
+
+                malformed_v2_binding = conn.execute(
+                    "SELECT COUNT(*) FROM authority_landing_events "
+                    "WHERE NOT ("
+                    "    tenant_id IS NULL "
+                    "    AND principal_id IS NULL "
+                    "    AND assignment_id IS NULL "
+                    "    AND assignment_generation IS NULL"
+                    ") "
+                    "AND NOT ("
+                    "    tenant_id IS NOT NULL "
+                    "    AND length(trim(tenant_id)) > 0 "
+                    "    AND principal_id IS NOT NULL "
+                    "    AND length(trim(principal_id)) > 0 "
+                    "    AND assignment_id IS NOT NULL "
+                    "    AND length(trim(assignment_id)) > 0 "
+                    "    AND assignment_generation IS NOT NULL "
+                    "    AND typeof(assignment_generation) = 'integer' "
+                    "    AND assignment_generation > 0"
+                    ")"
+                ).fetchone()[0]
+
+                if malformed_v2_binding:
+                    raise AuthorityError(
+                        "landing evidence contains a partial or malformed "
+                        "v2 assignment binding"
                     )
 
                 # Count and downgrade only legacy-format pending confirmed
@@ -1194,6 +1449,606 @@ class SecureWorkItemStore:
         ):
             raise InvalidPrincipal("grant target is unknown, disabled, or outside tenant")
         return record
+
+    def _has_active_coordinator_assignment(
+        self,
+        conn: sqlite3.Connection,
+        principal: Principal,
+        work_item_id: str,
+    ) -> bool:
+        """Return whether principal has an active coordinator assignment."""
+        row = conn.execute(
+            """
+            SELECT 1
+            FROM session_assignments
+            WHERE tenant_id = ?
+              AND work_item_id = ?
+              AND assignee_principal_id = ?
+              AND role = 'coordinator'
+              AND status = 'active'
+            LIMIT 1
+            """,
+            (
+                principal.tenant_id,
+                work_item_id,
+                principal.principal_id,
+            ),
+        ).fetchone()
+        return row is not None
+
+    def _active_assignment_for_session(
+        self,
+        conn: sqlite3.Connection,
+        principal: Principal,
+        session_id: str,
+        link_id: str,
+        work_item_id: Optional[str] = None,
+        role: Optional[str] = None,
+    ) -> Optional[sqlite3.Row]:
+        """Find this principal's exact active assignment-bound SessionLink."""
+        validate_conversation_id(session_id)
+        validate_link_id(link_id)
+        if work_item_id is not None:
+            validate_work_item_id(work_item_id)
+        if role is not None:
+            _validate_assignment_role(role)
+
+        sql = (
+            "SELECT assignment_id, tenant_id, work_item_id, "
+            "assignee_principal_id, role, generation, status, created_at, "
+            "revoked_at, session_id, link_id "
+            "FROM session_assignments "
+            "WHERE tenant_id = ? "
+            "AND assignee_principal_id = ? "
+            "AND status = 'active' "
+            "AND session_id = ? "
+            "AND link_id = ?"
+        )
+        params: List[Any] = [
+            principal.tenant_id,
+            principal.principal_id,
+            session_id,
+            link_id,
+        ]
+        if work_item_id is not None:
+            sql += " AND work_item_id = ?"
+            params.append(work_item_id)
+        if role is not None:
+            sql += " AND role = ?"
+            params.append(role)
+
+        return conn.execute(sql + " LIMIT 1", params).fetchone()
+
+    def create_assignment(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        assignee_principal_id: str,
+        role: str,
+        *,
+        session_id: Optional[str] = None,
+        request_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> SessionAssignment:
+        """Create or replace an assignment slot. Only the WorkItem Owner may do so."""
+        validate_work_item_id(work_item_id)
+        _validate_principal_id(assignee_principal_id, "assignee_principal_id")
+        _validate_assignment_role(role)
+
+        if session_id is not None:
+            validate_conversation_id(session_id)
+
+        operation_id = (
+            idempotency_key if idempotency_key is not None else request_id
+        )
+        arguments = {
+            "work_item_id": work_item_id,
+            "assignee_principal_id": assignee_principal_id,
+            "role": role,
+            "session_id": session_id,
+        }
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+
+            owner = conn.execute(
+                "SELECT tenant_id, owner_principal_id "
+                "FROM work_item_owners WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if owner is None or owner["tenant_id"] != principal.tenant_id:
+                raise NotAuthorized()
+
+            # The immutable WorkItem Owner is already tenant-authorized by
+            # the ownership row. Every other assignee must be resolved through
+            # the trusted directory.
+            if assignee_principal_id != owner["owner_principal_id"]:
+                self._resolve_grant_target(principal, assignee_principal_id)
+
+            replay = self._operation_begin(
+                conn,
+                principal,
+                "session.assignment.create",
+                operation_id,
+                arguments,
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return SessionAssignment(**replay)
+
+            item = conn.execute(
+                "SELECT status FROM work_items WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None:
+                raise NotAuthorized()
+            if item["status"] in TERMINAL_STATUSES:
+                raise InvalidTransition(
+                    "terminal WorkItem cannot receive a Session Assignment"
+                )
+
+            active = conn.execute(
+                """
+                SELECT assignment_id
+                FROM session_assignments
+                WHERE work_item_id = ?
+                  AND assignee_principal_id = ?
+                  AND role = ?
+                  AND status = 'active'
+                """,
+                (work_item_id, assignee_principal_id, role),
+            ).fetchone()
+
+            if active is not None:
+                changed = conn.execute(
+                    """
+                    UPDATE session_assignments
+                    SET status = 'superseded'
+                    WHERE assignment_id = ?
+                      AND status = 'active'
+                    """,
+                    (active["assignment_id"],),
+                ).rowcount
+                if changed != 1:
+                    raise AuthorityError(
+                        "active assignment changed during replacement"
+                    )
+
+            generation_row = conn.execute(
+                """
+                SELECT COALESCE(MAX(generation), 0) + 1 AS next_generation
+                FROM session_assignments
+                WHERE work_item_id = ?
+                  AND assignee_principal_id = ?
+                  AND role = ?
+                """,
+                (work_item_id, assignee_principal_id, role),
+            ).fetchone()
+            generation = validate_assignment_generation(
+                generation_row["next_generation"]
+            )
+
+            assignment = SessionAssignment(
+                assignment_id="asg_" + str(uuid.uuid4()),
+                tenant_id=principal.tenant_id,
+                work_item_id=work_item_id,
+                assignee_principal_id=assignee_principal_id,
+                role=role,
+                generation=generation,
+                status="active",
+                created_at=_utc_now(),
+                revoked_at=None,
+                session_id=None,
+                link_id=None,
+            )
+
+            conn.execute(
+                """
+                INSERT INTO session_assignments (
+                    assignment_id,
+                    tenant_id,
+                    work_item_id,
+                    assignee_principal_id,
+                    role,
+                    generation,
+                    status,
+                    created_at,
+                    revoked_at,
+                    session_id,
+                    link_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 'active', ?, NULL, NULL, NULL)
+                """,
+                (
+                    assignment.assignment_id,
+                    assignment.tenant_id,
+                    assignment.work_item_id,
+                    assignment.assignee_principal_id,
+                    assignment.role,
+                    assignment.generation,
+                    assignment.created_at,
+                ),
+            )
+
+            self._audit(
+                conn,
+                principal,
+                "session.assignment.create",
+                work_item_id=work_item_id,
+                session_id=session_id,
+                target_principal_id=assignee_principal_id,
+                scope=role,
+                request_id=request_id,
+            )
+
+            result = {
+                "assignment_id": assignment.assignment_id,
+                "tenant_id": assignment.tenant_id,
+                "work_item_id": assignment.work_item_id,
+                "assignee_principal_id": assignment.assignee_principal_id,
+                "role": assignment.role,
+                "generation": assignment.generation,
+                "status": assignment.status,
+                "created_at": assignment.created_at,
+                "revoked_at": assignment.revoked_at,
+                "session_id": assignment.session_id,
+                "link_id": assignment.link_id,
+            }
+            self._operation_complete(
+                conn,
+                principal,
+                "session.assignment.create",
+                operation_id,
+                result,
+            )
+            conn.execute("COMMIT")
+            return assignment
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def revoke_assignment(
+        self,
+        principal: Principal,
+        assignment_id: str,
+        *,
+        request_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> SessionAssignment:
+        """Revoke an assignment. Only its WorkItem Owner may do so."""
+        validate_assignment_id(assignment_id)
+
+        operation_id = (
+            idempotency_key if idempotency_key is not None else request_id
+        )
+        arguments = {"assignment_id": assignment_id}
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT assignment_id, tenant_id, work_item_id,
+                       assignee_principal_id, role, generation, status,
+                       created_at, revoked_at, session_id, link_id
+                FROM session_assignments
+                WHERE assignment_id = ?
+                """,
+                (assignment_id,),
+            ).fetchone()
+            if row is None:
+                raise NotAuthorized()
+
+            self._require_owner(conn, principal, row["work_item_id"])
+            if row["tenant_id"] != principal.tenant_id:
+                raise NotAuthorized()
+
+            replay = self._operation_begin(
+                conn,
+                principal,
+                "session.assignment.revoke",
+                operation_id,
+                arguments,
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return SessionAssignment(**replay)
+
+            if row["status"] == "active":
+                revoked_at = _utc_now()
+                changed = conn.execute(
+                    """
+                    UPDATE session_assignments
+                    SET status = 'revoked', revoked_at = ?
+                    WHERE assignment_id = ?
+                      AND status = 'active'
+                    """,
+                    (revoked_at, assignment_id),
+                ).rowcount
+                if changed != 1:
+                    raise AuthorityError(
+                        "active assignment changed during revocation"
+                    )
+            elif row["status"] == "revoked":
+                revoked_at = row["revoked_at"]
+            else:
+                raise AuthorityError(
+                    "only an active assignment can be revoked"
+                )
+
+            self._audit(
+                conn,
+                principal,
+                "session.assignment.revoke",
+                work_item_id=row["work_item_id"],
+                session_id=row["session_id"],
+                link_id=row["link_id"],
+                target_principal_id=row["assignee_principal_id"],
+                scope=row["role"],
+                request_id=request_id,
+            )
+
+            result = {
+                "assignment_id": row["assignment_id"],
+                "tenant_id": row["tenant_id"],
+                "work_item_id": row["work_item_id"],
+                "assignee_principal_id": row["assignee_principal_id"],
+                "role": row["role"],
+                "generation": row["generation"],
+                "status": "revoked",
+                "created_at": row["created_at"],
+                "revoked_at": revoked_at,
+                "session_id": row["session_id"],
+                "link_id": row["link_id"],
+            }
+            self._operation_complete(
+                conn,
+                principal,
+                "session.assignment.revoke",
+                operation_id,
+                result,
+            )
+            conn.execute("COMMIT")
+            return SessionAssignment(**result)
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def get_assignment(
+        self,
+        principal: Principal,
+        assignment_id: str,
+    ) -> SessionAssignment:
+        """Get an assignment as its Owner, active Coordinator, or assignee."""
+        validate_assignment_id(assignment_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                """
+                SELECT assignment_id, tenant_id, work_item_id,
+                       assignee_principal_id, role, generation, status,
+                       created_at, revoked_at, session_id, link_id
+                FROM session_assignments
+                WHERE assignment_id = ?
+                """,
+                (assignment_id,),
+            ).fetchone()
+            if row is None or row["tenant_id"] != principal.tenant_id:
+                raise NotAuthorized()
+
+            is_assignee = (
+                row["assignee_principal_id"] == principal.principal_id
+            )
+            is_owner = False
+            try:
+                self._require_owner(conn, principal, row["work_item_id"])
+                is_owner = True
+            except NotAuthorized:
+                pass
+
+            is_coordinator = self._has_active_coordinator_assignment(
+                conn, principal, row["work_item_id"]
+            )
+
+            if not (is_assignee or is_owner or is_coordinator):
+                raise NotAuthorized()
+
+            result = _row_to_assignment(row)
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def list_assignments(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        include_inactive: bool = False,
+    ) -> List[SessionAssignment]:
+        """List assignments as Owner/Coordinator, or only the caller's own."""
+        validate_work_item_id(work_item_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+
+            owner = False
+            try:
+                self._require_owner(conn, principal, work_item_id)
+                owner = True
+            except NotAuthorized:
+                pass
+
+            coordinator = self._has_active_coordinator_assignment(
+                conn, principal, work_item_id
+            )
+
+            assignee = conn.execute(
+                """
+                SELECT 1
+                FROM session_assignments
+                WHERE tenant_id = ?
+                  AND work_item_id = ?
+                  AND assignee_principal_id = ?
+                LIMIT 1
+                """,
+                (
+                    principal.tenant_id,
+                    work_item_id,
+                    principal.principal_id,
+                ),
+            ).fetchone() is not None
+
+            if not (owner or coordinator or assignee):
+                raise NotAuthorized()
+
+            sql = (
+                "SELECT assignment_id, tenant_id, work_item_id, "
+                "assignee_principal_id, role, generation, status, "
+                "created_at, revoked_at, session_id, link_id "
+                "FROM session_assignments "
+                "WHERE tenant_id = ? AND work_item_id = ?"
+            )
+            params: List[Any] = [principal.tenant_id, work_item_id]
+
+            if not include_inactive:
+                sql += " AND status = 'active'"
+
+            if not (owner or coordinator):
+                sql += " AND assignee_principal_id = ?"
+                params.append(principal.principal_id)
+
+            sql += " ORDER BY assignee_principal_id, role, generation"
+
+            rows = conn.execute(sql, params).fetchall()
+            conn.execute("COMMIT")
+            return [_row_to_assignment(row) for row in rows]
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def classify_session_link(
+        self,
+        principal: Principal,
+        session_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Classify a visible active link without exposing invisible sessions."""
+        validate_conversation_id(session_id)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            link = conn.execute(
+                """
+                SELECT s.link_id, s.session_id, s.work_item_id,
+                       s.linked_at, s.unlinked_at
+                FROM session_links AS s
+                JOIN work_items AS w ON w.work_item_id = s.work_item_id
+                WHERE s.session_id = ?
+                  AND s.unlinked_at IS NULL
+                  AND w.status NOT IN ('completed', 'cancelled')
+                """,
+                (session_id,),
+            ).fetchone()
+
+            if link is None:
+                conn.execute("COMMIT")
+                return None
+
+            retired = conn.execute(
+                "SELECT 1 FROM session_retirements WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if retired is not None:
+                conn.execute("COMMIT")
+                return None
+
+            is_owner = False
+            try:
+                self._require_owner(conn, principal, link["work_item_id"])
+                is_owner = True
+            except NotAuthorized:
+                pass
+
+            is_coordinator = self._has_active_coordinator_assignment(
+                conn, principal, link["work_item_id"]
+            )
+
+            if not (is_owner or is_coordinator):
+                # An assignee may classify only the exact SessionLink pinned
+                # to their own active assignment.
+                assignment = self._active_assignment_for_session(
+                    conn,
+                    principal,
+                    session_id,
+                    link["link_id"],
+                    link["work_item_id"],
+                )
+                if assignment is None:
+                    conn.execute("COMMIT")
+                    return None
+            else:
+                assignment = conn.execute(
+                    """
+                    SELECT assignment_id, tenant_id, work_item_id,
+                           assignee_principal_id, role, generation, status,
+                           created_at, revoked_at, session_id, link_id
+                    FROM session_assignments
+                    WHERE tenant_id = ?
+                      AND work_item_id = ?
+                      AND session_id = ?
+                      AND link_id = ?
+                      AND status = 'active'
+                    ORDER BY role, assignee_principal_id
+                    LIMIT 1
+                    """,
+                    (
+                        principal.tenant_id,
+                        link["work_item_id"],
+                        session_id,
+                        link["link_id"],
+                    ),
+                ).fetchone()
+
+            if assignment is not None:
+                result = {
+                    "classification": "assigned",
+                    "assignment": _row_to_assignment(assignment),
+                    "link": _row_to_session_link(link),
+                }
+            elif is_owner:
+                result = {
+                    "classification": LINK_CLASSIFICATION_UNASSIGNED_LEGACY,
+                    "assignment": None,
+                    "link": _row_to_session_link(link),
+                }
+            else:
+                conn.execute("COMMIT")
+                return None
+
+            conn.execute("COMMIT")
+            return result
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     # -- WorkItem operations -------------------------------------------------
 
@@ -2102,13 +2957,13 @@ class SecureWorkItemStore:
         evidence_complete: bool,
         work_item_id: str,
         attempt_id: str,
+        *,
+        tenant_id: Optional[str] = None,
+        principal_id: Optional[str] = None,
+        assignment_id: Optional[str] = None,
+        assignment_generation: Optional[int] = None,
     ) -> str:
-        """Record landing evidence bound to one WorkItem send attempt.
-
-        This is an internal trusted-sender hook, not an MCP operation.
-        The caller must be the real send pipeline after verifying the actual
-        conversation identity, complete reply, and archived reply file.
-        """
+        """Record immutable landing evidence for a WorkItem send attempt."""
         validate_conversation_id(session_id)
         validate_work_item_id(work_item_id)
 
@@ -2135,12 +2990,62 @@ class SecureWorkItemStore:
                 "attempt_id must be att_ followed by a canonical lowercase UUIDv4"
             )
 
+        v2_values = (
+            tenant_id,
+            principal_id,
+            assignment_id,
+            assignment_generation,
+        )
+        is_v2 = any(value is not None for value in v2_values)
+        if is_v2:
+            if any(value is None for value in v2_values):
+                raise QuarantineNotCleared(
+                    "Assignment-bound landing evidence requires all four v2 fields"
+                )
+            # Principal validates tenant_id and principal_id together.
+            Principal(tenant_id, principal_id)
+            validate_assignment_id(assignment_id)
+            validate_assignment_generation(assignment_generation)
+
         proposed_event_id = "le_" + str(uuid.uuid4())
         created_at = _utc_now()
 
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+
+            if is_v2:
+                assignment = conn.execute(
+                    """
+                    SELECT assignment_id, session_id
+                    FROM session_assignments
+                    WHERE assignment_id = ?
+                      AND work_item_id = ?
+                      AND tenant_id = ?
+                      AND assignee_principal_id = ?
+                      AND generation = ?
+                      AND status = 'active'
+                    """,
+                    (
+                        assignment_id,
+                        work_item_id,
+                        tenant_id,
+                        principal_id,
+                        assignment_generation,
+                    ),
+                ).fetchone()
+                if assignment is None:
+                    raise QuarantineNotCleared(
+                        "active Assignment does not match this landing receipt"
+                    )
+                if (
+                    assignment["session_id"] is not None
+                    and assignment["session_id"] != session_id
+                ):
+                    raise QuarantineNotCleared(
+                        "Assignment is already bound to a different Session"
+                    )
+
             conn.execute(
                 """
                 INSERT INTO authority_landing_events (
@@ -2154,9 +3059,14 @@ class SecureWorkItemStore:
                     attempt_id,
                     link_id,
                     rejected_at,
-                    rejection_reason
+                    rejection_reason,
+                    tenant_id,
+                    principal_id,
+                    assignment_id,
+                    assignment_generation
                 )
-                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL)
+                VALUES (?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, NULL,
+                        ?, ?, ?, ?)
                 ON CONFLICT DO NOTHING
                 """,
                 (
@@ -2167,26 +3077,50 @@ class SecureWorkItemStore:
                     created_at,
                     work_item_id,
                     attempt_id,
+                    tenant_id if is_v2 else None,
+                    principal_id if is_v2 else None,
+                    assignment_id if is_v2 else None,
+                    assignment_generation if is_v2 else None,
                 ),
             )
+
             receipt = conn.execute(
-                "SELECT event_id, session_id, work_item_id, attempt_id, "
-                "match, evidence_complete FROM authority_landing_events "
-                "WHERE work_item_id = ? AND attempt_id = ?",
+                """
+                SELECT
+                    event_id,
+                    session_id,
+                    work_item_id,
+                    attempt_id,
+                    match,
+                    evidence_complete,
+                    tenant_id,
+                    principal_id,
+                    assignment_id,
+                    assignment_generation
+                FROM authority_landing_events
+                WHERE work_item_id = ? AND attempt_id = ?
+                """,
                 (work_item_id, attempt_id),
             ).fetchone()
             if receipt is None:
                 raise AuthorityError(
                     "landing receipt insert conflicted without an Attempt receipt"
                 )
+
             if (
                 receipt["session_id"] != session_id
                 or receipt["match"] != match
                 or bool(receipt["evidence_complete"]) != evidence_complete
+                or receipt["tenant_id"] != (tenant_id if is_v2 else None)
+                or receipt["principal_id"] != (principal_id if is_v2 else None)
+                or receipt["assignment_id"] != (assignment_id if is_v2 else None)
+                or receipt["assignment_generation"]
+                != (assignment_generation if is_v2 else None)
             ):
                 raise QuarantineNotCleared(
                     "this WorkItem Attempt already has a different immutable landing receipt"
                 )
+
             event_id = receipt["event_id"]
             conn.execute("COMMIT")
         except BaseException:
@@ -2207,16 +3141,11 @@ class SecureWorkItemStore:
         evidence: Any = None,
         request_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        *,
+        assignment_id: Optional[str] = None,
+        assignment_generation: Optional[int] = None,
     ) -> SessionLink:
-        """Consume only evidence bound to this exact WorkItem attempt.
-
-        Caller-supplied evidence remains unsupported. A confirmed event is
-        consumed atomically with link creation and audit insertion.
-
-        A same-session active-link conflict is a deterministic rejection.
-        Its REJECTED terminal state is written only after the link transaction
-        has rolled back, using a separate connection and transaction.
-        """
+        """Consume an exact legacy or Assignment-bound landing receipt."""
         validate_conversation_id(session_id)
         validate_work_item_id(work_item_id)
 
@@ -2242,20 +3171,65 @@ class SecureWorkItemStore:
                 "caller-supplied landing evidence is not accepted"
             )
 
-        operation_id = idempotency_key if idempotency_key is not None else request_id
+        is_v2 = assignment_id is not None or assignment_generation is not None
+        if is_v2:
+            if assignment_id is None or assignment_generation is None:
+                raise QuarantineNotCleared(
+                    "Assignment-bound linking requires both Assignment fields"
+                )
+            validate_assignment_id(assignment_id)
+            validate_assignment_generation(assignment_generation)
+
+        operation_id = (
+            idempotency_key if idempotency_key is not None else request_id
+        )
+        operation_arguments = {
+            "session_id": session_id,
+            "work_item_id": work_item_id,
+            "attempt_id": attempt_id,
+        }
+        if is_v2:
+            operation_arguments.update(
+                {
+                    "assignment_id": assignment_id,
+                    "assignment_generation": assignment_generation,
+                }
+            )
+
+        binding_predicate = (
+            """
+              AND tenant_id = ?
+              AND principal_id = ?
+              AND assignment_id = ?
+              AND assignment_generation = ?
+            """
+            if is_v2
+            else """
+              AND tenant_id IS NULL
+              AND principal_id IS NULL
+              AND assignment_id IS NULL
+              AND assignment_generation IS NULL
+            """
+        )
+        binding_parameters = (
+            (
+                principal.tenant_id,
+                principal.principal_id,
+                assignment_id,
+                assignment_generation,
+            )
+            if is_v2
+            else ()
+        )
 
         def reject_after_rollback(event_id: str, reason: str) -> None:
-            """Persist a deterministic rejection in its own transaction.
-
-            Failure to persist the rejection is deliberately propagated.
-            The caller must not report REJECTED unless this transaction commits.
-            """
+            """Persist rejection only against the exact receipt variant."""
             rejected_at = _utc_now()
             reject_conn = self._connect()
             try:
                 reject_conn.execute("BEGIN IMMEDIATE")
                 changed = reject_conn.execute(
-                    """
+                    f"""
                     UPDATE authority_landing_events
                     SET rejected_at = ?, rejection_reason = ?
                     WHERE event_id = ?
@@ -2266,6 +3240,7 @@ class SecureWorkItemStore:
                       AND evidence_complete = 1
                       AND consumed_at IS NULL
                       AND rejected_at IS NULL
+                      {binding_predicate}
                     """,
                     (
                         rejected_at,
@@ -2274,6 +3249,7 @@ class SecureWorkItemStore:
                         session_id,
                         work_item_id,
                         attempt_id,
+                        *binding_parameters,
                     ),
                 ).rowcount
                 if changed != 1:
@@ -2313,17 +3289,45 @@ class SecureWorkItemStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
 
-            # Generic WorkItem write grants do not authorize Session identity
-            # creation. Until Assignment-scoped capabilities are available,
-            # only the WorkItem Owner may consume trusted landing evidence.
-            self._require_owner(conn, principal, work_item_id)
+            if is_v2:
+                assignment = conn.execute(
+                    """
+                    SELECT assignment_id, session_id, link_id
+                    FROM session_assignments
+                    WHERE assignment_id = ?
+                      AND work_item_id = ?
+                      AND tenant_id = ?
+                      AND assignee_principal_id = ?
+                      AND generation = ?
+                      AND status = 'active'
+                    """,
+                    (
+                        assignment_id,
+                        work_item_id,
+                        principal.tenant_id,
+                        principal.principal_id,
+                        assignment_generation,
+                    ),
+                ).fetchone()
+                if assignment is None:
+                    raise NotAuthorized()
+                if (
+                    assignment["session_id"] is not None
+                    or assignment["link_id"] is not None
+                ):
+                    raise QuarantineNotCleared(
+                        "Assignment has already been bound to a Session link"
+                    )
+            else:
+                # Preserve the exact v0.1 Owner authorization path.
+                self._require_owner(conn, principal, work_item_id)
+
             replay = self._operation_begin(
-                conn, principal, "session.link", operation_id,
-                {
-                    "session_id": session_id,
-                    "work_item_id": work_item_id,
-                    "attempt_id": attempt_id,
-                },
+                conn,
+                principal,
+                "session.link",
+                operation_id,
+                operation_arguments,
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
@@ -2341,7 +3345,7 @@ class SecureWorkItemStore:
                 )
 
             landing = conn.execute(
-                """
+                f"""
                 SELECT event_id
                 FROM authority_landing_events
                 WHERE session_id = ?
@@ -2351,22 +3355,27 @@ class SecureWorkItemStore:
                   AND evidence_complete = 1
                   AND consumed_at IS NULL
                   AND rejected_at IS NULL
+                  AND link_id IS NULL
+                  {binding_predicate}
                 ORDER BY created_at DESC, event_id DESC
                 LIMIT 1
                 """,
-                (session_id, work_item_id, attempt_id),
+                (
+                    session_id,
+                    work_item_id,
+                    attempt_id,
+                    *binding_parameters,
+                ),
             ).fetchone()
 
             if landing is None:
                 raise QuarantineNotCleared(
                     "a confirmed, complete, unused landing record for this "
-                    "WorkItem attempt is required"
+                    "WorkItem attempt and authorization binding is required"
                 )
 
             selected_event_id = landing["event_id"]
 
-            # A retired session can never be linked again. The database trigger
-            # remains the race-safe final enforcement.
             retired = conn.execute(
                 "SELECT 1 FROM session_retirements WHERE session_id = ?",
                 (session_id,),
@@ -2374,8 +3383,6 @@ class SecureWorkItemStore:
             if retired is not None:
                 raise SessionRetired("session has been retired")
 
-            # Check the deterministic conflict before consuming the evidence.
-            # The unique index remains the race-safe final enforcement.
             active = conn.execute(
                 """
                 SELECT 1
@@ -2401,7 +3408,7 @@ class SecureWorkItemStore:
             )
 
             consumed = conn.execute(
-                """
+                f"""
                 UPDATE authority_landing_events
                 SET consumed_at = ?, link_id = ?
                 WHERE event_id = ?
@@ -2413,6 +3420,7 @@ class SecureWorkItemStore:
                   AND consumed_at IS NULL
                   AND rejected_at IS NULL
                   AND link_id IS NULL
+                  {binding_predicate}
                 """,
                 (
                     now,
@@ -2421,12 +3429,42 @@ class SecureWorkItemStore:
                     session_id,
                     work_item_id,
                     attempt_id,
+                    *binding_parameters,
                 ),
             ).rowcount
             if consumed != 1:
                 raise QuarantineNotCleared(
                     "landing evidence was consumed or changed concurrently"
                 )
+
+            if is_v2:
+                bound = conn.execute(
+                    """
+                    UPDATE session_assignments
+                    SET session_id = ?, link_id = ?
+                    WHERE assignment_id = ?
+                      AND work_item_id = ?
+                      AND tenant_id = ?
+                      AND assignee_principal_id = ?
+                      AND generation = ?
+                      AND status = 'active'
+                      AND session_id IS NULL
+                      AND link_id IS NULL
+                    """,
+                    (
+                        session_id,
+                        link_id,
+                        assignment_id,
+                        work_item_id,
+                        principal.tenant_id,
+                        principal.principal_id,
+                        assignment_generation,
+                    ),
+                ).rowcount
+                if bound != 1:
+                    raise QuarantineNotCleared(
+                        "Assignment could not be bound exactly once"
+                    )
 
             self._audit(
                 conn,
@@ -2593,51 +3631,150 @@ class SecureWorkItemStore:
         page_size: Optional[int] = None,
     ) -> Page:
         validate_work_item_id(work_item_id)
+
         if page_size is not None:
             if limit != DEFAULT_PAGE_SIZE:
-                raise AuthorityError("specify either limit or page_size, not both")
+                raise AuthorityError(
+                    "specify either limit or page_size, not both"
+                )
             limit = page_size
+
         limit = _validate_page_size(limit)
         decoded = _decode_cursor(cursor, "sessions")
+
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            # Session/link identifiers are not ordinary WorkItem metadata.
-            # Generic read grants must not enumerate execution identities.
-            # The v2 Assignment-scoped read path is not implemented yet.
-            self._require_owner(conn, principal, work_item_id)
-            sql = (
-                "SELECT s.link_id, s.session_id, s.work_item_id, "
-                "s.linked_at, s.unlinked_at "
-                "FROM session_links AS s "
-                "JOIN work_items AS w ON w.work_item_id = s.work_item_id "
-                "WHERE s.work_item_id = ?"
+
+            try:
+                self._require_owner(conn, principal, work_item_id)
+                is_owner = True
+            except NotAuthorized:
+                is_owner = False
+
+            is_coordinator = (
+                not is_owner
+                and self._has_active_coordinator_assignment(
+                    conn, principal, work_item_id
+                )
             )
-            params: List[Any] = [work_item_id]
+
+            if is_owner:
+                # Owners retain the original visibility of every link,
+                # including unassigned legacy links.
+                visibility_join = ""
+                visibility_params: List[Any] = []
+
+            elif is_coordinator:
+                # Coordinators see only links bound to an active Assignment.
+                visibility_join = """
+                    JOIN session_assignments AS a
+                      ON a.work_item_id = s.work_item_id
+                     AND a.session_id = s.session_id
+                     AND a.link_id = s.link_id
+                     AND a.status = 'active'
+                """
+                visibility_params = []
+
+            else:
+                # A Worker or Reviewer must have at least one active
+                # Assignment on this WorkItem. Generic grants do not qualify.
+                own_assignment = conn.execute(
+                    """
+                    SELECT 1
+                    FROM session_assignments
+                    WHERE work_item_id = ?
+                      AND tenant_id = ?
+                      AND assignee_principal_id = ?
+                      AND role IN ('worker', 'reviewer')
+                      AND status = 'active'
+                    LIMIT 1
+                    """,
+                    (
+                        work_item_id,
+                        principal.tenant_id,
+                        principal.principal_id,
+                    ),
+                ).fetchone()
+
+                if own_assignment is None:
+                    raise NotAuthorized()
+
+                visibility_join = """
+                    JOIN session_assignments AS a
+                      ON a.work_item_id = s.work_item_id
+                     AND a.session_id = s.session_id
+                     AND a.link_id = s.link_id
+                     AND a.tenant_id = ?
+                     AND a.assignee_principal_id = ?
+                     AND a.role IN ('worker', 'reviewer')
+                     AND a.status = 'active'
+                """
+                visibility_params = [
+                    principal.tenant_id,
+                    principal.principal_id,
+                ]
+
+            sql = (
+                """
+                SELECT DISTINCT
+                    s.link_id,
+                    s.session_id,
+                    s.work_item_id,
+                    s.linked_at,
+                    s.unlinked_at
+                FROM session_links AS s
+                JOIN work_items AS w
+                  ON w.work_item_id = s.work_item_id
+                """
+                + visibility_join
+                + """
+                WHERE s.work_item_id = ?
+                """
+            )
+            params: List[Any] = [*visibility_params, work_item_id]
+
             if not include_unlinked:
-                sql += " AND s.unlinked_at IS NULL "
-                sql += "AND w.status NOT IN ('completed', 'cancelled')"
+                sql += """
+                  AND s.unlinked_at IS NULL
+                  AND w.status NOT IN ('completed', 'cancelled')
+                """
+
             if decoded is not None:
-                sql += (
-                    " AND (s.linked_at > ? "
-                    "OR (s.linked_at = ? AND s.link_id > ?))"
-                )
+                sql += """
+                  AND (
+                      s.linked_at > ?
+                      OR (s.linked_at = ? AND s.link_id > ?)
+                  )
+                """
                 params.extend(
-                    [decoded["linked_at"], decoded["linked_at"], decoded["link_id"]]
+                    [
+                        decoded["linked_at"],
+                        decoded["linked_at"],
+                        decoded["link_id"],
+                    ]
                 )
-            sql += " ORDER BY s.linked_at ASC, s.link_id ASC LIMIT ?"
+
+            sql += """
+                ORDER BY s.linked_at ASC, s.link_id ASC
+                LIMIT ?
+            """
             params.append(limit + 1)
+
             rows = conn.execute(sql, params).fetchall()
             conn.execute("COMMIT")
+
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
+
         has_more = len(rows) > limit
         visible = rows[:limit]
         next_cursor = None
+
         if has_more and visible:
             last = visible[-1]
             next_cursor = _encode_cursor(
@@ -2647,43 +3784,190 @@ class SecureWorkItemStore:
                     "link_id": last["link_id"],
                 }
             )
-        return Page((_row_to_session_link(row) for row in visible), next_cursor)
+
+        return Page(
+            (_row_to_session_link(row) for row in visible),
+            next_cursor,
+        )
 
     def get_active_link(
-        self, principal: Principal, session_id: str
+        self,
+        principal: Principal,
+        session_id: str,
+        *,
+        assignment_id: Optional[str] = None,
+        assignment_generation: Optional[int] = None,
     ) -> Optional[SessionLink]:
-        """Return a visible active link; missing and invisible both return None."""
         validate_conversation_id(session_id)
+
+        explicit_assignment = (
+            assignment_id is not None or assignment_generation is not None
+        )
+        if explicit_assignment:
+            if assignment_id is None or assignment_generation is None:
+                raise InvalidIdentifier(
+                    "Assignment ID and generation must be supplied together"
+                )
+            validate_assignment_id(assignment_id)
+            validate_assignment_generation(assignment_generation)
+
         conn = self._connect()
         try:
+            # Preserve the transaction shape: COMMIT failures must propagate
+            # through the same rollback path.
             conn.execute("BEGIN")
+
             row = conn.execute(
-                "SELECT s.link_id, s.session_id, s.work_item_id, "
-                "s.linked_at, s.unlinked_at "
-                "FROM session_links AS s "
-                "JOIN work_items AS w ON w.work_item_id = s.work_item_id "
-                "WHERE s.session_id = ? AND s.unlinked_at IS NULL "
-                "AND w.status NOT IN ('completed', 'cancelled')",
+                """
+                SELECT
+                    s.link_id,
+                    s.session_id,
+                    s.work_item_id,
+                    s.linked_at,
+                    s.unlinked_at
+                FROM session_links AS s
+                JOIN work_items AS w
+                  ON w.work_item_id = s.work_item_id
+                WHERE s.session_id = ?
+                  AND s.unlinked_at IS NULL
+                  AND w.status NOT IN ('completed', 'cancelled')
+                """,
                 (session_id,),
             ).fetchone()
+
             retired = conn.execute(
-                "SELECT 1 FROM session_retirements WHERE session_id = ?",
+                """
+                SELECT 1
+                FROM session_retirements
+                WHERE session_id = ?
+                """,
                 (session_id,),
             ).fetchone()
-            if retired is not None:
+
+            if retired is not None or row is None:
                 conn.execute("COMMIT")
                 return None
-            if row is None:
-                conn.execute("COMMIT")
-                return None
+
+            work_item_id = row["work_item_id"]
+            link_id = row["link_id"]
+
             try:
-                self._require_owner(conn, principal, row["work_item_id"])
+                self._require_owner(conn, principal, work_item_id)
+                is_owner = True
             except NotAuthorized:
-                conn.execute("COMMIT")
-                return None
+                is_owner = False
+
+            is_coordinator = (
+                not is_owner
+                and self._has_active_coordinator_assignment(
+                    conn, principal, work_item_id
+                )
+            )
+
+            if explicit_assignment:
+                # The tenant is always constrained. The assignee may inspect
+                # their own Assignment; Owner and active Coordinator may
+                # inspect an Assignment on this WorkItem as well.
+                if is_owner or is_coordinator:
+                    assignment = conn.execute(
+                        """
+                        SELECT 1
+                        FROM session_assignments
+                        WHERE assignment_id = ?
+                          AND generation = ?
+                          AND work_item_id = ?
+                          AND session_id = ?
+                          AND link_id = ?
+                          AND tenant_id = ?
+                          AND status = 'active'
+                        LIMIT 1
+                        """,
+                        (
+                            assignment_id,
+                            assignment_generation,
+                            work_item_id,
+                            session_id,
+                            link_id,
+                            principal.tenant_id,
+                        ),
+                    ).fetchone()
+                else:
+                    assignment = conn.execute(
+                        """
+                        SELECT 1
+                        FROM session_assignments
+                        WHERE assignment_id = ?
+                          AND generation = ?
+                          AND work_item_id = ?
+                          AND session_id = ?
+                          AND link_id = ?
+                          AND tenant_id = ?
+                          AND assignee_principal_id = ?
+                          AND status = 'active'
+                        LIMIT 1
+                        """,
+                        (
+                            assignment_id,
+                            assignment_generation,
+                            work_item_id,
+                            session_id,
+                            link_id,
+                            principal.tenant_id,
+                            principal.principal_id,
+                        ),
+                    ).fetchone()
+
+                if assignment is None:
+                    conn.execute("COMMIT")
+                    return None
+
+            elif is_owner:
+                # Owner can see assigned and unassigned_legacy links.
+                pass
+
+            elif is_coordinator:
+                # Coordinator visibility requires an active Assignment bound
+                # to this exact WorkItem, Session, and link.
+                assignment = conn.execute(
+                    """
+                    SELECT 1
+                    FROM session_assignments
+                    WHERE work_item_id = ?
+                      AND session_id = ?
+                      AND link_id = ?
+                      AND status = 'active'
+                    LIMIT 1
+                    """,
+                    (work_item_id, session_id, link_id),
+                ).fetchone()
+
+                if assignment is None:
+                    conn.execute("COMMIT")
+                    return None
+
+            else:
+                # Worker/Reviewer visibility is restricted to their own
+                # active Assignment. Generic WorkItem grants do not qualify.
+                assignment = self._active_assignment_for_session(
+                    conn,
+                    principal,
+                    session_id,
+                    link_id,
+                    work_item_id,
+                )
+
+                if assignment is None:
+                    conn.execute("COMMIT")
+                    return None
+
+                if assignment["role"] not in ("worker", "reviewer"):
+                    conn.execute("COMMIT")
+                    return None
+
             result = _row_to_session_link(row)
             conn.execute("COMMIT")
             return result
+
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
