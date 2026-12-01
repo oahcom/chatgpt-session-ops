@@ -148,9 +148,12 @@ contract_version:
 
 request_id:
 - Required non-empty string.
-- Unique per invocation.
-- Used for correlation and diagnostics.
-- Not a storage idempotency key in v0.1.
+- Stable across retries of the same logical Store operation.
+- Used for correlation and diagnostics, and is the v0.1 persistent
+  storage idempotency key for Store.
+- Reusing a request_id with the same canonical Store digest returns
+  the original memory_id; a different digest returns
+  IDEMPOTENCY_CONFLICT.
 
 operation:
 - Required string.
@@ -416,6 +419,10 @@ Empty or invalid content.
 INVALID_PROVENANCE:
 Missing or invalid provenance.
 
+IDEMPOTENCY_CONFLICT:
+The request_id is already bound to a different canonical Store digest.
+This conflict is not retryable with the same request_id and payload.
+
 STORAGE_ERROR:
 SQLite or storage operation failed.
 
@@ -530,17 +537,19 @@ Unknown contract version:
 
 ## 15. Idempotency and retries
 
-request_id is a correlation identifier only.
+For v0.1 Store, request_id is a persistent storage idempotency key.
+The key and canonical digest are persisted atomically with the Store
+result. Retries must reuse the same request_id and canonical request.
 
-MA v0.1 does not guarantee persistent deduplication by request_id.
+- Same request_id + same canonical Store digest: return the original
+  memory_id; do not create another memory.
+- Same request_id + different canonical Store digest:
+  return IDEMPOTENCY_CONFLICT; do not mutate the original record.
 
-SO must not blindly retry an uncertain Store operation after
-a timeout.
-
-The caller must record the uncertain outcome and avoid reporting
-the operation as successful.
-
-Persistent idempotency is deferred to a later contract version.
+After an uncertain timeout, SO may safely retry the identical Store
+request with the same request_id. It must not change the payload while
+reusing that key. A conflict is terminal for that key and is not
+retryable without issuing a new logical operation with a new request_id.
 
 ## 16. Out-of-scope operations
 
