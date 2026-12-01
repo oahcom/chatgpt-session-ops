@@ -5070,7 +5070,7 @@ class ChatGPTDirectClient:
             return
         from src.session_ops.memory_adapter_client import (
             MemoryAdapterClient, MemoryAdapterError, MemoryProvenance,
-            _encode_json_bounded,
+            _compute_payload_digest,
         )
         args = json.loads(row["arguments_json"] or "{}")
         work_item_id = args.get("work_item_id") if isinstance(args, dict) else None
@@ -5107,11 +5107,15 @@ class ChatGPTDirectClient:
         key = "so-harvest-" + hashlib.sha256(row["job_id"].encode()).hexdigest()[:48]
         request_id = key
         provenance = MemoryProvenance("execution_result", row["job_id"], captured_at)
+        metadata = {"job_id": row["job_id"], "reply_source": "assistant_harvest"}
+        digest = _compute_payload_digest(
+            content=reply, metadata=metadata, provenance=provenance,
+            session_id=row["conversation_id"], work_item_id=work_item_id,
+        )
         payload = {"work_item_id": work_item_id, "session_id": row["conversation_id"],
                    "content": reply, "provenance": {"source_type": provenance.source_type,
                    "source_id": provenance.source_id, "captured_at": provenance.captured_at},
-                   "metadata": {"job_id": row["job_id"], "reply_source": "assistant_harvest"}}
-        digest = hashlib.sha256(_encode_json_bounded(payload, 65536)).hexdigest()
+                   "metadata": metadata}
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         with self._db_lock, self._connect() as conn:
             inserted = conn.execute("INSERT OR IGNORE INTO chatgpt_memory_harvests "

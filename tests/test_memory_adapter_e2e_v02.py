@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from src.session_ops.memory_adapter_client import (
-    MemoryAdapterClient, MemoryAdapterError, MemoryProvenance, _encode_json_bounded,
+    MemoryAdapterClient, MemoryAdapterError, MemoryProvenance, _compute_payload_digest,
 )
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
@@ -60,7 +60,10 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         self.payload = {'work_item_id': self.wid, 'session_id': self.sid, 'content': self.content,
                         'provenance': {'source_type': self.prov.source_type, 'source_id': self.prov.source_id,
                                        'captured_at': self.prov.captured_at}, 'metadata': {}}
-        self.digest = hashlib.sha256(_encode_json_bounded(self.payload, 65536)).hexdigest()
+        self.digest = _compute_payload_digest(
+            content=self.content, metadata={}, provenance=self.prov,
+            session_id=self.sid, work_item_id=self.wid,
+        )
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -102,7 +105,10 @@ class MemoryAdapterV02E2E(unittest.TestCase):
                                               query=self.content)
         self.assertFalse(any(e.content == self.content for e in hidden_session.entries))
         changed = dict(self.payload, content=self.content + '-conflict')
-        changed_digest = hashlib.sha256(_encode_json_bounded(changed, 65536)).hexdigest()
+        changed_digest = _compute_payload_digest(
+            content=changed['content'], metadata={}, provenance=self.prov,
+            session_id=self.sid, work_item_id=self.wid,
+        )
         with self.assertRaises(MemoryAdapterError):
             self.store(content=changed['content'], payload_digest=changed_digest)
 

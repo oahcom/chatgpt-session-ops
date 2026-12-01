@@ -863,7 +863,7 @@ class MemoryAdapterClient:
                 "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
             )
         if request_id is None:
-            request_id = str(uuid.uuid4())
+            request_id = idempotency_key or str(uuid.uuid4())
 
         if (idempotency_key is None) != (payload_digest is None):
             raise MemoryAdapterError(
