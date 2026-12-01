@@ -600,44 +600,53 @@ jobs:
       - name: Run E2E gate
         shell: bash
         env:
-          SO_MEMORY_ADAPTER_COMMAND: '["${{ github.workspace }}/ma/target/release/memory-stdio","--db","${{ runner.temp }}/ma-e2e.sqlite3"]'
           SO_MEMORY_ADAPTER_REQUIRE_E2E: "1"
-          MA_SQLITE_PATH: ${{ runner.temp }}/ma-e2e.sqlite3
         run: |
           set -o pipefail
-          python -m unittest discover -s tests -p 'test_memory_adapter_e2e.py' -v 2>&1 | tee e2e.log
+          DB_DIR="${RUNNER_TEMP}/ma-e2e-db"
+          mkdir -p -m 0700 "${DB_DIR}" && chmod 0700 "${DB_DIR}"
+          export MA_SQLITE_PATH="${DB_DIR}/ma-e2e.sqlite3"
+          export SO_MEMORY_ADAPTER_COMMAND="[\"${GITHUB_WORKSPACE}/ma/target/release/memory-stdio\",\"--db\",\"${MA_SQLITE_PATH}\"]"
 
-          if ! printf '%s\n' 'OK (expected failures=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' || \
-             ! printf '%s\n' 'FAILED (unexpected successes=1)' | grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*'; then
-            echo "::error::e2e hidden-failure guard self-check failed"
-            exit 1
-          fi
-
-          # Fail closed: a skip here means the real binary never ran.
-          if grep -q "skipped=" e2e.log; then
-            echo "::error::e2e job reported skips; the gate must fail instead"
-            exit 1
-          fi
-          if ! grep -q "^OK" e2e.log; then
-            echo "::error::e2e run did not report OK; see e2e.log"
-            exit 1
-          fi
-          if grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' e2e.log; then
-            echo "::error::e2e run reported expected failures or unexpected successes"
-            exit 1
-          fi
-          RAN=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' e2e.log | tail -1)
-          if [ -z "${RAN}" ] || [ "${RAN}" -lt 5 ]; then
-            echo "::error::e2e run executed ${RAN:-0} tests, expected at least 5"
-            exit 1
-          fi
           RESOLVED_BIN="$(command -v memory-stdio)"
           EXPECTED_BIN="${GITHUB_WORKSPACE}/ma/target/release/memory-stdio"
           if [ "${RESOLVED_BIN}" != "${EXPECTED_BIN}" ]; then
             echo "::error::PATH resolved memory-stdio to ${RESOLVED_BIN:-<missing>}, expected ${EXPECTED_BIN}"
             exit 1
           fi
-          echo "e2e ran ${RAN} tests against ${RESOLVED_BIN}"
+          echo "E2E binary: ${RESOLVED_BIN}"
+
+          check_e2e_log() {
+            local log="$1"
+            local minimum="$2"
+            local label="$3"
+            local ran
+
+            if grep -q "skipped=" "${log}"; then
+              echo "::error::${label} reported skips; the gate must fail instead"
+              return 1
+            fi
+            if ! grep -q "^OK" "${log}"; then
+              echo "::error::${label} did not report OK; see ${log}"
+              return 1
+            fi
+            if grep -Eq 'expected failures=[1-9][0-9]*|unexpected successes=[1-9][0-9]*' "${log}"; then
+              echo "::error::${label} reported expected failures or unexpected successes"
+              return 1
+            fi
+            ran=$(sed -n 's/^Ran \([0-9]\+\) tests\?.*/\1/p' "${log}" | tail -1)
+            if [ -z "${ran}" ] || [ "${ran}" -lt "${minimum}" ]; then
+              echo "::error::${label} executed ${ran:-0} tests, expected at least ${minimum}"
+              return 1
+            fi
+            echo "${label} ran ${ran} tests successfully"
+          }
+
+          python -m unittest discover -s tests -p 'test_memory_adapter_e2e.py' -v 2>&1 | tee e2e.log
+          check_e2e_log e2e.log 5 "Memory adapter E2E"
+
+          python -m unittest discover -s tests -p 'test_memory_adapter_e2e_v02.py' -v 2>&1 | tee e2e-v02.log
+          check_e2e_log e2e-v02.log 11 "Memory adapter v0.2 E2E"
 
   cross-repo-contract:
     name: cross-repository contract (pinned MA)

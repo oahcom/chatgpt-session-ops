@@ -4934,21 +4934,6 @@ class ChatGPTDirectClient:
                             )
                     if cur.rowcount == 1:
                         self._notify_events_dispatcher()
-                        if cur.rowcount == 1:
-                            self._publish_terminal_event_in_tx(
-                                conn,
-                                job_id=job_id,
-                                tenant_id=row["tenant_id"],
-                                principal_id=row["principal_id"],
-                                operation=row["operation"],
-                                status="succeeded",
-                                completed_at=term_at,
-                                conversation_id=conversation_id,
-                                account=account,
-                                response_chars=len(reply),
-                                outcome_unknown=False,
-                            )
-                    if cur.rowcount == 1:
                         try:
                             self._persist_harvest_memory(row, reply, captured_at=term_at)
                         except Exception:

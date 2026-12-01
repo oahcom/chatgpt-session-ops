@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import random
+import shlex
 import sqlite3
 import tempfile
 import threading
@@ -17,13 +18,28 @@ from src.session_ops.memory_adapter_client import (
 )
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
-BINARY = Path('/home/ubuntu/.cache/ma-target/debug/memory-stdio')
+
+def resolve_memory_stdio_binary() -> Path | None:
+    command = os.environ.get('SO_MEMORY_ADAPTER_COMMAND', '').strip()
+    if not command:
+        return Path('/home/ubuntu/.cache/ma-target/debug/memory-stdio')
+    try:
+        parsed = json.loads(command)
+        argv = parsed if isinstance(parsed, list) else shlex.split(command)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        argv = shlex.split(command)
+    if not argv or not isinstance(argv[0], str) or not argv[0]:
+        return None
+    return Path(argv[0])
+
+
+BINARY = resolve_memory_stdio_binary()
 REQUIRE = os.environ.get('SO_MEMORY_ADAPTER_REQUIRE_E2E') == '1'
 
 
 def real_memory_stdio_available():
     try:
-        return BINARY.is_file()
+        return BINARY is not None and BINARY.is_file()
     except OSError:
         return False
 
@@ -32,6 +48,7 @@ def real_memory_stdio_available():
 class MemoryAdapterV02E2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-ma-v02-')
+        os.chmod(self.tmp.name, 0o700)
         self.db = str(Path(self.tmp.name) / 'isolated.sqlite3')
         self.command = [str(BINARY), '--db', self.db]
         self.client = MemoryAdapterClient(self.command, timeout_seconds=20)
@@ -128,6 +145,7 @@ class MemoryAdapterV02Gate(unittest.TestCase):
 class SessionHarvestMemoryE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-harvest-e2e-')
+        os.chmod(self.tmp.name, 0o700)
         root = Path(self.tmp.name)
         self.so_db, self.ma_db = root / 'so.sqlite3', root / 'ma.sqlite3'
         self.command = [str(BINARY), '--db', str(self.ma_db)]
@@ -169,7 +187,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         api = SimpleNamespace(live_tail_once=lambda *a, **k: (None, 'raw', 200, None))
         client._cli = SimpleNamespace(ChatGPTAPI=lambda **k: api,
             _scan_mapping=lambda raw: ([('assistant-1','assistant',self.content)], True))
-        client._publish_terminal_event_in_tx = lambda *a, **k: None
+        client.events_store = None
         client._notify_job_waiters = lambda: None
         return client
 
