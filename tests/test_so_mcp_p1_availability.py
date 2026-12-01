@@ -1068,6 +1068,12 @@ class TestRunOperationPreSubmitRetries(unittest.TestCase):
                     attempt_id,
                 ),
             )
+            if operation == "session.send":
+                conn.execute(
+                    "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) VALUES(?,?,?,'PREPARED',?,?)",
+                    ("job-" + operation, "ssa-test-" + operation, "idem-" + operation,
+                     "2026-11-30T06:00:00+00:00", "2026-11-30T06:00:00+00:00"),
+                )
             if attempt_id is not None:
                 conn.execute(
                     """
@@ -1307,6 +1313,87 @@ class TestRunOperationPreSubmitRetries(unittest.TestCase):
         self.assertEqual(calls[0][0], "conversation-send")
         self.assertEqual(calls[1][0], "conversation-send")
         self.assertEqual(len(self.sleeps), 1)
+
+    def test_session_send_known_not_submitted_retry_rearms_attempt(self):
+        row = self._insert_running_job(
+            "session.send", "acct1", conversation_id="conversation-send"
+        )
+        calls = []
+        transitions = []
+        original_checkpoint = self.client._set_session_send_attempt_state
+
+        def checkpoint(job_id, state):
+            transitions.append(state)
+            return original_checkpoint(job_id, state)
+
+        def send_prompt(api_arg, conversation_id, prompt_path):
+            calls.append(conversation_id)
+            if len(calls) == 1:
+                api_arg.last_send_stage = "requirements"
+                api_arg.last_send_certainty = "NOT_SUBMITTED"
+                api_arg.last_failure_status = 0
+                return (0, None, None)
+            api_arg._last_reply_text = "confirmed reply"
+            api_arg.last_send_stage = "complete"
+            api_arg.last_send_certainty = "SUBMITTED"
+            return (200, "/tmp/receipt", mock.Mock(send_truncated=False, reply_complete=True))
+
+        with mock.patch.object(self.client, "_set_session_send_attempt_state", side_effect=checkpoint), \
+             mock.patch.object(self.client._cli, "ChatGPTAPI", side_effect=lambda **kwargs: self._send_api()), \
+             mock.patch.object(self.client._cli, "send_prompt", side_effect=send_prompt):
+            result = self.client._run_operation(row)
+
+        self.assertEqual(result["reply_state"], "captured")
+        self.assertEqual(calls, ["conversation-send", "conversation-send"])
+        self.assertEqual(
+            transitions,
+            ["DISPATCH_ARMED", "NOT_SUBMITTED", "PREPARED", "DISPATCH_ARMED"],
+        )
+        with self.client._connect() as conn:
+            state = conn.execute(
+                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()["state"]
+        self.assertEqual(state, "DISPATCH_ARMED")
+
+    def test_session_send_second_dispatch_uncertain_is_not_replayed(self):
+        row = self._insert_running_job(
+            "session.send", "acct1", conversation_id="conversation-send"
+        )
+        calls = []
+
+        def send_prompt(api_arg, conversation_id, prompt_path):
+            calls.append(conversation_id)
+            if len(calls) == 1:
+                api_arg.last_send_stage = "requirements"
+                api_arg.last_send_certainty = "NOT_SUBMITTED"
+                api_arg.last_failure_status = 0
+                return (0, None, None)
+            api_arg.last_send_stage = "post"
+            api_arg.last_send_certainty = "OUTCOME_UNKNOWN"
+            api_arg.last_failure_status = 500
+            return (500, None, None)
+
+        with mock.patch.object(
+            self.client._cli, "ChatGPTAPI", side_effect=lambda **kwargs: self._send_api()
+        ), mock.patch.object(self.client._cli, "send_prompt", side_effect=send_prompt):
+            with self.assertRaises(self.error_class) as raised:
+                self.client._run_operation(row)
+
+        self.assertEqual(raised.exception.code, "OUTCOME_UNKNOWN")
+        self.assertEqual(len(calls), 2)
+        with self.client._connect() as conn:
+            attempt = conn.execute(
+                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+            job = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+        self.assertEqual(attempt["state"], "DISPATCH_ARMED")
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["outcome_unknown"], 0)
 
     def test_send_does_not_retry_after_submitted_at_is_set(self):
         row = self._insert_running_job(

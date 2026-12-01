@@ -1808,29 +1808,69 @@ class MCPEventsStore:
                 try:
                     db.execute("BEGIN IMMEDIATE")
                     ensure_receipt_schema(db)
+                    # A durable NOT_SUBMITTED checkpoint is the sole automatic
+                    # recovery case: promote its receipt for single-flight re-admission.
+                    durable_send_schema = db.execute(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('chatgpt_jobs','chatgpt_session_send_attempts')"
+                    ).fetchone()[0] == 2
+                    if durable_send_schema:
+                        db.execute(
+                            f"UPDATE {RECEIPT_TABLE} SET state='retryable',next_attempt_at=?,detail=?,updated_at=? "
+                            "WHERE state='enqueued' AND job_id IN ("
+                            "SELECT j.job_id FROM chatgpt_jobs j JOIN chatgpt_session_send_attempts a ON a.job_id=j.job_id "
+                            "WHERE j.status='failed' AND j.outcome_unknown=0 AND a.state='NOT_SUBMITTED')",
+                            (float(self.clock()), "known NOT_SUBMITTED; safe single-flight re-admission", float(self.clock())),
+                        )
+                    scan_now = float(self.clock())
+                    not_due_count = db.execute(
+                        f"SELECT COUNT(*) FROM {RECEIPT_TABLE} WHERE consumer_id=? "
+                        "AND state='retryable' AND next_attempt_at IS NOT NULL AND next_attempt_at>?",
+                        (DEFAULT_CONSUMER_ID, scan_now),
+                    ).fetchone()[0]
                     events = db.execute(
                         f"""
                         SELECT e.event_id, e.tenant_id, e.principal_id, e.name, e.data_json
                         FROM event_outbox AS e
                         LEFT JOIN {RECEIPT_TABLE} AS r
                           ON r.event_id=e.event_id AND r.consumer_id=?
-                        WHERE r.event_id IS NULL OR r.state='retryable'
+                        WHERE r.event_id IS NULL OR (
+                            r.state='retryable' AND r.next_attempt_at IS NOT NULL
+                            AND r.next_attempt_at <= ?
+                        )
                         ORDER BY e.created_at, e.event_id
                         LIMIT ?
                         """,
-                        (DEFAULT_CONSUMER_ID, limit),
+                        (DEFAULT_CONSUMER_ID, scan_now, limit),
                     ).fetchall()
+                    enqueued_count = 0
+                    terminal_count = 0
+                    retryable_count = 0
                     for event in events:
                         receipt = consume(
                             db, event=event,
                             enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
                                 conn, created_prompt_paths=created_prompt_paths, **kwargs
                             ),
+                            clock=self.clock,
+                            created_prompt_paths=created_prompt_paths,
+                            cleanup_prompt_paths=getattr(bridge, "cleanup_prompt_paths", None),
                         )
-                        processed += 1
+                        if receipt["state"] in {"enqueued", "skipped", "failed"}:
+                            processed += 1
+                            if receipt["state"] == "enqueued":
+                                enqueued_count += 1
+                            else:
+                                terminal_count += 1
+                        elif receipt["state"] == "retryable":
+                            retryable_count += 1
                         if receipt["state"] == "enqueued" and receipt["job_id"]:
                             job_ids.append(receipt["job_id"])
                     db.commit()
+                    logging.info(
+                        "event_consumer_batch enqueued=%d terminal=%d retryable=%d not_yet_due=%d selected=%d productive=%d",
+                        enqueued_count, terminal_count, retryable_count, not_due_count,
+                        len(events), processed,
+                    )
                 except BaseException:
                     db.rollback()
                     raise

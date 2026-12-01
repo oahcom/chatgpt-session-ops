@@ -29,6 +29,13 @@ COMPLETION_PROMPT = (
 )
 
 RECEIPT_TABLE = "so_event_consumer_receipts"
+RETRY_INITIAL_SECONDS = 5.0
+RETRY_MAX_SECONDS = 300.0
+
+
+class ReceiptIdentityMismatch(RuntimeError):
+    """Persisted receipt identity differs from authoritative outbox identity."""
+
 
 EnqueueLocked = Callable[..., dict[str, Any]]
 
@@ -82,11 +89,25 @@ def ensure_receipt_schema(conn: sqlite3.Connection) -> None:
             idempotency_key TEXT NOT NULL,
             job_id TEXT,
             detail TEXT,
+            attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+            next_attempt_at REAL,
             created_at REAL NOT NULL,
             updated_at REAL NOT NULL,
             PRIMARY KEY (event_id, consumer_id)
         )
         """
+    )
+    columns = {row[1] for row in conn.execute(f"PRAGMA table_info({RECEIPT_TABLE})")}
+    if "attempt_count" not in columns:
+        conn.execute(f"ALTER TABLE {RECEIPT_TABLE} ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0")
+    if "next_attempt_at" not in columns:
+        conn.execute(f"ALTER TABLE {RECEIPT_TABLE} ADD COLUMN next_attempt_at REAL")
+    # Legacy retryable rows with no schedule receive a one-time persisted delay.
+    conn.execute(
+        f"UPDATE {RECEIPT_TABLE} SET attempt_count=MAX(attempt_count,1), "
+        "next_attempt_at=COALESCE(next_attempt_at, updated_at + ?) "
+        "WHERE state='retryable' AND next_attempt_at IS NULL",
+        (RETRY_INITIAL_SECONDS,),
     )
 
 
@@ -107,6 +128,8 @@ def _receipt_dict(row: Mapping[str, Any]) -> dict[str, Any]:
         "idempotency_key": row["idempotency_key"],
         "job_id": row["job_id"],
         "detail": row["detail"],
+        "attempt_count": row["attempt_count"] if "attempt_count" in row.keys() else 0,
+        "next_attempt_at": row["next_attempt_at"] if "next_attempt_at" in row.keys() else None,
     }
 
 
@@ -119,22 +142,48 @@ def _save_receipt(
     idempotency_key: str,
     job_id: str | None = None,
     detail: str | None = None,
+    clock: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
-    now = time.time()
+    now = float(clock())
+    prior = conn.execute(
+        f"SELECT tenant_id,principal_id,attempt_count,idempotency_key,job_id FROM {RECEIPT_TABLE} "
+        "WHERE event_id=? AND consumer_id=?", (event_id, identity.consumer_id)
+    ).fetchone()
+    if prior is not None and (prior["tenant_id"] != identity.tenant_id or prior["principal_id"] != identity.principal_id):
+        logger.error("event_consumer_receipt_identity_mismatch event_id=%s consumer_id=%s", event_id, identity.consumer_id)
+        raise ReceiptIdentityMismatch("receipt identity does not match authoritative event_outbox identity")
+    if prior is not None:
+        for field, proposed in (("job_id", job_id), ("idempotency_key", idempotency_key)):
+            persisted = prior[field]
+            if persisted is not None and proposed is not None and persisted != proposed:
+                logger.error(
+                    "event_consumer_receipt_correlation_mismatch event_id=%s consumer_id=%s field=%s",
+                    event_id, identity.consumer_id, field,
+                )
+                raise ReceiptIdentityMismatch(
+                    f"receipt {field} does not match its established event correlation"
+                )
+    attempts = int(prior["attempt_count"] or 0) if prior is not None else 0
+    if state == "retryable":
+        attempts += 1
+        delay = min(RETRY_INITIAL_SECONDS * (2 ** min(attempts - 1, 16)), RETRY_MAX_SECONDS)
+        next_attempt_at = now + delay
+    else:
+        next_attempt_at = None
     conn.execute(
         f"""
         INSERT INTO {RECEIPT_TABLE} (
             event_id, consumer_id, tenant_id, principal_id,
-            state, idempotency_key, job_id, detail, created_at, updated_at
+            state, idempotency_key, job_id, detail, attempt_count, next_attempt_at, created_at, updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(event_id, consumer_id) DO UPDATE SET
-            tenant_id = excluded.tenant_id,
-            principal_id = excluded.principal_id,
             state = excluded.state,
-            idempotency_key = excluded.idempotency_key,
-            job_id = excluded.job_id,
+            idempotency_key = COALESCE({RECEIPT_TABLE}.idempotency_key, excluded.idempotency_key),
+            job_id = COALESCE({RECEIPT_TABLE}.job_id, excluded.job_id),
             detail = excluded.detail,
+            attempt_count = excluded.attempt_count,
+            next_attempt_at = excluded.next_attempt_at,
             updated_at = excluded.updated_at
         """,
         (
@@ -146,6 +195,8 @@ def _save_receipt(
             idempotency_key,
             job_id,
             detail,
+            attempts,
+            next_attempt_at,
             now,
             now,
         ),
@@ -153,7 +204,7 @@ def _save_receipt(
     row = conn.execute(
         f"""
         SELECT event_id, consumer_id, tenant_id, principal_id,
-               state, idempotency_key, job_id, detail
+               state, idempotency_key, job_id, detail, attempt_count, next_attempt_at
         FROM {RECEIPT_TABLE}
         WHERE event_id = ? AND consumer_id = ?
         """,
@@ -163,21 +214,52 @@ def _save_receipt(
 
 
 def _existing_receipt(
-    conn: sqlite3.Connection, event_id: str, consumer_id: str
+    conn: sqlite3.Connection, event_id: str, identity: ConsumerIdentity, now: float
 ) -> dict[str, Any] | None:
     row = conn.execute(
         f"""
         SELECT event_id, consumer_id, tenant_id, principal_id,
-               state, idempotency_key, job_id, detail
+               state, idempotency_key, job_id, detail, attempt_count, next_attempt_at
         FROM {RECEIPT_TABLE}
         WHERE event_id = ? AND consumer_id = ?
         """,
-        (event_id, consumer_id),
+        (event_id, identity.consumer_id),
     ).fetchone()
     if row is None:
         return None
     receipt = _receipt_dict(row)
-    if receipt["state"] != "retryable":
+    if receipt["tenant_id"] != identity.tenant_id or receipt["principal_id"] != identity.principal_id:
+        logger.error("event_consumer_receipt_identity_mismatch event_id=%s consumer_id=%s", event_id, identity.consumer_id)
+        raise ReceiptIdentityMismatch("receipt identity does not match authoritative event_outbox identity")
+    if receipt["state"] != "retryable" or receipt["next_attempt_at"] is None or float(receipt["next_attempt_at"]) > now:
+        if receipt["state"] == "enqueued" and receipt["job_id"]:
+            has_jobs = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'"
+            ).fetchone()
+            if has_jobs:
+                job = conn.execute(
+                    "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                    (receipt["job_id"],),
+                ).fetchone()
+                attempt = None
+                has_attempts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_session_send_attempts'"
+                ).fetchone()
+                if has_attempts:
+                    attempt = conn.execute(
+                        "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                        (receipt["job_id"],),
+                    ).fetchone()
+                if (job and (
+                    job["outcome_unknown"]
+                    or (attempt and attempt["state"] in ("OUTCOME_UNKNOWN", "RECONCILIATION_BLOCKED"))
+                    or (attempt and attempt["state"] in ("DISPATCH_ARMED", "SUBMITTED"))
+                )):
+                    conn.execute(
+                        f"UPDATE {RECEIPT_TABLE} SET detail=?,updated_at=? WHERE event_id=? AND consumer_id=?",
+                        ("RECONCILIATION_BLOCKED: correlated session.send may have reached remote service; operator reconciliation required", now, event_id, identity.consumer_id),
+                    )
+                    receipt["detail"] = "RECONCILIATION_BLOCKED: correlated session.send may have reached remote service; operator reconciliation required"
         return receipt
     return None
 
@@ -197,6 +279,7 @@ def _work_item_owner_matches(
         WHERE wi.work_item_id = ?
           AND wo.tenant_id = ?
           AND wo.owner_principal_id = ?
+          AND wi.status = 'completed'
         """,
         (work_item_id, identity.tenant_id, identity.principal_id),
     ).fetchone()
@@ -244,6 +327,9 @@ def consume(
     event: Mapping[str, Any],
     enqueue_locked: EnqueueLocked,
     consumer_id: str = DEFAULT_CONSUMER_ID,
+    clock: Callable[[], float] = time.time,
+    cleanup_prompt_paths: Callable[[sqlite3.Connection, list[str]], None] | None = None,
+    created_prompt_paths: list[str] | None = None,
 ) -> dict[str, Any]:
     """Consume one event using the caller's already-open transaction.
 
@@ -266,7 +352,7 @@ def consume(
     identity = ConsumerIdentity.from_event_outbox(event, consumer_id=consumer_id)
     idempotency_key = make_idempotency_key(event_id, consumer_id)
 
-    existing = _existing_receipt(conn, event_id, consumer_id)
+    existing = _existing_receipt(conn, event_id, identity, float(clock()))
     if existing is not None:
         return existing
 
@@ -279,6 +365,7 @@ def consume(
             state="skipped",
             idempotency_key=idempotency_key,
             detail="event name is not consumable",
+            clock=clock,
         )
 
     try:
@@ -296,8 +383,19 @@ def consume(
             identity=identity,
             state="failed",
             idempotency_key=idempotency_key,
-            detail=str(exc),
+            detail="malformed completion event",
+            clock=clock,
         )
+
+    paths_before = len(created_prompt_paths or [])
+
+    def cleanup_new_prompt_paths() -> None:
+        if cleanup_prompt_paths is None or created_prompt_paths is None:
+            return
+        new_paths = created_prompt_paths[paths_before:]
+        if new_paths:
+            cleanup_prompt_paths(conn, list(new_paths))
+            del created_prompt_paths[paths_before:]
 
     try:
         if not _work_item_owner_matches(
@@ -309,7 +407,8 @@ def consume(
                 identity=identity,
                 state="failed",
                 idempotency_key=idempotency_key,
-                detail="WorkItem ownership does not match event_outbox identity",
+                detail="WorkItem missing, incomplete, or ownership does not match event_outbox identity",
+                clock=clock,
             )
 
         session_id, link_error = _active_session_link(conn, work_item_id)
@@ -321,6 +420,7 @@ def consume(
                 state="skipped",
                 idempotency_key=idempotency_key,
                 detail=link_error,
+                clock=clock,
             )
 
         if not _session_owner_matches(
@@ -333,6 +433,7 @@ def consume(
                 state="failed",
                 idempotency_key=idempotency_key,
                 detail="linked session ownership does not match event_outbox identity",
+                clock=clock,
             )
 
         result = enqueue_locked(
@@ -360,11 +461,16 @@ def consume(
             state="enqueued",
             idempotency_key=idempotency_key,
             job_id=job_id,
+            clock=clock,
         )
     except sqlite3.OperationalError as exc:
         message = str(exc).lower()
         if "locked" in message or "busy" in message:
             logger.info("WorkItem completion consumer will retry event %s", event_id)
+            try:
+                cleanup_new_prompt_paths()
+            except Exception:
+                logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
             return _save_receipt(
                 conn,
                 event_id=event_id,
@@ -372,8 +478,13 @@ def consume(
                 state="retryable",
                 idempotency_key=idempotency_key,
                 detail="SQLite busy or locked",
+                clock=clock,
             )
         logger.exception("WorkItem completion consumer failed for event %s", event_id)
+        try:
+            cleanup_new_prompt_paths()
+        except Exception:
+            logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
         return _save_receipt(
             conn,
             event_id=event_id,
@@ -381,14 +492,25 @@ def consume(
             state="failed",
             idempotency_key=idempotency_key,
             detail="SQLite operation failed",
+            clock=clock,
         )
     except Exception as exc:
-        logger.exception("WorkItem completion consumer failed for event %s", event_id)
+        code = getattr(exc, "code", None)
+        transient_detail = str(getattr(exc, "message", exc)).lower()[:300]
+        retryable = bool(getattr(exc, "retryable", False)) or (
+            code == "RESOURCE_EXHAUSTED" and any(token in transient_detail for token in ("queue is full", "capacity", "cooldown", "currently unavailable", "rate limit"))
+        ) or code in {"DEPENDENCY_UNAVAILABLE", "SERVICE_UNAVAILABLE", "TEMPORARILY_UNAVAILABLE"}
+        logger.warning("WorkItem completion admission %s event_id=%s code=%s", "deferred" if retryable else "failed", event_id, code or type(exc).__name__)
+        try:
+            cleanup_new_prompt_paths()
+        except Exception:
+            logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
         return _save_receipt(
             conn,
             event_id=event_id,
             identity=identity,
-            state="failed",
+            state="retryable" if retryable else "failed",
             idempotency_key=idempotency_key,
-            detail=str(exc)[:500],
+            detail=(str(code or "ADMISSION_FAILED") + ": " + ("temporary resource pressure" if retryable else "admission failed: " + type(exc).__name__))[:300],
+            clock=clock,
         )
