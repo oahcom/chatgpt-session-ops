@@ -14,6 +14,12 @@ CI security assumptions:
     pull_request_target. The workflow uses permissions: contents: read
     in a private repository and authenticates to oahcom/ai-memory-adapter
     with a read-only MA_CHECKOUT_TOKEN scoped to that repository.
+
+Authentication:
+    MA_TOKEN is supplied to git through a temporary GIT_ASKPASS helper.
+    The token is never placed in command-line arguments, URLs, or git
+    configuration files. Git transport is used instead of the GitHub REST
+    API, avoiding REST API rate-limit dependencies.
 """
 
 from __future__ import annotations
@@ -22,11 +28,11 @@ import hashlib
 import json
 import os
 import re
+import stat
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -34,9 +40,7 @@ PIN_PATH = ROOT / "integration/cross_repo_contract/ma_contract_pin.json"
 EXPECTED_CONTRACT_PATH = "docs/integration/session-ops-contract-v0.2.md"
 HEADER_PREFIX = b"<!-- SO-MA-VENDOR-PROVENANCE\n"
 HEADER_END = b"-->\n"
-API_VERSION = "2022-11-28"
 SHA40 = re.compile(r"^[0-9a-f]{40}$")
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
 class GateError(Exception):
@@ -75,42 +79,230 @@ def read_json(path: Path) -> dict:
     return value
 
 
-def api_get_json(url: str, token: str) -> dict:
-    request = Request(
-        url,
-        headers={
-            "Accept": "application/vnd.github+json",
-            "Authorization": f"Bearer {token}",
-            "X-GitHub-Api-Version": API_VERSION,
-            "User-Agent": "chatgpt-session-ops-ma-contract-freshness",
-        },
-        method="GET",
+def api_free_git_env(askpass_path: Path, token: str) -> dict[str, str]:
+    """Construct a sanitized git environment with askpass authentication."""
+    env = {
+        "GIT_ASKPASS": str(askpass_path),
+        "GIT_TERMINAL_PROMPT": "0",
+        "MA_TOKEN": token,
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+    }
+
+    # Preserve certificate and proxy configuration where required by the
+    # runner, without exposing the authentication token through git config.
+    for key in (
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+        "no_proxy",
+    ):
+        value = os.environ.get(key)
+        if value is not None:
+            env[key] = value
+
+    return env
+
+
+def create_askpass(directory: Path) -> Path:
+    """Create a private executable helper for git credential prompts."""
+    helper = directory / "git-askpass.sh"
+    helper.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '  *Username*|*username*) printf "%s\\n" "x-access-token" ;;\n'
+        '  *Password*|*password*) printf "%s\\n" "$MA_TOKEN" ;;\n'
+        '  *) exit 1 ;;\n'
+        "esac\n",
+        encoding="utf-8",
+    )
+    helper.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+    return helper
+
+
+def run_git(
+    args: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    description: str,
+) -> str:
+    """Run git without exposing credentials in diagnostics."""
+    try:
+        result = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise GateError(f"git operation timed out: {description}") from exc
+    except OSError as exc:
+        raise GateError(f"cannot execute git for {description}: {exc}") from exc
+
+    if result.returncode != 0:
+        # Never include arbitrary stderr: transport diagnostics may contain
+        # credential-related information from a remote or helper.
+        raise GateError(
+            f"git operation failed ({description}, exit {result.returncode})"
+        )
+
+    return result.stdout.strip()
+
+
+def read_remote_head(
+    repo_url: str,
+    branch: str,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> str:
+    """Read exactly one advertised branch head through git transport."""
+    output = run_git(
+        [
+            "ls-remote",
+            "--heads",
+            repo_url,
+            f"refs/heads/{branch}",
+        ],
+        cwd=cwd,
+        env=env,
+        description="read remote branch head",
     )
 
-    try:
-        with urlopen(request, timeout=30) as response:
-            status = response.status
-            raw = response.read()
-    except HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:1000]
-        raise GateError(
-            f"GitHub API returned HTTP {exc.code} for {url}: {detail}"
-        ) from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise GateError(f"GitHub API request failed for {url}: {exc}") from exc
+    lines = output.splitlines()
+    require(
+        len(lines) == 1,
+        "git ls-remote did not return exactly one matching branch head",
+    )
+
+    parts = lines[0].split("\t")
+    require(
+        len(parts) == 2 and parts[1] == f"refs/heads/{branch}",
+        "git ls-remote returned an unexpected branch reference",
+    )
+
+    head = parts[0]
+    require(
+        isinstance(head, str) and SHA40.fullmatch(head) is not None,
+        "git ls-remote returned an invalid lowercase 40-character commit SHA",
+    )
+    return head
+
+
+def check_contract_at_revision(
+    revision: str,
+    contract_path: str,
+    expected_blob: str,
+    expected_bytes: int,
+    *,
+    cwd: Path,
+    env: dict[str, str],
+) -> None:
+    """Verify the pinned contract tree entry and its actual object size."""
+    output = run_git(
+        [
+            "ls-tree",
+            "-l",
+            revision,
+            "--",
+            contract_path,
+        ],
+        cwd=cwd,
+        env=env,
+        description=f"inspect contract tree at {revision}",
+    )
+
+    lines = output.splitlines()
+    require(
+        len(lines) == 1,
+        f"MA contract path did not resolve to exactly one tree entry at {revision}",
+    )
+
+    metadata, separator, returned_path = lines[0].partition("\t")
+    require(
+        bool(separator) and returned_path == contract_path,
+        f"MA contract tree entry has an unexpected path at {revision}",
+    )
+
+    fields = metadata.split()
+    require(
+        len(fields) == 4,
+        f"MA contract tree entry has an invalid format at {revision}",
+    )
+
+    mode, object_type, blob_sha, size_text = fields
 
     require(
-        status == 200,
-        f"GitHub API returned unexpected HTTP status {status} for {url}",
+        mode in ("100644", "100755"),
+        f"MA contract path has an unsupported Git mode at {revision}: {mode}",
+    )
+    require(
+        object_type == "blob",
+        f"MA contract path is not a Git blob at {revision}",
+    )
+    require(
+        SHA40.fullmatch(blob_sha) is not None,
+        f"MA contract tree entry has an invalid blob SHA at {revision}",
     )
 
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (UnicodeError, json.JSONDecodeError) as exc:
-        raise GateError(f"GitHub API returned invalid JSON for {url}: {exc}") from exc
+        tree_bytes = int(size_text)
+    except ValueError as exc:
+        raise GateError(
+            f"MA contract tree entry has an invalid byte count at {revision}"
+        ) from exc
 
-    require(isinstance(value, dict), f"GitHub API response is not an object: {url}")
-    return value
+    require(
+        tree_bytes == expected_bytes,
+        f"MA v0.2 contract byte-count mismatch at {revision}: "
+        f"expected {expected_bytes}, got {tree_bytes}",
+    )
+    require(
+        blob_sha == expected_blob,
+        f"MA v0.2 contract blob mismatch at {revision}: "
+        f"expected {expected_blob}, got {blob_sha}",
+    )
+
+    actual_size_text = run_git(
+        ["cat-file", "-s", blob_sha],
+        cwd=cwd,
+        env=env,
+        description=f"verify contract blob size at {revision}",
+    )
+
+    try:
+        actual_size = int(actual_size_text)
+    except ValueError as exc:
+        raise GateError(
+            f"git cat-file returned an invalid object size at {revision}"
+        ) from exc
+
+    require(
+        actual_size == expected_bytes,
+        f"MA contract Git object byte-count mismatch at {revision}: "
+        f"expected {expected_bytes}, got {actual_size}",
+    )
 
 
 def parse_vendor_header(path: Path) -> tuple[dict[str, str], bytes]:
@@ -224,7 +416,7 @@ def check_vendor_copy(pin: dict, ma: dict, vendor: dict) -> None:
 
     require(
         isinstance(expected_body_hash, str)
-        and SHA256.fullmatch(expected_body_hash) is not None,
+        and re.fullmatch(r"[0-9a-f]{64}", expected_body_hash) is not None,
         "vendored body_sha256 must be a canonical lowercase SHA-256",
     )
     require(
@@ -353,54 +545,140 @@ def validate_pin(pin: dict) -> tuple[dict, dict]:
     return ma, vendor
 
 
-def check_contract_at_revision(
-    api_root: str,
+def verify_remote_history_and_contract(
+    repository: str,
+    branch: str,
+    reviewed_head: str,
     contract_path: str,
-    revision: str,
     expected_blob: str,
     expected_bytes: int,
     token: str,
-) -> dict:
-    """Verify the pinned contract blob and byte count at a specific MA commit."""
-    encoded_path = quote(contract_path, safe="/")
-    contents_url = (
-        api_root
-        + "/contents/"
-        + encoded_path
-        + "?ref="
-        + quote(revision, safe="")
-    )
-    response = api_get_json(contents_url, token)
+) -> tuple[str, int]:
+    """Verify branch ancestry and pinned contract content through git transport."""
+    repo_url = f"https://github.com/{repository}.git"
 
-    blob = response.get("sha")
-    byte_count = response.get("size")
-    content_type = response.get("type")
+    with tempfile.TemporaryDirectory(prefix="ma-contract-freshness-") as temp:
+        directory = Path(temp)
+        askpass_path = create_askpass(directory)
+        env = api_free_git_env(askpass_path, token)
 
-    require(
-        content_type == "file",
-        f"MA contract path did not resolve to a file at {revision}",
-    )
-    require(
-        isinstance(blob, str) and SHA40.fullmatch(blob) is not None,
-        f"GitHub API did not return a valid MA contract blob SHA at {revision}",
-    )
-    require(
-        type(byte_count) is int and byte_count > 0,
-        f"GitHub API did not return a valid MA contract byte count at {revision}",
-    )
+        # First branch-head observation.
+        live_head = read_remote_head(
+            repo_url,
+            branch,
+            cwd=directory,
+            env=env,
+        )
 
-    require(
-        blob == expected_blob,
-        f"MA v0.2 contract blob mismatch at {revision}: "
-        f"expected {expected_blob}, got {blob}",
-    )
-    require(
-        byte_count == expected_bytes,
-        f"MA v0.2 contract byte-count mismatch at {revision}: "
-        f"expected {expected_bytes}, got {byte_count}",
-    )
+        # Initialize an isolated bare repository and fetch only the two
+        # commits needed for ancestry and tree inspection.
+        run_git(
+            ["init", "--bare"],
+            cwd=directory,
+            env=env,
+            description="initialize temporary bare repository",
+        )
+        run_git(
+            ["remote", "add", "origin", repo_url],
+            cwd=directory,
+            env=env,
+            description="configure temporary origin",
+        )
 
-    return response
+        fetch_revisions = [reviewed_head]
+        if live_head != reviewed_head:
+            fetch_revisions.append(live_head)
+
+        run_git(
+            ["fetch", "--no-tags", "origin", *fetch_revisions],
+            cwd=directory,
+            env=env,
+            description="fetch reviewed and live MA commits",
+        )
+
+        # Both revisions must resolve to commit objects.
+        for revision, label in (
+            (reviewed_head, "reviewed"),
+            (live_head, "live"),
+        ):
+            object_type = run_git(
+                ["cat-file", "-t", revision],
+                cwd=directory,
+                env=env,
+                description=f"verify {label} revision object type",
+            )
+            require(
+                object_type == "commit",
+                f"MA {label} revision does not resolve to a commit object",
+            )
+
+        merge_base = run_git(
+            ["merge-base", reviewed_head, live_head],
+            cwd=directory,
+            env=env,
+            description="verify reviewed commit ancestry",
+        )
+        require(
+            merge_base == reviewed_head,
+            "reviewed MA commit is not an ancestor of live MA main; "
+            "refusing a behind or diverged history",
+        )
+
+        ahead_text = run_git(
+            ["rev-list", "--count", f"{reviewed_head}..{live_head}"],
+            cwd=directory,
+            env=env,
+            description="count commits ahead of reviewed MA revision",
+        )
+        try:
+            ahead_by = int(ahead_text)
+        except ValueError as exc:
+            raise GateError("git rev-list returned an invalid ahead commit count") from exc
+
+        require(
+            ahead_by >= 0
+            and (
+                (live_head == reviewed_head and ahead_by == 0)
+                or (live_head != reviewed_head and ahead_by > 0)
+            ),
+            "MA live-head identity and ahead commit count are inconsistent",
+        )
+
+        # Explicitly inspect both revisions. If identical, one inspection
+        # verifies both reviewed and live content.
+        check_contract_at_revision(
+            reviewed_head,
+            contract_path,
+            expected_blob,
+            expected_bytes,
+            cwd=directory,
+            env=env,
+        )
+
+        if live_head != reviewed_head:
+            check_contract_at_revision(
+                live_head,
+                contract_path,
+                expected_blob,
+                expected_bytes,
+                cwd=directory,
+                env=env,
+            )
+
+        # Second branch-head observation detects movement during the probe.
+        second_head = read_remote_head(
+            repo_url,
+            branch,
+            cwd=directory,
+            env=env,
+        )
+        require(
+            second_head == live_head,
+            "MA main moved while the freshness probe was running; rerun after "
+            "reviewing the new MA main revision",
+        )
+
+        return live_head, ahead_by
 
 
 def main() -> int:
@@ -421,93 +699,14 @@ def main() -> int:
     expected_blob = ma["expected_contract_blob_sha"]
     expected_bytes = ma["expected_contract_bytes"]
 
-    api_root = "https://api.github.com/repos/" + repository
-    branch_url = api_root + "/commits/" + quote(branch, safe="")
-
-    first_head_response = api_get_json(branch_url, token)
-    live_head = first_head_response.get("sha")
-    require(
-        isinstance(live_head, str) and SHA40.fullmatch(live_head) is not None,
-        "GitHub API did not return a valid MA main commit SHA",
-    )
-
-    # Allow MA code-only commits, but require the reviewed commit to remain
-    # the merge base of live main. This establishes the observed ancestry
-    # relationship at check time; it is not an atomic merge-time guarantee.
-    compare_url = (
-        api_root
-        + "/compare/"
-        + quote(reviewed_head, safe="")
-        + "..."
-        + quote(live_head, safe="")
-    )
-    compare_response = api_get_json(compare_url, token)
-
-    compare_status = compare_response.get("status")
-    ahead_by = compare_response.get("ahead_by")
-    base_commit = compare_response.get("base_commit")
-    merge_base_commit = compare_response.get("merge_base_commit")
-
-    require(
-        compare_status in ("identical", "ahead"),
-        "live MA main is not the reviewed commit or its descendant: "
-        f"GitHub compare status is {compare_status!r}",
-    )
-    require(
-        type(ahead_by) is int and ahead_by >= 0,
-        "GitHub compare response has an invalid ahead_by value",
-    )
-    require(
-        isinstance(base_commit, dict)
-        and base_commit.get("sha") == reviewed_head,
-        "GitHub compare response does not identify the reviewed commit as its base",
-    )
-    require(
-        isinstance(merge_base_commit, dict)
-        and merge_base_commit.get("sha") == reviewed_head,
-        "reviewed MA commit is not the merge base of live MA main; refusing "
-        "a behind or diverged history",
-    )
-    require(
-        (compare_status == "identical" and ahead_by == 0)
-        or (compare_status == "ahead" and ahead_by > 0),
-        "GitHub compare status and ahead_by are inconsistent",
-    )
-
-    # Verify the reviewed revision explicitly. If both revisions are
-    # identical, this single response establishes both revision checks.
-    reviewed_contract_response = check_contract_at_revision(
-        api_root,
-        contract_path,
+    live_head, ahead_by = verify_remote_history_and_contract(
+        repository,
+        branch,
         reviewed_head,
+        contract_path,
         expected_blob,
         expected_bytes,
         token,
-    )
-
-    if live_head == reviewed_head:
-        live_contract_response = reviewed_contract_response
-    else:
-        live_contract_response = check_contract_at_revision(
-            api_root,
-            contract_path,
-            live_head,
-            expected_blob,
-            expected_bytes,
-            token,
-        )
-
-    live_blob = live_contract_response["sha"]
-    live_bytes = live_contract_response["size"]
-
-    # Re-read main to detect movement during the check. This narrows the
-    # observation window but cannot provide an atomic merge-time guarantee.
-    second_head_response = api_get_json(branch_url, token)
-    second_head = second_head_response.get("sha")
-    require(
-        second_head == live_head,
-        "MA main moved while the freshness probe was running; rerun after "
-        "reviewing the new MA main revision",
     )
 
     errors = []
@@ -542,11 +741,14 @@ def main() -> int:
         )
 
     print("PASS: MA main descends from the reviewed commit")
-    print("PASS: MA v0.2 contract blob and byte count match at reviewed and live revisions")
+    print(
+        "PASS: MA v0.2 contract blob and byte count match "
+        "at reviewed and live revisions"
+    )
     print("PASS: SO vendored contract body matches its declared provenance digest")
     print(f"REVIEWED_MA_HEAD_SHA={reviewed_head}")
     print(f"LIVE_MA_HEAD_SHA={live_head}")
-    print(f"MA_CONTRACT_BLOB_SHA={live_blob}")
+    print(f"MA_CONTRACT_BLOB_SHA={expected_blob}")
     return 0
 
 
@@ -559,9 +761,10 @@ if __name__ == "__main__":
             file=sys.stderr,
         )
         print(
-            "Action: check MA_CHECKOUT_TOKEN and GitHub API availability; "
-            "then review MA main and refresh the committed SO pin/provenance "
-            "in a pull request. This gate does not skip on errors.",
+            "Action: check MA_CHECKOUT_TOKEN, git transport availability, "
+            "and repository access; then review MA main and refresh the "
+            "committed SO pin/provenance in a pull request. This gate does "
+            "not skip on errors.",
             file=sys.stderr,
         )
         raise SystemExit(1)
