@@ -4447,8 +4447,12 @@ PROXY_AUTODETECT_PORTS = (7890, 7897, 10809, 1080, 8888)
 # 本机地址永不过代理：CDP / 本地闸口(CHATGPT_BASE) 一旦被塞进代理，代理挂了就全链路瘫痪
 PROXY_BYPASS_HOSTS = ("127.0.0.1", "localhost", "::1", "0.0.0.0")
 PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+PROXY_BLOCKED_REGIONS = frozenset(
+    ("HK", "CN", "MO", "RU", "BY", "KP", "IR", "SY")
+)
 _PROXY_CACHE = {}
 _PROXY_CACHE_FILE_SIGNATURE = object()
+_PROXY_CACHE_LOCK = threading.RLock()
 _UNSET = object()
 
 
@@ -4462,10 +4466,30 @@ def _proxy_file_signature():
 
 def _invalidate_proxy_cache(signature=_UNSET):
     global _PROXY_CACHE_FILE_SIGNATURE
-    _PROXY_CACHE.clear()
-    if signature is _UNSET:
-        signature = _proxy_file_signature()
-    _PROXY_CACHE_FILE_SIGNATURE = signature
+    with _PROXY_CACHE_LOCK:
+        _PROXY_CACHE.clear()
+        if signature is _UNSET:
+            signature = _proxy_file_signature()
+        _PROXY_CACHE_FILE_SIGNATURE = signature
+
+
+def _proxy_autodetect_ports(cfg):
+    ports = cfg.get("autodetect_ports")
+    if not isinstance(ports, (list, tuple, set)) or not ports:
+        return PROXY_AUTODETECT_PORTS
+    return ports
+
+
+def _proxy_autodetect_timeout(cfg):
+    timeout = cfg.get("autodetect_timeout", 5)
+    if (
+        not isinstance(timeout, (int, float))
+        or isinstance(timeout, bool)
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        return 5
+    return timeout
 
 
 def normalize_proxy(url):
@@ -4496,6 +4520,139 @@ def load_proxy_config():
     if not isinstance(cfg, dict):
         cfg = {}
     return cfg
+
+
+def _proxy_fallback_urls(cfg):
+    """返回规范化、去重且保持原顺序的备用代理列表。"""
+    fallbacks = []
+    seen = set()
+    values = (cfg or {}).get("fallback_urls", [])
+    if isinstance(values, (list, tuple)):
+        for value in values:
+            if not isinstance(value, str):
+                continue
+            try:
+                url = normalize_proxy(value)
+            except (ValueError, TypeError, AttributeError):
+                continue
+            if url and url not in seen:
+                seen.add(url)
+                fallbacks.append(url)
+    return fallbacks
+
+
+def _proxy_blocked_regions(cfg):
+    """读取封锁地区；默认值不写回配置，避免污染保存数据。"""
+    regions = (cfg or {}).get("blocked_regions")
+    if not isinstance(regions, (list, tuple, set, frozenset)):
+        regions = PROXY_BLOCKED_REGIONS
+    return {
+        str(region).strip().upper()
+        for region in regions
+        if isinstance(region, str) and re.fullmatch(r"[A-Za-z]{2}", region.strip())
+    }
+
+
+def _proxy_egress_loc(url, timeout=4):
+    """经指定代理读取 Cloudflare trace；无法确定出口地区时返回 None。"""
+    try:
+        opener = build_opener_for(url, CTX)
+        request = urllib.request.Request(
+            "https://chatgpt.com/cdn-cgi/trace",
+            headers={"User-Agent": UA, "Accept": "text/plain"},
+        )
+        with opener.open(request, timeout=timeout) as response:
+            if getattr(response, "status", 200) != 200:
+                return None
+            body = response.read(8192).decode("utf-8", "replace")
+        match = re.search(r"(?:^|\n)loc=([A-Za-z]{2})(?:\r?$|\n)", body)
+        return match.group(1).upper() if match else None
+    except Exception:
+        return None
+
+
+def _proxy_geo_blocked(url, blocked_regions=None, timeout=4):
+    """只有明确解析到封锁地区才返回 True；探测失败一律 fail-open。"""
+    blocked = (
+        PROXY_BLOCKED_REGIONS
+        if blocked_regions is None
+        else {str(x).strip().upper() for x in blocked_regions}
+    )
+    location = _proxy_egress_loc(url, timeout=timeout)
+    return bool(location and location in blocked)
+
+
+def _proxy_candidates(info, include_autodetect=True):
+    """按配置顺序收集候选，不执行网络探测。"""
+    cfg = info.get("config") or {}
+    candidates = []
+    seen = set()
+    values = [info.get("url")] + _proxy_fallback_urls(cfg)
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        try:
+            url = normalize_proxy(value)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if url and url not in seen:
+            seen.add(url)
+            candidates.append((url, "proxy.json"))
+    if include_autodetect and cfg.get("autodetect", True):
+        ports = _proxy_autodetect_ports(cfg)
+        for port in ports:
+            port = _as_int(port, None)
+            if port is None or not (0 < port < 65536):
+                continue
+            url = "http://127.0.0.1:%d" % port
+            if url not in seen:
+                seen.add(url)
+                candidates.append((url, "autodetect:%d" % port))
+    return candidates
+
+
+def _failover_proxy_unlocked(failed_url="", require_fallback=False):
+    """探测备用出口并原子更新进程内代理缓存，不修改 proxy.json。"""
+    global _PROXY_CACHE_FILE_SIGNATURE
+    try:
+        info = resolve_proxy_info(refresh=True)
+    except (SystemExit, ValueError):
+        info = {"url": "", "source": "", "config": load_proxy_config()}
+    cfg = info.get("config") or {}
+    fallbacks = _proxy_fallback_urls(cfg)
+    if require_fallback and not fallbacks:
+        return None
+    blocked = _proxy_blocked_regions(cfg)
+    timeout = _proxy_autodetect_timeout(cfg)
+    for url, source in _proxy_candidates(info):
+        if failed_url and url == failed_url:
+            continue
+        alive, reason = _proxy_alive(url, timeout=timeout)
+        if not alive:
+            continue
+        if _proxy_geo_blocked(url, blocked_regions=blocked, timeout=4):
+            print("跳过代理 %s（出口地区被封锁）" % url, flush=True)
+            continue
+        result = {
+            "url": url,
+            "source": source,
+            "config": cfg,
+        }
+        with _PROXY_CACHE_LOCK:
+            _PROXY_CACHE.clear()
+            _PROXY_CACHE.update(result)
+            _PROXY_CACHE_FILE_SIGNATURE = _proxy_file_signature()
+        print("代理故障转移成功：%s（%s）" % (url, source), flush=True)
+        return dict(result)
+    return None
+
+
+def _failover_proxy(failed_url="", require_fallback=False):
+    with _PROXY_CACHE_LOCK:
+        return _failover_proxy_unlocked(
+            failed_url=failed_url,
+            require_fallback=require_fallback,
+        )
 
 
 def _tcp_alive(host, port, timeout=0.4):
@@ -4548,7 +4705,7 @@ def _proxy_alive(url, host="chatgpt.com", port=443, timeout=6):
         return False, "%s: %s" % (type(e).__name__, e)
 
 
-def resolve_proxy_info(refresh=False):
+def _resolve_proxy_info_unlocked(refresh=False):
     """返回 {url, source}；url 为空表示没有可用出口。结果进程内缓存。"""
     signature = _proxy_file_signature()
     if refresh or signature != _PROXY_CACHE_FILE_SIGNATURE:
@@ -4578,7 +4735,7 @@ def resolve_proxy_info(refresh=False):
                     continue
                 break
     if not url and cfg.get("autodetect", True):
-        ports = cfg.get("autodetect_ports") or PROXY_AUTODETECT_PORTS
+        ports = _proxy_autodetect_ports(cfg)
         probe = cfg.get("autodetect_probe", True)
         for p in ports:
             p = _as_int(p, None)   # F-35：int(inf) 的 OverflowError 不得穿出；True 不折叠成 1
@@ -4589,7 +4746,9 @@ def resolve_proxy_info(refresh=False):
             cand = "http://127.0.0.1:%d" % p
             if probe:
                 # 端口开着不代表能用：必须真握手一次（死节点会 CONNECT 200 后断流）
-                ok, why = _proxy_alive(cand, timeout=cfg.get("autodetect_timeout", 5))
+                ok, why = _proxy_alive(
+                    cand, timeout=_proxy_autodetect_timeout(cfg)
+                )
                 if not ok:
                     # 走 stderr：这条提示会出现在每次解析里，不能弄脏 --proxy-show 的 JSON
                     print("跳过本机代理 %d（探测失败：%s）" % (p, why),
@@ -4598,7 +4757,12 @@ def resolve_proxy_info(refresh=False):
             url, source = cand, "autodetect:%d" % p
             break
     _PROXY_CACHE.update({"url": url, "source": source, "config": cfg})
-    return _PROXY_CACHE
+    return dict(_PROXY_CACHE)
+
+
+def resolve_proxy_info(refresh=False):
+    with _PROXY_CACHE_LOCK:
+        return dict(_resolve_proxy_info_unlocked(refresh=refresh))
 
 
 def resolve_proxy(refresh=False):
@@ -4631,7 +4795,7 @@ def require_proxy(refresh=False):
     raise SystemExit(3)
 
 
-def save_proxy_config(url):
+def _save_proxy_config_unlocked(url):
     """把出口写进 proxy.json（含凭据，落盘即 600）。"""
     cfg = load_proxy_config()
     if url:
@@ -4646,6 +4810,11 @@ def save_proxy_config(url):
         pass
     _PROXY_CACHE.clear()
     return cfg
+
+
+def save_proxy_config(url):
+    with _PROXY_CACHE_LOCK:
+        return _save_proxy_config_unlocked(url)
 
 
 def _parse_socks_proxy(url):
@@ -5463,11 +5632,19 @@ class ChatGPTAPI:
     def repair_proxy(self):
         """代理问题跟进修复：重新探测出口并重建 opener。返回新出口 url（可能为空）。"""
         print("定性=代理/网络问题 —— 重新探测出口并重建连接（不盲等）", flush=True)
-        try:
-            info = resolve_proxy_info(refresh=True)
-            url = info.get("url") or ""
-        except SystemExit:
-            url = ""
+        failed_url = getattr(self, "proxy", "") or ""
+        info = _failover_proxy(failed_url)
+        if info is None:
+            try:
+                refreshed = resolve_proxy_info(refresh=True)
+            except SystemExit:
+                refreshed = {"url": "", "source": ""}
+            refreshed_url = refreshed.get("url") or ""
+            if not failed_url or refreshed_url != failed_url:
+                info = refreshed
+            else:
+                info = {"url": "", "source": ""}
+        url = info.get("url") or ""
         self.proxy = url
         if url:
             self._opener = build_opener_for(url, CTX)
@@ -9618,6 +9795,17 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
 
     if failure_stage == "requirements" and status == 403:
         _invalidate_proxy_cache()
+        # A preflight 403 can be caused by a geo-blocked proxy egress.
+        # Only probe when an explicit fallback is configured: legacy
+        # installations and mocked APIs must not incur network I/O here.
+        current_proxy = getattr(api, "proxy", "") or ""
+        failover = _failover_proxy(
+            current_proxy,
+            require_fallback=True,
+        )
+        if failover is not None:
+            api.proxy = failover["url"]
+            api._opener = build_opener_for(api.proxy, CTX)
         # L1 decision B: a requirements preflight 403 is an attempted
         # account for this create only. Record the pre-POST failure and let
         # the already-materialized rotation plan advance to its next distinct
