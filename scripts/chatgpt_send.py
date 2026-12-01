@@ -11858,18 +11858,17 @@ def _install_submit_lock_wrappers():
         account=None,
         primary_pool=None,
     ):
-        # 覆盖：轮转状态读取 -> 计划物化 -> 账号尝试 -> _mark_success
-        # cursor/last 更新。mutate_rotation() 的 _update_json 在同线程
-        # 对 ROTATION_FILE 重入，不会自锁。
-        with rotation_state_lock():
-            return original_create_chat_rotating(
-                prompt_file,
-                thinking,
-                result_out,
-                work_item_context=work_item_context,
-                account=account,
-                primary_pool=primary_pool,
-            )
+        # 不得将全局轮转锁覆盖到账号尝试及网络 I/O。
+        # _attempt_create 按实际账号加锁；_mark_success 和
+        # mutate_rotation 分别在短临界区内原子更新轮转状态。
+        return original_create_chat_rotating(
+            prompt_file,
+            thinking,
+            result_out,
+            work_item_context=work_item_context,
+            account=account,
+            primary_pool=primary_pool,
+        )
 
     globals()["_attempt_create"] = locked_attempt_create
     globals()["_mark_success"] = locked_mark_success
