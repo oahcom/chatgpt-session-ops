@@ -1068,6 +1068,12 @@ class TestRunOperationPreSubmitRetries(unittest.TestCase):
                     attempt_id,
                 ),
             )
+            if operation == "session.send":
+                conn.execute(
+                    "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) VALUES(?,?,?,'PREPARED',?,?)",
+                    ("job-" + operation, "ssa-test-" + operation, "idem-" + operation,
+                     "2026-11-30T06:00:00+00:00", "2026-11-30T06:00:00+00:00"),
+                )
             if attempt_id is not None:
                 conn.execute(
                     """

@@ -1274,6 +1274,50 @@ else:
     restarted.stop()
 
 
+def test_session_send_durable_attempt_blocks_uncertain_recovery(tmp_path):
+    client = make_client(tmp_path)
+    with client._connect() as conn:
+        conn.execute(
+            "INSERT INTO chatgpt_session_owners VALUES(?,?,?,?,?)",
+            ("conversation-uncertain", "tenant-a", "principal-a", "acct1", "2026-12-01T00:00:00Z"),
+        )
+    with patch.object(client._executor, "submit"):
+        admitted = client.enqueue(
+            principal_id="principal-a", tenant_id="tenant-a",
+            operation="session.send",
+            arguments={"conversation_id":"conversation-uncertain", "prompt":"safe test", "account":"auto"},
+            idempotency_key="123e4567-e89b-42d3-a456-426614174321",
+        )
+        claimed = client._claim_job(admitted["job_id"])
+        assert claimed is not None
+        with client._connect() as conn:
+            state = conn.execute(
+                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                (admitted["job_id"],),
+            ).fetchone()["state"]
+        assert state == "PREPARED"
+        client._set_session_send_attempt_state(admitted["job_id"], "DISPATCH_ARMED")
+        client._set_session_send_attempt_state(admitted["job_id"], "OUTCOME_UNKNOWN")
+        with client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='queued',outcome_unknown=1 WHERE job_id=?",
+                (admitted["job_id"],),
+            )
+        assert client._claim_job(admitted["job_id"]) is None
+        with client._connect() as conn:
+            attempt = conn.execute(
+                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                (admitted["job_id"],),
+            ).fetchone()
+            job = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (admitted["job_id"],),
+            ).fetchone()
+        assert attempt["state"] == "RECONCILIATION_BLOCKED"
+        assert job["status"] == "failed" and job["outcome_unknown"] == 1
+    client.stop()
+
+
 def test_concurrent_enqueue_second_lookup_reschedules_queued_job(tmp_path):
     client = make_client(tmp_path)
 

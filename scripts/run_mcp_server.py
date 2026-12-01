@@ -959,10 +959,19 @@ def create_application(
                     if job_ids:
                         self.client._notify_job_waiters()
 
-                @staticmethod
-                def on_rollback(prompt_paths: list[str]) -> None:
+                def cleanup_prompt_paths(self, conn, prompt_paths: list[str]) -> None:
                     for prompt_path in prompt_paths:
-                        Path(prompt_path).unlink(missing_ok=True)
+                        referenced = conn.execute(
+                            "SELECT 1 FROM chatgpt_jobs WHERE prompt_path=? LIMIT 1",
+                            (prompt_path,),
+                        ).fetchone()
+                        if referenced is None and not self.client._cleanup_prompt_file(prompt_path):
+                            raise OSError("secure prompt cleanup failed")
+
+                def on_rollback(self, prompt_paths: list[str]) -> None:
+                    for prompt_path in prompt_paths:
+                        if not self.client._cleanup_prompt_file(prompt_path):
+                            logging.getLogger("so-mcp").error("event_consumer_rollback_prompt_cleanup_failed")
 
             events_store.set_enqueue_bridge(
                 _WorkItemEnqueueBridge(session_ops)

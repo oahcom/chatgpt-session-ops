@@ -550,6 +550,17 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         self.client._store_owner(CONV_ID, "t1", "p1", "acct1")
 
     def job_row(self):
+        with self.client._connect() as conn:
+            exists = conn.execute("SELECT 1 FROM chatgpt_jobs WHERE job_id='job-hardening'").fetchone()
+        if exists is None:
+            self.insert_running_job()
+        with self.client._connect() as conn:
+            attempt = conn.execute("SELECT 1 FROM chatgpt_session_send_attempts WHERE job_id='job-hardening'").fetchone()
+            if attempt is None:
+                conn.execute(
+                    "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) VALUES('job-hardening','ssa-hardening','key-hardening','PREPARED',?,?)",
+                    (datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")),
+                )
         return {
             "job_id": "job-hardening",
             "operation": "session.send",

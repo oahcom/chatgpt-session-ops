@@ -856,6 +856,34 @@ class ChatGPTDirectClient:
                     terminal_version INTEGER NOT NULL DEFAULT 0 CHECK(terminal_version >= 0),
                     UNIQUE(tenant_id, principal_id, operation, idempotency_key)
                 );
+                CREATE TABLE IF NOT EXISTS chatgpt_session_send_attempts (
+                    job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                    attempt_id TEXT NOT NULL UNIQUE,
+                    idempotency_key TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'PREPARED','DISPATCH_ARMED','SUBMITTED','FINALIZED',
+                        'OUTCOME_UNKNOWN','NOT_SUBMITTED','RECONCILIATION_BLOCKED'
+                    )),
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TRIGGER IF NOT EXISTS trg_session_send_attempt_identity_immutable
+                BEFORE UPDATE ON chatgpt_session_send_attempts
+                WHEN OLD.job_id != NEW.job_id OR OLD.attempt_id != NEW.attempt_id
+                  OR OLD.idempotency_key != NEW.idempotency_key OR OLD.created_at != NEW.created_at
+                BEGIN SELECT RAISE(ABORT, 'session.send attempt identity is immutable'); END;
+                CREATE TRIGGER IF NOT EXISTS trg_session_send_attempt_state_transition
+                BEFORE UPDATE OF state ON chatgpt_session_send_attempts
+                WHEN NOT (
+                    OLD.state=NEW.state OR
+                    (OLD.state='PREPARED' AND NEW.state IN ('DISPATCH_ARMED','NOT_SUBMITTED')) OR
+                    (OLD.state='DISPATCH_ARMED' AND NEW.state IN ('SUBMITTED','FINALIZED','OUTCOME_UNKNOWN','NOT_SUBMITTED')) OR
+                    (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) OR
+                    (OLD.state='NOT_SUBMITTED' AND NEW.state='PREPARED') OR
+                    (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='RECONCILIATION_BLOCKED') OR
+                    (OLD.state='RECONCILIATION_BLOCKED' AND NEW.state='RECONCILIATION_BLOCKED')
+                )
+                BEGIN SELECT RAISE(ABORT, 'invalid session.send attempt state transition'); END;
                 CREATE TABLE IF NOT EXISTS chatgpt_session_create_receipts (
                     job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
                     tenant_id TEXT NOT NULL,
@@ -2078,6 +2106,27 @@ class ChatGPTDirectClient:
         if existing:
             if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
                 raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+            if operation == "session.send" and existing["status"] == "failed" and not existing["outcome_unknown"]:
+                correlated_event = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='so_event_consumer_receipts'"
+                ).fetchone()
+                correlated_event = bool(correlated_event and conn.execute(
+                    "SELECT 1 FROM so_event_consumer_receipts WHERE job_id=? LIMIT 1", (existing["job_id"],)
+                ).fetchone()) if correlated_event else False
+                send_attempt = conn.execute(
+                    "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                    (existing["job_id"],),
+                ).fetchone()
+                if correlated_event and send_attempt and send_attempt["state"] == "NOT_SUBMITTED":
+                    conn.execute(
+                        "UPDATE chatgpt_session_send_attempts SET state='PREPARED',updated_at=? WHERE job_id=? AND state='NOT_SUBMITTED'",
+                        (_now(), existing["job_id"]),
+                    )
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,error_json=NULL,outcome_unknown=0 WHERE job_id=? AND status='failed' AND outcome_unknown=0",
+                        (existing["job_id"],),
+                    )
+                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
             if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
                 receipt = conn.execute(
                     "SELECT state,submitted_at,http_status,user_message_id "
@@ -3024,6 +3073,38 @@ class ChatGPTDirectClient:
                 conn.execute("COMMIT")
                 return None
 
+            if queued["operation"] == "session.send":
+                send_attempt = conn.execute(
+                    "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()
+                if send_attempt and send_attempt["state"] != "PREPARED":
+                    # A previous worker crossed the durable dispatch boundary.
+                    # Never let queued-job recovery issue another POST.
+                    conn.execute(
+                        "UPDATE chatgpt_session_send_attempts SET state='OUTCOME_UNKNOWN',updated_at=? "
+                        "WHERE job_id=? AND state IN ('DISPATCH_ARMED','SUBMITTED')",
+                        (_now(), job_id),
+                    )
+                    conn.execute(
+                        "UPDATE chatgpt_session_send_attempts SET state='RECONCILIATION_BLOCKED',updated_at=? "
+                        "WHERE job_id=? AND state='OUTCOME_UNKNOWN'",
+                        (_now(), job_id),
+                    )
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1,completed_at=?,error_json=? "
+                        "WHERE job_id=? AND status='queued'",
+                        (_now(), json.dumps({"code":"RECONCILIATION_BLOCKED","retryable":False}), job_id),
+                    )
+                    conn.execute("COMMIT")
+                    return None
+                if send_attempt is None:
+                    conn.execute(
+                        "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) "
+                        "VALUES(?,?,?,'PREPARED',?,?)",
+                        (job_id, "ssa_" + uuid.uuid4().hex, queued["idempotency_key"], _now(), _now()),
+                    )
+
             attempt_context = None
             if queued["operation"] == "work_item.submit.v1":
                 receipt_state = conn.execute(
@@ -3214,6 +3295,15 @@ class ChatGPTDirectClient:
                     result = self._run_operation(row)
             else:
                 result = self._run_operation(row)
+            if row["operation"] == "session.send":
+                with self._connect() as conn:
+                    attempt = conn.execute(
+                        "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                if attempt and attempt["state"] == "DISPATCH_ARMED":
+                    self._set_session_send_attempt_state(
+                        job_id, "SUBMITTED" if isinstance(result, dict) and result.get("_harvest_pending") else "FINALIZED"
+                    )
             if row["operation"] == "work_item.submit.v1":
                 # The WorkItem finalizer owns the only success commit. The
                 # generic worker must never publish a second, non-atomic one.
@@ -3269,6 +3359,17 @@ class ChatGPTDirectClient:
                     job_id, row["operation"], result.get("account") or "-", result.get("conversation_id") or row["conversation_id"] or "-",
                 )
         except SessionOpsError as exc:
+            if row["operation"] == "session.send":
+                with self._connect() as conn:
+                    attempt = conn.execute(
+                        "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                if attempt and attempt["state"] in ("PREPARED", "DISPATCH_ARMED"):
+                    next_state = "NOT_SUBMITTED" if attempt["state"] == "PREPARED" else "OUTCOME_UNKNOWN"
+                    try:
+                        self._set_session_send_attempt_state(job_id, next_state)
+                    except Exception:
+                        logger.error("session_send_attempt_checkpoint_failure job_id=%s", job_id)
             logger.warning("chatgpt_job_failed job_id=%s op=%s code=%s retryable=%s", job_id, row["operation"], exc.code, exc.retryable)
             self._record_job_failure_with_busy_retry(
                 job_id,
@@ -3278,6 +3379,16 @@ class ChatGPTDirectClient:
                 attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None,
             )
         except Exception as exc:
+            if row["operation"] == "session.send":
+                try:
+                    with self._connect() as conn:
+                        attempt = conn.execute(
+                            "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                        ).fetchone()
+                    if attempt and attempt["state"] in ("PREPARED", "DISPATCH_ARMED"):
+                        self._set_session_send_attempt_state(job_id, "NOT_SUBMITTED" if attempt["state"] == "PREPARED" else "OUTCOME_UNKNOWN")
+                except Exception:
+                    logger.error("session_send_attempt_checkpoint_failure job_id=%s", job_id)
             logger.exception("chatgpt_job_crashed job_id=%s op=%s exc_type=%s", job_id, row["operation"], type(exc).__name__)
             self._record_job_failure_with_busy_retry(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
         finally:
@@ -4359,6 +4470,13 @@ class ChatGPTDirectClient:
                         (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                     )
                 if cur.rowcount == 1:
+                    if not is_session_create:
+                        with self._connect() as attempt_conn:
+                            attempt = attempt_conn.execute(
+                                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                            ).fetchone()
+                        if attempt and attempt["state"] == "SUBMITTED":
+                            self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
                     self._notify_events_dispatcher()
             self._notify_job_waiters()
             return
@@ -4401,6 +4519,13 @@ class ChatGPTDirectClient:
                         (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                     )
                 if cur.rowcount == 1:
+                    if not is_session_create:
+                        with self._connect() as attempt_conn:
+                            attempt = attempt_conn.execute(
+                                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                            ).fetchone()
+                        if attempt and attempt["state"] == "SUBMITTED":
+                            self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
                     self._notify_events_dispatcher()
             self._notify_job_waiters()
             logger.warning(
@@ -4549,6 +4674,11 @@ class ChatGPTDirectClient:
                             "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
                             (json.dumps(result), term_at, attempts, job_id),
                         )
+                        if cur.rowcount == 1 and not is_session_create:
+                            conn.execute(
+                                "UPDATE chatgpt_session_send_attempts SET state='FINALIZED',updated_at=? WHERE job_id=? AND state='SUBMITTED'",
+                                (term_at, job_id),
+                            )
                     if cur.rowcount == 1:
                         self._notify_events_dispatcher()
                     self._notify_job_waiters()
@@ -4753,6 +4883,48 @@ class ChatGPTDirectClient:
             completed.append((ctime, text))
         completed.sort(key=lambda item: item[0])
         return completed, bool(complete)
+
+    def _set_session_send_attempt_state(self, job_id, state):
+        """Durably checkpoint generic session.send dispatch and outcome."""
+        if not job_id:
+            # Direct unit-level execution helpers may omit a persisted Job.
+            return
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = conn.execute(
+                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if current is None:
+                job = conn.execute(
+                    "SELECT operation,status,idempotency_key FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+                ).fetchone()
+                if job is None:
+                    # Direct adapter unit tests invoke _run_operation without
+                    # an admitted durable Job; production dispatch always has one.
+                    conn.execute("ROLLBACK")
+                    return
+                if job["operation"] != "session.send" or job["status"] != "running":
+                    raise SessionOpsError("CONFLICT", "session.send durable attempt is missing")
+                # Safe lazy seed for legacy/injected running rows. This is
+                # committed before dispatch and cannot itself authorize POST.
+                conn.execute(
+                    "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) "
+                    "VALUES(?,?,?,'PREPARED',?,?)",
+                    (job_id, "ssa_" + uuid.uuid4().hex, job["idempotency_key"], _now(), _now()),
+                )
+                current = conn.execute(
+                    "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                ).fetchone()
+            if current["state"] == state:
+                conn.execute("COMMIT")
+                return
+            changed = conn.execute(
+                "UPDATE chatgpt_session_send_attempts SET state=?,updated_at=? WHERE job_id=? AND state=?",
+                (state, _now(), job_id, current["state"]),
+            )
+            if changed.rowcount != 1:
+                raise SessionOpsError("CONFLICT", "session.send attempt checkpoint changed concurrently")
+            conn.execute("COMMIT")
 
     def _run_operation(self, row):
         if row["operation"] == "work_item.submit.v1":
@@ -5083,6 +5255,7 @@ class ChatGPTDirectClient:
             api.last_fast_submit_acked = False
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
+        send_job_id = row["job_id"] if "job_id" in row.keys() else None
         with conv_lock, acct_lock:
             retry_number = 0
             while True:
@@ -5093,6 +5266,9 @@ class ChatGPTDirectClient:
                         api.last_fast_submit_acked = False
                 send_exception = None
                 try:
+                    # Commit before entering the adapter that may issue POST.
+                    # A crash from this point onward is conservatively uncertain.
+                    self._set_session_send_attempt_state(send_job_id, "DISPATCH_ARMED")
                     status, path, conv = self._cli.send_prompt(
                         api, conversation_id, prompt_path
                     )
@@ -5120,8 +5296,11 @@ class ChatGPTDirectClient:
                 if not may_retry:
                     if send_exception is not None:
                         if self._is_known_not_submitted(api, status):
+                            self._set_session_send_attempt_state(send_job_id, "NOT_SUBMITTED")
                             raise self._known_send_failure(api, status) from send_exception
                         raise send_exception
+                    if self._is_known_not_submitted(api, status):
+                        self._set_session_send_attempt_state(send_job_id, "NOT_SUBMITTED")
                     break
 
                 retry_number += 1

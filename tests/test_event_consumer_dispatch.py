@@ -40,8 +40,9 @@ class ConsumerStoreTests(unittest.TestCase):
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp()
         self.database = str(Path(self.tmpdir) / "events.sqlite3")
+        self.now = [100.0]
         self.store = MCPEventsStore(
-            self.database, encryption_key=b"a" * 32
+            self.database, encryption_key=b"a" * 32, clock=lambda: self.now[0]
         )
         self.bridge = FakeBridge()
         self.store.set_enqueue_bridge(self.bridge)
@@ -50,7 +51,8 @@ class ConsumerStoreTests(unittest.TestCase):
             conn.executescript(
                 """
                 CREATE TABLE work_items (
-                    work_item_id TEXT PRIMARY KEY
+                    work_item_id TEXT PRIMARY KEY,
+                    status TEXT NOT NULL DEFAULT 'completed'
                 );
                 CREATE TABLE work_item_owners (
                     work_item_id TEXT NOT NULL,
@@ -113,10 +115,19 @@ class ConsumerStoreTests(unittest.TestCase):
         self.bridge.fail_first = True
 
         first = self.store.consume_pending()
+        receipt = self.store._connect()
+        try:
+            row = receipt.execute("SELECT attempt_count,next_attempt_at FROM so_event_consumer_receipts").fetchone()
+        finally:
+            receipt.close()
+        second_before_due = self.store.consume_pending()
+        self.now[0] = row["next_attempt_at"] + 0.01
         second = self.store.consume_pending()
 
-        self.assertEqual(first, 1)
+        self.assertEqual(first, 0)
+        self.assertEqual(second_before_due, 0)
         self.assertEqual(second, 1)
+        self.assertEqual(row["attempt_count"], 1)
         self.assertEqual(self.bridge.enqueue_calls, 2)
         self.assertEqual(self.bridge.committed[-1], ["job-2"])
 
