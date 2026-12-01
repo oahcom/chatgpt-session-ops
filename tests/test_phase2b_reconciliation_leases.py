@@ -157,3 +157,127 @@ def test_exhaustion_configuration_defaults_and_invalid_values(monkeypatch):
     monkeypatch.setenv("SO_RECONCILE_MAX_AGE_SECONDS", "-1")
     assert max_attempts() == 140
     assert max_age_seconds() == 7200
+
+
+# Exercise the real SQLite job/receipt/reconciliation state machine, not only
+# the lease primitive. ClientTestCase supplies a private DB and fake account.
+import hashlib
+import uuid
+from unittest.mock import patch
+
+from tests.test_so_mcp_p2_speed import ClientTestCase
+from src.session_ops.chatgpt_direct_client import SessionOpsError
+
+
+class TestPhase2BAtomicTerminalization(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self.make_client(enable_async_harvest=False)
+
+    def accepted_create(self, *, finalized=False):
+        with patch.object(self.client._executor, "submit"), patch.object(self.client, "_validate_create_account", return_value=("acct1",)):
+            admitted = self.client.enqueue(
+                principal_id="principal-phase2b", tenant_id="tenant-phase2b",
+                operation="session.create", arguments={"account": "acct1", "prompt": "durable prompt"},
+                idempotency_key="phase2b-atomic-" + uuid.uuid4().hex,
+            )
+        job_id = admitted["job_id"]
+        with self.client._connect() as conn:
+            job = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+            attempt_id = job["active_attempt_id"]
+            receipt = conn.execute("SELECT * FROM chatgpt_session_create_receipts WHERE job_id=?", (job_id,)).fetchone()
+            user_message_id = str(uuid.uuid4())
+            submitted_at = "2026-12-01T12:00:00Z"
+            conn.execute("UPDATE chatgpt_jobs SET status='running',phase='RECONCILE_PENDING',resolved_account='acct1' WHERE job_id=?", (job_id,))
+            conn.execute(
+                "UPDATE chatgpt_session_create_receipts SET state='POST_STARTED',account='acct1',user_message_id=? WHERE job_id=? AND attempt_id=?",
+                (user_message_id, job_id, attempt_id),
+            )
+            conn.execute(
+                "UPDATE chatgpt_session_create_receipts SET state='SUBMITTED',submitted_at=?,http_status=200 WHERE job_id=? AND attempt_id=?",
+                (submitted_at, job_id, attempt_id),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_job_reconciliations(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) VALUES(?,?,?,?,200,'pending',?,?)",
+                (job_id, "acct1", user_message_id, submitted_at, submitted_at, submitted_at),
+            )
+            if finalized:
+                archive = self.runtime / (uuid.uuid4().hex + ".json")
+                archive.write_text('{"conversation_id":"00000000-0000-4000-8000-000000000099"}', encoding="utf-8")
+                raw = archive.read_bytes()
+                conn.execute(
+                    "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? WHERE job_id=? AND attempt_id=?",
+                    ("00000000-0000-4000-8000-000000000099", str(archive), hashlib.sha256(raw).hexdigest(), len(raw), job_id, attempt_id),
+                )
+            conn.commit()
+            job = dict(conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone())
+        lease = AccountReconcileLease(self.client._connect, self.runtime, "acct1")
+        assert lease.acquire()
+        with self.client._connect() as conn:
+            conn.execute("UPDATE chatgpt_job_reconciliations SET state='leased',lease_holder=?,lease_fencing_token=? WHERE job_id=?",
+                         (lease.holder, lease.fencing_token, job_id))
+            conn.commit()
+        return job, attempt_id, lease
+
+    def test_session_create_success_atomically_finalizes_receipt_job_and_reconciliation(self):
+        job, _attempt, lease = self.accepted_create()
+        archive = self.runtime / "verified-archive.json"
+        archive.write_text('{"verified":true}', encoding="utf-8")
+        raw = archive.read_bytes()
+        result = {
+            "account": "acct1", "conversation_id": "00000000-0000-4000-8000-000000000099",
+            "archive_path": str(archive), "archive_sha256": hashlib.sha256(raw).hexdigest(),
+            "archive_size": len(raw), "response_chars": 16,
+        }
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(self.client._cli, "load_prompt_text", return_value="durable prompt"), patch.object(self.client._cli, "reconcile_session_create", return_value=result) as get:
+            saved = self.client._reconcile_session_create(
+                job, lease_guard=lambda: self.client._reconciliation_claim_valid(lease, job["job_id"]),
+                reconcile_lease=lease, account_lock_held=True,
+            )
+        self.assertTrue(saved["_terminalized"])
+        get.assert_called_once()
+        with self.client._connect() as conn:
+            state = conn.execute("SELECT j.status,j.conversation_id,r.state receipt_state,q.state reconcile_state,q.lease_holder FROM chatgpt_jobs j JOIN chatgpt_session_create_receipts r ON r.job_id=j.job_id JOIN chatgpt_job_reconciliations q ON q.job_id=j.job_id WHERE j.job_id=?", (job["job_id"],)).fetchone()
+        self.assertEqual(tuple(state), ("succeeded", result["conversation_id"], "FINALIZED", "completed", None))
+        lease.release()
+
+    def test_finalized_receipt_crash_recovery_verifies_archive_without_get_or_post(self):
+        job, _attempt, lease = self.accepted_create(finalized=True)
+        with patch.object(self.client._cli, "reconcile_session_create") as get:
+            saved = self.client._reconcile_session_create(
+                job, lease_guard=lambda: self.client._reconciliation_claim_valid(lease, job["job_id"]),
+                reconcile_lease=lease, account_lock_held=True,
+            )
+        get.assert_not_called()
+        self.assertTrue(saved["_terminalized"])
+        with self.client._connect() as conn:
+            job_state, reconcile_state = conn.execute("SELECT j.status,q.state FROM chatgpt_jobs j JOIN chatgpt_job_reconciliations q ON q.job_id=j.job_id WHERE j.job_id=?", (job["job_id"],)).fetchone()
+        self.assertEqual((job_state, reconcile_state), ("succeeded", "completed"))
+        lease.release()
+
+    def test_unknown_job_failure_and_reconciliation_transition_share_one_fenced_commit(self):
+        job, _attempt, lease = self.accepted_create()
+        self.client._record_job_failure_with_busy_retry(
+            job["job_id"], "OUTCOME_UNKNOWN", unknown=True,
+            pre_commit_guard=lambda: self.client._reconciliation_claim_valid(lease, job["job_id"]),
+            reconciliation_lease=lease, reconciliation_attempts=140, reconciliation_error="InjectedPermanent404",
+        )
+        with self.client._connect() as conn:
+            saved = conn.execute("SELECT j.status,j.outcome_unknown,json_extract(j.error_json,'$.code'),q.state,q.lease_holder,q.lease_fencing_token,q.probe_attempts FROM chatgpt_jobs j JOIN chatgpt_job_reconciliations q ON q.job_id=j.job_id WHERE j.job_id=?", (job["job_id"],)).fetchone()
+        self.assertEqual(tuple(saved), ("failed", 1, "OUTCOME_UNKNOWN", "outcome_unknown", None, None, 140))
+        lease.release()
+
+    def test_stale_fencing_token_cannot_terminalize_job_or_reconciliation(self):
+        job, _attempt, lease = self.accepted_create()
+        with self.client._connect() as conn:
+            conn.execute("UPDATE chatgpt_reconcile_leases SET fencing_token=fencing_token+1 WHERE account_id='acct1'")
+            conn.commit()
+        with self.assertRaises(SessionOpsError):
+            self.client._record_job_failure_with_busy_retry(
+                job["job_id"], "OUTCOME_UNKNOWN", unknown=True,
+                reconciliation_lease=lease, reconciliation_attempts=1,
+            )
+        with self.client._connect() as conn:
+            saved = conn.execute("SELECT j.status,q.state FROM chatgpt_jobs j JOIN chatgpt_job_reconciliations q ON q.job_id=j.job_id WHERE j.job_id=?", (job["job_id"],)).fetchone()
+        self.assertEqual(tuple(saved), ("running", "leased"))
+        lease.release()
