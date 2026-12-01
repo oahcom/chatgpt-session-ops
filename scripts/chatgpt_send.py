@@ -129,6 +129,7 @@ import base64
 import contextlib
 import copy
 import csv
+import fcntl
 import gzip
 import hashlib
 import http.client
@@ -2222,11 +2223,32 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
         print("WARN: 线程锁等待超时，跳过加锁（%s）" % os.path.basename(path), flush=True)
         yield
         return
-    # 第二层：跨进程文件锁（O_EXCL）
+    # Account submit locks also take a permanent advisory-flock sidecar.
+    # A15 reconciliation takes this same flock nonblocking, so GET recovery
+    # and submit POST work share one kernel-enforced account critical section.
     lock = path + ".lock"
     end = time.time() + timeout
     fd = None
+    flock_fd = None
     try:
+        if _is_account_submit_lock_path(path):
+            # Runtime directories are lazily created by the service and may
+            # not yet exist when the first account-scoped operation is admitted.
+            os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
+            flock_fd = os.open(
+                lock + ".flock",
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+            os.fchmod(flock_fd, 0o600)
+            while True:
+                try:
+                    fcntl.flock(flock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.time() >= end:
+                        raise LockTimeout("账号 flock 等待超时（%s）" % os.path.basename(path))
+                    time.sleep(0.01)
         while True:
             try:
                 fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -2293,6 +2315,11 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
                         "账号锁文件描述符关闭失败（%s）" % os.path.basename(path)
                     ) from close_error
     finally:
+        if flock_fd is not None:
+            try:
+                fcntl.flock(flock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(flock_fd)
         tlock.release()
 
 
@@ -5694,7 +5721,8 @@ class ChatGPTAPI:
 
     def req(
         self, method, url, body=None, extra_headers=None, timeout=120,
-        total_timeout=None, on_response_headers=None,
+        total_timeout=None, on_response_headers=None, return_after_headers=False,
+        connect_timeout=None, read_timeout=None,
     ):
         if self.is_anon:
             if not self.cookie:
@@ -5738,7 +5766,11 @@ class ChatGPTAPI:
         self.last_partial_bytes = 0
         self.last_failure_retry_after = None
         try:
-            with self._opener.open(rq, timeout=timeout) as resp:
+            with self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout)) as resp:
+                if read_timeout is not None:
+                    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+                    if sock is not None:
+                        sock.settimeout(float(read_timeout))
                 # Persist acceptance evidence at the HTTP response-header
                 # boundary, before any potentially long SSE body read.
                 self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
@@ -5746,6 +5778,9 @@ class ChatGPTAPI:
                 self.last_status = resp.status
                 if callable(on_response_headers):
                     on_response_headers(resp.status, self.last_headers)
+                if return_after_headers and method == "POST" and 200 <= resp.status < 300:
+                    self.last_body = ""
+                    return resp.status, ""
                 if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
                     self.last_fast_submit_acked = self._read_stream_until_ack(resp, sink, deadline=total_deadline)
                 else:
@@ -6009,7 +6044,7 @@ class ChatGPTAPI:
                     time.sleep(self._retry_after(20, body))
         return None, None
 
-    def list_conversations(self, page_size=28, max_pages=100):
+    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None):
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
@@ -6017,7 +6052,11 @@ class ChatGPTAPI:
         conversations, seen = [], set()
         for page in range(max_pages):
             query = urlencode({"offset": page * page_size, "limit": page_size, "sort": "updated"})
-            status, body = self.req("GET", API_BASE + "/backend-api/conversations?" + query, timeout=90)
+            status, body = self.req(
+                "GET", API_BASE + "/backend-api/conversations?" + query,
+                timeout=timeout, total_timeout=total_timeout,
+                connect_timeout=connect_timeout, read_timeout=read_timeout,
+            )
             if status != 200:
                 return conversations, status, body
             try:
@@ -6115,6 +6154,7 @@ class ChatGPTAPI:
     def send(
         self, conv_id, text, parent_message_id, req_token, proof,
         timeout=420, model=None, user_message_id=None, on_submitted=None,
+        return_after_submitted=False,
     ):
         user_message_id = user_message_id or str(uuid.uuid4())
         try:
@@ -6155,6 +6195,7 @@ class ChatGPTAPI:
         request_kwargs = {"timeout": timeout}
         if callable(on_submitted):
             request_kwargs["on_response_headers"] = accepted_at_headers
+            request_kwargs["return_after_headers"] = bool(return_after_submitted)
         status, response = self.req(
             "POST", API_BASE + "/backend-api/conversation", body, {
                 "OpenAI-Sentinel-Chat-Requirements-Token": req_token,
@@ -8153,6 +8194,7 @@ def _send_prompt_impl(
     _allow_403_retry=True,
     _user_message_id=None,
     _on_submitted_callback=None,
+    _return_after_submitted=False,
 ):
     """完整投递流程：tail → requirements+PoW → POST → 收割 → 落盘。
 
@@ -8402,6 +8444,8 @@ def _send_prompt_impl(
             send_kwargs["user_message_id"] = _user_message_id
         if _on_submitted_callback is not None:
             send_kwargs["on_submitted"] = _on_submitted_callback
+        if _return_after_submitted:
+            send_kwargs["return_after_submitted"] = True
         st, resp = api.send(conv_id, text, tail, req_token, proof, **send_kwargs)
         send_certainty = getattr(api, "last_send_certainty", None)
         if send_certainty is None:
@@ -8416,6 +8460,8 @@ def _send_prompt_impl(
                 "(status=%s); do not retry or rotate accounts" % st,
                 status=st,
             )
+        if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
+            return st, None, None
         # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
         # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
         # 在日志、退出码、会话登记三个门禁上同时是绿的（DEF-ops-01）。
@@ -8981,7 +9027,8 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
             except Exception:
                 pass
             conversations, list_status, detail = api.list_conversations(
-                page_size=100, max_pages=100
+                page_size=100, max_pages=100, timeout=15, total_timeout=25,
+                connect_timeout=5, read_timeout=15,
             )
             if (
                 list_status == 200
@@ -9043,7 +9090,7 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
                 pass
             status, raw_body = api.req(
                 "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
-                timeout=_cap_timeout(120),
+                timeout=15, total_timeout=25, connect_timeout=5, read_timeout=15,
             )
             if (
                 status == 200
@@ -9199,7 +9246,7 @@ def reconcile_work_item_submit(
     try:
         get_status, mapping_body = api.req(
             "GET", API_BASE + "/backend-api/conversation/" + conv_id,
-            timeout=_cap_timeout(120),
+            timeout=15, total_timeout=25, connect_timeout=5, read_timeout=15,
         )
         if get_status != 200:
             raise WorkItemSubmitEvidenceError(
@@ -9300,6 +9347,7 @@ def execute_work_item_submit(
     operation="session.send",
     before_post=None,
     on_submitted=None,
+    return_after_submitted=False,
 ):
     """Execute one preallocated create/send Attempt and return evidence only."""
     from src.session_ops.authority import (
@@ -9408,6 +9456,7 @@ def execute_work_item_submit(
             _allow_403_retry=False,
             _user_message_id=user_message_id,
             _on_submitted_callback=on_submitted,
+            _return_after_submitted=return_after_submitted,
         )
     except Exception as exc:
         try:
@@ -9428,6 +9477,8 @@ def execute_work_item_submit(
         ) from exc
 
     status, archive_path, conv = (tuple(result) + (None, None, None))[:3]
+    if return_after_submitted and status == 200 and getattr(api, "last_send_certainty", None) == "SUBMITTED":
+        return {"_reconcile_pending": True, "user_message_id": getattr(api, "last_user_message_id", None), "http_status": 200}
     reply = getattr(api, "_last_reply_text", None)
     certainty = getattr(api, "last_send_certainty", None)
     reply_state = _reply_state_of(status, reply, conv)
@@ -9663,7 +9714,7 @@ def send_prompt_for_work_item(
         # active-link conflict is marked REJECTED only after its link
         # transaction has rolled back. Other DB failures remain retryable.
         return result, None, exc
-def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None, *, before_post=None, on_submitted=None):
+def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None, *, before_post=None, on_submitted=None, return_after_submitted=False):
     """完整投递流程（外层）：先固化提示词，再发送，最后补写回复。
 
     R373-02 的核心：**提示词必须在发送前落盘**。留不住就不发送——
@@ -9690,6 +9741,7 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None, *, bef
             _user_message_id=getattr(api, "last_user_message_id", None),
             _on_submitted_callback=on_submitted,
             _allow_403_retry=before_post is None,
+            _return_after_submitted=return_after_submitted,
         )
     except BaseException as e:
         # 抛异常也要补齐本轮：begin 已落盘，这里补 end 让状态可见
@@ -9702,6 +9754,8 @@ def send_prompt(api, conv_id, prompt_file, new_chat=False, thinking=None, *, bef
         raise
 
     status, path, conv = (tuple(result) + (None, None, None))[:3]
+    if return_after_submitted and status == 200 and getattr(api, "last_send_certainty", None) == "SUBMITTED":
+        return result
     reply = getattr(api, "_last_reply_text", None)
     reply_state = _reply_state_of(status, reply, conv)
     try:
@@ -9759,6 +9813,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             thinking=thinking,
             before_post=before_post,
             on_submitted=on_submitted,
+            return_after_submitted=bool(work_item_context and work_item_context.get("return_after_submitted")),
         )
 
     except ThinkingModelUnavailable as e:
@@ -10179,6 +10234,9 @@ def create_chat_rotating(
         if conv:
             _mark_success(st, name, conv, prompt_file, attempts)
             return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
+
+        if status == 200 and work_item_context and work_item_context.get("return_after_submitted"):
+            return finish(0, "RECONCILE_PENDING", None, name)
 
         if status == 200:
             print(

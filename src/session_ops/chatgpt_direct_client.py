@@ -22,6 +22,7 @@ import threading
 import weakref
 import time
 import uuid
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,14 +32,21 @@ from src.session_ops.sqlite_security import (
     prepare_private_sqlite_path,
     secure_sqlite_artifacts,
 )
+from src.session_ops.reconciliation import (
+    AccountReconcileLease,
+    ensure_schema as ensure_reconciliation_schema,
+    max_age_seconds as reconcile_max_age_seconds,
+    max_attempts as reconcile_max_attempts,
+)
 
 _LOGGER = logging.getLogger("so-mcp.chatgpt-direct")
 
 
 class SessionOpsError(RuntimeError):
-    def __init__(self, code: str, detail: str = "", *, retryable: bool = False):
+    def __init__(self, code: str, detail: str = "", *, retryable: bool = False, status=None):
         self.code = code
         self.retryable = bool(retryable)
+        self.status = status
         super().__init__(detail or code)
 
 class _AccountSubmitLock:
@@ -1389,6 +1397,10 @@ class ChatGPTDirectClient:
                         except OSError as exc:
                             logger.warning("prompt_cleanup_failed job_id=%s stage=startup_recovery exc=%s", stale["job_id"], type(exc).__name__)
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation NOT IN ('work_item.submit.v1','session.create')")
+            # Additive Phase 2B tables.  Keep this after chatgpt_jobs exists and
+            # before the connection is released; CREATE IF NOT EXISTS makes
+            # startup/restart migration idempotent.
+            ensure_reconciliation_schema(conn)
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -2039,7 +2051,7 @@ class ChatGPTDirectClient:
                 os.close(directory_fd)
         return True
 
-    def _finalize_work_item_job(self, job_id):
+    def _finalize_work_item_job(self, job_id, *, lease_guard=None):
         """Finalize an already durable receipt without any remote request."""
         from src.session_ops.authority import Principal, SecureWorkItemStore
 
@@ -2058,12 +2070,15 @@ class ChatGPTDirectClient:
                 self._verify_work_item_submit_receipt_archive(job_id)
             authority = SecureWorkItemStore(self.database_path)
             authority.initialize()
+            principal = Principal(tenant_id=row["tenant_id"], principal_id=row["principal_id"])
+            if lease_guard is None:
+                return authority.finalize_work_item_submit(principal, job_id, row["attempt_id"])
             return authority.finalize_work_item_submit(
-                Principal(tenant_id=row["tenant_id"], principal_id=row["principal_id"]),
-                job_id,
-                row["attempt_id"],
+                principal, job_id, row["attempt_id"], pre_commit_guard=lease_guard
             )
         except Exception as exc:
+            if lease_guard is not None and not lease_guard():
+                raise
             if row["receipt_state"] != "EVIDENCE_DURABLE":
                 raise
             with self._db_lock, self._connect() as conn:
@@ -2886,7 +2901,7 @@ class ChatGPTDirectClient:
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             receipt = conn.execute(
-                "SELECT r.state,r.user_message_id,r.submitted_at,r.http_status,j.status,j.operation "
+                "SELECT r.state,r.user_message_id,r.submitted_at,r.http_status,r.account,r.conversation_id,j.status,j.operation "
                 "FROM chatgpt_work_item_submit_receipts r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
                 "WHERE r.job_id=? AND r.attempt_id=?",
@@ -2901,6 +2916,12 @@ class ChatGPTDirectClient:
             if receipt["submitted_at"] is not None:
                 if receipt["http_status"] != http_status:
                     raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint changed")
+                conn.execute(
+                    "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
+                    "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                    "VALUES(?,?,?,?,200,'pending',?,?)",
+                    (job_id, receipt["account"], user_message_id, receipt["submitted_at"], receipt["submitted_at"], _now()),
+                )
                 conn.execute("COMMIT")
                 return {
                     "attempt_id": attempt_id, "job_id": job_id,
@@ -2914,18 +2935,30 @@ class ChatGPTDirectClient:
             )
             if changed.rowcount != 1:
                 raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint was concurrently consumed")
+            conn.execute(
+                "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING' WHERE job_id=? AND status='running'",
+                (job_id,),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_job_reconciliations "
+                "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                "VALUES(?,?,?, ?,200,'pending',?,?)",
+                (job_id, receipt["account"], user_message_id, submitted_at, submitted_at, _now()),
+            )
             conn.execute("COMMIT")
             return {
                 "attempt_id": attempt_id, "job_id": job_id,
                 "state": "SUBMITTED", "submitted_at": submitted_at,
             }
 
-    def persist_work_item_submit_evidence(self, job_id, attempt_id, api, evidence):
+    def persist_work_item_submit_evidence(self, job_id, attempt_id, api, evidence, *, lease_guard=None):
         """Persist verified CLI evidence before any local finalization attempt."""
         if not isinstance(evidence, dict):
             raise SessionOpsError("CONFLICT", "WorkItem evidence must be an object")
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if lease_guard is not None and not lease_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before evidence persistence")
             context = self._work_item_attempt_context(
                 conn, job_id, allow_post_started=True
             )
@@ -2942,6 +2975,8 @@ class ChatGPTDirectClient:
                 digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
                 if digest != receipt["evidence_sha256"] or encoded != receipt["evidence_json"]:
                     raise SessionOpsError("CONFLICT", "a different evidence payload is already durable")
+                if lease_guard is not None and not lease_guard():
+                    raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before evidence commit")
                 conn.execute("COMMIT")
                 return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
 
@@ -3064,6 +3099,8 @@ class ChatGPTDirectClient:
             ).rowcount
             if changed != 1:
                 raise SessionOpsError("CONFLICT", "WorkItem evidence receipt changed concurrently")
+            if lease_guard is not None and not lease_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before evidence commit")
             conn.execute("COMMIT")
             return {"attempt_id": attempt_id, "job_id": job_id, "state": "EVIDENCE_DURABLE"}
 
@@ -3363,6 +3400,12 @@ class ChatGPTDirectClient:
                     result = self._run_operation(row)
             else:
                 result = self._run_operation(row)
+            if row["operation"] == "work_item.submit.v1" and isinstance(result, dict) and result.get("_reconcile_pending"):
+                # The HTTP-200 checkpoint and pending reconciliation row were
+                # committed in the response-header callback. Release this
+                # submit worker now; a separate GET-only worker owns the rest.
+                self._harvest_wakeup.set()
+                return
             if row["operation"] == "session.send":
                 with self._connect() as conn:
                     attempt = conn.execute(
@@ -3518,10 +3561,12 @@ class ChatGPTDirectClient:
                     getattr(self, "_active_job_workers", set()).discard(job_id)
             self._notify_job_waiters()
 
-    def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None):
+    def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if pre_commit_guard is not None and not pre_commit_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before failure finalization")
             job = conn.execute(
                 "SELECT tenant_id,principal_id,operation,status,active_attempt_id,conversation_id,resolved_account FROM chatgpt_jobs WHERE job_id=?",
                 (job_id,),
@@ -3613,12 +3658,14 @@ class ChatGPTDirectClient:
                 "WHERE job_id=? AND status='running'",
                 (json.dumps({"code": final_code, "retryable": final_retryable}), int(outcome_unknown), fail_at, job_id),
             )
+            if pre_commit_guard is not None and not pre_commit_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before failure commit")
             conn.execute("COMMIT")
             if cur.rowcount == 1:
                 self._notify_job_waiters()
 
     def _record_job_failure_with_busy_retry(
-        self, job_id, code, *, unknown, retryable=False, attempt_id=None
+        self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None
     ):
         """Retry a terminal failure transaction on transient SQLite contention."""
         delays = (0.025, 0.05, 0.1, 0.2, 0.4)
@@ -3630,6 +3677,7 @@ class ChatGPTDirectClient:
                     unknown=unknown,
                     retryable=retryable,
                     attempt_id=attempt_id,
+                    pre_commit_guard=pre_commit_guard,
                 )
             except sqlite3.OperationalError as exc:
                 message = str(exc).lower()
@@ -3764,6 +3812,7 @@ class ChatGPTDirectClient:
                                 user_message_id,
                                 status,
                             ),
+                            return_after_submitted=True,
                         )
                     except Exception:
                         # A transport/SSE failure after the HTTP 200 callback is
@@ -3788,6 +3837,8 @@ class ChatGPTDirectClient:
                         evidence = self._reconcile_work_item_submit_get(
                             api, context, row
                         )
+                if isinstance(evidence, dict) and evidence.get("_reconcile_pending"):
+                    return evidence
             except Exception as exc:
                 if getattr(exc, "status", None) == 401:
                     self._mark_account_auth_unavailable(
@@ -3977,7 +4028,7 @@ class ChatGPTDirectClient:
             retryable=True,
         )
 
-    def _reconcile_session_create(self, row, conversation_id=None):
+    def _reconcile_session_create(self, row, conversation_id=None, lease_guard=None, account_lock_held=False):
         """Recover an accepted create through GET under the account submit lock."""
         job_id = row["job_id"]
         attempt_id = row["active_attempt_id"]
@@ -4024,7 +4075,7 @@ class ChatGPTDirectClient:
                 }
 
         try:
-            with self._get_account_submit_lock(account):
+            with (nullcontext() if account_lock_held else self._get_account_submit_lock(account)):
                 # Re-read both durable records after acquiring the same lock
                 # used by session.create POST. The initial receipt is only a
                 # lock-selection hint and is never used as recovery authority.
@@ -4066,6 +4117,8 @@ class ChatGPTDirectClient:
                 api = self._cli.ChatGPTAPI(account=account)
                 prompt_text = self._cli.load_prompt_text(prompt_path)
                 rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                if lease_guard is not None and not lease_guard():
+                    raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before GET")
                 result = self._cli.reconcile_session_create(
                     api,
                     prompt_path,
@@ -4087,6 +4140,8 @@ class ChatGPTDirectClient:
                         "OUTCOME_UNKNOWN",
                         "session.create GET reconciliation identity mismatch",
                     )
+                if lease_guard is not None and not lease_guard():
+                    raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token after GET")
 
                 try:
                     existing_owner = self._owner(
@@ -4129,6 +4184,8 @@ class ChatGPTDirectClient:
                 # permitted here is acct_lock -> _db_lock.
                 with self._db_lock, self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
+                    if lease_guard is not None and not lease_guard():
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before finalization")
                     current_receipt = conn.execute(
                         "SELECT state,account,user_message_id,submitted_at,http_status "
                         "FROM chatgpt_session_create_receipts "
@@ -4211,6 +4268,7 @@ class ChatGPTDirectClient:
                 "OUTCOME_UNKNOWN",
                 "session.create GET-only reconciliation failed",
                 retryable=False,
+                status=getattr(exc, "status", None),
             ) from exc
         finally:
             session = getattr(api, "session", None) if api is not None else None
@@ -4271,12 +4329,36 @@ class ChatGPTDirectClient:
             if receipt["submitted_at"]:
                 if receipt["http_status"] != http_status:
                     raise SessionOpsError("CONFLICT", "session.create acceptance checkpoint changed")
+                submitted_at = receipt["submitted_at"]
             else:
+                submitted_at = _now()
                 conn.execute(
                     "UPDATE chatgpt_session_create_receipts SET state='SUBMITTED',submitted_at=?,http_status=? "
                     "WHERE job_id=? AND attempt_id=COALESCE(?,(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)) AND state='POST_STARTED' AND submitted_at IS NULL",
-                    (_now(), http_status, job_id, attempt_id, job_id),
+                    (submitted_at, http_status, job_id, attempt_id, job_id),
                 )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING' WHERE job_id=? AND status='running'",
+                (job_id,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
+                "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                "VALUES(?,?,?, ?,200,'pending',?,?)",
+                (job_id, account, user_message_id, submitted_at, submitted_at, _now()),
+            )
+            reconciliation = conn.execute(
+                "SELECT account_id,user_message_id,submitted_at,http_status "
+                "FROM chatgpt_job_reconciliations WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if (
+                reconciliation is None
+                or reconciliation["account_id"] != account
+                or reconciliation["user_message_id"] != user_message_id
+                or reconciliation["submitted_at"] != submitted_at
+                or reconciliation["http_status"] != 200
+            ):
+                raise SessionOpsError("CONFLICT", "session.create reconciliation row conflicts with accepted POST")
             conn.execute("COMMIT")
 
     def _get_account_submit_lock(self, account: str):
@@ -4469,6 +4551,322 @@ class ChatGPTDirectClient:
                 )
             return self._harvest_executor
 
+    def _reconciliation_metrics_snapshot(self) -> dict:
+        """Durable scheduler metrics; pending-only counts are not outstanding totals."""
+        now_ts = _now()
+        with self._connect() as conn:
+            counts = conn.execute(
+                "SELECT "
+                "SUM(CASE WHEN state='pending' AND next_probe_at<=? THEN 1 ELSE 0 END) AS pending_due, "
+                "SUM(CASE WHEN state='pending' AND next_probe_at>? THEN 1 ELSE 0 END) AS pending_not_due, "
+                "SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS leased, "
+                "SUM(CASE WHEN state='outcome_unknown' THEN 1 ELSE 0 END) AS outcome_unknown, "
+                "SUM(CASE WHEN state IN ('pending','leased') THEN 1 ELSE 0 END) AS outstanding, "
+                "SUM(CASE WHEN state IN ('pending','leased') THEN probe_attempts ELSE 0 END) AS probe_attempts_total, "
+                "MIN(CASE WHEN state IN ('pending','leased') THEN submitted_at END) AS oldest_active_submitted_at "
+                "FROM chatgpt_job_reconciliations",
+                (now_ts, now_ts),
+            ).fetchone()
+            expired = conn.execute(
+                "SELECT COUNT(*) AS n FROM chatgpt_reconcile_leases WHERE expires_at<=?", (now_ts,)
+            ).fetchone()["n"]
+        oldest_age = 0.0
+        if counts["oldest_active_submitted_at"]:
+            try:
+                oldest = datetime.fromisoformat(counts["oldest_active_submitted_at"].replace("Z", "+00:00"))
+                oldest_age = max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                oldest_age = 0.0
+        return {
+            "pending_due": int(counts["pending_due"] or 0),
+            "pending_not_due": int(counts["pending_not_due"] or 0),
+            "leased": int(counts["leased"] or 0),
+            "outcome_unknown": int(counts["outcome_unknown"] or 0),
+            "outstanding": int(counts["outstanding"] or 0),
+            "probe_attempts_total": int(counts["probe_attempts_total"] or 0),
+            "oldest_active_age_seconds": round(oldest_age, 3),
+            "expired_account_leases": int(expired or 0),
+        }
+
+    def _dispatch_due_reconciliations(self) -> int:
+        """Dispatch bounded, account-isolated workers for durable due rows."""
+        if self._closed:
+            return 0
+        metrics = self._reconciliation_metrics_snapshot()
+        logger.info(
+            "chatgpt_reconciliation_metrics pending_due=%d pending_not_due=%d leased=%d "
+            "outstanding=%d outcome_unknown=%d probe_attempts_total=%d "
+            "oldest_active_age_seconds=%.3f expired_account_leases=%d",
+            metrics["pending_due"], metrics["pending_not_due"], metrics["leased"],
+            metrics["outstanding"], metrics["outcome_unknown"], metrics["probe_attempts_total"],
+            metrics["oldest_active_age_seconds"], metrics["expired_account_leases"],
+        )
+        now_ts = _now()
+        with self._db_lock, self._connect() as conn:
+            accounts = conn.execute(
+                "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
+                "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
+                "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
+                "WHERE (r.state='pending' AND r.next_probe_at<=?) OR "
+                "(r.state='leased' AND (l.expires_at IS NULL OR l.expires_at<=?)) "
+                "ORDER BY r.account_id LIMIT 64",
+                (now_ts, now_ts),
+            ).fetchall()
+        executor = self._get_harvest_executor()
+        if executor is None:
+            return 0
+        submitted = 0
+        for item in accounts:
+            account = item["account_id"]
+            with self._harvest_in_flight_lock:
+                if account in self._harvest_in_flight_accounts:
+                    continue
+                self._harvest_in_flight_accounts.add(account)
+            try:
+                executor.submit(self._run_reconciliation_account, account)
+                submitted += 1
+            except RuntimeError:
+                with self._harvest_in_flight_lock:
+                    self._harvest_in_flight_accounts.discard(account)
+                break
+        return submitted
+
+    def _reconciliation_claim_valid(self, lease, job_id: str) -> bool:
+        if not lease.valid():
+            account_hash = hashlib.sha256(lease.account_id.encode()).hexdigest()[:12]
+            logger.warning("chatgpt_reconciliation_stale_fence account_hash=%s", account_hash)
+            return False
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM chatgpt_job_reconciliations WHERE job_id=? AND account_id=? "
+                "AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
+                (job_id, lease.account_id, lease.holder, lease.fencing_token),
+            ).fetchone()
+        if row is None:
+            account_hash = hashlib.sha256(lease.account_id.encode()).hexdigest()[:12]
+            logger.warning("chatgpt_reconciliation_stale_claim account_hash=%s", account_hash)
+            return False
+        return True
+
+    def _run_reconciliation_account(self, account: str) -> None:
+        lease = AccountReconcileLease(
+            self._connect, self.runtime_dir, account,
+            lock_path=self._cli.account_submit_lock_path(account) + ".lock.flock",
+        )
+        try:
+            if not lease.acquire():
+                account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
+                logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
+                return
+            lease.start_renewal()
+            now_ts = _now()
+            claimed = []
+            with self._db_lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                # A newer fenced lease may recover rows left leased by a dead
+                # process. Its token makes every old claim permanently stale.
+                conn.execute(
+                    "UPDATE chatgpt_job_reconciliations SET state='pending',lease_holder=NULL,"
+                    "lease_fencing_token=NULL,updated_at=? WHERE account_id=? AND state='leased' "
+                    "AND (lease_holder!=? OR lease_fencing_token!=?)",
+                    (now_ts, account, lease.holder, lease.fencing_token),
+                )
+                rows = conn.execute(
+                    "SELECT r.*,j.operation FROM chatgpt_job_reconciliations r "
+                    "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                    "WHERE r.account_id=? AND r.state='pending' AND r.next_probe_at<=? "
+                    "AND j.status='running' ORDER BY r.next_probe_at,r.submitted_at LIMIT 8",
+                    (account, now_ts),
+                ).fetchall()
+                for row in rows:
+                    changed = conn.execute(
+                        "UPDATE chatgpt_job_reconciliations SET state='leased',lease_holder=?,"
+                        "lease_fencing_token=?,updated_at=? WHERE job_id=? AND state='pending' AND next_probe_at<=?",
+                        (lease.holder, lease.fencing_token, now_ts, row["job_id"], now_ts),
+                    )
+                    if changed.rowcount == 1:
+                        claimed.append(dict(row))
+                conn.commit()
+            for row in claimed:
+                if self._closed:
+                    break
+                self._process_reconciliation_claim(lease, row)
+        except Exception:
+            logger.exception("chatgpt_reconcile_account_worker_error")
+        finally:
+            try:
+                lease.release()
+            except Exception:
+                logger.exception("chatgpt_reconcile_lease_release_failed")
+            with self._harvest_in_flight_lock:
+                self._harvest_in_flight_accounts.discard(account)
+            self._harvest_wakeup.set()
+
+    def _process_reconciliation_claim(self, lease, row: dict) -> None:
+        job_id = row["job_id"]
+        probe_started = time.monotonic()
+        if not self._reconciliation_claim_valid(lease, job_id):
+            return
+        with self._connect() as conn:
+            job = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if job is None or job["status"] != "running":
+                return
+            job = dict(job)
+        api = None
+        try:
+            if row["operation"] == "session.create":
+                result = self._reconcile_session_create(
+                    job, lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
+                    account_lock_held=True,
+                )
+                if isinstance(result, dict) and result.get("_harvest_pending"):
+                    self._reschedule_reconciliation(lease, row, "upstream cooldown")
+                    return
+                if not self._reconciliation_claim_valid(lease, job_id):
+                    return
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._reconciliation_claim_valid(lease, job_id):
+                        conn.rollback()
+                        return
+                    term_at = _now()
+                    changed = conn.execute(
+                        "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,"
+                        "resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL "
+                        "WHERE job_id=? AND status='running' AND active_attempt_id=?",
+                        (result["conversation_id"], row["account_id"], json.dumps(result), term_at, job_id, job["active_attempt_id"]),
+                    )
+                    if not self._reconciliation_claim_valid(lease, job_id):
+                        conn.rollback()
+                        return
+                    if changed.rowcount == 1:
+                        conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
+                                     "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
+                                     "AND lease_holder=? AND lease_fencing_token=?",
+                                     (term_at, job_id, lease.holder, lease.fencing_token))
+                    conn.commit()
+                if changed.rowcount == 1:
+                    self._notify_events_dispatcher()
+                    self._notify_job_waiters()
+                    logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
+                return
+
+            if row["operation"] != "work_item.submit.v1":
+                self._reschedule_reconciliation(lease, row, "unsupported reconciliation operation")
+                return
+            with self._connect() as conn:
+                context = self._work_item_attempt_context(conn, job_id, allow_post_started=True)
+            if not context.get("submitted_at") or context.get("http_status") != 200:
+                raise SessionOpsError("OUTCOME_UNKNOWN", "accepted WorkItem checkpoint is incomplete")
+            api = self._cli.ChatGPTAPI(account=context["account"])
+            evidence = self._reconcile_work_item_submit_get(
+                api, context, job, account_lock_held=True,
+                lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
+            )
+            if not self._reconciliation_claim_valid(lease, job_id):
+                return
+            self.persist_work_item_submit_evidence(
+                job_id, context["attempt_id"], api, evidence,
+                lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
+            )
+            if not self._reconciliation_claim_valid(lease, job_id):
+                return
+            finalized = self._finalize_work_item_job(
+                job_id, lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id)
+            )
+            if finalized is None:
+                self._reschedule_reconciliation(lease, row, "WorkItem finalization pending")
+                return
+            self._complete_reconciliation_claim(lease, job_id)
+            logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            permanent = status in (404, 401, 403)
+            attempts = int(row["probe_attempts"] or 0) + 1
+            try:
+                submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
+                age = max(0.0, (datetime.now(timezone.utc) - submitted).total_seconds())
+            except (TypeError, ValueError, OverflowError):
+                age = reconcile_max_age_seconds()
+            exhausted = attempts >= reconcile_max_attempts() or age >= reconcile_max_age_seconds()
+            logger.info(
+                "chatgpt_reconciliation_probe outcome=%s status=%s attempt=%d latency_seconds=%.3f error_type=%s",
+                "permanent" if permanent else ("exhausted" if exhausted else "transient"),
+                status if isinstance(status, int) else "none", attempts,
+                time.monotonic() - probe_started, type(exc).__name__,
+            )
+            if status in (401, 403):
+                self._mark_account_auth_unavailable(row["account_id"], "reconciliation GET rejected pinned account")
+            if status == 429:
+                retry_after = getattr(api, "last_failure_retry_after", None) if api is not None else None
+                self._cooldown_bound_account_after_429(
+                    row["account_id"], cooldown_seconds=retry_after
+                )
+            if permanent or exhausted:
+                if not self._reconciliation_claim_valid(lease, job_id):
+                    return
+                self._record_job_failure_with_busy_retry(
+                    job_id, "OUTCOME_UNKNOWN", unknown=True,
+                    attempt_id=job.get("active_attempt_id") if row["operation"] == "session.create" else None,
+                    pre_commit_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
+                )
+                self._mark_reconciliation_unknown(lease, job_id, attempts, type(exc).__name__)
+            else:
+                self._reschedule_reconciliation(lease, row, type(exc).__name__, attempts=attempts, error_status=status)
+        finally:
+            session = getattr(api, "session", None) if api is not None else None
+            close = getattr(session, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:
+                    pass
+
+    def _complete_reconciliation_claim(self, lease, job_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._reconciliation_claim_valid(lease, job_id):
+                conn.rollback()
+                return
+            conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
+                         "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
+                         "AND lease_holder=? AND lease_fencing_token=?",
+                         (_now(), job_id, lease.holder, lease.fencing_token))
+            conn.commit()
+
+    def _mark_reconciliation_unknown(self, lease, job_id: str, attempts: int, error: str) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._reconciliation_claim_valid(lease, job_id):
+                conn.rollback()
+                return
+            conn.execute("UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=?,"
+                         "last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                         "WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
+                         (attempts, error, _now(), job_id, lease.holder, lease.fencing_token))
+            conn.commit()
+        self._notify_events_dispatcher()
+        self._notify_job_waiters()
+
+    def _reschedule_reconciliation(self, lease, row: dict, error: str, *, attempts=None, error_status=None) -> None:
+        attempts = int(row["probe_attempts"] or 0) + 1 if attempts is None else attempts
+        exponent = min(max(0, attempts - 1), 16)
+        delay = random.uniform(0.0, min(2.0 * (2 ** exponent), 120.0))
+        if error_status == 429:
+            cooldown = self._get_harvest_cooldown_until(row["account_id"])
+            delay = max(delay, max(0.0, cooldown - time.time()))
+        next_probe = self._format_harvest_after(time.time() + delay)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._reconciliation_claim_valid(lease, row["job_id"]):
+                conn.rollback()
+                return
+            conn.execute("UPDATE chatgpt_job_reconciliations SET state='pending',probe_attempts=?,"
+                         "next_probe_at=?,last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                         "WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
+                         (attempts, next_probe, error[:240], _now(), row["job_id"], lease.holder, lease.fencing_token))
+            conn.commit()
+
     def _run_harvest_one(self, account_key: str, row: Any) -> None:
         try:
             if not self._closed:
@@ -4490,6 +4888,7 @@ class ChatGPTDirectClient:
                 # Clear before querying so a concurrent wakeup is not lost.
                 self._harvest_wakeup.clear()
                 self._sweep_stuck_submitting_jobs()
+                self._dispatch_due_reconciliations()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
                     due = conn.execute(
@@ -5216,6 +5615,7 @@ class ChatGPTDirectClient:
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"]
                             ),
+                            "return_after_submitted": True,
                         },
                         "account": None if requested == "auto" else requested,
                     }
@@ -5321,6 +5721,8 @@ class ChatGPTDirectClient:
                     account = create_result.get("account")
                     terminal_cause = create_result.get("terminal_cause")
                     outcomes = create_result.get("outcomes") or {}
+                    if terminal_cause == "RECONCILE_PENDING":
+                        return {"_reconcile_pending": True, "user_message_id": None, "http_status": 200}
                     for failed_account in active:
                         if outcomes.get(failed_account) == 401:
                             self._mark_account_auth_unavailable(
@@ -5906,14 +6308,16 @@ class ChatGPTDirectClient:
         next_after = page[-1]["message_id"] if after_message_id is not None and len(messages) > limit and page else None
         return {"conversation_id": conversation_id, "messages": page, "complete": bool(complete), "next_after_message_id": next_after}
 
-    def _reconcile_work_item_submit_get(self, api, context, row):
+    def _reconcile_work_item_submit_get(self, api, context, row, *, account_lock_held=False, lease_guard=None):
         """Run accepted WorkItem reconciliation under the pinned account lock."""
         account = context["account"]
-        with self._get_account_submit_lock(account):
+        with (nullcontext() if account_lock_held else self._get_account_submit_lock(account)):
             # Accepted work is pinned to its original account. This check
             # preserves operator-disable and cooldown behavior immediately
             # before the read-only remote reconciliation.
             self._validate_create_account(account)
+            if lease_guard is not None and not lease_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before WorkItem GET")
             return self._cli.reconcile_work_item_submit(
                 api,
                 context["attempt_id"],

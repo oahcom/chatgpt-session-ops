@@ -262,11 +262,11 @@ def test_reconcile_session_create_is_get_only_and_binds_exact_prompt_and_termina
             self.saved = []
             self._last_reply_text = None
 
-        def list_conversations(self, page_size, max_pages):
+        def list_conversations(self, page_size, max_pages, **_timeouts):
             assert page_size == 100 and max_pages == 100
             return ([{"id": conversation_id, "updated": submitted_epoch + 3}], 200, "")
 
-        def req(self, method, url, timeout):
+        def req(self, method, url, timeout, **_timeouts):
             self.gets.append((method, url))
             return 200, sender.json.dumps(mapping)
 
