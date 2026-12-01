@@ -227,6 +227,42 @@ class MemoryAdapterClientV02Tests(unittest.TestCase):
 
         self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
 
+    def test_get_store_status_persisted_rejects_mismatched_digest(self):
+        digest = "a" * 64
+        response = {
+            "status": "PERSISTED",
+            "memory_id": "memory-001",
+            "operation_type": "store",
+            "payload_digest": "b" * 64,
+        }
+        with patch.object(self.client, "_invoke", return_value=response):
+            with self.assertRaises(client_module.MemoryAdapterError) as caught:
+                self.client.get_store_status(
+                    work_item_id=self.valid_work_item_id,
+                    session_id=self.session_id,
+                    idempotency_key="idem-001",
+                    payload_digest=digest,
+                )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
+    def test_get_store_status_persisted_rejects_unexpected_operation_type(self):
+        digest = "a" * 64
+        response = {
+            "status": "PERSISTED",
+            "memory_id": "memory-001",
+            "operation_type": "retrieve",
+            "payload_digest": digest,
+        }
+        with patch.object(self.client, "_invoke", return_value=response):
+            with self.assertRaises(client_module.MemoryAdapterError) as caught:
+                self.client.get_store_status(
+                    work_item_id=self.valid_work_item_id,
+                    session_id=self.session_id,
+                    idempotency_key="idem-001",
+                    payload_digest=digest,
+                )
+        self.assertEqual(caught.exception.code, "SERIALIZATION_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

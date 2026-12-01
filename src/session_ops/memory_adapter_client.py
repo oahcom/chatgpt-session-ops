@@ -1134,6 +1134,12 @@ class MemoryAdapterClient:
                     request_id,
                     "PERSISTED response has no valid operation_type",
                 )
+            if operation_type != "store":
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response operation_type is not store",
+                )
             if (
                 not isinstance(returned_digest, str)
                 or re.fullmatch(r"[0-9a-f]{64}", returned_digest) is None
@@ -1142,6 +1148,12 @@ class MemoryAdapterClient:
                     "SERIALIZATION_ERROR",
                     request_id,
                     "PERSISTED response has no valid payload_digest",
+                )
+            if returned_digest != payload_digest:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response payload_digest does not match request",
                 )
             return StoreStatusResult(
                 status="PERSISTED",
