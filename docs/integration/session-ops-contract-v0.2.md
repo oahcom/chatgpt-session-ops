@@ -2,10 +2,10 @@
 status: declared-divergence
 upstream_repository: oahcom/ai-memory-adapter
 upstream_branch: main
-upstream_reviewed_head_sha: c7a762e15f5d76f1f35a51ac5e07153d642544fa
+upstream_reviewed_head_sha: 2e99829e8bcedb52f43cd41344bda081841c4abd
 upstream_contract_path: docs/integration/session-ops-contract-v0.2.md
-upstream_contract_blob_sha: 906ad2aee4f9fccad70de1695cf0b805ca976988
-upstream_contract_bytes: 125540
+upstream_contract_blob_sha: 99a8f0806506bfceaf6a7a3fa13a30eed9dcf3a6
+upstream_contract_bytes: 126292
 vendored_body_sha256: b603c80a13a8df7087a966d8b283dd4f307e0e502e2b97715d0989098399a03c
 vendored_body_bytes: 87165
 vendored_body_lines: 2455
