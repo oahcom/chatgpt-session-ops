@@ -131,7 +131,7 @@ def test_reconciler_flock_contends_with_existing_submit_lock_before_db_lease(tmp
     path = _database(tmp_path)
     runtime = tmp_path / "runtime"
     rotation = runtime / "account-rotation.json"
-    account = "acct-submit-shared"
+    account = "acct1"
     with mock.patch.object(sender, "ROTATION_FILE", str(rotation)):
         lease = AccountReconcileLease(
             lambda: _connect(path), runtime, account,

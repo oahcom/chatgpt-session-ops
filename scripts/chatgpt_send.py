@@ -2212,9 +2212,6 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
     宽松模式超时后无锁进临界区，等价于裸奔（事故库 A22 / F-02 反复证明过）。
     """
     me = threading.get_ident()
-    # Runtime directories are lazily created by the service and may not yet
-    # exist when the first account-scoped operation is admitted.
-    os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
     if _LOCK_HELD.get(path) == me:  # 同线程重入：直接放行（避免自锁）
         yield
         return
@@ -2235,6 +2232,9 @@ def _file_lock(path, timeout=LOCK_TIMEOUT_SEC, strict=True):
     flock_fd = None
     try:
         if _is_account_submit_lock_path(path):
+            # Runtime directories are lazily created by the service and may
+            # not yet exist when the first account-scoped operation is admitted.
+            os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
             flock_fd = os.open(
                 lock + ".flock",
                 os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
