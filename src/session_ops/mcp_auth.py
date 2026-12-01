@@ -109,6 +109,9 @@ class AuthContext:
 # authority and the dedicated access-management capability.
 TOOL_REQUIRED_SCOPES = {
     "work_item.create": ("session_ops.work_item.write",),
+    "work_item.spec.create": ("session_ops.work_item.write",),
+    "work_item.spec.get": ("session_ops.work_item.read",),
+    "work_item.accept": ("session_ops.work_item.write",),
     "work_item.submit": (
         "session_ops.work_item.write",
         CHATGPT_SESSION_WRITE_SCOPE,

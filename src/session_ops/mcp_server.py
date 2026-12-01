@@ -41,7 +41,7 @@ from src.session_ops.github_issue_ref import (
     GitHubIssueRef,
     InvalidGitHubIssueRef,
 )
-from src.session_ops.work_items import DuplicateGitHubIssueRef
+from src.session_ops.work_items import DuplicateGitHubIssueRef, InvalidWorkItemKind
 from src.session_ops.mcp_auth import (
     AuthContext,
     AuthenticationError,
@@ -234,6 +234,18 @@ _LINK_ID = {
     "type": "string",
     "pattern": r"^sl_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
 }
+_ASSIGNMENT_ID = {
+    "type": "string",
+    "pattern": r"^asg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
+}
+_SHA256_HEX = {
+    "type": "string",
+    "pattern": r"^[0-9a-f]{64}$",
+}
+_GIT_SHA = {
+    "type": "string",
+    "pattern": r"^[0-9a-f]{40}$",
+}
 
 _PAGE_SIZE = {
     "type": "integer",
@@ -325,14 +337,14 @@ TOOL_SCHEMAS = {
                 "pattern": "^https://github\\.com/[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][A-Za-z0-9.-]*/issues/[1-9][0-9]*$",
                 "maxLength": 512,
             },
+            "kind": {
+                "type": "string",
+                "enum": ["development", "operational"],
+                "default": "development",
+            },
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
-        (
-            "repository_full_name",
-            "issue_number",
-            "issue_url",
-            "idempotency_key",
-        ),
+        ("idempotency_key",),
     ),
     "work_item.get": _object_schema(
         {"work_item_id": _WORK_ITEM_ID},
@@ -359,6 +371,68 @@ TOOL_SCHEMAS = {
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
         ("work_item_id", "status", "idempotency_key"),
+    ),
+    "work_item.spec.create": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "objective": {"type": "string", "minLength": 1},
+            "scope": {"type": "string", "minLength": 1},
+            "non_goals": {"type": "array", "items": {"type": "string"}},
+            "acceptance_criteria": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+            },
+            "priority": {"type": "string", "enum": ["p0", "p1", "p2", "p3"]},
+            "dependency_work_item_ids": {
+                "type": "array",
+                "items": _WORK_ITEM_ID,
+                "maxItems": 64,
+                "uniqueItems": True,
+            },
+            "schema_version": {"type": "integer", "minimum": 1, "default": 1},
+            "source_issue_updated_at": {
+                "type": "string", "minLength": 1, "maxLength": 64
+            },
+            "source_issue_digest": _SHA256_HEX,
+            "knowledge_commit": {"type": "string", "minLength": 1},
+            "knowledge_digest": _SHA256_HEX,
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        (
+            "work_item_id", "objective", "scope", "non_goals",
+            "acceptance_criteria", "priority", "knowledge_commit",
+            "knowledge_digest", "idempotency_key",
+        ),
+    ),
+    "work_item.spec.get": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "spec_version": {"type": "integer", "minimum": 1},
+        },
+        ("work_item_id",),
+    ),
+    "work_item.accept": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "spec_version": {"type": "integer", "minimum": 1},
+            "worker_assignment_id": _ASSIGNMENT_ID,
+            "reviewer_assignment_id": _ASSIGNMENT_ID,
+            "accepted_head_sha": _GIT_SHA,
+            "evidence_refs": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "maxItems": 64,
+            },
+            "expected_updated_at": _ID,
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        (
+            "work_item_id", "spec_version", "worker_assignment_id",
+            "reviewer_assignment_id", "accepted_head_sha",
+            "evidence_refs", "expected_updated_at", "idempotency_key",
+        ),
     ),
     "work_item.grant": _object_schema(
         {
@@ -542,6 +616,7 @@ TOOL_SCHEMAS = {
 
 _DB_MUTATION_TOOLS = frozenset({
     "work_item.create", "work_item.update", "work_item.finish",
+    "work_item.spec.create", "work_item.accept",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
 })
 
@@ -558,6 +633,9 @@ TOOL_DESCRIPTIONS = {
     "work_item.list": "List visible WorkItems using keyset pagination.",
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.finish": "Complete or cancel a WorkItem as its immutable owner; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.spec.create": "Create an immutable, versioned WorkItem specification with objective, scope, non-goals, acceptance criteria, priority, dependencies, optional source provenance, and required knowledge provenance (knowledge_commit and knowledge_digest). Pass a stable UUIDv4 idempotency_key.",
+    "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
+    "work_item.accept": "Record immutable acceptance of a WorkItem specification using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references, and the expected WorkItem updated_at value. Pass a stable UUIDv4 idempotency_key.",
     "work_item.grant": "Grant a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.revoke": "Revoke a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.link": "Link a confirmed session to a visible WorkItem using its verified attempt_id. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
@@ -1077,6 +1155,21 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         supplied.setdefault("include_reply", True)
     if name == "session.context" and not supplied["query"].strip():
         raise ValueError("query must not be blank")
+    if name == "work_item.create":
+        supplied.setdefault("kind", "development")
+        issue_fields = (
+            "repository_full_name", "issue_number", "issue_url",
+        )
+        present = [field in supplied for field in issue_fields]
+        if any(present) and not all(present):
+            raise ValueError("issue reference fields must be supplied together")
+        if supplied["kind"] == "development" and not all(present):
+            raise ValueError(
+                "development WorkItems require a complete GitHub issue reference"
+            )
+    if name == "work_item.spec.create":
+        supplied.setdefault("dependency_work_item_ids", [])
+        supplied.setdefault("schema_version", 1)
     return supplied
 
 
@@ -1409,6 +1502,8 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
 
     if isinstance(exc, InvalidGitHubIssueRef):
         return "INVALID_ARGUMENT", {}
+    if isinstance(exc, InvalidWorkItemKind):
+        return "INVALID_ARGUMENT", {}
 
     if isinstance(exc, DuplicateGitHubIssueRef):
         return "CONFLICT", {
@@ -1685,15 +1780,72 @@ class MCPToolService:
                 }
 
             elif name == "work_item.create":
-                issue_ref = GitHubIssueRef.parse(
-                    args["repository_full_name"],
-                    args["issue_number"],
-                    args["issue_url"],
+                issue_ref = (
+                    GitHubIssueRef.parse(
+                        args["repository_full_name"],
+                        args["issue_number"],
+                        args["issue_url"],
+                    )
+                    if "repository_full_name" in args
+                    else None
                 )
+                create_kwargs = {
+                    "issue_ref": issue_ref,
+                    "request_id": request_id,
+                    "idempotency_key": args["idempotency_key"],
+                }
+                if args["kind"] != "development" or issue_ref is None:
+                    create_kwargs["kind"] = args["kind"]
                 result = self._run_db(
                     lambda: self.store.create_work_item(
                         principal,
-                        issue_ref=issue_ref,
+                        **create_kwargs,
+                    ),
+                    mutation=True,
+                )
+                data = _record_dict(result)
+            elif name == "work_item.spec.create":
+                result = self._run_db(
+                    lambda: self.store.create_work_item_spec(
+                        principal,
+                        work_item_id=args["work_item_id"],
+                        objective=args["objective"],
+                        scope=args["scope"],
+                        non_goals=args["non_goals"],
+                        acceptance_criteria=args["acceptance_criteria"],
+                        priority=args["priority"],
+                        dependency_work_item_ids=args["dependency_work_item_ids"],
+                        schema_version=args["schema_version"],
+                        source_issue_updated_at=args.get("source_issue_updated_at"),
+                        source_issue_digest=args.get("source_issue_digest"),
+                        knowledge_commit=args["knowledge_commit"],
+                        knowledge_digest=args["knowledge_digest"],
+                        request_id=request_id,
+                        idempotency_key=args["idempotency_key"],
+                    ),
+                    mutation=True,
+                )
+                data = _record_dict(result)
+            elif name == "work_item.spec.get":
+                result = self._run_db(
+                    lambda: self.store.get_work_item_spec(
+                        principal,
+                        work_item_id=args["work_item_id"],
+                        spec_version=args.get("spec_version"),
+                    )
+                )
+                data = _record_dict(result)
+            elif name == "work_item.accept":
+                result = self._run_db(
+                    lambda: self.store.accept_work_item(
+                        principal,
+                        work_item_id=args["work_item_id"],
+                        spec_version=args["spec_version"],
+                        worker_assignment_id=args["worker_assignment_id"],
+                        reviewer_assignment_id=args["reviewer_assignment_id"],
+                        accepted_head_sha=args["accepted_head_sha"],
+                        evidence_refs=args["evidence_refs"],
+                        expected_updated_at=args["expected_updated_at"],
                         request_id=request_id,
                         idempotency_key=args["idempotency_key"],
                     ),

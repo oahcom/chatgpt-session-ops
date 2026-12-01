@@ -26,7 +26,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 from src.session_ops.github_issue_ref import (
@@ -36,12 +36,15 @@ from src.session_ops.github_issue_ref import (
 from src.session_ops.work_items import (
     ALLOWED_TRANSITIONS,
     CONVERSATION_ID_RE,
+    CREATABLE_WORK_ITEM_KINDS,
     STATUSES,
     DuplicateGitHubIssueRef,
     InvalidTransition,
+    InvalidWorkItemKind,
     SessionAlreadyLinked,
     SessionLink,
     TERMINAL_STATUSES,
+    WORK_ITEM_KINDS,
     WorkItem,
     WorkItemStatus,
     WorkItemStore,
@@ -62,6 +65,16 @@ ASSIGNMENT_STATUSES = ("active", "revoked", "completed", "superseded")
 ASSIGNMENT_ID_RE = re.compile(
     r"asg_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 )
+
+SPEC_PRIORITIES = ("p0", "p1", "p2", "p3")
+SPEC_ID_RE = re.compile(
+    r"spec_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+ACCEPTANCE_ID_RE = re.compile(
+    r"acc_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+)
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 LINK_CLASSIFICATION_UNASSIGNED_LEGACY = "unassigned_legacy"
 
@@ -362,6 +375,88 @@ trg_session_assignments_no_delete
 BEFORE DELETE ON session_assignments
 BEGIN
     SELECT RAISE(ABORT, 'session assignment history cannot be deleted');
+END;
+
+CREATE TABLE IF NOT EXISTS work_item_specs (
+    spec_id TEXT PRIMARY KEY
+        CHECK (length(spec_id) = 41 AND substr(spec_id, 1, 5) = 'spec_'),
+    tenant_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id),
+    spec_version INTEGER NOT NULL CHECK (spec_version > 0),
+    objective TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    non_goals TEXT NOT NULL,
+    acceptance_criteria TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK (priority IN ('p0', 'p1', 'p2', 'p3')),
+    dependency_work_item_ids TEXT NOT NULL,
+    schema_version INTEGER NOT NULL CHECK (schema_version >= 1),
+    source_issue_updated_at TEXT,
+    source_issue_digest TEXT,
+    knowledge_commit TEXT,
+    knowledge_digest TEXT,
+    created_by_principal_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE(work_item_id, spec_version)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_specs_no_update
+BEFORE UPDATE ON work_item_specs
+BEGIN
+    SELECT RAISE(ABORT, 'work item specs are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_specs_no_delete
+BEFORE DELETE ON work_item_specs
+BEGIN
+    SELECT RAISE(ABORT, 'work item specs are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS work_item_spec_dependencies (
+    spec_id TEXT NOT NULL REFERENCES work_item_specs(spec_id),
+    work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id),
+    dependency_work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id),
+    PRIMARY KEY (spec_id, dependency_work_item_id),
+    CHECK (work_item_id != dependency_work_item_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_spec_dependencies_no_update
+BEFORE UPDATE ON work_item_spec_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'work item spec dependencies are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_spec_dependencies_no_delete
+BEFORE DELETE ON work_item_spec_dependencies
+BEGIN
+    SELECT RAISE(ABORT, 'work item spec dependencies are immutable');
+END;
+
+CREATE TABLE IF NOT EXISTS work_item_acceptances (
+    acceptance_id TEXT PRIMARY KEY
+        CHECK (length(acceptance_id) = 40 AND substr(acceptance_id, 1, 4) = 'acc_'),
+    tenant_id TEXT NOT NULL,
+    work_item_id TEXT NOT NULL UNIQUE REFERENCES work_items(work_item_id),
+    spec_version INTEGER NOT NULL CHECK (spec_version > 0),
+    worker_assignment_id TEXT NOT NULL REFERENCES session_assignments(assignment_id),
+    reviewer_assignment_id TEXT NOT NULL REFERENCES session_assignments(assignment_id),
+    accepted_head_sha TEXT NOT NULL CHECK (length(accepted_head_sha) = 40),
+    evidence_refs_json TEXT NOT NULL,
+    accepted_by_principal_id TEXT NOT NULL,
+    accepted_at TEXT NOT NULL,
+    request_id TEXT,
+    CHECK (worker_assignment_id != reviewer_assignment_id)
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_acceptances_no_update
+BEFORE UPDATE ON work_item_acceptances
+BEGIN
+    SELECT RAISE(ABORT, 'work item acceptances are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_work_item_acceptances_no_delete
+BEFORE DELETE ON work_item_acceptances
+BEGIN
+    SELECT RAISE(ABORT, 'work item acceptances are immutable');
 END;
 """
 
@@ -700,6 +795,7 @@ def _work_item_from_receipt(result: dict) -> WorkItem:
     issue_number = result.get("github_issue_number")
     issue_url = result.get("github_issue_url")
     github_ref_state = result.get("github_ref_state", "legacy_unlinked")
+    kind = result.get("kind", "legacy_unclassified")
 
     issue_ref = None
     if github_ref_state == "linked":
@@ -728,6 +824,7 @@ def _work_item_from_receipt(result: dict) -> WorkItem:
         updated_at=result["updated_at"],
         github_issue_ref=issue_ref,
         github_ref_state=github_ref_state,
+        kind=kind,
     )
 
 
@@ -769,6 +866,80 @@ def _row_to_assignment(row: sqlite3.Row) -> SessionAssignment:
         revoked_at=row["revoked_at"],
         session_id=row["session_id"],
         link_id=row["link_id"],
+    )
+
+
+@dataclass(frozen=True)
+class WorkItemSpec:
+    spec_id: str
+    tenant_id: str
+    work_item_id: str
+    spec_version: int
+    objective: str
+    scope: str
+    non_goals: Tuple[str, ...]
+    acceptance_criteria: Tuple[str, ...]
+    priority: str
+    dependency_work_item_ids: Tuple[str, ...]
+    schema_version: int
+    source_issue_updated_at: Optional[str]
+    source_issue_digest: Optional[str]
+    knowledge_commit: Optional[str]
+    knowledge_digest: Optional[str]
+    created_by_principal_id: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemAcceptance:
+    acceptance_id: str
+    tenant_id: str
+    work_item_id: str
+    spec_version: int
+    worker_assignment_id: str
+    reviewer_assignment_id: str
+    accepted_head_sha: str
+    evidence_refs: Tuple[str, ...]
+    accepted_by_principal_id: str
+    accepted_at: str
+    request_id: Optional[str]
+
+
+def _row_to_spec(row: sqlite3.Row) -> WorkItemSpec:
+    return WorkItemSpec(
+        spec_id=row["spec_id"],
+        tenant_id=row["tenant_id"],
+        work_item_id=row["work_item_id"],
+        spec_version=row["spec_version"],
+        objective=row["objective"],
+        scope=row["scope"],
+        non_goals=tuple(json.loads(row["non_goals"])),
+        acceptance_criteria=tuple(json.loads(row["acceptance_criteria"])),
+        priority=row["priority"],
+        dependency_work_item_ids=tuple(json.loads(row["dependency_work_item_ids"])),
+        schema_version=row["schema_version"],
+        source_issue_updated_at=row["source_issue_updated_at"],
+        source_issue_digest=row["source_issue_digest"],
+        knowledge_commit=row["knowledge_commit"],
+        knowledge_digest=row["knowledge_digest"],
+        created_by_principal_id=row["created_by_principal_id"],
+        created_at=row["created_at"],
+    )
+
+
+def _row_to_acceptance(row: sqlite3.Row) -> WorkItemAcceptance:
+    return WorkItemAcceptance(
+        acceptance_id=row["acceptance_id"],
+        tenant_id=row["tenant_id"],
+        work_item_id=row["work_item_id"],
+        spec_version=row["spec_version"],
+        worker_assignment_id=row["worker_assignment_id"],
+        reviewer_assignment_id=row["reviewer_assignment_id"],
+        accepted_head_sha=row["accepted_head_sha"],
+        evidence_refs=tuple(json.loads(row["evidence_refs_json"])),
+        accepted_by_principal_id=row["accepted_by_principal_id"],
+        accepted_at=row["accepted_at"],
+        request_id=row["request_id"],
     )
 
 
@@ -2058,6 +2229,7 @@ class SecureWorkItemStore:
         request_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         issue_ref: GitHubIssueRef | None = None,
+        kind: Optional[str] = None,
     ) -> WorkItem:
         """Create WorkItem and owner row atomically; no intermediate orphan."""
         normalized_ref = (
@@ -2065,6 +2237,17 @@ class SecureWorkItemStore:
             if issue_ref is not None
             else None
         )
+        resolved_kind = (
+            kind
+            if kind is not None
+            else ("development" if normalized_ref is not None else "operational")
+        )
+        if resolved_kind not in CREATABLE_WORK_ITEM_KINDS:
+            raise InvalidWorkItemKind(resolved_kind)
+        if resolved_kind == "development" and normalized_ref is None:
+            raise InvalidWorkItemKind(
+                "development WorkItems require a linked GitHub Issue"
+            )
         operation_id = idempotency_key if idempotency_key is not None else request_id
         now = _utc_now()
         work_item_id = "wi_" + str(uuid.uuid4())
@@ -2085,6 +2268,7 @@ class SecureWorkItemStore:
             "github_issue_number": issue_number,
             "github_issue_url": issue_url,
             "github_ref_state": github_ref_state,
+            "kind": resolved_kind,
         }
 
         conn = self._connect()
@@ -2116,9 +2300,10 @@ class SecureWorkItemStore:
                         github_repository_full_name,
                         github_issue_number,
                         github_issue_url,
-                        github_ref_state
+                        github_ref_state,
+                        kind
                     )
-                    VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
+                    VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         work_item_id,
@@ -2128,6 +2313,7 @@ class SecureWorkItemStore:
                         issue_number,
                         issue_url,
                         github_ref_state,
+                        resolved_kind,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -2188,6 +2374,7 @@ class SecureWorkItemStore:
             now,
             github_issue_ref=normalized_ref,
             github_ref_state=github_ref_state,
+            kind=resolved_kind,
         )
 
     def get_work_item(self, principal: Principal, work_item_id: str) -> WorkItem:
@@ -2198,7 +2385,7 @@ class SecureWorkItemStore:
             row = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state "
+                "github_issue_url, github_ref_state, kind "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2231,7 +2418,7 @@ class SecureWorkItemStore:
             sql = (
                 "SELECT w.work_item_id, w.status, w.created_at, w.updated_at, "
                 "w.github_repository_full_name, w.github_issue_number, "
-                "w.github_issue_url, w.github_ref_state "
+                "w.github_issue_url, w.github_ref_state, w.kind "
                 "FROM work_items AS w "
                 "JOIN work_item_owners AS o ON o.work_item_id = w.work_item_id "
                 "WHERE o.tenant_id = ? AND (o.owner_principal_id = ? OR EXISTS "
@@ -2335,7 +2522,7 @@ class SecureWorkItemStore:
             stored = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state "
+                "github_issue_url, github_ref_state, kind "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2348,6 +2535,7 @@ class SecureWorkItemStore:
                 "github_issue_number": stored["github_issue_number"],
                 "github_issue_url": stored["github_issue_url"],
                 "github_ref_state": stored["github_ref_state"],
+                "kind": stored["kind"],
             }
             self._operation_complete(
                 conn, principal, "work_item.update", operation_id, result
@@ -2560,7 +2748,7 @@ class SecureWorkItemStore:
             stored = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state "
+                "github_issue_url, github_ref_state, kind "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2571,6 +2759,7 @@ class SecureWorkItemStore:
                 "github_issue_number": stored["github_issue_number"],
                 "github_issue_url": stored["github_issue_url"],
                 "github_ref_state": stored["github_ref_state"],
+                "kind": stored["kind"],
             }
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
@@ -2586,6 +2775,609 @@ class SecureWorkItemStore:
             raise
         finally:
             conn.close()
+
+    def create_work_item_spec(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        objective: str,
+        scope: str,
+        non_goals: Sequence[str],
+        acceptance_criteria: Sequence[str],
+        priority: str,
+        dependency_work_item_ids: Sequence[str] = (),
+        schema_version: int = 1,
+        source_issue_updated_at: Optional[str] = None,
+        source_issue_digest: Optional[str] = None,
+        knowledge_commit: str,
+        knowledge_digest: str,
+        request_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> WorkItemSpec:
+        validate_work_item_id(work_item_id)
+        for field_name, value in (
+            ("objective", objective),
+            ("scope", scope),
+            ("knowledge_commit", knowledge_commit),
+        ):
+            if not isinstance(value, str) or not value.strip():
+                raise AuthorityError(f"{field_name} must be a non-empty string")
+        if not isinstance(non_goals, Sequence) or isinstance(non_goals, (str, bytes)):
+            raise AuthorityError("non_goals must be a sequence of strings")
+        if any(not isinstance(item, str) for item in non_goals):
+            raise AuthorityError("non_goals must contain only strings")
+        if (
+            not isinstance(acceptance_criteria, Sequence)
+            or isinstance(acceptance_criteria, (str, bytes))
+            or not acceptance_criteria
+            or any(
+                not isinstance(item, str) or not item.strip()
+                for item in acceptance_criteria
+            )
+        ):
+            raise AuthorityError(
+                "acceptance_criteria must contain non-empty strings"
+            )
+        if priority not in SPEC_PRIORITIES:
+            raise AuthorityError("unknown WorkItemSpec priority")
+        if (
+            isinstance(schema_version, bool)
+            or not isinstance(schema_version, int)
+            or schema_version < 1
+        ):
+            raise AuthorityError("schema_version must be a positive integer")
+        if not isinstance(knowledge_digest, str) or not SHA256_HEX_RE.fullmatch(
+            knowledge_digest
+        ):
+            raise AuthorityError("knowledge_digest must be 64 lowercase hex characters")
+        if source_issue_digest is not None and (
+            not isinstance(source_issue_digest, str)
+            or not SHA256_HEX_RE.fullmatch(source_issue_digest)
+        ):
+            raise AuthorityError(
+                "source_issue_digest must be 64 lowercase hex characters"
+            )
+        if not isinstance(dependency_work_item_ids, Sequence) or isinstance(
+            dependency_work_item_ids, (str, bytes)
+        ):
+            raise AuthorityError("dependency_work_item_ids must be a sequence")
+        dependencies = tuple(dependency_work_item_ids)
+        for dependency_id in dependencies:
+            validate_work_item_id(dependency_id)
+        if len(dependencies) != len(set(dependencies)):
+            raise AuthorityError("duplicate WorkItem dependencies are not allowed")
+        if work_item_id in dependencies:
+            raise InvalidTransition("WorkItem cannot depend on itself")
+
+        operation_id = (
+            idempotency_key if idempotency_key is not None else request_id
+        )
+        arguments = {
+            "work_item_id": work_item_id,
+            "objective": objective,
+            "scope": scope,
+            "non_goals": list(non_goals),
+            "acceptance_criteria": list(acceptance_criteria),
+            "priority": priority,
+            "dependency_work_item_ids": list(dependencies),
+            "schema_version": schema_version,
+            "source_issue_updated_at": source_issue_updated_at,
+            "source_issue_digest": source_issue_digest,
+            "knowledge_commit": knowledge_commit,
+            "knowledge_digest": knowledge_digest,
+        }
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            replay = self._operation_begin(
+                conn,
+                principal,
+                "work_item.spec.create",
+                operation_id,
+                arguments,
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                replay = dict(replay)
+                replay["non_goals"] = tuple(replay["non_goals"])
+                replay["acceptance_criteria"] = tuple(
+                    replay["acceptance_criteria"]
+                )
+                replay["dependency_work_item_ids"] = tuple(
+                    replay["dependency_work_item_ids"]
+                )
+                return WorkItemSpec(**replay)
+
+            item = conn.execute(
+                "SELECT status FROM work_items WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if item is None:
+                raise NotAuthorized()
+            if item["status"] in TERMINAL_STATUSES:
+                raise InvalidTransition("cannot create a Spec for a terminal WorkItem")
+
+            for dependency_id in dependencies:
+                owner = conn.execute(
+                    "SELECT 1 FROM work_item_owners "
+                    "WHERE work_item_id = ? AND tenant_id = ?",
+                    (dependency_id, principal.tenant_id),
+                ).fetchone()
+                if owner is None:
+                    raise NotAuthorized()
+
+            pending = list(dependencies)
+            visited = set()
+            while pending:
+                node_id = pending.pop(0)
+                if node_id in visited:
+                    continue
+                visited.add(node_id)
+                if node_id == work_item_id:
+                    raise InvalidTransition("WorkItem dependency cycle detected")
+                latest = conn.execute(
+                    "SELECT spec_id FROM work_item_specs "
+                    "WHERE work_item_id = ? "
+                    "ORDER BY spec_version DESC LIMIT 1",
+                    (node_id,),
+                ).fetchone()
+                if latest is None:
+                    continue
+                edges = conn.execute(
+                    "SELECT dependency_work_item_id "
+                    "FROM work_item_spec_dependencies WHERE spec_id = ?",
+                    (latest["spec_id"],),
+                ).fetchall()
+                pending.extend(edge["dependency_work_item_id"] for edge in edges)
+
+            version_row = conn.execute(
+                "SELECT COALESCE(MAX(spec_version), 0) + 1 AS next_version "
+                "FROM work_item_specs WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            spec_version = version_row["next_version"]
+            spec_id = "spec_" + str(uuid.uuid4())
+            created_at = _utc_now()
+            non_goals_json = json.dumps(list(non_goals), separators=(",", ":"))
+            criteria_json = json.dumps(
+                list(acceptance_criteria), separators=(",", ":")
+            )
+            dependencies_json = json.dumps(list(dependencies), separators=(",", ":"))
+            conn.execute(
+                """
+                INSERT INTO work_item_specs (
+                    spec_id, tenant_id, work_item_id, spec_version,
+                    objective, scope, non_goals, acceptance_criteria,
+                    priority, dependency_work_item_ids, schema_version,
+                    source_issue_updated_at, source_issue_digest,
+                    knowledge_commit, knowledge_digest,
+                    created_by_principal_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    spec_id,
+                    principal.tenant_id,
+                    work_item_id,
+                    spec_version,
+                    objective,
+                    scope,
+                    non_goals_json,
+                    criteria_json,
+                    priority,
+                    dependencies_json,
+                    schema_version,
+                    source_issue_updated_at,
+                    source_issue_digest,
+                    knowledge_commit,
+                    knowledge_digest,
+                    principal.principal_id,
+                    created_at,
+                ),
+            )
+            conn.executemany(
+                """
+                INSERT INTO work_item_spec_dependencies (
+                    spec_id, work_item_id, dependency_work_item_id
+                ) VALUES (?, ?, ?)
+                """,
+                [
+                    (spec_id, work_item_id, dependency_id)
+                    for dependency_id in dependencies
+                ],
+            )
+            result = {
+                "spec_id": spec_id,
+                "tenant_id": principal.tenant_id,
+                "work_item_id": work_item_id,
+                "spec_version": spec_version,
+                "objective": objective,
+                "scope": scope,
+                "non_goals": list(non_goals),
+                "acceptance_criteria": list(acceptance_criteria),
+                "priority": priority,
+                "dependency_work_item_ids": list(dependencies),
+                "schema_version": schema_version,
+                "source_issue_updated_at": source_issue_updated_at,
+                "source_issue_digest": source_issue_digest,
+                "knowledge_commit": knowledge_commit,
+                "knowledge_digest": knowledge_digest,
+                "created_by_principal_id": principal.principal_id,
+                "created_at": created_at,
+            }
+            self._audit(
+                conn,
+                principal,
+                "work_item.spec.create",
+                work_item_id=work_item_id,
+                request_id=request_id,
+            )
+            self._operation_complete(
+                conn,
+                principal,
+                "work_item.spec.create",
+                operation_id,
+                result,
+            )
+            conn.execute("COMMIT")
+            return WorkItemSpec(
+                **{
+                    **result,
+                    "non_goals": tuple(result["non_goals"]),
+                    "acceptance_criteria": tuple(result["acceptance_criteria"]),
+                    "dependency_work_item_ids": tuple(
+                        result["dependency_work_item_ids"]
+                    ),
+                }
+            )
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def get_work_item_spec(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        spec_version: Optional[int] = None,
+    ) -> WorkItemSpec:
+        validate_work_item_id(work_item_id)
+        if spec_version is not None and (
+            isinstance(spec_version, bool)
+            or not isinstance(spec_version, int)
+            or spec_version < 1
+        ):
+            raise AuthorityError("spec_version must be a positive integer")
+        conn = self._connect()
+        try:
+            self._require(conn, principal, work_item_id, "read")
+            if spec_version is None:
+                row = conn.execute(
+                    "SELECT * FROM work_item_specs WHERE work_item_id = ? "
+                    "ORDER BY spec_version DESC LIMIT 1",
+                    (work_item_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM work_item_specs "
+                    "WHERE work_item_id = ? AND spec_version = ?",
+                    (work_item_id, spec_version),
+                ).fetchone()
+            if row is None:
+                raise NotAuthorized()
+            return _row_to_spec(row)
+        finally:
+            conn.close()
+
+    def list_work_item_specs(
+        self, principal: Principal, work_item_id: str
+    ) -> List[WorkItemSpec]:
+        validate_work_item_id(work_item_id)
+        conn = self._connect()
+        try:
+            self._require(conn, principal, work_item_id, "read")
+            rows = conn.execute(
+                "SELECT * FROM work_item_specs WHERE work_item_id = ? "
+                "ORDER BY spec_version ASC",
+                (work_item_id,),
+            ).fetchall()
+            return [_row_to_spec(row) for row in rows]
+        finally:
+            conn.close()
+
+    def accept_work_item(
+        self,
+        principal: Principal,
+        work_item_id: str,
+        *,
+        spec_version: int,
+        worker_assignment_id: str,
+        reviewer_assignment_id: str,
+        accepted_head_sha: str,
+        evidence_refs: Sequence[str],
+        expected_updated_at: Optional[str] = None,
+        request_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        validate_work_item_id(work_item_id)
+        if (
+            isinstance(spec_version, bool)
+            or not isinstance(spec_version, int)
+            or spec_version < 1
+        ):
+            raise AuthorityError("spec_version must be a positive integer")
+        validate_assignment_id(worker_assignment_id)
+        validate_assignment_id(reviewer_assignment_id)
+        if worker_assignment_id == reviewer_assignment_id:
+            raise InvalidTransition("worker and reviewer assignments must differ")
+        if not isinstance(accepted_head_sha, str) or not GIT_SHA_RE.fullmatch(
+            accepted_head_sha
+        ):
+            raise AuthorityError("accepted_head_sha must be 40 lowercase hex characters")
+        if (
+            not isinstance(evidence_refs, Sequence)
+            or isinstance(evidence_refs, (str, bytes))
+            or not 1 <= len(evidence_refs) <= 64
+            or any(not isinstance(ref, str) or not ref.strip() for ref in evidence_refs)
+        ):
+            raise AuthorityError("evidence_refs must contain 1 to 64 non-empty strings")
+        evidence = tuple(evidence_refs)
+        operation_id = (
+            idempotency_key if idempotency_key is not None else request_id
+        )
+        arguments = {
+            "work_item_id": work_item_id,
+            "spec_version": spec_version,
+            "worker_assignment_id": worker_assignment_id,
+            "reviewer_assignment_id": reviewer_assignment_id,
+            "accepted_head_sha": accepted_head_sha,
+            "evidence_refs": list(evidence),
+            "expected_updated_at": expected_updated_at,
+        }
+        conn = self._connect()
+        notify_after_commit = False
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self._require_owner(conn, principal, work_item_id)
+            replay = self._operation_begin(
+                conn,
+                principal,
+                "work_item.accept",
+                operation_id,
+                arguments,
+            )
+            if replay is not _NO_OPERATION_RECEIPT:
+                conn.execute("COMMIT")
+                return replay
+
+            stored = conn.execute(
+                "SELECT work_item_id, status, created_at, updated_at, "
+                "github_repository_full_name, github_issue_number, "
+                "github_issue_url, github_ref_state, kind "
+                "FROM work_items WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if stored is None:
+                raise NotAuthorized()
+            if stored["status"] in TERMINAL_STATUSES:
+                raise InvalidTransition("terminal WorkItems cannot be accepted")
+            if (
+                expected_updated_at is not None
+                and stored["updated_at"] != expected_updated_at
+            ):
+                raise AuthorityError("work item has changed; refresh and retry")
+            if self._has_in_flight_work_item_submit(
+                conn,
+                work_item_id,
+                principal.tenant_id,
+                principal.principal_id,
+            ):
+                raise InvalidTransition(
+                    "WorkItem has an in-flight submission and cannot be accepted"
+                )
+
+            spec = conn.execute(
+                "SELECT spec_id, spec_version FROM work_item_specs "
+                "WHERE work_item_id = ? ORDER BY spec_version DESC LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if spec is None or spec["spec_version"] != spec_version:
+                raise InvalidTransition(
+                    "Acceptance must target the latest WorkItemSpec version"
+                )
+
+            dependencies = conn.execute(
+                "SELECT dependency_work_item_id "
+                "FROM work_item_spec_dependencies WHERE spec_id = ?",
+                (spec["spec_id"],),
+            ).fetchall()
+            for dependency in dependencies:
+                dependency_id = dependency["dependency_work_item_id"]
+                dependency_item = conn.execute(
+                    "SELECT status FROM work_items WHERE work_item_id = ?",
+                    (dependency_id,),
+                ).fetchone()
+                dependency_spec = conn.execute(
+                    "SELECT spec_version FROM work_item_specs "
+                    "WHERE work_item_id = ? "
+                    "ORDER BY spec_version DESC LIMIT 1",
+                    (dependency_id,),
+                ).fetchone()
+                dependency_acceptance = conn.execute(
+                    "SELECT spec_version FROM work_item_acceptances "
+                    "WHERE work_item_id = ?",
+                    (dependency_id,),
+                ).fetchone()
+                if (
+                    dependency_item is None
+                    or dependency_item["status"] != "completed"
+                    or dependency_spec is None
+                    or dependency_acceptance is None
+                    or dependency_acceptance["spec_version"]
+                    != dependency_spec["spec_version"]
+                ):
+                    raise InvalidTransition(
+                        "hard dependency lacks Acceptance for its latest Spec version"
+                    )
+
+            worker = conn.execute(
+                "SELECT * FROM session_assignments "
+                "WHERE assignment_id = ? AND tenant_id = ? AND work_item_id = ? "
+                "AND status = 'active' AND role = 'worker'",
+                (worker_assignment_id, principal.tenant_id, work_item_id),
+            ).fetchone()
+            reviewer = conn.execute(
+                "SELECT * FROM session_assignments "
+                "WHERE assignment_id = ? AND tenant_id = ? AND work_item_id = ? "
+                "AND status = 'active' AND role = 'reviewer'",
+                (reviewer_assignment_id, principal.tenant_id, work_item_id),
+            ).fetchone()
+            if (
+                worker is None
+                or reviewer is None
+                or worker["session_id"] is None
+                or worker["link_id"] is None
+                or reviewer["session_id"] is None
+                or reviewer["link_id"] is None
+                or worker["session_id"] == reviewer["session_id"]
+            ):
+                raise InvalidTransition(
+                    "acceptance requires distinct active worker and reviewer sessions"
+                )
+
+            acceptance_id = "acc_" + str(uuid.uuid4())
+            accepted_at = _utc_now()
+            evidence_json = json.dumps(list(evidence), separators=(",", ":"))
+            conn.execute(
+                """
+                INSERT INTO work_item_acceptances (
+                    acceptance_id, tenant_id, work_item_id, spec_version,
+                    worker_assignment_id, reviewer_assignment_id,
+                    accepted_head_sha, evidence_refs_json,
+                    accepted_by_principal_id, accepted_at, request_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    acceptance_id,
+                    principal.tenant_id,
+                    work_item_id,
+                    spec_version,
+                    worker_assignment_id,
+                    reviewer_assignment_id,
+                    accepted_head_sha,
+                    evidence_json,
+                    principal.principal_id,
+                    accepted_at,
+                    request_id,
+                ),
+            )
+            conn.execute(
+                "UPDATE work_items SET status = 'completed', updated_at = ? "
+                "WHERE work_item_id = ?",
+                (accepted_at, work_item_id),
+            )
+            conn.execute(
+                "UPDATE session_assignments SET status = 'completed' "
+                "WHERE work_item_id = ? AND status = 'active'",
+                (work_item_id,),
+            )
+            active_links = conn.execute(
+                "SELECT link_id, session_id FROM session_links "
+                "WHERE work_item_id = ? AND unlinked_at IS NULL",
+                (work_item_id,),
+            ).fetchall()
+            if self._completion_event_publisher is not None:
+                self._completion_event_publisher(
+                    conn,
+                    tenant_id=principal.tenant_id,
+                    principal_id=principal.principal_id,
+                    work_item_id=work_item_id,
+                    status="completed",
+                    completed_at=accepted_at,
+                    source_conversation_ids=[
+                        link["session_id"] for link in active_links
+                    ],
+                )
+            conn.execute(
+                "UPDATE session_links SET unlinked_at = ? "
+                "WHERE work_item_id = ? AND unlinked_at IS NULL",
+                (accepted_at, work_item_id),
+            )
+            if active_links:
+                self._audit(
+                    conn,
+                    principal,
+                    "session.auto_unlink_terminal",
+                    work_item_id=work_item_id,
+                    request_id=request_id,
+                )
+            self._audit(
+                conn,
+                principal,
+                "work_item.accept",
+                work_item_id=work_item_id,
+                request_id=request_id,
+            )
+
+            issue_ref = None
+            if stored["github_ref_state"] == "linked":
+                issue_ref = {
+                    "repository_full_name": stored["github_repository_full_name"],
+                    "issue_number": stored["github_issue_number"],
+                    "issue_url": stored["github_issue_url"],
+                }
+            work_item_result = {
+                "work_item_id": stored["work_item_id"],
+                "status": "completed",
+                "created_at": stored["created_at"],
+                "updated_at": accepted_at,
+                "github_issue_ref": issue_ref,
+                "github_ref_state": stored["github_ref_state"],
+                "kind": stored["kind"],
+            }
+            acceptance_result = {
+                "acceptance_id": acceptance_id,
+                "tenant_id": principal.tenant_id,
+                "work_item_id": work_item_id,
+                "spec_version": spec_version,
+                "worker_assignment_id": worker_assignment_id,
+                "reviewer_assignment_id": reviewer_assignment_id,
+                "accepted_head_sha": accepted_head_sha,
+                "evidence_refs": list(evidence),
+                "accepted_by_principal_id": principal.principal_id,
+                "accepted_at": accepted_at,
+                "request_id": request_id,
+            }
+            result = {
+                "work_item": work_item_result,
+                "acceptance": acceptance_result,
+            }
+            self._operation_complete(
+                conn,
+                principal,
+                "work_item.accept",
+                operation_id,
+                result,
+            )
+            conn.execute("COMMIT")
+            notify_after_commit = True
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        if notify_after_commit and self._completion_event_notifier is not None:
+            try:
+                self._completion_event_notifier()
+            except Exception:
+                _LOGGER.exception("dispatcher notification failed after WorkItem commit")
+        return result
 
     # -- Grants --------------------------------------------------------------
 

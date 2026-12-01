@@ -30,6 +30,18 @@ STATUSES: tuple[WorkItemStatus, ...] = (
     "cancelled",
 )
 
+WorkItemKind = Literal["development", "operational", "legacy_unclassified"]
+
+WORK_ITEM_KINDS: tuple[WorkItemKind, ...] = (
+    "development",
+    "operational",
+    "legacy_unclassified",
+)
+CREATABLE_WORK_ITEM_KINDS: tuple[WorkItemKind, ...] = (
+    "development",
+    "operational",
+)
+
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "cancelled"})
 
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
@@ -55,6 +67,10 @@ DEFAULT_DATABASE_PATH = (
 
 class WorkItemError(Exception):
     """Base class for WorkItem persistence errors."""
+
+
+class InvalidWorkItemKind(WorkItemError):
+    """WorkItem kind is invalid or cannot be used for creation."""
 
 
 class InvalidWorkItemId(WorkItemError):
@@ -89,6 +105,7 @@ class WorkItem:
     updated_at: str
     github_issue_ref: GitHubIssueRef | None = None
     github_ref_state: str = "legacy_unlinked"
+    kind: WorkItemKind = "legacy_unclassified"
 
 
 @dataclass(frozen=True)
@@ -119,6 +136,8 @@ CREATE TABLE IF NOT EXISTS work_items (
     github_issue_url TEXT,
     github_ref_state TEXT NOT NULL DEFAULT 'legacy_unlinked'
         CHECK (github_ref_state IN ('linked', 'legacy_unlinked')),
+    kind TEXT NOT NULL DEFAULT 'legacy_unclassified'
+        CHECK (kind IN ('development', 'operational', 'legacy_unclassified')),
     CHECK (
         (
             github_ref_state = 'legacy_unlinked'
@@ -406,6 +425,7 @@ def _row_to_work_item(row: sqlite3.Row | None) -> WorkItem | None:
         updated_at=row["updated_at"],
         github_issue_ref=issue_ref,
         github_ref_state=github_ref_state,
+        kind=row["kind"],
     )
 
 
@@ -482,11 +502,48 @@ class WorkItemStore:
                         " CHECK (github_ref_state IN"
                         " ('linked', 'legacy_unlinked'))",
                     ),
+                    (
+                        "kind",
+                        "ALTER TABLE work_items"
+                        " ADD COLUMN kind TEXT NOT NULL"
+                        " DEFAULT 'legacy_unclassified'"
+                        " CHECK (kind IN"
+                        " ('development', 'operational',"
+                        " 'legacy_unclassified'))",
+                    ),
                 )
 
                 for column_name, statement in migrations:
                     if column_name not in columns:
                         conn.execute(statement)
+
+                conn.execute(
+                    "UPDATE work_items"
+                    " SET kind = 'legacy_unclassified'"
+                    " WHERE kind IS NULL"
+                )
+
+                malformed_kind = conn.execute(
+                    """
+                    SELECT work_item_id
+                    FROM work_items
+                    WHERE kind NOT IN (
+                        'development',
+                        'operational',
+                        'legacy_unclassified'
+                    )
+                    OR (
+                        kind = 'development'
+                        AND github_ref_state != 'linked'
+                    )
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if malformed_kind is not None:
+                    raise WorkItemError(
+                        "work_items contains an invalid kind or an "
+                        "unlinked development WorkItem"
+                    )
 
                 # Existing rows are intentionally classified as
                 # legacy_unlinked. No repository, Issue number, or URL is
@@ -605,6 +662,25 @@ class WorkItemStore:
                     END
                     """
                 )
+                conn.execute(
+                    """
+                    CREATE TRIGGER IF NOT EXISTS
+                        trg_work_items_primary_issue_immutable
+                    BEFORE UPDATE OF
+                        kind,
+                        github_repository_full_name,
+                        github_issue_number,
+                        github_issue_url,
+                        github_ref_state
+                    ON work_items
+                    BEGIN
+                        SELECT RAISE(
+                            ABORT,
+                            'work_items primary issue ref and kind are immutable'
+                        );
+                    END
+                    """
+                )
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -615,8 +691,23 @@ class WorkItemStore:
     def create_work_item(
         self,
         issue_ref: GitHubIssueRef | None = None,
+        *,
+        kind: str | None = None,
     ) -> WorkItem:
         normalized_ref = _normalize_issue_ref(issue_ref)
+        resolved_kind = (
+            kind
+            if kind is not None
+            else ("development" if normalized_ref is not None else "operational")
+        )
+        if resolved_kind not in CREATABLE_WORK_ITEM_KINDS:
+            raise InvalidWorkItemKind(
+                f"WorkItem kind must be one of {CREATABLE_WORK_ITEM_KINDS}"
+            )
+        if resolved_kind == "development" and normalized_ref is None:
+            raise InvalidWorkItemKind(
+                "development WorkItems require a linked GitHub Issue"
+            )
         work_item_id = new_work_item_id()
         now = _utc_now()
 
@@ -646,9 +737,10 @@ class WorkItemStore:
                             github_repository_full_name,
                             github_issue_number,
                             github_issue_url,
-                            github_ref_state
+                            github_ref_state,
+                            kind
                         )
-                        VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
+                        VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             work_item_id,
@@ -658,6 +750,7 @@ class WorkItemStore:
                             issue_number,
                             issue_url,
                             github_ref_state,
+                            resolved_kind,
                         ),
                     )
                 except sqlite3.IntegrityError as exc:
@@ -693,6 +786,7 @@ class WorkItemStore:
             updated_at=now,
             github_issue_ref=normalized_ref,
             github_ref_state=github_ref_state,
+            kind=resolved_kind,
         )
 
     def get_work_item(self, work_item_id: str) -> WorkItem | None:
@@ -708,7 +802,8 @@ class WorkItemStore:
                     github_repository_full_name,
                     github_issue_number,
                     github_issue_url,
-                    github_ref_state
+                    github_ref_state,
+                    kind
                 FROM work_items
                 WHERE work_item_id = ?
                 """,
@@ -772,7 +867,8 @@ class WorkItemStore:
                 github_repository_full_name,
                 github_issue_number,
                 github_issue_url,
-                github_ref_state
+                github_ref_state,
+                kind
             FROM work_items
             WHERE work_item_id = ?
             """,
