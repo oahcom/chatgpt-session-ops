@@ -2753,10 +2753,24 @@ def test_mark_work_item_submit_submitted_checkpoint_is_persisted_and_immutable(t
             "FROM chatgpt_work_item_submit_receipts WHERE job_id=?",
             (intent["job_id"],),
         ).fetchone()
+        reconciliation = conn.execute(
+            "SELECT account_id,user_message_id,submitted_at,http_status,state,next_probe_at "
+            "FROM chatgpt_job_reconciliations WHERE job_id=?",
+            (intent["job_id"],),
+        ).fetchone()
+        job = conn.execute("SELECT phase,status FROM chatgpt_jobs WHERE job_id=?", (intent["job_id"],)).fetchone()
         assert receipt["state"] == "POST_STARTED"
         assert receipt["user_message_id"] == user_message_id
         assert receipt["submitted_at"]
         assert receipt["http_status"] == 200
+        assert reconciliation["account_id"] == "acct1"
+        assert reconciliation["user_message_id"] == user_message_id
+        assert reconciliation["submitted_at"] == receipt["submitted_at"]
+        assert reconciliation["http_status"] == 200
+        assert reconciliation["state"] == "pending"
+        assert reconciliation["next_probe_at"] == receipt["submitted_at"]
+        assert job["phase"] == "RECONCILE_PENDING"
+        assert job["status"] == "running"
         with pytest.raises(sqlite3.IntegrityError, match="acceptance checkpoint is immutable"):
             conn.execute(
                 "UPDATE chatgpt_work_item_submit_receipts SET user_message_id=? WHERE job_id=?",

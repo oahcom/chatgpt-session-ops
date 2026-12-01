@@ -2729,7 +2729,7 @@ class SecureWorkItemStore:
     # -- Trusted landing evidence and Session links -------------------------
 
 
-    def finalize_work_item_submit(self, principal: Principal, job_id: str, attempt_id: str) -> Dict[str, Any]:
+    def finalize_work_item_submit(self, principal: Principal, job_id: str, attempt_id: str, *, pre_commit_guard=None) -> Dict[str, Any]:
         """Atomically finalize a send against its existing WorkItem SessionLink.
 
         session.send Attempts never create or replace SessionLinks; provisioning
@@ -2746,6 +2746,8 @@ class SecureWorkItemStore:
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if pre_commit_guard is not None and not pre_commit_guard():
+                raise InvalidTransition("stale reconciliation fencing token before WorkItem finalization")
             row = conn.execute(
                 "SELECT j.*,a.attempt_id,a.work_item_id,a.tenant_id AS attempt_tenant_id,"
                 "a.principal_id AS attempt_principal_id,a.account AS attempt_account,"
@@ -2869,6 +2871,8 @@ class SecureWorkItemStore:
                     conn, principal, "work_item.submit_rejected", work_item_id=row["work_item_id"],
                     session_id=row["attempt_conversation_id"], request_id=job_id,
                 )
+                if pre_commit_guard is not None and not pre_commit_guard():
+                    raise InvalidTransition("stale reconciliation fencing token before WorkItem rejection")
                 conn.execute("COMMIT")
                 return {"status": "rejected", "job_id": job_id, "error": error}
             landing = conn.execute(
@@ -2940,6 +2944,8 @@ class SecureWorkItemStore:
             ).rowcount
             if receipt_changed != 1 or job_changed != 1:
                 raise AuthorityError("WorkItem submit finalization lost its state transition")
+            if pre_commit_guard is not None and not pre_commit_guard():
+                raise InvalidTransition("stale reconciliation fencing token before WorkItem commit")
             conn.execute("COMMIT")
             return result
         except BaseException:

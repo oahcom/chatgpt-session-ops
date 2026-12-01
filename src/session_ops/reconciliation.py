@@ -60,10 +60,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 class AccountReconcileLease(AbstractContextManager):
     """Acquire nonblocking account flock, then a monotonic SQLite lease."""
-    def __init__(self, connect, runtime_dir, account_id, *, now_fn=utc_now, lease_seconds=LEASE_SECONDS):
+    def __init__(self, connect, runtime_dir, account_id, *, lock_path=None, now_fn=utc_now, lease_seconds=LEASE_SECONDS):
         if not isinstance(account_id, str) or not account_id:
             raise ValueError("account_id is required")
         self.connect, self.runtime_dir, self.account_id = connect, Path(runtime_dir), account_id
+        # lock_path is the exact persistent flock sidecar path when supplied.
+        self.lock_path = Path(lock_path) if lock_path is not None else None
         self.now_fn, self.lease_seconds = now_fn, int(lease_seconds)
         self.holder, self.fencing_token, self.fd = str(uuid.uuid4()), None, None
         self._stop, self._renew_thread = threading.Event(), None
@@ -75,7 +77,8 @@ class AccountReconcileLease(AbstractContextManager):
     def acquire(self):
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         digest = hashlib.sha256(self.account_id.encode()).hexdigest()
-        path = self.runtime_dir / (".reconcile-" + digest + ".lock")
+        path = self.lock_path or (self.runtime_dir / (".reconcile-" + digest + ".lock"))
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:

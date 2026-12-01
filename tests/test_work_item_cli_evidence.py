@@ -205,6 +205,35 @@ def test_chatgpt_send_uses_stable_message_id_and_persists_at_response_headers():
     assert events == ["headers", "sse_read_complete"]
 
 
+def test_chatgpt_send_can_return_at_durable_http_200_handoff_without_reading_sse():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.is_anon = False
+    api.cookie = ""
+    api.token = ""
+    user_id = str(uuid.uuid4())
+    events = []
+
+    def fake_req(_method, _url, body, _headers, timeout=120, **kwargs):
+        assert body["messages"][0]["id"] == user_id
+        assert kwargs["return_after_headers"] is True
+        events.append("headers")
+        kwargs["on_response_headers"](200, {"x-request-id": "accepted"})
+        return 200, ""
+
+    api.req = fake_req
+    accepted = []
+    status, response = api.send(
+        "conversation-id", "prompt", "parent-id", "requirements", "proof",
+        user_message_id=user_id,
+        on_submitted=lambda message_id, http_status, _headers: accepted.append((message_id, http_status)),
+        return_after_submitted=True,
+    )
+    assert (status, response) == (200, "")
+    assert api.last_send_certainty == "SUBMITTED"
+    assert accepted == [(user_id, 200)]
+    assert events == ["headers"]
+
+
 def test_reconcile_work_item_submit_uses_get_only_and_builds_verified_archive(tmp_path):
     conv_id = str(uuid.uuid4())
     user_id = str(uuid.uuid4())
