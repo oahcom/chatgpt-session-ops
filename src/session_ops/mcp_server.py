@@ -2401,6 +2401,7 @@ def build_mcp_server(
     token_provider: JWTVerifier,
     *,
     events_store: Any = None,
+    stateless_http: bool = False,
 ) -> Any:
     """Build and return the authenticated Streamable HTTP ASGI application."""
     if not isinstance(service, MCPToolService):
@@ -2674,6 +2675,7 @@ def build_mcp_server(
 
     app = server.streamable_http_app(
         streamable_http_path=endpoint_path,
+        stateless_http=bool(stateless_http),
         max_request_body_size=MAX_HTTP_BODY_BYTES,
         transport_security=transport_security,
     )

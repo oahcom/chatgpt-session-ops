@@ -683,10 +683,39 @@ class TestLoadConfig(unittest.TestCase):
                 "host": "127.0.0.1",
                 "port": 8791,
                 "log_level": "info",
+                "timeout_keep_alive": 75,
+                "stateless_http": False,
                 "discovery_url": None,
                 "memory_adapter_command": None,
             },
         )
+
+    def test_keep_alive_override_and_validation(self):
+        config = self._run(SO_MCP_UVICORN_KEEP_ALIVE_SEC="120")
+        self.assertEqual(config["timeout_keep_alive"], 120)
+
+        for bad in ("abc", "0", "-5", "601"):
+            with self.subTest(value=bad):
+                with self.assertRaisesRegex(
+                    RuntimeError, "SO_MCP_UVICORN_KEEP_ALIVE_SEC"
+                ):
+                    self._run(SO_MCP_UVICORN_KEEP_ALIVE_SEC=bad)
+
+    def test_stateless_http_switch_and_validation(self):
+        for truthy in ("1", "true", "TRUE", "yes", "on"):
+            with self.subTest(value=truthy):
+                self.assertIs(
+                    self._run(SO_MCP_STATELESS_HTTP=truthy)["stateless_http"],
+                    True,
+                )
+        for falsy in ("0", "false", "FALSE", "no", "off", ""):
+            with self.subTest(value=falsy):
+                self.assertIs(
+                    self._run(SO_MCP_STATELESS_HTTP=falsy)["stateless_http"],
+                    False,
+                )
+        with self.assertRaisesRegex(RuntimeError, "SO_MCP_STATELESS_HTTP"):
+            self._run(SO_MCP_STATELESS_HTTP="maybe")
 
     # L266 -----------------------------------------------------------------
     def test_in_memory_db_rejected(self):
@@ -859,6 +888,60 @@ class TestDeploymentASGILifespan(unittest.TestCase):
             asyncio.run(app({"type": "lifespan"}, receive, send))
 
         self.assertEqual(calls, ["start", "stop"])
+
+    def test_lifespan_passes_bounded_wait_timeout_when_supported(self):
+        received_timeouts = []
+
+        class BoundedTask:
+            def __init__(self):
+                self.shutdown_timed_out = False
+
+            def start(self):
+                pass
+
+            def stop(self, wait_timeout=None):
+                received_timeouts.append(wait_timeout)
+                self.shutdown_timed_out = True
+
+        class LegacyTask:
+            def start(self):
+                pass
+
+            def stop(self):
+                received_timeouts.append("legacy")
+
+        class Inner:
+            async def __call__(self, scope, receive, send):
+                while True:
+                    message = await receive()
+                    if message["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif message["type"] == "lifespan.shutdown":
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+
+        messages = iter((
+            {"type": "lifespan.startup"},
+            {"type": "lifespan.shutdown"},
+        ))
+
+        async def receive():
+            return next(messages)
+
+        async def send(_message):
+            return None
+
+        bounded = BoundedTask()
+        app = DeploymentASGI(
+            Inner(),
+            issuer="https://issuer.example.test/realm",
+            audience="https://resource.example.test/mcp",
+            background_tasks=[bounded, LegacyTask()],
+            shutdown_wait_timeout=5.0,
+        )
+        asyncio.run(app({"type": "lifespan"}, receive, send))
+        self.assertEqual(received_timeouts, ["legacy", 5.0])
+        self.assertTrue(app.shutdown_timed_out)
 
 
 class TestDeploymentASGIReadiness(unittest.TestCase):
@@ -1079,6 +1162,7 @@ class TestMCPEventsRuntimeWiring(unittest.TestCase):
         self.assertTrue(callable(dispatcher_type.call_args.kwargs["authorize"]))
         build_server.assert_called_once()
         self.assertIs(build_server.call_args.kwargs["events_store"], events_store)
+        self.assertIs(build_server.call_args.kwargs["stateless_http"], False)
         self.assertIs(app.inner, mcp_app)
         self.assertEqual(app.background_tasks, [direct_client, sweeper, dispatcher])
         self.assertIsNotNone(app.readiness_snapshot)
@@ -1129,6 +1213,8 @@ class TestMain(unittest.TestCase):
             "host": "127.0.0.1",
             "port": 8791,
             "log_level": "info",
+            "timeout_keep_alive": 75,
+            "stateless_http": False,
             "discovery_url": None,
             "memory_adapter_command": None,
         }
@@ -1137,6 +1223,7 @@ class TestMain(unittest.TestCase):
             mock.patch("scripts.run_mcp_server.load_config", return_value=config),
             mock.patch("scripts.run_mcp_server.create_application", return_value=app),
             mock.patch("scripts.run_mcp_server.uvicorn.run", create=True) as run,
+            mock.patch("scripts.run_mcp_server.os._exit") as os_exit,
         ):
             main()
         run.assert_called_once_with(
@@ -1146,7 +1233,41 @@ class TestMain(unittest.TestCase):
             log_level="info",
             access_log=True,
             timeout_graceful_shutdown=5,
+            timeout_keep_alive=75,
         )
+        os_exit.assert_not_called()
+
+    def test_main_exits_immediately_when_bounded_shutdown_timed_out(self):
+        config = {
+            "issuer": "https://issuer.example.test/realm",
+            "audience": "https://resource.example.test/mcp",
+            "host": "127.0.0.1",
+            "port": 8791,
+            "log_level": "info",
+            "timeout_keep_alive": 90,
+            "stateless_http": True,
+            "discovery_url": None,
+            "memory_adapter_command": None,
+        }
+        app = mock.Mock(shutdown_timed_out=True)
+        with (
+            mock.patch("scripts.run_mcp_server.load_config", return_value=config),
+            mock.patch("scripts.run_mcp_server.create_application", return_value=app),
+            mock.patch("scripts.run_mcp_server.uvicorn.run", create=True) as run,
+            mock.patch("scripts.run_mcp_server.logging.shutdown"),
+            mock.patch("scripts.run_mcp_server.os._exit") as os_exit,
+        ):
+            main()
+        run.assert_called_once_with(
+            app,
+            host="127.0.0.1",
+            port=8791,
+            log_level="info",
+            access_log=True,
+            timeout_graceful_shutdown=5,
+            timeout_keep_alive=90,
+        )
+        os_exit.assert_called_once_with(0)
 
     def test_load_config_failure_propagates(self):
         boom = RuntimeError("SO_MCP_PORT must be an integer")

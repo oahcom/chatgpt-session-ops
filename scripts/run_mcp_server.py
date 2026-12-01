@@ -7,6 +7,7 @@ repository's SDK isolation boundary.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -47,6 +48,10 @@ MEMORY_STDIO_ENV = "SO_MCP_MEMORY_STDIO"
 PRINCIPAL_DIRECTORY_ENV = "SO_MCP_PRINCIPAL_DIRECTORY"
 EVENTS_KEY_FILE_ENV = "SO_MCP_EVENTS_KEY_FILE"
 EVENTS_DB_ENV = "SO_MCP_EVENTS_DB"
+UVICORN_KEEP_ALIVE_ENV = "SO_MCP_UVICORN_KEEP_ALIVE_SEC"
+DEFAULT_UVICORN_KEEP_ALIVE_SEC = 75
+STATELESS_HTTP_ENV = "SO_MCP_STATELESS_HTTP"
+DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC = 5.0
 
 #: The only keys a principal-directory entry may carry.
 PRINCIPAL_DIRECTORY_FIELDS = frozenset({"principal_id", "tenant_id", "enabled"})
@@ -320,6 +325,21 @@ def load_principal_directory() -> Optional[StaticPrincipalDirectory]:
     return StaticPrincipalDirectory(records)
 
 
+def load_stateless_http() -> bool:
+    """Parse optional SO_MCP_STATELESS_HTTP boolean switch (default False)."""
+    raw = os.environ.get(STATELESS_HTTP_ENV)
+    if raw is None or not raw.strip():
+        return False
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise RuntimeError(
+        STATELESS_HTTP_ENV + " must be a boolean (true/false/1/0)"
+    )
+
+
 def _validate_https_url(name: str, value: str, *, require_path: bool) -> str:
     """Validate an absolute HTTPS URL without silently rewriting its value."""
     try:
@@ -415,6 +435,24 @@ def load_config() -> dict[str, Any]:
     }:
         raise RuntimeError("UVICORN_LOG_LEVEL is invalid")
 
+    raw_keep_alive = os.environ.get(
+        UVICORN_KEEP_ALIVE_ENV,
+        str(DEFAULT_UVICORN_KEEP_ALIVE_SEC),
+    ).strip()
+    try:
+        timeout_keep_alive = int(raw_keep_alive)
+    except ValueError as exc:
+        raise RuntimeError(
+            UVICORN_KEEP_ALIVE_ENV + " must be an integer"
+        ) from exc
+
+    if not 1 <= timeout_keep_alive <= 600:
+        raise RuntimeError(
+            UVICORN_KEEP_ALIVE_ENV + " must be between 1 and 600"
+        )
+
+    stateless_http = load_stateless_http()
+
     discovery_url = os.environ.get("SO_MCP_DISCOVERY_URL", "").strip() or None
 
     memory_adapter_command = load_memory_adapter_command()
@@ -428,6 +466,8 @@ def load_config() -> dict[str, Any]:
         "host": host,
         "port": port,
         "log_level": log_level,
+        "timeout_keep_alive": timeout_keep_alive,
+        "stateless_http": stateless_http,
         "discovery_url": discovery_url,
         "memory_adapter_command": memory_adapter_command,
     }
@@ -577,12 +617,14 @@ class DeploymentASGI:
         audience: str,
         background_tasks: Optional[list[Any]] = None,
         readiness_snapshot: Optional[Any] = None,
+        shutdown_wait_timeout: Optional[float] = DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
     ) -> None:
         self.inner = inner
         self.issuer = issuer
         self.audience = audience
         self.background_tasks = list(background_tasks or [])
         self.readiness_snapshot = readiness_snapshot
+        self.shutdown_wait_timeout = shutdown_wait_timeout
 
         resource = urlsplit(audience)
         self.endpoint_path = resource.path
@@ -635,6 +677,24 @@ class DeploymentASGI:
             }
         )
 
+    @property
+    def shutdown_timed_out(self) -> bool:
+        return any(
+            bool(getattr(task, "shutdown_timed_out", False))
+            for task in self.background_tasks
+        )
+
+    def _stop_task(self, task: Any) -> None:
+        if self.shutdown_wait_timeout is not None:
+            try:
+                params = inspect.signature(task.stop).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "wait_timeout" in params:
+                task.stop(wait_timeout=self.shutdown_wait_timeout)
+                return
+        task.stop()
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "lifespan" and self.background_tasks:
             started_tasks: list[Any] = []
@@ -652,7 +712,7 @@ class DeploymentASGI:
                         if task_id in stop_attempted_tasks:
                             continue
                         stop_attempted_tasks.add(task_id)
-                        task.stop()
+                        self._stop_task(task)
                 return message
 
             try:
@@ -662,7 +722,7 @@ class DeploymentASGI:
                     task_id = id(task)
                     if task_id not in stop_attempted_tasks:
                         stop_attempted_tasks.add(task_id)
-                        task.stop()
+                        self._stop_task(task)
             return
 
         if scope.get("type") != "http":
@@ -928,7 +988,10 @@ def create_application(
             }
 
     mcp_app = build_mcp_server(
-        service, verifier, events_store=events_store
+        service,
+        verifier,
+        events_store=events_store,
+        stateless_http=bool(config.get("stateless_http", False)),
     )
     return DeploymentASGI(
         mcp_app,
@@ -936,6 +999,7 @@ def create_application(
         audience=config["audience"],
         background_tasks=background_tasks,
         readiness_snapshot=readiness_snapshot,
+        shutdown_wait_timeout=DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
     )
 
 
@@ -957,12 +1021,14 @@ def main() -> None:
 
     logger.info(
         "Starting Session Ops MCP: issuer=%s audience=%s host=%s port=%d "
-        "internal_discovery=%s",
+        "internal_discovery=%s timeout_keep_alive=%d stateless_http=%s",
         config["issuer"],
         config["audience"],
         config["host"],
         config["port"],
         bool(config["discovery_url"]),
+        config.get("timeout_keep_alive", DEFAULT_UVICORN_KEEP_ALIVE_SEC),
+        bool(config.get("stateless_http", False)),
     )
 
     logger.info(
@@ -977,7 +1043,19 @@ def main() -> None:
         log_level=config["log_level"],
         access_log=True,
         timeout_graceful_shutdown=5,
+        timeout_keep_alive=config.get(
+            "timeout_keep_alive", DEFAULT_UVICORN_KEEP_ALIVE_SEC
+        ),
     )
+    if getattr(app, "shutdown_timed_out", False):
+        logger.warning(
+            "Exiting immediately after bounded shutdown timeout; "
+            "in-flight jobs will be reconciled on next startup"
+        )
+        logging.shutdown()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 if __name__ == "__main__":
