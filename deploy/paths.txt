@@ -5,12 +5,12 @@ scripts/run_mcp_server.py
 scripts/chatgpt_send.py
 scripts/pow_solver.py
 
-
 # Application package
 src/session_ops/__init__.py
 src/session_ops/authority.py
 src/session_ops/capability.py
 src/session_ops/chatgpt_direct_client.py
+src/session_ops/chatgpt_reconciliation.py
 src/session_ops/github_issue_ref.py
 src/session_ops/mcp_auth.py
 src/session_ops/network_security.py
