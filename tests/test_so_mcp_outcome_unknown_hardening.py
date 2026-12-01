@@ -320,6 +320,9 @@ class TestHarvest429Hardening(ClientTestCase):
     def setUp(self):
         super().setUp()
         self.client = self.make_client(enable_async_harvest=False)
+        for name in ("ChatGPTAPI", "_scan_mapping"):
+            original = getattr(self.client._cli, name)
+            self.addCleanup(setattr, self.client._cli, name, original)
         self.client._jitter_fn = lambda _low, _high: 2.5
 
     def insert_harvest_job(self, *, submitted_at=None, attempts=0):
@@ -546,6 +549,9 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
     def setUp(self):
         super().setUp()
         self.client = self.make_client(enable_async_harvest=True)
+        for name in ("ChatGPTAPI", "is_unavailable", "send_prompt"):
+            original = getattr(self.client._cli, name)
+            self.addCleanup(setattr, self.client._cli, name, original)
         self.client._jitter_fn = lambda _low, _high: 2.0
         self.client._store_owner(CONV_ID, "t1", "p1", "acct1")
 
@@ -1052,6 +1058,10 @@ class TestHarvestAccountPacing(ClientTestCase):
             json.dumps([{"name": "session", "value": "test-2"}])
         )
         self.client = self.make_client(enable_async_harvest=False)
+        original = self.client._cli.ChatGPTAPI
+        self.addCleanup(
+            setattr, self.client._cli, "ChatGPTAPI", original
+        )
         self.client._jitter_fn = lambda _low, _high: 0.5
         self.client._harvest_account_min_interval_seconds = 4.5
         self.client._harvest_initial_delay_seconds = 4.0
