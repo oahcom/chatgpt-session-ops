@@ -180,3 +180,145 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 self.assertEqual((s1, s2), ("succeeded", "succeeded"))
         finally:
             client.stop()
+
+    def test_async_harvest_waits_for_finished_end_turn_and_ignores_tool_calls(self):
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=2,
+            allow_multi_worker=True,
+            enable_async_harvest=False,
+        )
+        conv_id = "00000000-0000-4000-8000-000000000077"
+        client._store_owner(conv_id, "t1", "p1", "acct3")
+
+        def _make_mapping(extra_nodes):
+            mapping = {
+                "n_init": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "create_time": 100.0,
+                        "content": {"content_type": "text", "parts": ["pong"]},
+                    }
+                },
+                "n_old_tool": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": False,
+                        "recipient": "api_tool.call_tool",
+                        "create_time": 101.0,
+                        "content": {"content_type": "code", "text": '{"path":"/old"}'},
+                    }
+                },
+            }
+            mapping.update(extra_nodes)
+            return json.dumps({"mapping": mapping})
+
+        # Pre-submit baseline should count only completed user-facing replies (1, not 2).
+        base_msgs, _ = client._extract_completed_assistant_replies(
+            _make_mapping({}), require_complete=False
+        )
+        self.assertEqual(base_msgs, ["pong"])
+
+        # Insert a running harvesting job with base_asst_count=1.
+        job_id = "cgj_00000000-0000-4000-8000-000000000077"
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id, tenant_id, principal_id, operation, idempotency_key,
+                       status, conversation_id, requested_account, resolved_account,
+                       created_at, started_at, phase, submitted_at, base_asst_count, harvest_attempts
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id, "t1", "p1", "session.send", "33333333-3333-4333-8333-333333333333",
+                    "running", conv_id, "acct3", "acct3",
+                    now_iso, now_iso, "harvesting",
+                    now_iso, 1, 0,
+                ),
+            )
+
+        def _get_row():
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                return conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+        # Snapshot 1: intermediate tool call + streaming 9-char in_progress reply -> MUST NOT succeed.
+        snap_streaming = _make_mapping({
+            "n_tool": {
+                "message": {
+                    "author": {"role": "assistant"},
+                    "status": "finished_successfully",
+                    "end_turn": False,
+                    "recipient": "python",
+                    "create_time": 200.0,
+                    "content": {"content_type": "code", "text": "print(1)"},
+                }
+            },
+            "n_stream": {
+                "message": {
+                    "author": {"role": "assistant"},
+                    "status": "in_progress",
+                    "end_turn": False,
+                    "recipient": "all",
+                    "create_time": 201.0,
+                    "content": {"content_type": "text", "parts": ["open()\n\n<"]},
+                }
+            },
+        })
+
+        # Snapshot 2: leftover in_progress thoughts node + finished end_turn=True full reply -> MUST succeed.
+        full_code = "open()\n\n" + ("pub fn open() {}\n" * 100)
+        snap_done = _make_mapping({
+            "n_thought": {
+                "message": {
+                    "author": {"role": "assistant"},
+                    "status": "in_progress",
+                    "end_turn": False,
+                    "recipient": "all",
+                    "create_time": 200.5,
+                    "content": {"content_type": "thoughts", "parts": []},
+                }
+            },
+            "n_final": {
+                "message": {
+                    "author": {"role": "assistant"},
+                    "status": "finished_successfully",
+                    "end_turn": True,
+                    "recipient": "all",
+                    "create_time": 202.0,
+                    "content": {"content_type": "text", "parts": [full_code]},
+                }
+            },
+        })
+
+        try:
+            snapshots = [snap_streaming, snap_done]
+            def fake_api(account="acct3"):
+                raw = snapshots.pop(0)
+                return SimpleNamespace(
+                    account=account,
+                    live_tail_once=lambda cid, timeout=90: (None, raw, 200, None),
+                    last_status=200,
+                    last_failure_status=None,
+                )
+            with patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api):
+                client._harvest_one(_get_row())
+                row1 = _get_row()
+                self.assertEqual(row1["status"], "running")
+                self.assertEqual(row1["phase"], "harvesting")
+
+                client._harvest_one(row1)
+                row2 = _get_row()
+                self.assertEqual(row2["status"], "succeeded")
+                res = json.loads(row2["result_json"])
+                self.assertEqual(res["response_chars"], len(full_code.strip()))
+        finally:
+            client.stop()
