@@ -3,10 +3,10 @@
   "ma": {
     "repository": "oahcom/ai-memory-adapter",
     "branch": "main",
-    "reviewed_head_sha": "2e99829e8bcedb52f43cd41344bda081841c4abd",
+    "reviewed_head_sha": "843fd980458dafea76f7e289e2e16e85592beafc",
     "contract_path": "docs/integration/session-ops-contract-v0.2.md",
-    "expected_contract_blob_sha": "99a8f0806506bfceaf6a7a3fa13a30eed9dcf3a6",
-    "expected_contract_bytes": 126292
+    "expected_contract_blob_sha": "a8b5daf5819203e1823ec8aa076d1468fe828162",
+    "expected_contract_bytes": 131673
   },
   "vendored_copy": {
     "path": "docs/integration/session-ops-contract-v0.2.md",
