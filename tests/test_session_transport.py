@@ -94,7 +94,7 @@ class SessionTransportTests(unittest.TestCase):
         command, kwargs = runner.calls[0]
         self.assertIn("--new", command)
         self.assertEqual(command[command.index("--account") + 1], "acct1")
-        self.assertTrue(kwargs["cwd"].endswith("so-pr288-fix"))
+        self.assertEqual(Path(kwargs["cwd"]).resolve(), Path(wakeup.__file__).resolve().parents[2])
         self.assertEqual(command[-2], "--new")
         self.assertTrue(command[-1].endswith(".txt"))
         self.assertEqual(self.runner_stdin(kwargs), None)
