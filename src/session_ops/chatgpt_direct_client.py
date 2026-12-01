@@ -5287,22 +5287,28 @@ class ChatGPTDirectClient:
                     )
                     and effective_status == 0
                 )
+                known_not_submitted = self._is_known_not_submitted(api, status)
                 may_retry = (
                     transient
                     and retry_number < self._pre_submit_transient_retries
-                    and self._is_known_not_submitted(api, status)
+                    and known_not_submitted
                     and self._pre_submit_retry_state_allows(row["job_id"])
                 )
+                if known_not_submitted:
+                    # Persist proof that this dispatch did not reach POST. If
+                    # retrying, re-arm through PREPARED in a separate durable
+                    # checkpoint; the SQLite transition trigger remains strict.
+                    self._set_session_send_attempt_state(send_job_id, "NOT_SUBMITTED")
                 if not may_retry:
                     if send_exception is not None:
-                        if self._is_known_not_submitted(api, status):
-                            self._set_session_send_attempt_state(send_job_id, "NOT_SUBMITTED")
+                        if known_not_submitted:
                             raise self._known_send_failure(api, status) from send_exception
                         raise send_exception
-                    if self._is_known_not_submitted(api, status):
-                        self._set_session_send_attempt_state(send_job_id, "NOT_SUBMITTED")
                     break
 
+                # Explicitly transition NOT_SUBMITTED -> PREPARED before the
+                # next iteration attempts PREPARED -> DISPATCH_ARMED.
+                self._set_session_send_attempt_state(send_job_id, "PREPARED")
                 retry_number += 1
                 delay = self._pre_submit_retry_delay(retry_number)
                 if delay:

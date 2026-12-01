@@ -88,6 +88,86 @@ def make_client(tmp_path):
     return client
 
 
+def test_not_submitted_event_recovery_reuses_original_job(tmp_path):
+    client = make_client(tmp_path)
+    arguments = {
+        "account": "acct1",
+        "conversation_id": "00000000-0000-4000-8000-000000000099",
+        "prompt": "event completion acknowledgement",
+    }
+    key = "event-not-submitted-recovery"
+    client._store_owner(arguments["conversation_id"], "tenant-a", "principal-a", "acct1")
+    with patch.object(client._executor, "submit") as initial_submit:
+        original = client.enqueue(
+            principal_id="principal-a", tenant_id="tenant-a", operation="session.send",
+            arguments=arguments, idempotency_key=key,
+        )
+    assert initial_submit.call_count == 1
+
+    with client._connect() as conn:
+        conn.execute("""
+            CREATE TABLE so_event_consumer_receipts (
+                event_id TEXT NOT NULL, consumer_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+                state TEXT NOT NULL, idempotency_key TEXT NOT NULL, job_id TEXT,
+                detail TEXT, attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at REAL, created_at REAL NOT NULL, updated_at REAL NOT NULL,
+                PRIMARY KEY(event_id,consumer_id)
+            )
+        """)
+        conn.execute(
+            "INSERT INTO so_event_consumer_receipts VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("event-recovery", "consumer-v1", "tenant-a", "principal-a", "enqueued",
+             key, original["job_id"], None, 0, None, 1.0, 1.0),
+        )
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='running' WHERE job_id=?",
+            (original["job_id"],),
+        )
+    client._set_session_send_attempt_state(original["job_id"], "NOT_SUBMITTED")
+    with client._connect() as conn:
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',error_json=?,outcome_unknown=0 WHERE job_id=?",
+            ('{"retryable":true,"code":"DEPENDENCY_UNAVAILABLE"}', original["job_id"]),
+        )
+
+    with client._connect() as conn:
+        before = conn.execute(
+            "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (original["job_id"],)
+        ).fetchone()["state"]
+        receipt_count = conn.execute(
+            "SELECT COUNT(*) FROM so_event_consumer_receipts WHERE job_id=?", (original["job_id"],)
+        ).fetchone()[0]
+        failed_status = conn.execute(
+            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?", (original["job_id"],)
+        ).fetchone()
+    assert before == "NOT_SUBMITTED"
+    assert receipt_count == 1
+    assert tuple(failed_status) == ("failed", 0)
+
+    with patch.object(client._executor, "submit") as recovery_submit:
+        recovered = client.enqueue(
+            principal_id="principal-a", tenant_id="tenant-a", operation="session.send",
+            arguments=arguments, idempotency_key=key,
+        )
+
+    assert recovered["job_id"] == original["job_id"]
+    assert recovered["status"] == "queued", recovered
+    assert recovery_submit.call_count == 1
+    with client._connect() as conn:
+        jobs = conn.execute(
+            "SELECT job_id,status FROM chatgpt_jobs WHERE idempotency_key=?", (key,)
+        ).fetchall()
+        attempt = conn.execute(
+            "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+            (original["job_id"],),
+        ).fetchone()
+    assert len(jobs) == 1
+    assert jobs[0]["status"] == "queued"
+    assert attempt["state"] == "PREPARED"
+    client.stop()
+
+
 def test_active_accounts_excludes_disabled_accounts(tmp_path):
     client = make_client(tmp_path)
     assert client._active_accounts() == ("acct1", "acct2")

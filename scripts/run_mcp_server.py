@@ -823,6 +823,25 @@ class DeploymentASGI:
         )
 
 
+def _cleanup_event_consumer_prompt_paths(client, conn, prompt_paths: list[str]) -> None:
+    """Delete only unreferenced prompt files created by a rolled-back admission."""
+    for prompt_path in prompt_paths:
+        referenced = conn.execute(
+            "SELECT 1 FROM chatgpt_jobs WHERE prompt_path=? LIMIT 1",
+            (prompt_path,),
+        ).fetchone()
+        if referenced is None and not client._cleanup_prompt_file(prompt_path):
+            raise OSError("secure prompt cleanup failed")
+
+
+def _rollback_event_consumer_prompt_paths(client, prompt_paths: list[str]) -> None:
+    """Run rollback cleanup with a short DB reference check under the client lock."""
+    if not prompt_paths:
+        return
+    with client._db_lock, client._connect() as conn:
+        _cleanup_event_consumer_prompt_paths(client, conn, prompt_paths)
+
+
 def create_application(
     config: dict[str, Any],
     *,
@@ -960,18 +979,17 @@ def create_application(
                         self.client._notify_job_waiters()
 
                 def cleanup_prompt_paths(self, conn, prompt_paths: list[str]) -> None:
-                    for prompt_path in prompt_paths:
-                        referenced = conn.execute(
-                            "SELECT 1 FROM chatgpt_jobs WHERE prompt_path=? LIMIT 1",
-                            (prompt_path,),
-                        ).fetchone()
-                        if referenced is None and not self.client._cleanup_prompt_file(prompt_path):
-                            raise OSError("secure prompt cleanup failed")
+                    _cleanup_event_consumer_prompt_paths(self.client, conn, prompt_paths)
 
                 def on_rollback(self, prompt_paths: list[str]) -> None:
-                    for prompt_path in prompt_paths:
-                        if not self.client._cleanup_prompt_file(prompt_path):
-                            logging.getLogger("so-mcp").error("event_consumer_rollback_prompt_cleanup_failed")
+                    try:
+                        # Same committed-job reference check as caught failures.
+                        _rollback_event_consumer_prompt_paths(self.client, prompt_paths)
+                    except Exception as exc:
+                        logging.getLogger("so-mcp").error(
+                            "event_consumer_rollback_prompt_cleanup_failed error=%s",
+                            type(exc).__name__,
+                        )
 
             events_store.set_enqueue_bridge(
                 _WorkItemEnqueueBridge(session_ops)

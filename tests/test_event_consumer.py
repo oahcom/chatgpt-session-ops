@@ -12,6 +12,8 @@ from src.session_ops.event_consumer import (
     consume,
     make_idempotency_key,
     ReceiptIdentityMismatch,
+    ConsumerIdentity,
+    _save_receipt,
 )
 
 
@@ -164,6 +166,37 @@ class EventConsumerTests(unittest.TestCase):
         self.assertEqual(first["state"], "skipped")
         self.assertEqual(calls, [])
 
+    def test_event_job_correlation_is_immutable(self):
+        calls = []
+        self._add_work_item()
+        self.conn.execute("BEGIN")
+        receipt = consume(
+            self.conn, event=self._event(), enqueue_locked=self._fake_enqueue(calls)
+        )
+        identity = ConsumerIdentity("tenant-1", "principal-1")
+        with self.assertRaises(ReceiptIdentityMismatch):
+            _save_receipt(
+                self.conn,
+                event_id="event-1",
+                identity=identity,
+                state="enqueued",
+                idempotency_key=receipt["idempotency_key"],
+                job_id="job-substituted",
+            )
+        with self.assertRaises(ReceiptIdentityMismatch):
+            _save_receipt(
+                self.conn,
+                event_id="event-1",
+                identity=identity,
+                state="enqueued",
+                idempotency_key="different-idempotency-key",
+                job_id=receipt["job_id"],
+            )
+        persisted = self._receipt()
+        self.assertEqual(persisted["job_id"], receipt["job_id"])
+        self.assertEqual(persisted["idempotency_key"], receipt["idempotency_key"])
+        self.assertEqual(len(calls), 1)
+
     def test_caught_busy_failure_cleans_new_prompt_file(self):
         self._add_work_item()
         prompt = self.temp_dir / "new-prompt.txt"
@@ -230,6 +263,26 @@ class EventConsumerTests(unittest.TestCase):
         self.conn.execute("UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1 WHERE job_id='job-uncertain'")
         second = consume(self.conn, event=self._event(), enqueue_locked=enqueue)
         self.assertEqual(first["job_id"], second["job_id"])
+        self.assertIn("RECONCILIATION_BLOCKED", second["detail"])
+        self.assertEqual(len(calls), 1)
+
+    def test_dispatch_armed_running_event_duplicate_requires_reconciliation(self):
+        self._add_work_item()
+        self.conn.executescript("""
+            CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,status TEXT NOT NULL,outcome_unknown INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE chatgpt_session_send_attempts(job_id TEXT PRIMARY KEY,state TEXT NOT NULL);
+        """)
+        calls = []
+        def enqueue(conn, **kwargs):
+            calls.append(kwargs)
+            conn.execute("INSERT INTO chatgpt_jobs VALUES('job-armed','running',0)")
+            conn.execute("INSERT INTO chatgpt_session_send_attempts VALUES('job-armed','DISPATCH_ARMED')")
+            return {"job_id": "job-armed"}
+        self.conn.execute("BEGIN")
+        first = consume(self.conn, event=self._event(), enqueue_locked=enqueue)
+        second = consume(self.conn, event=self._event(), enqueue_locked=enqueue)
+        self.assertEqual(first["job_id"], "job-armed")
+        self.assertEqual(second["job_id"], "job-armed")
         self.assertIn("RECONCILIATION_BLOCKED", second["detail"])
         self.assertEqual(len(calls), 1)
 

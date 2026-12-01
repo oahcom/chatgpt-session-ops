@@ -146,12 +146,23 @@ def _save_receipt(
 ) -> dict[str, Any]:
     now = float(clock())
     prior = conn.execute(
-        f"SELECT tenant_id,principal_id,attempt_count FROM {RECEIPT_TABLE} "
+        f"SELECT tenant_id,principal_id,attempt_count,idempotency_key,job_id FROM {RECEIPT_TABLE} "
         "WHERE event_id=? AND consumer_id=?", (event_id, identity.consumer_id)
     ).fetchone()
     if prior is not None and (prior["tenant_id"] != identity.tenant_id or prior["principal_id"] != identity.principal_id):
         logger.error("event_consumer_receipt_identity_mismatch event_id=%s consumer_id=%s", event_id, identity.consumer_id)
         raise ReceiptIdentityMismatch("receipt identity does not match authoritative event_outbox identity")
+    if prior is not None:
+        for field, proposed in (("job_id", job_id), ("idempotency_key", idempotency_key)):
+            persisted = prior[field]
+            if persisted is not None and proposed is not None and persisted != proposed:
+                logger.error(
+                    "event_consumer_receipt_correlation_mismatch event_id=%s consumer_id=%s field=%s",
+                    event_id, identity.consumer_id, field,
+                )
+                raise ReceiptIdentityMismatch(
+                    f"receipt {field} does not match its established event correlation"
+                )
     attempts = int(prior["attempt_count"] or 0) if prior is not None else 0
     if state == "retryable":
         attempts += 1
@@ -168,8 +179,8 @@ def _save_receipt(
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(event_id, consumer_id) DO UPDATE SET
             state = excluded.state,
-            idempotency_key = excluded.idempotency_key,
-            job_id = excluded.job_id,
+            idempotency_key = COALESCE({RECEIPT_TABLE}.idempotency_key, excluded.idempotency_key),
+            job_id = COALESCE({RECEIPT_TABLE}.job_id, excluded.job_id),
             detail = excluded.detail,
             attempt_count = excluded.attempt_count,
             next_attempt_at = excluded.next_attempt_at,
@@ -242,7 +253,7 @@ def _existing_receipt(
                 if (job and (
                     job["outcome_unknown"]
                     or (attempt and attempt["state"] in ("OUTCOME_UNKNOWN", "RECONCILIATION_BLOCKED"))
-                    or (attempt and attempt["state"] in ("DISPATCH_ARMED", "POST_STARTED", "SUBMITTED") and job["status"] != "running")
+                    or (attempt and attempt["state"] in ("DISPATCH_ARMED", "SUBMITTED"))
                 )):
                     conn.execute(
                         f"UPDATE {RECEIPT_TABLE} SET detail=?,updated_at=? WHERE event_id=? AND consumer_id=?",
