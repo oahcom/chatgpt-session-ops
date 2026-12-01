@@ -16,6 +16,8 @@ import os
 import re
 import secrets
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -45,7 +47,7 @@ MAX_CALLBACK_RESPONSE_BYTES = 4096
 DEFAULT_TTL_SECONDS = 7 * 24 * 60 * 60
 MAX_TTL_SECONDS = 90 * 24 * 60 * 60
 MAX_DELIVERY_ATTEMPTS = 5
-EVENT_SCHEMA_VERSION = 7
+EVENT_SCHEMA_VERSION = 8
 DELIVERY_LEASE_SECONDS = 30
 
 SESSION_WAKEUP_PREPARED = "prepared"
@@ -287,7 +289,20 @@ class MCPEventsStore:
         post_json: Callable[[str, bytes, Mapping[str, str]], tuple[int, bytes]] | None = None,
         clock: Callable[[], float] = time.time,
         encryption_key: bytes | None = None,
+        max_hops_per_work_item: int = 16,
+        max_consecutive_non_progress_hops: int = 4,
+        max_inflight_hops_per_work_item: int = 1,
     ) -> None:
+        for name, value in (
+            ("max_hops_per_work_item", max_hops_per_work_item),
+            ("max_consecutive_non_progress_hops", max_consecutive_non_progress_hops),
+            ("max_inflight_hops_per_work_item", max_inflight_hops_per_work_item),
+        ):
+            if type(value) is not int or value < 1:
+                raise ValueError(name + " must be a positive integer")
+        self.max_hops_per_work_item = max_hops_per_work_item
+        self.max_consecutive_non_progress_hops = max_consecutive_non_progress_hops
+        self.max_inflight_hops_per_work_item = max_inflight_hops_per_work_item
         if database == ":memory:":
             raise ValueError("MCP Events requires a file-backed SQLite database")
         self.database = (
@@ -632,6 +647,164 @@ class MCPEventsStore:
                     "ON session_wakeup_inflight(state, updated_at)"
                 )
 
+            # Version 8: SO-MCP-owned durable Hop identity. This is additive;
+            # legacy session_wakeup_inflight remains the dispatcher compatibility
+            # surface while the Hop row preserves the durable correlation.
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS so_wakeup_hops (
+                    hop_id TEXT PRIMARY KEY,
+                    wakeup_event_id TEXT NOT NULL UNIQUE,
+                    event_id TEXT NOT NULL,
+                    causation_id TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    work_item_id TEXT NOT NULL,
+                    expected_work_item_version INTEGER,
+                    delivery_id TEXT,
+                    execution_attempt_id TEXT,
+                    repository TEXT,
+                    branch TEXT,
+                    base_sha TEXT,
+                    target_revision TEXT,
+                    objective_digest TEXT,
+                    allowed_action_set_digest TEXT,
+                    authenticated_principal TEXT,
+                    capability_grant_id TEXT,
+                    capability_epoch INTEGER,
+                    so_lease_id TEXT,
+                    so_fencing_epoch INTEGER,
+                    scheduler_lease_id TEXT,
+                    scheduler_lease_epoch INTEGER,
+                    context_request_id TEXT,
+                    context_digest TEXT,
+                    prompt_digest TEXT,
+                    policy_version TEXT,
+                    session_create_request_id TEXT,
+                    session_create_idempotency_key TEXT,
+                    session_create_state TEXT,
+                    session_send_request_id TEXT,
+                    session_send_idempotency_key TEXT,
+                    session_send_state TEXT,
+                    execution_state TEXT,
+                    so_lease_state TEXT,
+                    scheduler_lease_state TEXT,
+                    ci_state TEXT,
+                    github_reconciliation_state TEXT,
+                    work_item_version_verified INTEGER NOT NULL DEFAULT 0 CHECK(work_item_version_verified IN (0,1)),
+                    work_item_eligible INTEGER NOT NULL DEFAULT 0 CHECK(work_item_eligible IN (0,1)),
+                    fresh_authority_available INTEGER NOT NULL DEFAULT 0 CHECK(fresh_authority_available IN (0,1)),
+                    eligibility_hold INTEGER NOT NULL DEFAULT 1 CHECK(eligibility_hold IN (0,1)),
+                    candidate_sha TEXT,
+                    candidate_tree_sha TEXT,
+                    changed_path_digest TEXT,
+                    evidence_bundle_id TEXT,
+                    evidence_bundle_digest TEXT,
+                    verification_receipt_id TEXT,
+                    verification_receipt_digest TEXT,
+                    publication_reservation_id TEXT,
+                    publication_attempt_id TEXT,
+                    publication_state TEXT,
+                    reconciliation_state TEXT,
+                    repair_round INTEGER,
+                    execution_attempt_count INTEGER,
+                    target_role TEXT NOT NULL,
+                    chain_depth INTEGER NOT NULL DEFAULT 0 CHECK(chain_depth >= 0 AND chain_depth <= 4),
+                    next_role TEXT,
+                    expected_state TEXT,
+                    result_ref TEXT,
+                    session_id TEXT,
+                    job_id TEXT,
+                    account TEXT NOT NULL,
+                    dispatch_state TEXT NOT NULL CHECK(dispatch_state IN (
+                        'ACCEPTED', 'DISPATCHING', 'SENT', 'SENT_WITH_LINK_ERROR',
+                        'CONFIRMED_NOT_SENT', 'OUTCOME_UNKNOWN', 'FAILED_FINAL'
+                    )),
+                    terminal_disposition TEXT CHECK(terminal_disposition IS NULL OR terminal_disposition IN (
+                        'COMPLETED_AND_RECONCILED', 'FAILED_EXECUTION', 'REJECTED_BY_POLICY',
+                        'CANCELLED', 'REPAIR_BUDGET_EXHAUSTED',
+                        'PUBLICATION_RECONCILIATION_BLOCKED', 'EVIDENCE_REJECTED',
+                        'AUTHORITY_EXPIRED', 'MANUAL_REVIEW_REQUIRED'
+                    )),
+                    terminal_reason TEXT,
+                    terminal_evidence_json TEXT,
+                    receipt_json TEXT,
+                    receipt_expires_at INTEGER CHECK(receipt_expires_at IS NULL OR receipt_expires_at > created_at),
+                    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK(attempt_count >= 0),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS idx_so_wakeup_hops_work_item ON so_wakeup_hops(work_item_id, created_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_so_wakeup_hops_dispatch ON so_wakeup_hops(dispatch_state, updated_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_so_wakeup_hops_job ON so_wakeup_hops(job_id) WHERE job_id IS NOT NULL")
+            terminal_guard = """
+                SELECT CASE WHEN NEW.terminal_disposition IS NOT NULL AND (
+                    NEW.terminal_reason IS NULL OR length(trim(NEW.terminal_reason))=0 OR
+                    NEW.terminal_evidence_json IS NULL OR json_valid(NEW.terminal_evidence_json)=0 OR
+                    COALESCE(json_type(NEW.terminal_evidence_json), '') <> 'object' OR
+                    NOT EXISTS (SELECT 1 FROM json_each(NEW.terminal_evidence_json)) OR
+                    COALESCE(NEW.session_create_state, '') <> 'RECONCILED' OR
+                    COALESCE(NEW.session_send_state, '') <> 'RECONCILED' OR
+                    COALESCE(NEW.execution_state, '') NOT IN ('COMPLETED','SAFE_TERMINATED','NOT_STARTED') OR
+                    COALESCE(NEW.so_lease_state, '') <> 'NO_STALE_WRITER' OR
+                    COALESCE(NEW.scheduler_lease_state, '') <> 'NO_STALE_WRITER' OR
+                    COALESCE(NEW.publication_state, '') NOT IN ('RECONCILED','BLOCKED','NOT_APPLICABLE') OR
+                    COALESCE(NEW.ci_state, '') NOT IN ('RECONCILED','NOT_APPLICABLE') OR
+                    COALESCE(NEW.github_reconciliation_state, '') NOT IN ('RECONCILED','NOT_APPLICABLE') OR
+                    COALESCE(NEW.work_item_version_verified, 0) <> 1 OR
+                    (COALESCE(NEW.work_item_eligible, 0) <> 1 AND NEW.terminal_disposition NOT IN ('AUTHORITY_EXPIRED','PUBLICATION_RECONCILIATION_BLOCKED','MANUAL_REVIEW_REQUIRED')) OR
+                    NEW.expected_work_item_version IS NULL OR NEW.objective_digest IS NULL OR
+                    (COALESCE(NEW.fresh_authority_available, 0) <> 1 AND NEW.terminal_disposition NOT IN ('AUTHORITY_EXPIRED','PUBLICATION_RECONCILIATION_BLOCKED','MANUAL_REVIEW_REQUIRED')) OR
+                    (COALESCE(NEW.eligibility_hold, 1) <> 0 AND NEW.terminal_disposition NOT IN ('AUTHORITY_EXPIRED','PUBLICATION_RECONCILIATION_BLOCKED','MANUAL_REVIEW_REQUIRED')) OR
+                    (COALESCE(NEW.publication_state, '') = 'BLOCKED' AND NEW.terminal_disposition <> 'PUBLICATION_RECONCILIATION_BLOCKED') OR
+                    COALESCE(NEW.reconciliation_state, '') <> 'RECONCILED' OR
+                    (NEW.candidate_sha IS NOT NULL AND (
+                        NEW.candidate_tree_sha IS NULL OR NEW.changed_path_digest IS NULL OR
+                        NEW.evidence_bundle_id IS NULL OR NEW.evidence_bundle_digest IS NULL OR
+                        NEW.verification_receipt_id IS NULL OR NEW.verification_receipt_digest IS NULL
+                    ))
+                ) THEN RAISE(ABORT, 'Hop terminal disposition requires complete authoritative reconciliation') END;
+            """
+            db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_terminal_update")
+            db.execute("CREATE TRIGGER trg_so_wakeup_hop_terminal_update BEFORE UPDATE OF terminal_disposition ON so_wakeup_hops BEGIN " + terminal_guard + " END")
+            db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_terminal_insert")
+            db.execute("CREATE TRIGGER trg_so_wakeup_hop_terminal_insert BEFORE INSERT ON so_wakeup_hops BEGIN " + terminal_guard + " END")
+            db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_dispatch_transition")
+            db.execute("""
+                CREATE TRIGGER trg_so_wakeup_hop_dispatch_transition
+                BEFORE UPDATE OF dispatch_state ON so_wakeup_hops
+                WHEN NOT (
+                    OLD.dispatch_state=NEW.dispatch_state OR
+                    (OLD.dispatch_state='ACCEPTED' AND NEW.dispatch_state IN ('DISPATCHING','CONFIRMED_NOT_SENT','FAILED_FINAL')) OR
+                    (OLD.dispatch_state='DISPATCHING' AND NEW.dispatch_state IN ('SENT','SENT_WITH_LINK_ERROR','CONFIRMED_NOT_SENT','OUTCOME_UNKNOWN','FAILED_FINAL')) OR
+                    (OLD.dispatch_state='CONFIRMED_NOT_SENT' AND NEW.dispatch_state IN ('DISPATCHING','FAILED_FINAL')) OR
+                    (OLD.dispatch_state='OUTCOME_UNKNOWN' AND NEW.dispatch_state='SENT') OR
+                    (OLD.dispatch_state='SENT_WITH_LINK_ERROR' AND NEW.dispatch_state='SENT')
+                )
+                BEGIN SELECT RAISE(ABORT, 'invalid durable Hop dispatch-state transition'); END
+            """)
+            db.execute("DROP TRIGGER IF EXISTS trg_so_wakeup_hop_identity_immutable")
+            db.execute("""
+                CREATE TRIGGER trg_so_wakeup_hop_identity_immutable
+                BEFORE UPDATE ON so_wakeup_hops
+                WHEN OLD.hop_id IS NOT NEW.hop_id OR OLD.wakeup_event_id IS NOT NEW.wakeup_event_id OR
+                     OLD.event_id IS NOT NEW.event_id OR OLD.causation_id IS NOT NEW.causation_id OR
+                     OLD.idempotency_key IS NOT NEW.idempotency_key OR OLD.work_item_id IS NOT NEW.work_item_id OR
+                     OLD.delivery_id IS NOT NEW.delivery_id OR OLD.target_role IS NOT NEW.target_role OR
+                     OLD.chain_depth IS NOT NEW.chain_depth OR
+                     OLD.execution_attempt_id IS NOT NEW.execution_attempt_id OR OLD.job_id IS NOT NEW.job_id OR
+                     OLD.account IS NOT NEW.account OR OLD.created_at IS NOT NEW.created_at OR
+                     (OLD.session_id IS NOT NULL AND OLD.session_id IS NOT NEW.session_id) OR
+                     (OLD.receipt_json IS NOT NULL AND OLD.receipt_json IS NOT NEW.receipt_json) OR
+                     (OLD.receipt_expires_at IS NOT NULL AND OLD.receipt_expires_at IS NOT NEW.receipt_expires_at) OR
+                     (OLD.terminal_disposition IS NOT NULL AND OLD.terminal_disposition IS NOT NEW.terminal_disposition) OR
+                     (OLD.terminal_reason IS NOT NULL AND OLD.terminal_reason IS NOT NEW.terminal_reason) OR
+                     (OLD.terminal_evidence_json IS NOT NULL AND OLD.terminal_evidence_json IS NOT NEW.terminal_evidence_json) OR
+                     NEW.attempt_count < OLD.attempt_count OR NEW.attempt_count > OLD.attempt_count + 1
+                BEGIN SELECT RAISE(ABORT, 'durable Hop identity/checkpoint is immutable'); END
+            """)
+            # A DISPATCHING row at process startup has no recorded result; it
+            # may have crossed the remote acceptance boundary. Never replay it.
+            db.execute("UPDATE so_wakeup_hops SET dispatch_state='OUTCOME_UNKNOWN', updated_at=strftime('%s','now') WHERE dispatch_state='DISPATCHING'")
             db.execute(
                 "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
                 "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
@@ -964,8 +1137,9 @@ class MCPEventsStore:
             target_role = delivery.get("target_role")
             if not isinstance(target_account, str) or not target_account:
                 raise ValueError("delivery.account is required")
-            if not isinstance(target_role, str) or not target_role:
-                raise ValueError("delivery.target_role is required")
+            from src.session_ops.wakeup import VALID_ROLES
+            if type(target_role) is not str or target_role not in VALID_ROLES:
+                raise ValueError("delivery.target_role is not an allowed wakeup role")
             target_identity = ["session", target_account, target_role]
         else:
             raise ValueError("delivery.mode must be webhook or session")
@@ -1083,8 +1257,9 @@ class MCPEventsStore:
             target_role = delivery.get("target_role")
             if not isinstance(target_account, str) or not target_account:
                 raise ValueError("delivery.account is required")
-            if not isinstance(target_role, str) or not target_role:
-                raise ValueError("delivery.target_role is required")
+            from src.session_ops.wakeup import VALID_ROLES
+            if type(target_role) is not str or target_role not in VALID_ROLES:
+                raise ValueError("delivery.target_role is not an allowed wakeup role")
             callback_url = "session://" + hashlib.sha256(
                 _canonical_json([target_account, target_role]).encode("utf-8")
             ).hexdigest()
@@ -2118,6 +2293,108 @@ class MCPEventsStore:
             "requeued_event_ids": sorted(set(requeued)),
             "requeued_delivery_count": len(requeued),
         }
+    def get_wakeup_hop(self, hop_id: str) -> dict[str, Any] | None:
+        """Return a durable Hop snapshot without treating expired receipts as valid."""
+        if type(hop_id) is not str or not hop_id:
+            raise ValueError("hop_id is required")
+        with self._db() as db:
+            row = db.execute("SELECT * FROM so_wakeup_hops WHERE hop_id=?", (hop_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+    def get_wakeup_hop_receipt(self, hop_id: str) -> dict[str, Any]:
+        """Load a receipt only while its persisted TTL remains valid."""
+        row = self.get_wakeup_hop(hop_id)
+        if row is None or row["receipt_json"] is None:
+            raise ValueError("wakeup Hop has no accepted receipt")
+        now = int(self.clock())
+        expires = row["receipt_expires_at"]
+        if type(expires) is not int or expires <= row["created_at"] or expires <= now:
+            raise ValueError("wakeup receipt has expired")
+        from src.session_ops.wakeup import parse_decision_receipt
+        return parse_decision_receipt(
+            row["receipt_json"], expected_wakeup_id=row["wakeup_event_id"],
+            expected_event_id=row["event_id"],
+            expected_work_item_id=row["work_item_id"],
+            target_role=row["target_role"], chain_depth=row["chain_depth"],
+            now=now, expires_at=expires,
+        )
+
+    def reconcile_wakeup_hop(self, hop_id: str, *, runner=subprocess.run) -> dict[str, Any] | None:
+        """GET-only recovery of an uncertain original session; never creates a session."""
+        from src.session_ops import wakeup
+
+        hop = self.get_wakeup_hop(hop_id)
+        if hop is None:
+            raise ValueError("unknown wakeup Hop")
+        if hop["dispatch_state"] == "SENT" and hop["receipt_json"] is not None:
+            try:
+                return self.get_wakeup_hop_receipt(hop_id)
+            except ValueError:
+                return None
+        if hop["dispatch_state"] not in ("OUTCOME_UNKNOWN", "SENT_WITH_LINK_ERROR"):
+            return None
+        session_id = hop["session_id"]
+        if not session_id:
+            return None
+        try:
+            validate_conversation_id(session_id)
+        except (TypeError, ValueError):
+            return None
+        root = Path(__file__).resolve().parents[2]
+        script = root / "scripts" / "chatgpt_send.py"
+        command = [sys.executable, str(script), "--account", hop["account"], "--tail", session_id]
+        try:
+            completed = runner(command, cwd=str(root), text=True, capture_output=True,
+                               timeout=90, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0:
+            return None
+        output = completed.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        decoder = json.JSONDecoder()
+        candidate = None
+        for match in re.finditer(r"\{", output):
+            try:
+                value, _end = decoder.raw_decode(output[match.start():])
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(value, dict) and set(value) == wakeup.RECEIPT_FIELDS:
+                candidate = value
+                break
+        if candidate is None:
+            return None
+        try:
+            receipt = wakeup.parse_decision_receipt(
+                candidate, expected_wakeup_id=hop["wakeup_event_id"],
+                expected_event_id=hop["event_id"], expected_work_item_id=hop["work_item_id"],
+                target_role=hop["target_role"], chain_depth=hop["chain_depth"],
+                now=int(self.clock()),
+            )
+        except (ValueError, TypeError):
+            return None
+        now = int(self.clock())
+        expires_at = now + wakeup.DEFAULT_WAKEUP_RECEIPT_TTL_SECONDS
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            current = db.execute("SELECT dispatch_state,session_id FROM so_wakeup_hops WHERE hop_id=?", (hop_id,)).fetchone()
+            if current is None or current["session_id"] != session_id or current["dispatch_state"] not in ("OUTCOME_UNKNOWN", "SENT_WITH_LINK_ERROR"):
+                return None
+            db.execute(
+                """UPDATE so_wakeup_hops SET dispatch_state='SENT', session_create_state='RECONCILED',
+                   session_send_state='RECONCILED', next_role=?, expected_state=?, result_ref=?,
+                   receipt_json=?, receipt_expires_at=?, updated_at=? WHERE hop_id=?""",
+                (receipt["next_role"], receipt["expected_state"], receipt["result_ref"],
+                 _canonical_json(receipt), expires_at, now, hop_id),
+            )
+            inflight = db.execute("SELECT event_id,subscription_id FROM session_wakeup_inflight WHERE wakeup_id=?", (hop["wakeup_event_id"],)).fetchone()
+            if inflight is not None:
+                db.execute("UPDATE session_wakeup_inflight SET state='accepted', updated_at=? WHERE wakeup_id=?", (now, hop["wakeup_event_id"]))
+                db.execute("UPDATE event_deliveries SET status='delivered',last_status=200,next_attempt_at=0,lease_until=NULL,lease_token=NULL WHERE event_id=? AND subscription_id=?", (inflight["event_id"], inflight["subscription_id"]))
+            db.commit()
+        return dict(receipt)
+
     def _deliver_session_wakeup(
         self, row: Mapping[str, Any], event_data: Mapping[str, Any]
     ) -> bool:
@@ -2147,6 +2424,36 @@ class MCPEventsStore:
         created_at = datetime.fromtimestamp(
             row["created_at"], timezone.utc
         ).isoformat().replace("+00:00", "Z")
+        work_item_context = {"work_item_id": work_item_id}
+        if row["name"].startswith("chatgpt.work_item."):
+            if event_data.get("status") is not None:
+                work_item_context["status"] = event_data["status"]
+        if event_data.get("summary") is not None:
+            work_item_context["summary"] = event_data["summary"]
+
+        def nested_event_object(name):
+            value = event_data.get(name, {})
+            if value is None:
+                value = {}
+            if type(value) is not dict:
+                raise ValueError(name + " event context must be an object")
+            return {key: item for key, item in value.items() if item is not None}
+
+        execution_context = nested_event_object("execution")
+        if event_data.get("job_id") is not None and "job_id" in execution_context and event_data["job_id"] != execution_context["job_id"]:
+            raise ValueError("job_id correlation mismatch in wakeup event")
+        if event_data.get("job_id") is not None and "job_id" not in execution_context:
+            execution_context["job_id"] = event_data["job_id"]
+        if row["name"].startswith("chatgpt.job."):
+            if event_data.get("status") is not None:
+                if event_data["status"] not in {"queued", "running", "succeeded", "failed"}:
+                    raise ValueError("job event status is invalid")
+                execution_context.setdefault("status", event_data["status"])
+        # Optional null-valued fields are omitted, never serialized as a
+        # permissive nullable value into the closed nested protocol.
+        github_context = nested_event_object("github")
+        memory_context = nested_event_object("memory")
+        routing_context = nested_event_object("routing")
         payload = {
             "schema_version": wakeup.SCHEMA_VERSION,
             "wakeup_id": wakeup_id,
@@ -2155,23 +2462,35 @@ class MCPEventsStore:
             "event_type": row["name"],
             "source_event_type": row["name"],
             "created_at": created_at,
-            "work_item": {
-                "work_item_id": work_item_id,
-                "status": event_data.get("status"),
-                "summary": event_data.get("summary"),
-            },
-            "execution": event_data.get("execution") or {},
-            "github": event_data.get("github") or {},
-            "memory": event_data.get("memory") or {},
+            "work_item": work_item_context,
+            "execution": execution_context,
+            "github": github_context,
+            "memory": memory_context,
             "routing": {
-                **(event_data.get("routing") or {}),
+                **routing_context,
+                "target_role": row["target_role"],
                 "chain_depth": chain_depth + 1,
             },
-            "decision": event_data.get("decision") or {},
+            "decision": nested_event_object("decision"),
         }
+        try:
+            payload = wakeup.validate_wakeup_state(payload)
+        except (ValueError, TypeError):
+            self._finish_session_delivery(
+                row, status="dead", last_status=422, error_code="INVALID_WAKEUP_SCHEMA"
+            )
+            return False
 
         now = int(self.clock())
+        hop_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "so-wakeup-hop:" + wakeup_id))
+        delivery_id = event_id + ":" + subscription_id
+        execution = payload.get("execution") or {}
+        source_job_id = execution.get("job_id") if isinstance(execution, Mapping) else None
+        source_execution_attempt_id = execution.get("execution_attempt_id") if isinstance(execution, Mapping) else None
+        if source_job_id is not None and (type(source_job_id) is not str or not source_job_id.strip()):
+            raise ValueError("job_id correlation must be a non-empty string")
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute(
                 """INSERT INTO session_wakeup_inflight
                    (event_id, subscription_id, wakeup_id, state, created_at, updated_at)
@@ -2186,16 +2505,127 @@ class MCPEventsStore:
             ).fetchone()
             if inflight is None or inflight["wakeup_id"] != wakeup_id:
                 raise RuntimeError("session wakeup intent identity mismatch")
-            if inflight["state"] in ("sending", "accepted", "uncertain"):
+            hop_insert = db.execute(
+                """INSERT INTO so_wakeup_hops
+                   (hop_id, wakeup_event_id, event_id, causation_id, idempotency_key,
+                    work_item_id, delivery_id, target_role, chain_depth, execution_attempt_id, job_id, account,
+                    dispatch_state, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACCEPTED', ?, ?)
+                   ON CONFLICT(wakeup_event_id) DO NOTHING""",
+                (hop_id, wakeup_id, event_id, payload["causation_id"],
+                 wakeup.idempotency_key("session", wakeup_id, work_item_id, row["name"]),
+                 work_item_id, delivery_id, row["target_role"], payload["routing"]["chain_depth"],
+                 source_execution_attempt_id, source_job_id, row["target_account"], now, now),
+            )
+            created_new_hop = hop_insert.rowcount == 1
+            hop = db.execute(
+                "SELECT * FROM so_wakeup_hops WHERE wakeup_event_id=?", (wakeup_id,)
+            ).fetchone()
+            if hop is None or hop["hop_id"] != hop_id or hop["work_item_id"] != work_item_id:
+                raise RuntimeError("durable Hop identity mismatch")
+            prior = db.execute(
+                "SELECT * FROM so_wakeup_hops WHERE work_item_id=? AND hop_id<>? ORDER BY created_at DESC, hop_id DESC LIMIT 1",
+                (work_item_id, hop_id),
+            ).fetchone()
+            if prior is not None:
+                prior_reconciled = (
+                    prior["terminal_disposition"] is not None
+                    and prior["terminal_reason"]
+                    and prior["terminal_evidence_json"]
+                    and prior["session_create_state"] == "RECONCILED"
+                    and prior["session_send_state"] == "RECONCILED"
+                    and prior["receipt_json"] is not None
+                    and prior["receipt_expires_at"] is not None
+                    and prior["receipt_expires_at"] > prior["created_at"]
+                    and prior["receipt_expires_at"] > now
+                    and prior["execution_state"] in ("COMPLETED", "SAFE_TERMINATED", "NOT_STARTED")
+                    and prior["so_lease_state"] == "NO_STALE_WRITER"
+                    and prior["scheduler_lease_state"] == "NO_STALE_WRITER"
+                    and prior["publication_state"] in ("RECONCILED", "BLOCKED", "NOT_APPLICABLE")
+                    and prior["ci_state"] in ("RECONCILED", "NOT_APPLICABLE")
+                    and prior["github_reconciliation_state"] in ("RECONCILED", "NOT_APPLICABLE")
+                    and prior["work_item_version_verified"] == 1
+                    and prior["work_item_eligible"] == 1
+                    and prior["expected_work_item_version"] is not None
+                    and prior["objective_digest"]
+                    and prior["fresh_authority_available"] == 1
+                    and prior["eligibility_hold"] == 0
+                    and prior["publication_state"] != "BLOCKED"
+                    and prior["reconciliation_state"] == "RECONCILED"
+                    and (prior["candidate_sha"] is None or all(prior[k] for k in (
+                        "candidate_tree_sha", "changed_path_digest", "evidence_bundle_id",
+                        "evidence_bundle_digest", "verification_receipt_id", "verification_receipt_digest",
+                    )))
+                )
+                if prior_reconciled:
+                    try:
+                        wakeup.parse_decision_receipt(
+                            prior["receipt_json"],
+                            expected_wakeup_id=prior["wakeup_event_id"],
+                            expected_event_id=prior["event_id"],
+                            expected_work_item_id=prior["work_item_id"],
+                            target_role=prior["target_role"], chain_depth=prior["chain_depth"],
+                            now=now, expires_at=prior["receipt_expires_at"],
+                        )
+                    except (ValueError, TypeError):
+                        prior_reconciled = False
+                if not prior_reconciled:
+                    if created_new_hop:
+                        db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
+                    db.execute("UPDATE event_deliveries SET status='pending', attempts=MAX(0,attempts-1), last_status=461, next_attempt_at=?, lease_until=NULL, lease_token=NULL WHERE event_id=? AND subscription_id=? AND generation=? AND lease_token=?", (now + 3600, event_id, subscription_id, row["generation"], row["lease_token"]))
+                    db.commit()
+                    return False
+            if hop["dispatch_state"] in ("OUTCOME_UNKNOWN", "SENT", "SENT_WITH_LINK_ERROR", "FAILED_FINAL"):
                 return False
+            if hop["dispatch_state"] == "DISPATCHING":
+                db.execute("UPDATE so_wakeup_hops SET dispatch_state='OUTCOME_UNKNOWN', updated_at=? WHERE hop_id=?", (now, hop_id))
+                db.execute("UPDATE session_wakeup_inflight SET state='uncertain', updated_at=? WHERE wakeup_id=?", (now, wakeup_id))
+                return False
+            if int(hop["attempt_count"]) >= wakeup.MAX_ATTEMPTS:
+                db.execute("UPDATE so_wakeup_hops SET dispatch_state='FAILED_FINAL', updated_at=? WHERE hop_id=?", (now, hop_id))
+                return False
+            total_hops = db.execute("SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=?", (work_item_id,)).fetchone()[0]
+            if total_hops > self.max_hops_per_work_item:
+                quota_blocked = True
+            else:
+                quota_blocked = False
+            nonprogress = {"FAILED_EXECUTION", "EVIDENCE_REJECTED", "MANUAL_REVIEW_REQUIRED", "PUBLICATION_RECONCILIATION_BLOCKED"}
+            recent = db.execute(
+                "SELECT terminal_disposition FROM so_wakeup_hops WHERE work_item_id=? AND terminal_disposition IS NOT NULL ORDER BY created_at DESC, hop_id DESC LIMIT ?",
+                (work_item_id, self.max_consecutive_non_progress_hops),
+            ).fetchall()
+            if len(recent) == self.max_consecutive_non_progress_hops and all(item["terminal_disposition"] in nonprogress for item in recent):
+                quota_blocked = True
+            other_inflight = db.execute(
+                """SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=? AND hop_id<>?
+                   AND dispatch_state IN ('ACCEPTED','DISPATCHING','SENT','SENT_WITH_LINK_ERROR','OUTCOME_UNKNOWN','FAILED_FINAL')
+                   AND terminal_disposition IS NULL""",
+                (work_item_id, hop_id),
+            ).fetchone()[0]
+            if other_inflight >= self.max_inflight_hops_per_work_item:
+                quota_blocked = True
+            if quota_blocked:
+                if created_new_hop:
+                    db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
+                db.execute("UPDATE event_deliveries SET status='pending', attempts=MAX(0,attempts-1), last_status=461, next_attempt_at=?, lease_until=NULL, lease_token=NULL WHERE event_id=? AND subscription_id=? AND generation=? AND lease_token=?", (now + 3600, event_id, subscription_id, row["generation"], row["lease_token"]))
+                db.commit()
+                return False
+            if hop["dispatch_state"] == "CONFIRMED_NOT_SENT" and int(hop["attempt_count"]) >= wakeup.MAX_ATTEMPTS:
+                db.execute("UPDATE so_wakeup_hops SET dispatch_state='FAILED_FINAL', updated_at=? WHERE hop_id=?", (now, hop_id))
+                return False
+            db.execute(
+                "UPDATE so_wakeup_hops SET dispatch_state='DISPATCHING', attempt_count=attempt_count+1, updated_at=? WHERE hop_id=?",
+                (now, hop_id),
+            )
             db.execute(
                 """UPDATE session_wakeup_inflight SET state='sending', updated_at=?
                    WHERE event_id=? AND subscription_id=? AND state='prepared'""",
                 (now, event_id, subscription_id),
             )
+            db.commit()
 
         try:
-            wakeup.send_session_wakeup(
+            receipt = wakeup.send_session_wakeup(
                 payload,
                 work_item_id=work_item_id,
                 account=row["target_account"],
@@ -2206,8 +2636,13 @@ class MCPEventsStore:
             code = exc.code
             failure_time = int(self.clock())
             if code == wakeup.FAIL_RATE_LIMIT:
-                # Quota exhaustion is observable and paused, not terminal.
+                # Explicit rate-limit rejection proves no POST acceptance.
+                rate_limit_exhausted = int(row["attempts"]) >= MAX_DELIVERY_ATTEMPTS
                 with self._db() as db:
+                    db.execute(
+                        "UPDATE so_wakeup_hops SET dispatch_state=?, updated_at=? WHERE hop_id=?",
+                        ("FAILED_FINAL" if rate_limit_exhausted else "CONFIRMED_NOT_SENT", failure_time, hop_id),
+                    )
                     db.execute(
                         """UPDATE session_wakeup_inflight
                            SET state='prepared', last_error=?, updated_at=?
@@ -2216,12 +2651,13 @@ class MCPEventsStore:
                     )
                     db.execute(
                         """UPDATE event_deliveries
-                           SET status='pending', last_status=429, next_attempt_at=?,
+                           SET status=?, last_status=429, next_attempt_at=?,
                                lease_until=NULL, lease_token=NULL
                            WHERE event_id=? AND subscription_id=? AND generation=?
                              AND status='sending' AND lease_token=?""",
-                        (failure_time + 3600, event_id, subscription_id,
-                         row["generation"], row["lease_token"]),
+                        ("failed" if rate_limit_exhausted else "pending",
+                         0 if rate_limit_exhausted else failure_time + 3600,
+                         event_id, subscription_id, row["generation"], row["lease_token"]),
                     )
                 return False
 
@@ -2230,33 +2666,52 @@ class MCPEventsStore:
                 status_code = 401
             elif code == wakeup.FAIL_CONTENT_TOO_LARGE:
                 state, status_code = "dead", 413
-            elif code in (wakeup.FAIL_NOT_SENT, wakeup.FAIL_TIMEOUT):
-                # Only a conclusive NOT_SENT may be retried. A timeout without
-                # proof that no request was submitted remains uncertain.
-                if code == wakeup.FAIL_NOT_SENT:
-                    state, status_code = "pending", 599
-                else:
-                    state, status_code = "uncertain", 599
-            elif code in (wakeup.FAIL_IN_FLIGHT, wakeup.FAIL_TRUNCATED):
+            elif (code == wakeup.FAIL_NOT_SENT and exc.retryable) or (
+                exc.delivery_status == "CONFIRMED_NOT_SENT" and exc.retryable
+            ):
+                # A retry is permitted only after positive non-delivery evidence.
+                state, status_code = "pending", 599
+            elif code in (
+                wakeup.FAIL_TIMEOUT, wakeup.FAIL_IN_FLIGHT,
+                wakeup.FAIL_TRUNCATED, wakeup.FAIL_OUTCOME_UNKNOWN,
+            ):
                 state, status_code = "uncertain", 599
+            elif code == wakeup.FAIL_SENT_LINK_ERROR:
+                # The remote message exists; missing local correlation/reply
+                # evidence must never create another session.
+                state, status_code = "dead", 502
             elif not exc.retryable:
                 state, status_code = "dead", 422
             else:
-                state, status_code = "pending", 599
+                # Unknown failure classes are ambiguous by default. Do not
+                # convert them into permission for a second --new POST.
+                state, status_code = "uncertain", 599
 
+            attempts = int(row["attempts"])
+            exhausted = attempts >= MAX_DELIVERY_ATTEMPTS
+            hop_state = (
+                "OUTCOME_UNKNOWN" if state == "uncertain" else
+                "SENT_WITH_LINK_ERROR" if exc.delivery_status == "SENT_WITH_LINK_ERROR" or code == wakeup.FAIL_SENT_LINK_ERROR else
+                "FAILED_FINAL" if exhausted and state == "pending" else
+                "CONFIRMED_NOT_SENT" if state == "pending" else "FAILED_FINAL"
+            )
             with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    "UPDATE so_wakeup_hops SET dispatch_state=?, session_id=COALESCE(?, session_id), updated_at=? WHERE hop_id=?",
+                    (hop_state, getattr(exc, "session_id", None), failure_time, hop_id),
+                )
                 db.execute(
                     """UPDATE session_wakeup_inflight SET state=?, last_error=?, updated_at=?
                        WHERE event_id=? AND subscription_id=?""",
                     (state if state in ("dead", "uncertain") else "prepared",
                      code, failure_time, event_id, subscription_id),
                 )
-                attempts = int(row["attempts"])
-                exhausted = attempts >= MAX_DELIVERY_ATTEMPTS
                 delivery_state = (
                     "dead" if state == "dead" else
+                    "failed" if state == "uncertain" else
                     "failed" if exhausted and state == "pending" else
-                    "pending" if state == "pending" else "sending"
+                    "pending"
                 )
                 db.execute(
                     """UPDATE event_deliveries
@@ -2266,8 +2721,9 @@ class MCPEventsStore:
                          AND status='sending' AND lease_token=?""",
                     (
                         delivery_state, status_code,
-                        failure_time + min(3600, 2 ** attempts)
-                        if delivery_state == "pending" else 0,
+                        failure_time + wakeup.RETRY_BACKOFF_SECONDS[
+                            min(max(attempts - 1, 0), len(wakeup.RETRY_BACKOFF_SECONDS) - 1)
+                        ] if delivery_state == "pending" else 0,
                         row["lease_until"] if delivery_state == "sending" else None,
                         row["lease_token"] if delivery_state == "sending" else None,
                         event_id, subscription_id, row["generation"], row["lease_token"],
@@ -2276,7 +2732,21 @@ class MCPEventsStore:
             return False
 
         accepted_at = int(self.clock())
+        receipt_json = _canonical_json(dict(receipt))
+        receipt_expires_at = accepted_at + wakeup.DEFAULT_WAKEUP_RECEIPT_TTL_SECONDS
+        if receipt_expires_at <= now:
+            raise RuntimeError("wakeup receipt expiry must follow Hop creation")
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """UPDATE so_wakeup_hops SET dispatch_state='SENT', session_id=?,
+                   session_create_state='RECONCILED', session_send_state='RECONCILED',
+                   next_role=?, expected_state=?, result_ref=?, receipt_json=?,
+                   receipt_expires_at=?, updated_at=? WHERE hop_id=?""",
+                (getattr(receipt, "session_id", None), receipt.get("next_role"),
+                 receipt.get("expected_state"), receipt.get("result_ref"),
+                 receipt_json, receipt_expires_at, accepted_at, hop_id),
+            )
             db.execute(
                 """UPDATE session_wakeup_inflight SET state='accepted', updated_at=?
                    WHERE event_id=? AND subscription_id=?""",
