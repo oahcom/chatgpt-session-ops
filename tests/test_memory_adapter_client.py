@@ -483,7 +483,6 @@ class InvocationTestCase(MemoryAdapterClientTestCase):
             {
                 "work_item_id": self.work_item_id,
                 "query": "migration",
-                "session_id": None,
                 "limit": 10,
                 "threshold": 0.34,
             },
