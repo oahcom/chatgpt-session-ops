@@ -735,7 +735,7 @@ SO and MA have separate authority and contract-version responsibilities.
 
 The deployed SO client currently speaks MA contract v0.1. Its request envelope uses `contract_version = CONTRACT_VERSION`, and its implemented operations are `store` and `retrieve`.
 
-The deployed SO MCP server calls `MemoryAdapterClient.retrieve()` only. The client's `store()` method has no SO call site.
+The deployed SO MCP server calls `MemoryAdapterClient.retrieve()` for session context and `MemoryAdapterClient.store()` after a successful `work_item.finish` terminal-state commit. The `store()` call is bounded, best-effort persistence of deterministic WorkItem-finish evidence; it is not part of the terminal-state authorization or commit.
 
 MA v0.2 defines five operations:
 
@@ -753,7 +753,7 @@ A v0.2 client cannot assume that sending a v0.2 operation name inside a v0.1 env
 
 | Operation | Contract version | Ownership | Who may reject | SO behavior on rejection |
 |---|---|---|---|---|
-| `store` | v0.1 | MA owns memory persistence; SO supplies scoped content | SO client validation or MA v0.1 protocol validation | Current SO does not call this operation; any future use is optional context persistence and must not block WorkItem execution |
+| `store` | v0.1 | MA owns memory persistence; SO supplies scoped content | SO client validation or MA v0.1 protocol validation | Called only after `work_item.finish` successfully commits a terminal WorkItem transition; stores bounded, deterministic finish evidence on a best-effort basis; MA failure does not change the committed WorkItem state |
 | `retrieve` | v0.1 | MA owns retrieval; SO owns WorkItem/Session authorization and result consumption | SO rejects unauthorized scope or invalid returned scope; MA rejects invalid request | Current deployed context path may use retrieval; failure means no Memory context is added, not failure of the primary workflow |
 | `store_engineering_memory` | v0.2 | MA owns typed engineering-memory persistence; SO owns authorization and source provenance | MA v0.2 schema, operation, scope, and persistence validation; SO rejects unauthorized source/scope | `v1 planned / fail-closed`; do not call through the v0.1 client; skip optional memory persistence without blocking execution |
 | `retrieve_engineering_memory` | v0.2 | MA owns typed engineering-memory retrieval; SO owns WorkItem and caller authorization | MA v0.2 operation/schema/scope validation; SO independently validates every returned entry | `v1 planned / fail-closed`; no v0.1 fallback pretending to provide typed engineering memory; continue without this optional context |
@@ -797,9 +797,13 @@ This boundary is mandatory for v0.2 adoption and is `v1 planned / fail-closed` o
 
 ### 9.2 Current SO Memory behavior
 
-The current SO↔MA integration is Retrieve-only in practice.
+> 修订 2026-12-01：更正 v0.1 Memory Adapter 的当前调用事实。SO 除使用 `retrieve` 提供 session context 外，还会在 `work_item.finish` 成功提交终态后调用 `store`，以 best-effort 方式持久化有界、确定性的完成证据。该持久化不参与终态授权或提交；MA 失败不改变已提交的 WorkItem 状态，SO 与 MA 之间也不存在跨进程原子性。本修订不改变 v0.1 协议、v0.2 部署状态或生产门禁。
 
-SO calls `MemoryAdapterClient.retrieve()` and does not call `store()`.
+The current SO↔MA integration uses both v0.1 `retrieve` and v0.1 `store`, with distinct purposes and failure boundaries.
+
+SO calls `MemoryAdapterClient.retrieve()` for session context. It calls `MemoryAdapterClient.store()` only after `self.store.finish_work_item(...)` has successfully committed a terminal WorkItem transition. The finish path constructs bounded, deterministic evidence from the WorkItem ID, terminal status, and update timestamp; the corresponding `source_id` is `work-item-finish:<work_item_id>:<status>:<updated_at>`. Request IDs and retry counts do not participate in the evidence identity, so replay of the same committed finish evidence uses identical inputs.
+
+The MA receipt records persistence only. It is not an authorization credential and does not establish or alter the WorkItem terminal decision. A store failure produces a degraded persistence receipt and does not reverse the successful WorkItem finish. SO and MA do not share a cross-process atomic transaction.
 
 Before consuming retrieved data, SO authorizes the requested Session ID against the exact active Assignment ID/generation and WorkItem. It requests Adapter data filtered by exact WorkItem ID and Session ID and independently verifies every returned entry has that same pair.
 
@@ -1032,7 +1036,7 @@ The following checks apply directly to the current `main` implementation and mus
 - Event delivery retains its five-attempt limit, 30-second lease, and 7–90-day TTL bounds.
 - A revoked subscription or HTTP 410 marks delivery failed and records `last_status=410`.
 - `work_item.submit` remains disabled by default and is not exposed as an enabled public submission capability unless its explicit feature flag is enabled.
-- The current MA client remains pinned to v0.1 and the only deployed MA call site remains `retrieve()`.
+- The current MA client remains pinned to v0.1; deployed SO call sites use `retrieve()` for session context and `store()` only for best-effort WorkItem-finish evidence after a successful terminal-state commit.
 
 ## 11. Production gates and current disposition
 
@@ -1063,7 +1067,7 @@ The following current behavior is authoritative:
 - the five-event catalog and webhook-only delivery;
 - single-channel event outbox, unique `event_key`, required-event-key trigger, delivery generation, retry/lease/TTL bounds, and 410 handling;
 - `work_item.submit` default-disabled and fail-closed behavior;
-- SO MA client contract v0.1 with `store` and `retrieve` methods, of which only `retrieve` has a deployed SO call site.
+- SO MA client contract v0.1 with deployed `retrieve` for session context and deployed `store` for bounded, best-effort WorkItem-finish evidence after a successful `work_item.finish` terminal-state commit.
 
 These implemented facts are not evidence that v1 WorkItemSpec, Assignment, role/capability, evidence-gated Acceptance, or v0.2 MA consumption has shipped.
 
