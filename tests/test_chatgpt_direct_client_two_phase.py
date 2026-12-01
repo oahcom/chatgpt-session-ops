@@ -322,3 +322,128 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 self.assertEqual(res["response_chars"], len(full_code.strip()))
         finally:
             client.stop()
+
+    def test_async_harvest_recovers_inflated_legacy_base_asst_count_via_submitted_at(self):
+        from datetime import datetime, timezone
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=2,
+            allow_multi_worker=True,
+            enable_async_harvest=False,
+        )
+        conv_id = "00000000-0000-4000-8000-000000000088"
+        client._store_owner(conv_id, "t1", "p1", "acct3")
+        now_dt = datetime.now(timezone.utc)
+        now_epoch = now_dt.timestamp()
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        job_id = "cgj_00000000-0000-4000-8000-000000000088"
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id, tenant_id, principal_id, operation, idempotency_key,
+                       status, conversation_id, requested_account, resolved_account,
+                       created_at, started_at, phase, submitted_at, base_asst_count, harvest_attempts
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id, "t1", "p1", "session.send", "44444444-4444-4444-8444-444444444444",
+                    "running", conv_id, "acct3", "acct3",
+                    now_iso, now_iso, "harvesting", now_iso, 13, 0,
+                ),
+            )
+
+        def _get_row():
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                return conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+        snap_old = json.dumps({
+            "mapping": {
+                "n1": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "create_time": now_epoch - 30.0,
+                        "content": {"content_type": "text", "parts": ["older reply"]},
+                    }
+                }
+            }
+        })
+        snap_new = json.dumps({
+            "mapping": {
+                "n1": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "create_time": now_epoch - 30.0,
+                        "content": {"content_type": "text", "parts": ["older reply"]},
+                    }
+                },
+                "n2": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "create_time": now_epoch + 5.0,
+                        "content": {"content_type": "text", "parts": ["fresh completed reply"]},
+                    }
+                },
+            }
+        })
+        try:
+            snaps = [snap_old, snap_new]
+            def fake_api(account="acct3"):
+                raw = snaps.pop(0)
+                return SimpleNamespace(
+                    account=account,
+                    live_tail_once=lambda cid, timeout=90: (None, raw, 200, None),
+                    last_status=200,
+                    last_failure_status=None,
+                )
+            with patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api):
+                client._harvest_one(_get_row())
+                r1 = _get_row()
+                self.assertEqual(r1["status"], "running")
+
+                client._harvest_one(r1)
+                r2 = _get_row()
+                self.assertEqual(r2["status"], "succeeded")
+                self.assertEqual(json.loads(r2["result_json"])["response_chars"], len("fresh completed reply"))
+        finally:
+            client.stop()
+
+    def test_create_chat_rotating_skips_lock_busy_account_and_rotates(self):
+        import scripts.chatgpt_send as cli
+        prompt_file = self.root / "prompt.txt"
+        prompt_file.write_text("ping", encoding="utf-8")
+        seen = []
+
+        def fake_attempt(st, name, pf, attempts, thinking=None, work_item_context=None):
+            seen.append(name)
+            if name == "acct1":
+                raise cli.LockTimeout("busy acct1")
+            return 200, "conv-acct3-ok"
+
+        result_out = {}
+        with patch.object(cli, "BASE", str(self.runtime_dir)), \
+             patch.object(cli, "AUTH_BASE", str(self.root)), \
+             patch.object(cli, "ROTATION_FILE", str(self.runtime_dir / "account-rotation.json")), \
+             patch.object(cli, "_attempt_create", side_effect=fake_attempt), \
+             patch.object(cli, "_mark_success") as mock_mark:
+            code = cli.create_chat_rotating(
+                str(prompt_file),
+                result_out=result_out,
+                primary_pool=("acct1", "acct3"),
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen, ["acct1", "acct3"])
+        self.assertEqual(result_out.get("account"), "acct3")
+        self.assertEqual(result_out.get("conversation_id"), "conv-acct3-ok")
+        self.assertEqual(mock_mark.call_count, 1)

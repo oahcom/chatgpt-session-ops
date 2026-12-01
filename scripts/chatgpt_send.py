@@ -9842,16 +9842,31 @@ def create_chat_rotating(
         flush=True,
     )
 
-    for name in plan:
-        if work_item_context is None:
-            status, conv = _attempt_create(
-                st, name, prompt_file, attempts, thinking_requested
-            )
-        else:
-            status, conv = _attempt_create(
-                st, name, prompt_file, attempts, thinking_requested,
-                work_item_context=work_item_context,
-            )
+    for idx, name in enumerate(plan):
+        try:
+            if work_item_context is None:
+                status, conv = _attempt_create(
+                    st, name, prompt_file, attempts, thinking_requested
+                )
+            else:
+                status, conv = _attempt_create(
+                    st, name, prompt_file, attempts, thinking_requested,
+                    work_item_context=work_item_context,
+                )
+        except LockTimeout as exc:
+            if idx + 1 < len(plan):
+                print(
+                    "rotate: %s 提交锁忙，跳过并尝试下一账号（%s）" % (name, exc),
+                    flush=True,
+                )
+                outcomes[name] = "LOCK_BUSY"
+                attempts.append({
+                    "account": name,
+                    "status": "LOCK_BUSY",
+                    "detail": str(exc),
+                })
+                continue
+            raise
         outcomes[name] = status
 
         if status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED":

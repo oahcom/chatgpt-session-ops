@@ -4303,12 +4303,28 @@ class ChatGPTDirectClient:
                 )
                 return
             if status == 200 and raw:
-                asst_msgs, complete = self._extract_completed_assistant_replies(
+                timed_msgs, complete = self._extract_completed_assistant_replies_with_times(
                     raw, require_complete=True
                 )
                 base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
-                if complete and asst_msgs and (base_asst_count is None or len(asst_msgs) > int(base_asst_count)):
-                    reply = asst_msgs[-1]
+                count_matched = (
+                    base_asst_count is None
+                    or len(timed_msgs) > int(base_asst_count)
+                )
+                time_matched = False
+                if not count_matched and timed_msgs:
+                    submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
+                    if submitted_raw:
+                        try:
+                            sub_dt = datetime.fromisoformat(str(submitted_raw).replace("Z", "+00:00"))
+                            if sub_dt.tzinfo is None:
+                                sub_dt = sub_dt.replace(tzinfo=timezone.utc)
+                            if timed_msgs[-1][0] > sub_dt.timestamp():
+                                time_matched = True
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                if complete and timed_msgs and (count_matched or time_matched):
+                    reply = timed_msgs[-1][1]
                     result = {
                         "conversation_id": conversation_id,
                         "account": account,
@@ -4353,6 +4369,14 @@ class ChatGPTDirectClient:
     def _extract_completed_assistant_replies(
         self, raw: str, *, require_complete: bool = True
     ) -> tuple[list[str], bool]:
+        timed, complete = self._extract_completed_assistant_replies_with_times(
+            raw, require_complete=require_complete
+        )
+        return [txt for _ctime, txt in timed], complete
+
+    def _extract_completed_assistant_replies_with_times(
+        self, raw: str, *, require_complete: bool = True
+    ) -> tuple[list[tuple[float, str]], bool]:
         """Return completed, user-facing assistant replies from a conversation snapshot.
 
         Streaming snapshots from ChatGPT expose an assistant node with
@@ -4374,7 +4398,7 @@ class ChatGPTDirectClient:
             # Preserve mock/unit-test compatibility when _scan_mapping is patched
             # with synthetic non-mapping or empty-mapping raw payloads.
             fallback = [
-                txt for _mid, role, txt in rows
+                (0.0, txt) for _mid, role, txt in rows
                 if role == "assistant" and isinstance(txt, str)
             ]
             return fallback, bool(complete)
@@ -4419,7 +4443,7 @@ class ChatGPTDirectClient:
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
             completed.append((ctime, text))
         completed.sort(key=lambda item: item[0])
-        return [txt for _ctime, txt in completed], bool(complete)
+        return completed, bool(complete)
 
     def _run_operation(self, row):
         if row["operation"] == "work_item.submit.v1":
