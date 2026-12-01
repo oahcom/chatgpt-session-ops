@@ -5538,6 +5538,7 @@ class ChatGPTAPI:
         sink = []
         self.last_partial_path = None
         self.last_partial_bytes = 0
+        self.last_failure_retry_after = None
         try:
             with self._opener.open(rq, timeout=timeout) as resp:
                 # Persist acceptance evidence at the HTTP response-header
@@ -5570,6 +5571,10 @@ class ChatGPTAPI:
             text = rraw.decode("utf-8", "replace")[:300]
             self.last_body = text
             self.last_status = e.code
+            if e.code == 429:
+                self.last_failure_retry_after = _as_float(
+                    self.last_headers.get("retry-after"), None
+                )
             return e.code, text
         except http.client.IncompleteRead as e:
             # 流被截断（实测：思考模式单条 SSE 可达 23MB，隧道中途断流）。
@@ -8743,14 +8748,25 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
         )
     from src.session_ops.authority import validate_conversation_id
 
-    def _get_retry_delay(retry_index):
-        delay = (1.0, 2.0, 4.0)[retry_index]
+    def _extract_retry_after():
         try:
             retry_after = float(getattr(api, "last_failure_retry_after", None))
-            if math.isfinite(retry_after):
-                delay = max(delay, min(10.0, max(0.0, retry_after)))
+            if math.isfinite(retry_after) and retry_after >= 0.0:
+                return retry_after
         except (TypeError, ValueError, OverflowError):
             pass
+        headers = getattr(api, "last_headers", None)
+        if isinstance(headers, dict):
+            parsed = _as_float(headers.get("retry-after"), None)
+            if parsed is not None and math.isfinite(parsed) and parsed >= 0.0:
+                return parsed
+        return None
+
+    def _get_retry_delay(retry_index):
+        delay = (1.0, 2.0, 4.0)[retry_index]
+        retry_after = _extract_retry_after()
+        if retry_after is not None:
+            delay = max(delay, min(10.0, max(0.0, retry_after)))
         return delay
 
     def _is_retryable_get_status(status):
@@ -8777,9 +8793,15 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
                 break
             time.sleep(_get_retry_delay(retry_index))
         if list_status != 200 or detail:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "conversation list is incomplete during session.create reconciliation", True
+            err = WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "conversation list is incomplete during session.create reconciliation",
+                True,
+                status=list_status,
             )
+            if list_status == 429:
+                err.retry_after = _extract_retry_after()
+            raise err
         try:
             submitted_epoch = datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
         except (TypeError, ValueError, OverflowError) as exc:
@@ -8833,9 +8855,15 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
                 break
             time.sleep(_get_retry_delay(retry_index))
         if status != 200:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "candidate conversation GET failed during session.create reconciliation", True
+            err = WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "candidate conversation GET failed during session.create reconciliation",
+                True,
+                status=status,
             )
+            if status == 429:
+                err.retry_after = _extract_retry_after()
+            raise err
         if getattr(api, "account", None) != account:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during session.create reconciliation", True

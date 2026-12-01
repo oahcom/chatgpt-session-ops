@@ -706,5 +706,330 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         )
 
 
+class TestSessionCreate429HarvestDeferral(ClientTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = self.make_client(enable_async_harvest=True)
+        self.client._jitter_fn = lambda _low, _high: 2.0
+
+    def insert_submitted_create_job(
+        self,
+        *,
+        job_id="job-create-429",
+        attempt_id="sca_11111111111111111111111111111111",
+        account="acct1",
+        conv_id=CONV_ID,
+        phase="submitting",
+        submitted_at=None,
+    ):
+        submitted_at = submitted_at or (
+            datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        prompts_dir = self.runtime / "prompts"
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = prompts_dir / f"{uuid.uuid4().hex}.txt"
+        prompt_file.write_text(PROMPT, encoding="utf-8")
+        with self.client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, conversation_id,
+                    requested_account, resolved_account, prompt_path,
+                    created_at, started_at, submitted_at, harvest_after,
+                    harvest_attempts, phase, outcome_unknown,
+                    active_attempt_id
+                ) VALUES (
+                    ?, 't1', 'p1', 'session.create',
+                    ?, 'running', ?, ?, ?, ?,
+                    ?, ?, ?, ?, 0, ?, 0, NULL
+                )""",
+                (
+                    job_id,
+                    f"key-{job_id}",
+                    conv_id,
+                    account,
+                    account,
+                    str(prompt_file),
+                    submitted_at,
+                    submitted_at,
+                    submitted_at,
+                    submitted_at,
+                    phase,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts(attempt_id, job_id, created_at) "
+                "VALUES (?, ?, ?)",
+                (attempt_id, job_id, submitted_at),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?",
+                (attempt_id, job_id),
+            )
+            conn.execute(
+                """INSERT INTO chatgpt_session_create_receipts (
+                    attempt_id, job_id, tenant_id, principal_id,
+                    requested_account, account, state, user_message_id,
+                    submitted_at, http_status, created_at
+                ) VALUES (?, ?, 't1', 'p1', ?, ?, 'SUBMITTED', ?, ?, 200, ?)""",
+                (
+                    attempt_id,
+                    job_id,
+                    account,
+                    account,
+                    USER_MESSAGE_ID,
+                    submitted_at,
+                    submitted_at,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+        return row, prompt_file
+
+    def test_reconcile_defers_immediately_when_account_in_harvest_cooldown(self):
+        row, _prompt = self.insert_submitted_create_job(conv_id=None)
+        self.client._harvest_account_cooldowns["acct1"] = time.time() + 90.0
+        with patch.object(self.client._cli, "reconcile_session_create") as mock_reconcile:
+            result = self.client._reconcile_session_create(
+                row, conversation_id=CONV_ID
+            )
+            mock_reconcile.assert_not_called()
+
+        self.assertTrue(result["_harvest_pending"])
+        self.assertEqual(result["conversation_id"], CONV_ID)
+        self.assertEqual(result["account"], "acct1")
+
+    def test_reconcile_429_records_cooldown_and_defers_to_harvest(self):
+        row, _prompt = self.insert_submitted_create_job(conv_id=None)
+        err = WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN",
+            "candidate conversation GET failed during session.create reconciliation",
+            True,
+            status=429,
+        )
+        err.retry_after = 24.0
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(
+            self.client._cli, "load_prompt_text", return_value=PROMPT
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", side_effect=err
+        ):
+            result = self.client._reconcile_session_create(
+                row, conversation_id=CONV_ID
+            )
+
+        self.assertTrue(result["_harvest_pending"])
+        self.assertEqual(result["conversation_id"], CONV_ID)
+        self.assertEqual(result["account"], "acct1")
+        self.assertGreater(
+            self.client._harvest_account_cooldowns["acct1"],
+            time.time(),
+        )
+        self.assertEqual(
+            self.client._harvest_account_429_strikes["acct1"], 1
+        )
+
+    def test_reconcile_non_429_still_fails_closed_outcome_unknown(self):
+        row, _prompt = self.insert_submitted_create_job(conv_id=None)
+        err = WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN",
+            "candidate conversation GET failed during session.create reconciliation",
+            True,
+            status=404,
+        )
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(
+            self.client._cli, "load_prompt_text", return_value=PROMPT
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", side_effect=err
+        ):
+            with self.assertRaises(Exception) as raised:
+                self.client._reconcile_session_create(row, conversation_id=CONV_ID)
+        self.assertEqual(getattr(raised.exception, "code", None), "OUTCOME_UNKNOWN")
+
+    def test_harvest_one_finalizes_deferred_session_create(self):
+        row, prompt_file = self.insert_submitted_create_job(
+            phase="harvesting", conv_id=CONV_ID
+        )
+        archive_file = self.runtime / "reply-create.md"
+        archive_file.write_text("verified reply", encoding="utf-8")
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(
+            self.client._cli, "load_prompt_text", return_value=PROMPT
+        ), patch.object(
+            self.client._cli,
+            "reconcile_session_create",
+            return_value={
+                "conversation_id": CONV_ID,
+                "account": "acct1",
+                "response_chars": 14,
+                "reply_state": "captured",
+                "archive_path": str(archive_file),
+                "archive_sha256": "a" * 64,
+                "archive_size": 14,
+            },
+        ):
+            self.client._harvest_one(row)
+
+        with self.client._connect() as conn:
+            job = conn.execute(
+                "SELECT status, phase, conversation_id, resolved_account, prompt_path "
+                "FROM chatgpt_jobs WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state, conversation_id FROM chatgpt_session_create_receipts "
+                "WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(job["phase"], "completed")
+        self.assertEqual(job["conversation_id"], CONV_ID)
+        self.assertEqual(job["resolved_account"], "acct1")
+        self.assertIsNone(job["prompt_path"])
+        self.assertFalse(prompt_file.exists())
+        self.assertEqual(receipt["state"], "FINALIZED")
+        self.assertEqual(receipt["conversation_id"], CONV_ID)
+
+    def test_harvest_one_reschedules_when_session_create_hits_429_again(self):
+        row, _prompt = self.insert_submitted_create_job(
+            phase="harvesting", conv_id=CONV_ID
+        )
+        err = WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN",
+            "candidate conversation GET failed during session.create reconciliation",
+            True,
+            status=429,
+        )
+        err.retry_after = 24.0
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(
+            self.client._cli, "load_prompt_text", return_value=PROMPT
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", side_effect=err
+        ):
+            self.client._harvest_one(row)
+
+        with self.client._connect() as conn:
+            job = conn.execute(
+                "SELECT status, phase, harvest_after FROM chatgpt_jobs WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["phase"], "harvesting")
+        self.assertEqual(receipt["state"], "SUBMITTED")
+        scheduled = datetime.fromisoformat(
+            job["harvest_after"].replace("Z", "+00:00")
+        ).timestamp()
+        self.assertGreater(
+            scheduled, self.client._harvest_account_cooldowns["acct1"]
+        )
+
+    def test_harvest_one_timeout_marks_session_create_and_receipt_outcome_unknown(self):
+        old_submitted = (
+            datetime.now(timezone.utc) - timedelta(seconds=1900)
+        ).isoformat().replace("+00:00", "Z")
+        row, _prompt = self.insert_submitted_create_job(
+            phase="harvesting", conv_id=CONV_ID, submitted_at=old_submitted
+        )
+
+        self.client._harvest_one(row)
+
+        with self.client._connect() as conn:
+            job = conn.execute(
+                "SELECT status, outcome_unknown, error_json FROM chatgpt_jobs WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "failed")
+        self.assertEqual(job["outcome_unknown"], 1)
+        self.assertEqual(json.loads(job["error_json"])["code"], "OUTCOME_UNKNOWN")
+        self.assertEqual(receipt["state"], "OUTCOME_UNKNOWN")
+
+    def test_auto_create_avoids_accounts_in_harvest_cooldown(self):
+        row, _prompt = self.insert_submitted_create_job(
+            job_id="job-create-auto",
+            attempt_id="sca_22222222222222222222222222222222",
+            account="auto",
+            conv_id=None,
+        )
+        self.client._harvest_account_cooldowns["acct1"] = time.time() + 120.0
+        observed_pools = []
+
+        def fake_create_chat_rotating(
+            _prompt_path,
+            *,
+            result_out=None,
+            work_item_context=None,
+            account=None,
+            primary_pool=None,
+        ):
+            observed_pools.append(list(primary_pool or []))
+            result_out.update({
+                "terminal_cause": "SUCCESS",
+                "conversation_id": CONV_ID,
+                "account": "acct2",
+                "outcomes": {"acct2": 200},
+                "attempts": [{"account": "acct2", "status": 200}],
+            })
+            return 0
+
+        self.client._validate_create_account = Mock(
+            return_value=["acct1", "acct2"]
+        )
+        with patch.object(
+            self.client._cli, "create_chat_rotating", new=fake_create_chat_rotating
+        ), patch.object(
+            self.client,
+            "_reconcile_session_create",
+            return_value={"conversation_id": CONV_ID, "account": "acct2"},
+        ):
+            result = self.client._run_operation(row)
+
+        self.assertEqual(observed_pools, [["acct2"]])
+        self.assertEqual(result["account"], "acct2")
+
+    def test_reconcile_extracts_retry_after_from_last_headers_and_attaches_429_status(self):
+        api = SimpleNamespace(
+            account="acct1",
+            is_anon=False,
+            last_failure_retry_after=None,
+            last_headers={},
+            req=Mock(),
+            list_conversations=Mock(),
+            harvest_mapping_checked=Mock(return_value=("verified reply", True)),
+            save_reply=Mock(return_value="/tmp/archived-reply.txt"),
+        )
+
+        def get_429(*_args, **_kwargs):
+            api.last_headers = {"retry-after": "24"}
+            return 429, '{"detail":"Too many requests"}'
+
+        api.req.side_effect = get_429
+
+        with patch.object(chatgpt_send.time, "sleep") as sleep:
+            with self.assertRaises(WorkItemSubmitEvidenceError) as raised:
+                chatgpt_send.reconcile_session_create(
+                    api,
+                    "prompt.txt",
+                    PROMPT,
+                    USER_MESSAGE_ID,
+                    SUBMITTED_AT,
+                    conversation_id=CONV_ID,
+                )
+
+        self.assertEqual(raised.exception.code, "OUTCOME_UNKNOWN")
+        self.assertEqual(raised.exception.status, 429)
+        self.assertEqual(getattr(raised.exception, "retry_after", None), 24.0)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list],
+            [10.0, 10.0, 10.0],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
