@@ -1,11 +1,16 @@
 import os
 import io
+import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
 from scripts import chatgpt_send as send
+
+# unittest discover imports all test modules before running test methods, so
+# retain the real class even if another test later patches send.ChatGPTAPI.
+_CHATGPT_API_CLASS = send.ChatGPTAPI
 
 
 PRIMARY = "http://127.0.0.1:7897"
@@ -15,6 +20,16 @@ FALLBACK_2 = "socks5h://127.0.0.1:1080"
 
 class ProxyFailoverTests(unittest.TestCase):
     def setUp(self):
+        rotation_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(rotation_tmp.cleanup)
+        rotation_patcher = mock.patch.object(
+            send,
+            "ROTATION_FILE",
+            os.path.join(rotation_tmp.name, "account-rotation.json"),
+        )
+        rotation_patcher.start()
+        self.addCleanup(rotation_patcher.stop)
+
         send._proxy_cooldown_reset()
         self.env = mock.patch.dict(os.environ, {}, clear=True)
         self.env.start()
@@ -97,7 +112,7 @@ class ProxyFailoverTests(unittest.TestCase):
         })
         with mock.patch.object(send, "_proxy_alive", return_value=(True, "")):
             with mock.patch.object(send, "build_opener_for"):
-                api = send.ChatGPTAPI.__new__(send.ChatGPTAPI)
+                api = object.__new__(_CHATGPT_API_CLASS)
                 api.proxy = PRIMARY
                 api._opener = None
                 selected = api.repair_proxy()
@@ -189,7 +204,7 @@ class ProxyFailoverTests(unittest.TestCase):
                 send.resolve_proxy_info(refresh=True)
 
             with mock.patch.object(send, "build_opener_for"):
-                api = send.ChatGPTAPI.__new__(send.ChatGPTAPI)
+                api = object.__new__(_CHATGPT_API_CLASS)
                 api.proxy = secret_url
                 api._opener = None
                 api.repair_proxy()
