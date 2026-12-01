@@ -31,6 +31,7 @@ from src.session_ops.sqlite_security import (
     prepare_private_sqlite_path,
     secure_sqlite_artifacts,
 )
+from src.session_ops.reconciliation import ensure_schema as ensure_reconciliation_schema
 
 _LOGGER = logging.getLogger("so-mcp.chatgpt-direct")
 
@@ -1389,6 +1390,10 @@ class ChatGPTDirectClient:
                         except OSError as exc:
                             logger.warning("prompt_cleanup_failed job_id=%s stage=startup_recovery exc=%s", stale["job_id"], type(exc).__name__)
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation NOT IN ('work_item.submit.v1','session.create')")
+            # Additive Phase 2B tables.  Keep this after chatgpt_jobs exists and
+            # before the connection is released; CREATE IF NOT EXISTS makes
+            # startup/restart migration idempotent.
+            ensure_reconciliation_schema(conn)
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -2886,7 +2891,7 @@ class ChatGPTDirectClient:
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             receipt = conn.execute(
-                "SELECT r.state,r.user_message_id,r.submitted_at,r.http_status,j.status,j.operation "
+                "SELECT r.state,r.user_message_id,r.submitted_at,r.http_status,r.account,r.conversation_id,j.status,j.operation "
                 "FROM chatgpt_work_item_submit_receipts r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
                 "WHERE r.job_id=? AND r.attempt_id=?",
@@ -2901,6 +2906,12 @@ class ChatGPTDirectClient:
             if receipt["submitted_at"] is not None:
                 if receipt["http_status"] != http_status:
                     raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint changed")
+                conn.execute(
+                    "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
+                    "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                    "VALUES(?,?,?,?,200,'pending',?,?)",
+                    (job_id, receipt["account"], user_message_id, receipt["submitted_at"], receipt["submitted_at"], _now()),
+                )
                 conn.execute("COMMIT")
                 return {
                     "attempt_id": attempt_id, "job_id": job_id,
@@ -2914,6 +2925,16 @@ class ChatGPTDirectClient:
             )
             if changed.rowcount != 1:
                 raise SessionOpsError("CONFLICT", "WorkItem acceptance checkpoint was concurrently consumed")
+            conn.execute(
+                "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING' WHERE job_id=? AND status='running'",
+                (job_id,),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_job_reconciliations "
+                "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                "VALUES(?,?,?, ?,200,'pending',?,?)",
+                (job_id, receipt["account"], user_message_id, submitted_at, submitted_at, _now()),
+            )
             conn.execute("COMMIT")
             return {
                 "attempt_id": attempt_id, "job_id": job_id,
@@ -4271,12 +4292,24 @@ class ChatGPTDirectClient:
             if receipt["submitted_at"]:
                 if receipt["http_status"] != http_status:
                     raise SessionOpsError("CONFLICT", "session.create acceptance checkpoint changed")
+                submitted_at = receipt["submitted_at"]
             else:
+                submitted_at = _now()
                 conn.execute(
                     "UPDATE chatgpt_session_create_receipts SET state='SUBMITTED',submitted_at=?,http_status=? "
                     "WHERE job_id=? AND attempt_id=COALESCE(?,(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)) AND state='POST_STARTED' AND submitted_at IS NULL",
-                    (_now(), http_status, job_id, attempt_id, job_id),
+                    (submitted_at, http_status, job_id, attempt_id, job_id),
                 )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING' WHERE job_id=? AND status='running'",
+                (job_id,),
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
+                "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
+                "VALUES(?,?,?, ?,200,'pending',?,?)",
+                (job_id, account, user_message_id, submitted_at, submitted_at, _now()),
+            )
             conn.execute("COMMIT")
 
     def _get_account_submit_lock(self, account: str):
