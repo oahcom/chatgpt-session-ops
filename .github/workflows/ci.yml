@@ -32,6 +32,14 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Enforce pinned MA main and vendored contract provenance
+        shell: bash
+        env:
+          MA_TOKEN: ${{ secrets.MA_CHECKOUT_TOKEN }}
+        run: |
+          set -euo pipefail
+          python integration/cross_repo_contract/check_ma_contract_freshness.py
+
       # scripts/extract_auth.py imports `cdp` at module scope from an out-of-repo
       # WorkBuddy skill directory. A hardening test imports extract_auth only to
       # compare cookie-domain semantics; it never opens a connection.
