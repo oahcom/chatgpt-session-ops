@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import random
 import sqlite3
 import tempfile
 import threading
@@ -147,7 +148,16 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         client.database_path = self.so_db
         client._db_lock = threading.RLock()
         client.memory_adapter_command = self.command
+        client._locks_guard = threading.Lock()
+        client._harvest_rate_limit_lock = threading.Lock()
+        client._harvest_get_locks = {}
         client._harvest_account_cooldowns = {}
+        client._harvest_account_last_get = {}
+        client._harvest_account_429_strikes = {}
+        client._harvest_account_429_generations = {}
+        client._harvest_account_min_interval_seconds = 0.0
+        client._harvest_initial_delay_seconds = 0.0
+        client._jitter_fn = random.uniform
         api = SimpleNamespace(live_tail_once=lambda *a, **k: (None, 'raw', 200, None))
         client._cli = SimpleNamespace(ChatGPTAPI=lambda **k: api,
             _scan_mapping=lambda raw: ([('assistant-1','assistant',self.content)], True))
