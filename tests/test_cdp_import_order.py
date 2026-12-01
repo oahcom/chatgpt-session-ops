@@ -151,9 +151,13 @@ class TestCdpResolution(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="p2a-cdp-")
         self._old_env = os.environ.get("CHATGPT_CDP_DIR")
         self._old_path = list(sys.path)
+        self._old_cdp = sys.modules.get("cdp")
+        self._had_cdp = "cdp" in sys.modules
 
     def tearDown(self):
         sys.modules.pop("cdp", None)
+        if self._had_cdp:
+            sys.modules["cdp"] = self._old_cdp
         sys.path[:] = self._old_path
         if self._old_env is None:
             os.environ.pop("CHATGPT_CDP_DIR", None)
@@ -186,12 +190,37 @@ class TestCdpResolution(unittest.TestCase):
             class CDPClient(object):
                 pass
         """)
-        mod = _load("extract_auth")
-        with self.assertRaises(mod.CdpUnavailable) as ctx:
-            mod._cdp_client()
-        msg = str(ctx.exception)
-        self.assertIn("内部依赖缺失", msg)
-        self.assertNotIn("CDP_UNAVAILABLE", msg)
+        for name in MODULES:
+            with self.subTest(module=name):
+                sys.modules.pop("cdp", None)
+                mod = _load(name)
+                with self.assertRaises(mod.CdpUnavailable) as ctx:
+                    mod._cdp_client()
+                msg = str(ctx.exception)
+                self.assertIn("内部依赖缺失", msg)
+                self.assertIn("dependency_that_does_not_exist_xyz", msg)
+                self.assertNotIn("CDP_UNAVAILABLE", msg)
+
+    def test_cdp_import_initialization_failure_is_distinguished(self):
+        """cdp 存在但导入初始化失败：两个模块都必须报告完整初始化错误。"""
+        self._write_cdp("""
+            raise RuntimeError("boom-at-import")
+            class CDPClient(object):
+                pass
+        """)
+        expected = "CDP 模块初始化失败：RuntimeError: boom-at-import"
+        for name in MODULES:
+            with self.subTest(module=name):
+                sys.modules.pop("cdp", None)
+                mod = _load(name)
+                with self.assertRaises(mod.CdpUnavailable) as ctx:
+                    mod._cdp_client()
+                msg = str(ctx.exception)
+                self.assertEqual(msg, expected)
+                self.assertIn("RuntimeError: boom-at-import", msg)
+                self.assertIn("初始化失败", msg)
+                self.assertNotIn("CDP_UNAVAILABLE", msg)
+                self.assertNotIn("内部依赖缺失", msg)
 
 
 class TestCliSurface(unittest.TestCase):
