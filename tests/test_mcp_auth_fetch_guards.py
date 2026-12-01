@@ -462,29 +462,26 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             pinned_ip="93.184.216.34",
             port=443,
             timeout=1.0,
-            total_timeout=0.15,
+            total_timeout=1.0,
             context=_FakeTLSContext(),
         )
         try:
-            with patch(
-                "src.session_ops.mcp_auth.socket.socket",
-                return_value=pinned_socket,
-            ):
-                connection.connect()
             # http.client clears HTTPSConnection.sock after handing a
             # close-delimited body to HTTPResponse. Keep a body reader active
             # to prove the watchdog retains an independent socket reference.
             body_reader = pinned_socket.makefile("rb")
-            connection.sock = None
             peer.settimeout(0.2)
             sent = []
             stop = threading.Event()
             reader_finished = threading.Event()
+            first_send = threading.Event()
 
             def read_response_body():
                 try:
                     while body_reader.read(1):
                         pass
+                except OSError:
+                    pass
                 finally:
                     reader_finished.set()
 
@@ -493,6 +490,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
                     try:
                         peer.send(b"x")
                         sent.append(1)
+                        first_send.set()
                     except OSError:
                         return
                     time.sleep(0.01)
@@ -501,19 +499,25 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             reader = threading.Thread(target=read_response_body, daemon=True)
             reader.start()
             sender.start()
-            time.sleep(0.04)
+            self.assertTrue(first_send.wait(timeout=0.5))
+            with patch(
+                "src.session_ops.mcp_auth.socket.socket",
+                return_value=pinned_socket,
+            ):
+                connection.connect()
+            connection.sock = None
             self.assertGreater(len(sent), 0)
             self.assertTrue(
-                self._wait_for_deadline(connection, 0.5),
+                self._wait_for_deadline(connection, 2.0),
                 "the absolute deadline did not close a continuously active socket",
             )
             self.assertTrue(
-                reader_finished.wait(timeout=0.5),
+                reader_finished.wait(timeout=1.0),
                 "the absolute deadline did not interrupt the response-body reader",
             )
             stop.set()
-            sender.join(timeout=0.5)
-            reader.join(timeout=0.5)
+            sender.join(timeout=1.0)
+            reader.join(timeout=1.0)
             body_reader.close()
             self.assertIsNone(connection.sock)
             self.assertTrue(connection._deadline_expired)
@@ -571,13 +575,12 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         handshake_sockets = []
         original_handshake = ssl.SSLSocket.do_handshake
         errors = []
-        deadline = time.monotonic() + 0.3
         connection = _PinnedHTTPSConnection(
             "issuer.example.test",
             pinned_ip="93.184.216.34",
             port=443,
             timeout=5.0,
-            deadline=deadline,
+            deadline=None,
             context=context,
         )
 
@@ -588,6 +591,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
 
         def connect():
             try:
+                connection._deadline = time.monotonic() + 0.3
                 connection.connect()
             except BaseException as exc:
                 errors.append(exc)
