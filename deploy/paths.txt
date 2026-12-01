@@ -27,6 +27,7 @@ src/session_ops/session_retirement.py
 src/session_ops/session_rotation.py
 src/session_ops/sqlite_security.py
 src/session_ops/wakeup.py
+src/session_ops/github_event_normalizer.py
 
 # Runtime dependency declaration
 requirements-mcp.txt
