@@ -12145,6 +12145,7 @@ def _install_submit_lock_wrappers():
         *,
         before_post=None,
         on_submitted=None,
+        return_after_submitted=False,
     ):
         account = getattr(api, "account", None)
         if not account:
@@ -12160,6 +12161,7 @@ def _install_submit_lock_wrappers():
                 thinking,
                 before_post=before_post,
                 on_submitted=on_submitted,
+                return_after_submitted=return_after_submitted,
             )
 
     def locked_create_chat_rotating(
