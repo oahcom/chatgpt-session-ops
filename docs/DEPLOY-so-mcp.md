@@ -1757,3 +1757,100 @@ boundary while allowing a response lost during SSE collection to be recovered.
 The existing single-consumer worker and one-active-plus-eight-waiting queue
 contract remain unchanged; this recovery does not authorize dispatcher or
 collector concurrency expansion.
+
+## 10. Automated reproducible release and rollback (`scripts/deploy_so_mcp.py`)
+
+The standard-library-only deployment tool provides reproducible release staging, manifest verification, checksummed runtime snapshots, and fail-closed rollback.
+
+### 10.1 Build a release
+
+From a clean Git working tree:
+
+```bash
+python scripts/deploy_so_mcp.py \
+  --repo /srv/chatgpt-session-ops \
+  --commit HEAD \
+  --deploy-root /srv/chatgpt-session-ops \
+  --paths-file /srv/chatgpt-session-ops/deploy/paths.txt \
+  --stage-dir /srv/chatgpt-session-ops.new \
+  --manifest-out /var/lib/so-mcp/release-manifest.json
+```
+
+The tool:
+
+- Rejects dirty Git working trees.
+- Resolves and verifies the complete commit SHA.
+- Extracts only the managed files listed in `deploy/paths.txt`.
+- Rejects unsafe archive entries and symbolic links.
+- Generates a format-version-1 manifest containing Git blob SHA-1, normalized and raw SHA-256, and byte counts.
+- Runs `tools/verify_deploy.py` with strict verification against the staged release.
+
+The manifest is stored outside the deployed runtime tree.
+
+Optional external-object metadata can be supplied using `--systemd-unit`, `--nginx-snippet`, and `--env-file`. Only paths, hashes, and byte counts are recorded; environment variable values are never copied into the manifest.
+
+### 10.2 Checksummed rollback snapshots
+
+Capture the current deployed runtime:
+
+```bash
+python scripts/deploy_so_mcp.py \
+  --repo /srv/chatgpt-session-ops \
+  --deploy-root /srv/chatgpt-session-ops \
+  --manifest-out /var/lib/so-mcp/release-manifest.json \
+  --snapshot-dir /var/lib/so-mcp/snapshots/pre-release \
+  --systemd-unit /etc/systemd/system/so-mcp.service \
+  --env-file /etc/so-mcp/so-mcp.env \
+  --db-path /var/lib/so-mcp/work-items.sqlite3
+```
+
+The snapshot contains:
+
+- `runtime-tree.tar.gz`: deterministic runtime-tree archive.
+- `so-mcp.service`: installed systemd unit, when supplied.
+- `env-metadata.json`: sorted environment variable names, SHA-256 hashes, and byte lengths; no environment variable values.
+- `work-items.sqlite3`: consistent SQLite online backup, when supplied.
+- `snapshot_meta.json`: snapshot metadata and database `PRAGMA user_version`.
+- `SHA256SUMS`: checksums covering every snapshot artifact except the checksum file itself.
+
+The snapshot directory is restricted to mode `0700`; database backups are mode `0600`. SQLite backups use `Connection.backup()` and must pass `PRAGMA quick_check`.
+
+Account vaults, credentials, and private-key files are excluded from runtime snapshots. This mechanism is MCP-only and must never be used to deploy or restore Sender Gateway or account-vault data.
+
+### 10.3 Rollback
+
+Restore a previously captured snapshot:
+
+```bash
+python scripts/deploy_so_mcp.py \
+  --repo /srv/chatgpt-session-ops \
+  --deploy-root /srv/chatgpt-session-ops \
+  --rollback /var/lib/so-mcp/snapshots/pre-release \
+  --systemd-unit /etc/systemd/system/so-mcp.service \
+  --db-path /var/lib/so-mcp/work-items.sqlite3 \
+  --health-url http://127.0.0.1:8000/healthz
+```
+
+Rollback first validates the complete `SHA256SUMS` inventory and all artifact checksums. Missing, modified, or unaccounted artifacts cause failure before live runtime, unit, or database destinations are modified.
+
+The runtime is restored through a staging directory. The previous runtime tree is retained under a `.failed-<timestamp>` name. Systemd unit restoration is atomic. SQLite restoration uses the online backup API, enforces directory mode `0700` and database mode `0600`, and requires `PRAGMA quick_check` to return `ok`.
+
+When `--health-url` is supplied, rollback additionally requires an HTTP 200 response. A failed health check produces a non-zero exit status.
+
+The command prints a structured JSON result without exposing environment values or secrets.
+
+### 10.4 Tests
+
+Run the deployment release and rollback tests:
+
+```bash
+pytest tests/test_deploy_release.py
+```
+
+Run the complete unittest suite:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+The release tests use temporary repositories, runtime trees, SQLite databases, and local ephemeral HTTP servers. They do not require production deployment directories or external network access.
