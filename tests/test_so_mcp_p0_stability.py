@@ -21,6 +21,9 @@ class P0StabilityTests(unittest.TestCase):
 
     def test_proxy_cache_invalidates_when_proxy_file_signature_changes(self):
         old_file = chatgpt_send.PROXY_FILE
+        # Other proxy-failover tests may have marked these fixture URLs as
+        # unhealthy; this cache-signature test owns an isolated cooldown state.
+        chatgpt_send._proxy_cooldown_reset()
         with tempfile.NamedTemporaryFile(delete=False) as handle:
             path = handle.name
             handle.write(b'{"url": "http://127.0.0.1:7890"}')
@@ -48,7 +51,7 @@ class P0StabilityTests(unittest.TestCase):
             self.assertEqual(third_url, "http://127.0.0.1:7897")
         finally:
             chatgpt_send.PROXY_FILE = old_file
-            chatgpt_send._PROXY_CACHE.clear()
+            chatgpt_send._proxy_cooldown_reset()
             os.unlink(path)
 
     def test_stuck_sweep_skips_active_worker(self):
