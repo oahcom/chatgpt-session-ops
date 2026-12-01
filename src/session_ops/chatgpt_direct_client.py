@@ -298,6 +298,8 @@ class ChatGPTDirectClient:
         pre_submit_retry_max_delay: float = 1.5,
         sleep_fn=None,
         jitter_fn=None,
+        completion_event_publisher: Any | None = None,
+        memory_adapter_command: Any | None = None,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -353,6 +355,8 @@ class ChatGPTDirectClient:
         self._pre_submit_retry_max_delay = max(0.0, retry_max_delay)
         self._sleep_fn = sleep_fn or time.sleep
         self._jitter_fn = jitter_fn or random.uniform
+        self.memory_adapter_command = tuple(memory_adapter_command) if memory_adapter_command else None
+        self._completion_event_publisher = completion_event_publisher
         self._db_lock = threading.RLock()
         self._job_waiters = threading.Condition()
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
@@ -888,6 +892,7 @@ class ChatGPTDirectClient:
                     error_json TEXT,
                     outcome_unknown INTEGER NOT NULL DEFAULT 0,
                     terminal_version INTEGER NOT NULL DEFAULT 0 CHECK(terminal_version >= 0),
+                    arguments_json TEXT NOT NULL DEFAULT '{}',
                     UNIQUE(tenant_id, principal_id, operation, idempotency_key)
                 );
                 CREATE TABLE IF NOT EXISTS chatgpt_session_send_attempts (
@@ -1167,7 +1172,19 @@ class ChatGPTDirectClient:
                 "ON chatgpt_jobs(status, phase, harvest_after, created_at) "
                 "WHERE status='running' AND phase='harvesting'"
             )
-
+            if "arguments_json" not in job_columns:
+                conn.execute(
+                    "ALTER TABLE chatgpt_jobs "
+                    "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            conn.execute("""CREATE TABLE IF NOT EXISTS chatgpt_memory_harvests (
+                job_id TEXT PRIMARY KEY REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+                work_item_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL UNIQUE, payload_digest TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('PERSISTED','FAILED','OUTCOME_UNKNOWN')),
+                memory_id TEXT, request_id TEXT NOT NULL, updated_at TEXT NOT NULL
+            )""")
             attempt_columns = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(chatgpt_work_item_attempts)")
@@ -2221,10 +2238,11 @@ class ChatGPTDirectClient:
         job_id = "cgj_" + str(uuid.uuid4())
         conn.execute(
             """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
-               conversation_id,requested_account,prompt_path,created_at,payload_hash)
-               VALUES(?,?,?,?,?,'queued',?,?,?,?,?)""",
+               conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json)
+               VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
             (job_id, tenant_id, principal_id, operation, idempotency_key,
-             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash),
+             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
+             json.dumps(args, ensure_ascii=False, sort_keys=True)),
         )
         if operation == "session.create":
             aid = "sca_" + uuid.uuid4().hex
@@ -2253,6 +2271,17 @@ class ChatGPTDirectClient:
                 conn = self._connect()
                 try:
                     conn.execute("BEGIN IMMEDIATE")
+                    # Additive migration for legacy databases. This must
+                    # happen before _enqueue_locked() inserts arguments_json.
+                    job_columns = {
+                        row["name"]
+                        for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+                    }
+                    if "arguments_json" not in job_columns:
+                        conn.execute(
+                            "ALTER TABLE chatgpt_jobs "
+                            "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+                        )
                     existing = conn.execute(
                         "SELECT 1 FROM chatgpt_jobs "
                         "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
@@ -3390,9 +3419,15 @@ class ChatGPTDirectClient:
                     job_id, row["operation"], ack_account, ack_conv_id,
                 )
             else:
+                harvest_reply = result.pop("_harvest_reply", None) if isinstance(result, dict) else None
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))
+                if cur.rowcount == 1 and isinstance(harvest_reply, str):
+                    try:
+                        self._persist_harvest_memory(row, harvest_reply, captured_at=term_at)
+                    except Exception:
+                        logger.exception("chatgpt_sync_harvest_memory_persist_error job_id=%s", job_id)
                 logger.info(
                     "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s",
                     job_id, row["operation"], result.get("account") or "-", result.get("conversation_id") or row["conversation_id"] or "-",
@@ -4561,6 +4596,109 @@ class ChatGPTDirectClient:
                 logger.exception("chatgpt_harvest_loop_error")
                 self._harvest_wakeup.wait(timeout=1.0)
 
+    def _persist_harvest_memory(self, row: Any, reply: str, *, captured_at: str | None = None) -> None:
+        """Persist a successful harvest independently of the Job terminal state."""
+        if not self.memory_adapter_command or not isinstance(reply, str) or not reply.strip():
+            return
+        from src.session_ops.memory_adapter_client import (
+            MemoryAdapterClient, MemoryAdapterError, MemoryProvenance,
+            _encode_json_bounded,
+        )
+        args = json.loads(row["arguments_json"] or "{}")
+        work_item_id = args.get("work_item_id") if isinstance(args, dict) else None
+        if not work_item_id and row["operation"] == "work_item.submit.v1":
+            with self._connect() as conn:
+                attempt = conn.execute(
+                    "SELECT work_item_id FROM chatgpt_work_item_attempts WHERE job_id=?",
+                    (row["job_id"],),
+                ).fetchone()
+            work_item_id = attempt["work_item_id"] if attempt else None
+        if not row["conversation_id"]:
+            return
+        with self._connect() as conn:
+            links = conn.execute(
+                "SELECT s.work_item_id,o.tenant_id,o.owner_principal_id FROM session_links s "
+                "JOIN work_item_owners o ON o.work_item_id=s.work_item_id "
+                "WHERE s.session_id=? AND s.unlinked_at IS NULL",
+                (row["conversation_id"],),
+            ).fetchall()
+            owner = links[0] if len(links) == 1 else None
+            if not work_item_id and row["operation"] == "session.send" and owner:
+                work_item_id = owner["work_item_id"]
+            session_owner = conn.execute(
+                "SELECT tenant_id,principal_id FROM chatgpt_session_owners WHERE conversation_id=?",
+                (row["conversation_id"],),
+            ).fetchone()
+        if (not work_item_id or not owner or owner["work_item_id"] != work_item_id
+                or owner["tenant_id"] != row["tenant_id"]
+                or owner["owner_principal_id"] != row["principal_id"]
+                or not session_owner or session_owner["tenant_id"] != row["tenant_id"]
+                or session_owner["principal_id"] != row["principal_id"]):
+            raise SessionOpsError("PERMISSION_DENIED", "harvest WorkItem/session scope is not owned by this Job")
+        captured_at = captured_at or row["completed_at"] or _now()
+        key = "so-harvest-" + hashlib.sha256(row["job_id"].encode()).hexdigest()[:48]
+        request_id = key
+        provenance = MemoryProvenance("execution_result", row["job_id"], captured_at)
+        payload = {"work_item_id": work_item_id, "session_id": row["conversation_id"],
+                   "content": reply, "provenance": {"source_type": provenance.source_type,
+                   "source_id": provenance.source_id, "captured_at": provenance.captured_at},
+                   "metadata": {"job_id": row["job_id"], "reply_source": "assistant_harvest"}}
+        digest = hashlib.sha256(_encode_json_bounded(payload, 65536)).hexdigest()
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        with self._db_lock, self._connect() as conn:
+            inserted = conn.execute("INSERT OR IGNORE INTO chatgpt_memory_harvests "
+                         "(job_id,work_item_id,session_id,idempotency_key,payload_digest,payload_json,status,memory_id,request_id,updated_at) "
+                         "VALUES(?,?,?,?,?,?,'OUTCOME_UNKNOWN',NULL,?,?)",
+                         (row["job_id"], work_item_id, row["conversation_id"], key, digest, encoded, request_id, _now()))
+            saved = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE job_id=?", (row["job_id"],)).fetchone()
+        if saved["payload_digest"] != digest or saved["payload_json"] != encoded:
+            raise SessionOpsError("CONFLICT", "harvest memory identity changed for an existing Job")
+        if saved["status"] in ("PERSISTED", "FAILED"):
+            return
+        client = MemoryAdapterClient(self.memory_adapter_command, timeout_seconds=20)
+        try:
+            stored = client.store(work_item_id=work_item_id, session_id=row["conversation_id"],
+                                  content=reply, provenance=provenance,
+                                  metadata=payload["metadata"], idempotency_key=key,
+                                  payload_digest=digest, request_id=request_id)
+            state, memory_id = "PERSISTED", stored.memory_id
+        except MemoryAdapterError as exc:
+            if exc.code not in {"ADAPTER_TIMEOUT", "ADAPTER_UNAVAILABLE", "ADAPTER_CRASHED", "SERIALIZATION_ERROR"}:
+                state, memory_id = "FAILED", None
+            else:
+                state, memory_id = "OUTCOME_UNKNOWN", None
+        with self._db_lock, self._connect() as conn:
+            conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=?",
+                         (state, memory_id, _now(), row["job_id"]))
+
+    def reconcile_memory_harvests(self, *, limit: int = 50) -> int:
+        """Reconcile durable ambiguous MA writes without changing Job status."""
+        if not self.memory_adapter_command:
+            return 0
+        from src.session_ops.memory_adapter_client import MemoryAdapterClient, MemoryProvenance
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
+                                "ORDER BY updated_at,job_id LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+        client = MemoryAdapterClient(self.memory_adapter_command, timeout_seconds=20)
+        changed = 0
+        for item in rows:
+            try:
+                payload = json.loads(item["payload_json"])
+                stored = client.store(work_item_id=item["work_item_id"],
+                    session_id=item["session_id"], content=payload["content"],
+                    provenance=MemoryProvenance(**payload["provenance"]),
+                    metadata=payload["metadata"], idempotency_key=item["idempotency_key"],
+                    payload_digest=item["payload_digest"],
+                    request_id=item["idempotency_key"])
+                state, memory_id = "PERSISTED", stored.memory_id
+            except Exception:
+                continue
+            with self._db_lock, self._connect() as conn:
+                changed += conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? "
+                    "WHERE job_id=? AND status='OUTCOME_UNKNOWN'",
+                    (state, memory_id, _now(), item["job_id"])).rowcount
+        return changed
+
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
@@ -4796,6 +4934,10 @@ class ChatGPTDirectClient:
                             )
                     if cur.rowcount == 1:
                         self._notify_events_dispatcher()
+                        try:
+                            self._persist_harvest_memory(row, reply, captured_at=term_at)
+                        except Exception:
+                            logger.exception("chatgpt_harvest_memory_persist_error job_id=%s", job_id)
                     self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
@@ -5468,7 +5610,7 @@ class ChatGPTDirectClient:
             raise SessionOpsError("OUTCOME_UNKNOWN", "send was not confirmed complete; do not retry automatically")
         reply = getattr(api, "_last_reply_text", None)
         import hashlib
-        return {
+        result = {
             "conversation_id": conversation_id,
             "account": account,
             "response_chars": len(reply) if isinstance(reply, str) else None,
@@ -5477,6 +5619,9 @@ class ChatGPTDirectClient:
             "reply_source": "upstream_cli" if isinstance(reply, str) else None,
             "receipt_durable": bool(path),
         }
+        if isinstance(reply, str) and row["operation"] == "session.send":
+            result["_harvest_reply"] = reply
+        return result
 
     def _store_owner(self, conversation_id, tenant_id, principal_id, account):
         with self._db_lock, self._connect() as conn:
