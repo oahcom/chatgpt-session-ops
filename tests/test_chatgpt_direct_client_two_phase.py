@@ -449,3 +449,58 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         self.assertEqual(result_out.get("account"), "acct3")
         self.assertEqual(result_out.get("conversation_id"), "conv-acct3-ok")
         self.assertEqual(mock_mark.call_count, 1)
+
+    def test_stop_with_bounded_wait_timeout_does_not_block_on_stuck_worker(self):
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=2,
+            max_queue_size=16,
+            allow_multi_worker=True,
+            enable_async_harvest=False,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        def blocked_worker():
+            started.set()
+            release.wait(timeout=5.0)
+
+        try:
+            future = client._executor.submit(blocked_worker)
+            self.assertTrue(started.wait(timeout=2.0))
+            t0 = time.monotonic()
+            client.stop(wait_timeout=0.15)
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertTrue(client.shutdown_timed_out)
+        finally:
+            release.set()
+            future.result(timeout=2.0)
+
+    def test_stop_default_waits_for_active_worker_cleanly(self):
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=2,
+            max_queue_size=16,
+            allow_multi_worker=True,
+            enable_async_harvest=False,
+        )
+        started = threading.Event()
+        finished = threading.Event()
+
+        def quick_worker():
+            started.set()
+            time.sleep(0.1)
+            finished.set()
+
+        client._executor.submit(quick_worker)
+        self.assertTrue(started.wait(timeout=2.0))
+        client.stop()
+        self.assertTrue(finished.is_set())
+        self.assertFalse(client.shutdown_timed_out)

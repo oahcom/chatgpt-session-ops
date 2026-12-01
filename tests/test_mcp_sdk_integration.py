@@ -516,6 +516,131 @@ class MCPSDKIntegrationTests(unittest.TestCase):
             "UNAUTHENTICATED",
         )
 
+    def test_stateless_http_mode_handles_initialize_and_tools_list_without_session_header(self):
+        import json
+        from src.session_ops.authority import Principal
+        from src.session_ops.mcp_auth import AuthContext
+
+        auth_context = AuthContext(
+            Principal("tenant-stateless", "session_ops:user-stateless"),
+            ["session_ops.work_item.read"],
+            "https://issuer.example.test/realm",
+            "user-stateless",
+            "session_ops",
+        )
+
+        class TokenProvider:
+            audience = "https://mcp.example.test/mcp"
+
+            def verify(self, _token):
+                return auth_context
+
+        app = build_mcp_server(
+            self.service,
+            TokenProvider(),
+            stateless_http=True,
+        )
+
+        async def run_stateless():
+            inner = app.inner
+
+            async def send_rpc(payload):
+                body = json.dumps(payload).encode()
+                sent = []
+                delivered = False
+                disconnected = asyncio.Event()
+                response_complete = asyncio.Event()
+
+                async def receive():
+                    nonlocal delivered
+                    if not delivered:
+                        delivered = True
+                        return {"type": "http.request", "body": body, "more_body": False}
+                    await disconnected.wait()
+                    return {"type": "http.disconnect"}
+
+                async def send(message):
+                    sent.append(message)
+                    if (
+                        message["type"] == "http.response.body"
+                        and not message.get("more_body", False)
+                    ):
+                        response_complete.set()
+
+                scope = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": "POST",
+                    "scheme": "https",
+                    "path": "/mcp",
+                    "raw_path": b"/mcp",
+                    "query_string": b"",
+                    "root_path": "",
+                    "headers": [
+                        (b"host", b"mcp.example.test"),
+                        (b"authorization", b"Bearer stateless-token"),
+                        (b"content-type", b"application/json"),
+                        (b"accept", b"application/json, text/event-stream"),
+                    ],
+                    "client": ("127.0.0.1", 12345),
+                    "server": ("mcp.example.test", 443),
+                }
+
+                async def disconnect_later():
+                    try:
+                        await asyncio.wait_for(response_complete.wait(), timeout=2.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    disconnected.set()
+
+                stopper = asyncio.create_task(disconnect_later())
+                await app(scope, receive, send)
+                await stopper
+                start = next(m for m in sent if m["type"] == "http.response.start")
+                headers = {k.decode().lower(): v.decode() for k, v in start["headers"]}
+                raw_body = b"".join(
+                    m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+                ).decode()
+                if raw_body.lstrip().startswith("event:"):
+                    data_lines = [
+                        line[len("data:"):].strip()
+                        for line in raw_body.splitlines()
+                        if line.startswith("data:")
+                    ]
+                    parsed = json.loads(data_lines[-1])
+                else:
+                    parsed = json.loads(raw_body)
+                return start["status"], headers, parsed
+
+            async with inner.router.lifespan_context(inner):
+                status, headers, initialized = await send_rpc({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "stateless-test", "version": "1"},
+                    },
+                })
+                self.assertEqual(status, 200)
+                self.assertNotIn("mcp-session-id", headers)
+                self.assertIn("result", initialized)
+
+                # Subsequent request succeeds with no mcp-session-id header.
+                status, headers, listed = await send_rpc({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {},
+                })
+                self.assertEqual(status, 200)
+                self.assertNotIn("mcp-session-id", headers)
+                self.assertIn("tools", listed["result"])
+
+        asyncio.run(run_stateless())
+
 
 if __name__ == "__main__":
     unittest.main()

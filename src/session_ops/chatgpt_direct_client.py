@@ -358,6 +358,7 @@ class ChatGPTDirectClient:
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._shutdown_timed_out = False
         self._locks_guard = threading.Lock()
         self._account_submit_locks: dict[str, threading.Lock] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
@@ -453,8 +454,20 @@ class ChatGPTDirectClient:
             if self._closed:
                 raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
 
-    def stop(self) -> None:
-        """Drain the active send and cancel queued futures for restart recovery."""
+    @property
+    def shutdown_timed_out(self) -> bool:
+        """Return True if a bounded stop() returned with workers still running."""
+        return self._shutdown_timed_out
+
+    def stop(self, wait_timeout: float | None = None) -> None:
+        """Drain active work and cancel queued futures for restart recovery.
+
+        When ``wait_timeout`` is None (default), wait until all running
+        executor workers finish cleanly. When ``wait_timeout`` is set (e.g.
+        from ASGI ``lifespan.shutdown``), cancel queued futures immediately,
+        wait at most ``wait_timeout`` seconds for active workers and the
+        harvest thread, and return without blocking shutdown indefinitely.
+        """
         with self._lifecycle_lock:
             if self._closed:
                 return
@@ -464,9 +477,37 @@ class ChatGPTDirectClient:
         # allowed to finish before the service exits.
         self._harvest_wakeup.set()
         try:
-            self._executor.shutdown(wait=True, cancel_futures=True)
+            if wait_timeout is None:
+                self._executor.shutdown(wait=True, cancel_futures=True)
+                harvest_timeout = 5.0
+            else:
+                bounded_timeout = max(0.0, float(wait_timeout))
+                deadline = time.monotonic() + bounded_timeout
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                threads = list(getattr(self._executor, "_threads", ()))
+                for thread in threads:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if thread.is_alive():
+                        thread.join(timeout=remaining)
+                alive_workers = [t for t in threads if t.is_alive()]
+                if alive_workers:
+                    self._shutdown_timed_out = True
+                    logger.warning(
+                        "chatgpt_direct_client_stop_timed_out timeout=%.2f alive_workers=%d",
+                        bounded_timeout,
+                        len(alive_workers),
+                    )
+                harvest_timeout = max(0.0, deadline - time.monotonic())
             if self._harvest_thread is not None and self._harvest_thread.is_alive():
-                self._harvest_thread.join(timeout=5.0)
+                self._harvest_thread.join(timeout=harvest_timeout)
+                if wait_timeout is not None and self._harvest_thread.is_alive():
+                    self._shutdown_timed_out = True
+                    logger.warning(
+                        "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
+                        bounded_timeout,
+                    )
         finally:
             try:
                 self._release_process_lock()
