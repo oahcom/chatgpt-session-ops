@@ -1,7 +1,7 @@
 """Client for the Memory Adapter (MA) JSON Lines protocol, contract v0.2.
 
 SO owns WorkItem identity and lifecycle; MA owns memory persistence and
-retrieval. This client only speaks the frozen protocol in
+retrieval. This client defaults to contract v0.1 and supports explicitly selecting v0.2
 ``references/memory-adapter-contract-v0.2.md``.
 
 No shell, no retry, no network, no MCP, no third-party dependency.
@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Sequence
 
-CONTRACT_VERSION = "0.2"
+CONTRACT_VERSION = "0.1"
+CONTRACT_VERSION_V02 = "0.2"
 
 # Maximum accepted contract-version identifier length.
 # Current protocol identifiers are ASCII strings such as "0.1" and "0.2".

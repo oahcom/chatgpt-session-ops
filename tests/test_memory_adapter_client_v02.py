@@ -40,7 +40,7 @@ class MemoryAdapterClientV02Tests(unittest.TestCase):
         )
 
     def test_contract_version_and_operation_sets(self):
-        self.assertEqual(client_module.CONTRACT_VERSION, "0.2")
+        self.assertEqual(client_module.CONTRACT_VERSION_V02, "0.2")
         self.assertEqual(
             client_module.CLIENT_OPERATIONS_BY_VERSION["0.2"],
             frozenset({"store", "retrieve", "get_store_status"}),
