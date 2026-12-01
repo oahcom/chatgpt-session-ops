@@ -256,6 +256,16 @@ def check_vendor_copy(pin: dict, ma: dict, vendor: dict) -> None:
         f"expected {expected_body_lines}, got {actual_lines}",
     )
 
+    if vendor["status"] == "synchronized":
+        git_blob_sha = hashlib.sha1(
+            b"blob " + str(len(body)).encode("ascii") + b"\0" + body
+        ).hexdigest()
+        require(
+            git_blob_sha == ma["expected_contract_blob_sha"],
+            "synchronized vendored body does not match the reviewed MA contract Git blob: "
+            f"expected {ma['expected_contract_blob_sha']}, got {git_blob_sha}",
+        )
+
 
 def validate_pin(pin: dict) -> tuple[dict, dict]:
     schema_version = pin.get("schema_version")
