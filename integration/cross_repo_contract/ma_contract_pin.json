@@ -10,11 +10,11 @@
   },
   "vendored_copy": {
     "path": "docs/integration/session-ops-contract-v0.2.md",
-    "status": "declared-divergence",
-    "body_sha256": "b603c80a13a8df7087a966d8b283dd4f307e0e502e2b97715d0989098399a03c",
-    "body_bytes": 87165,
-    "body_lines": 2455,
-    "source_revision": "unrecorded",
-    "divergence": "retained SO-specific copy; not byte-equivalent to pinned MA contract"
+    "status": "synchronized",
+    "body_sha256": "8a6e8774eb056c3567cc079b232052815828725433cc75e2dfa689b3fc703f03",
+    "body_bytes": 144377,
+    "body_lines": 3070,
+    "source_revision": "21571d64d6abfab29a28835ef9f5d1dd1134bb9d",
+    "divergence": ""
   }
 }

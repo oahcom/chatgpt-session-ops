@@ -2,4 +2,5 @@
 *.py text eol=lf
 *.md text eol=lf
 *.json text eol=lf
+docs/integration/session-ops-contract-v0.2.md -text
 patches/*.patch whitespace=-blank-at-eol,-blank-at-eof
