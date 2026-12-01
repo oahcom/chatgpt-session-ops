@@ -191,6 +191,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             allow_multi_worker=True,
             enable_async_harvest=False,
         )
+        client._harvest_account_min_interval_seconds = 0.0
         conv_id = "00000000-0000-4000-8000-000000000077"
         client._store_owner(conv_id, "t1", "p1", "acct3")
 
@@ -334,6 +335,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             allow_multi_worker=True,
             enable_async_harvest=False,
         )
+        client._harvest_account_min_interval_seconds = 0.0
         conv_id = "00000000-0000-4000-8000-000000000088"
         client._store_owner(conv_id, "t1", "p1", "acct3")
         now_dt = datetime.now(timezone.utc)

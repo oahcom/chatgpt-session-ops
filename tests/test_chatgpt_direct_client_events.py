@@ -190,6 +190,7 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
             return [("a1", "assistant", "old 1"), ("a2", "assistant", "old 2"), ("a3", "assistant", "new harvested reply")], True
 
         api = SimpleNamespace(live_tail_once=fake_live_tail)
+        self.client._harvest_account_min_interval_seconds = 0.0
         with patch.object(self.client._cli, "ChatGPTAPI", return_value=api), patch.object(
             self.client._cli, "_scan_mapping", side_effect=fake_scan
         ):
