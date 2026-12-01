@@ -21,7 +21,14 @@ BINARY = Path('/home/ubuntu/.cache/ma-target/debug/memory-stdio')
 REQUIRE = os.environ.get('SO_MEMORY_ADAPTER_REQUIRE_E2E') == '1'
 
 
-@unittest.skipUnless(BINARY.is_file(), 'real memory-stdio binary unavailable')
+def real_memory_stdio_available():
+    try:
+        return BINARY.is_file()
+    except OSError:
+        return False
+
+
+@unittest.skipUnless(real_memory_stdio_available(), 'real memory-stdio binary unavailable')
 class MemoryAdapterV02E2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-ma-v02-')
@@ -114,10 +121,10 @@ class MemoryAdapterV02E2E(unittest.TestCase):
 class MemoryAdapterV02Gate(unittest.TestCase):
     def test_real_binary_is_present_when_e2e_is_required(self):
         if REQUIRE:
-            self.assertTrue(BINARY.is_file(), str(BINARY))
+            self.assertTrue(real_memory_stdio_available(), str(BINARY))
 
 
-@unittest.skipUnless(BINARY.is_file(), 'real memory-stdio binary unavailable')
+@unittest.skipUnless(real_memory_stdio_available(), 'real memory-stdio binary unavailable')
 class SessionHarvestMemoryE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-harvest-e2e-')

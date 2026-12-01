@@ -286,6 +286,7 @@ jobs:
           # themselves; the runner is Linux, so the Windows-only cases are the
           # ones that skip and the POSIX-only case is the one that runs.
           e2e_present = os.path.isfile("tests/test_memory_adapter_e2e.py")
+          e2e_v02_present = os.path.isfile("tests/test_memory_adapter_e2e_v02.py")
 
           platform_skips = 0
           for name in sorted(os.listdir("tests")):
@@ -297,7 +298,9 @@ jobs:
                   r'@unittest\.skipIf\(os\.name != "nt"'
                   r'|@unittest\.skipUnless\(os\.name == "nt"', body))
 
-          expected = platform_skips + (5 if e2e_present else 0)
+          expected = (platform_skips
+                      + (5 if e2e_present else 0)
+                      + (10 if e2e_v02_present else 0))
 
           found = re.search(r"skipped=(\d+)", text)
           skipped = int(found.group(1)) if found else 0
