@@ -1,13 +1,14 @@
-"""Client for the Memory Adapter (MA) JSON Lines protocol, contract v0.1.
+"""Client for the Memory Adapter (MA) JSON Lines protocol, contract v0.2.
 
 SO owns WorkItem identity and lifecycle; MA owns memory persistence and
-retrieval. This client only speaks the frozen protocol in
-``references/memory-adapter-contract-v0.1.md``.
+retrieval. This client defaults to contract v0.1 and supports explicitly selecting v0.2
+``references/memory-adapter-contract-v0.2.md``.
 
 No shell, no retry, no network, no MCP, no third-party dependency.
 """
 
 from __future__ import annotations
+import hashlib
 
 import json
 import hashlib
@@ -24,6 +25,7 @@ from datetime import datetime, timedelta
 from typing import Any, Sequence
 
 CONTRACT_VERSION = "0.1"
+CONTRACT_VERSION_V02 = "0.2"
 
 # Maximum accepted contract-version identifier length.
 # Current protocol identifiers are ASCII strings such as "0.1" and "0.2".
@@ -34,7 +36,7 @@ MAX_CONTRACT_VERSION_BYTES = 16
 # to invoke every operation from the SO client.
 CONTRACT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
     "0.1": frozenset({"store", "retrieve"}),
-    "0.2": frozenset({"store", "retrieve", "compile_context"}),
+    "0.2": frozenset({"store", "retrieve", "compile_context", "get_store_status"}),
 }
 
 # Operations that this SO client is actually allowed to invoke.
@@ -42,7 +44,7 @@ CONTRACT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
 # implementation does not yet support it.
 CLIENT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
     "0.1": frozenset({"store", "retrieve"}),
-    "0.2": frozenset({"store", "retrieve"}),
+    "0.2": frozenset({"store", "retrieve", "get_store_status"}),
 }
 
 # Unknown MA codes are never trusted as SO control-flow codes.
@@ -64,6 +66,7 @@ KNOWN_ERROR_CODES: frozenset[str] = frozenset(
         "STORAGE_ERROR",
         "SERIALIZATION_ERROR",
         "INTERNAL_ERROR",
+        "IDEMPOTENCY_CONFLICT",
         "ADAPTER_UNAVAILABLE",
         "ADAPTER_TIMEOUT",
         "ADAPTER_CRASHED",
@@ -236,17 +239,60 @@ class MemoryProvenance:
     captured_at: str
 
 
+def _compute_payload_digest(
+    *,
+    content: str,
+    metadata: dict[str, Any],
+    provenance: MemoryProvenance,
+    session_id: str,
+    work_item_id: str,
+) -> str:
+    """Return the SHA-256 digest of the canonical v0.2 store payload."""
+    canonical_payload = {
+        "content": content,
+        "metadata": {
+            key: value
+            for key, value in metadata.items()
+            if key != RESERVED_METADATA_KEY
+        },
+        "provenance": {
+            "captured_at": provenance.captured_at,
+            "source_id": provenance.source_id,
+            "source_type": provenance.source_type,
+        },
+        "session_id": session_id,
+        "work_item_id": work_item_id,
+    }
+
+    def normalize(value: Any) -> Any:
+        if isinstance(value, dict):
+            if any(not isinstance(key, str) for key in value):
+                raise TypeError("canonical JSON object keys must be strings")
+            return {
+                key: normalize(value[key])
+                for key in sorted(value, key=lambda item: item.encode("utf-8"))
+            }
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError("non-finite numbers are not valid canonical JSON")
+        return value
+
+    canonical_bytes = json.dumps(
+        normalize(canonical_payload),
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+
+    return hashlib.sha256(canonical_bytes).hexdigest()
+
+
 @dataclass(frozen=True)
 class StoredMemory:
     memory_id: str
     work_item_id: str
     session_id: str
-
-
-@dataclass(frozen=True)
-class StoreStatus:
-    status: str
-    memory_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +309,14 @@ class RetrievedMemory:
 @dataclass(frozen=True)
 class RetrieveResult:
     entries: tuple[RetrievedMemory, ...]
+
+
+@dataclass(frozen=True)
+class StoreStatusResult:
+    status: str
+    memory_id: str | None = None
+    operation_type: str | None = None
+    payload_digest: str | None = None
 
 
 class MemoryAdapterError(Exception):
@@ -785,13 +839,19 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_CONTENT", None, "content must be a non-empty string")
         if not isinstance(provenance, MemoryProvenance):
             raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance must be a MemoryProvenance value")
-        if (not isinstance(provenance.source_type, str)
-                or provenance.source_type not in PROVENANCE_SOURCE_TYPES
-                or not _valid_nonempty_text(provenance.source_type, MAX_REQUEST_BYTES)
-                or not _valid_nonempty_text(provenance.source_id, MAX_REQUEST_BYTES)
-                or not _valid_nonempty_text(provenance.captured_at, MAX_REQUEST_BYTES)
-                or not _valid_utc_timestamp(provenance.captured_at)):
-            raise MemoryAdapterError("INVALID_PROVENANCE", None, "provenance requires source_type, source_id, and a UTC RFC3339 captured_at")
+        if (
+            not isinstance(provenance.source_type, str)
+            or provenance.source_type not in PROVENANCE_SOURCE_TYPES
+            or not _valid_nonempty_text(provenance.source_type, MAX_REQUEST_BYTES)
+            or not _valid_nonempty_text(provenance.source_id, MAX_REQUEST_BYTES)
+            or not _valid_nonempty_text(provenance.captured_at, MAX_REQUEST_BYTES)
+            or not _valid_utc_timestamp(provenance.captured_at)
+        ):
+            raise MemoryAdapterError(
+                "INVALID_PROVENANCE", None,
+                "provenance requires source_type, source_id, and a UTC RFC3339 captured_at",
+            )
+
         metadata_value = {} if metadata is None else metadata
         if not isinstance(metadata_value, dict) or len(metadata_value) > MAX_METADATA_PROPERTIES:
             raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
@@ -804,6 +864,41 @@ class MemoryAdapterClient:
             )
         if request_id is None:
             request_id = idempotency_key or str(uuid.uuid4())
+
+        if (idempotency_key is None) != (payload_digest is None):
+            raise MemoryAdapterError(
+                "INVALID_REQUEST", None,
+                "idempotency_key and payload_digest must be supplied together",
+            )
+
+        if idempotency_key is not None:
+            if not _valid_nonempty_text(idempotency_key, MAX_REQUEST_ID_BYTES):
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "idempotency_key must be a non-empty string within the 128-byte limit",
+                )
+            if (
+                not isinstance(payload_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
+            ):
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "payload_digest must be a 64-character lowercase SHA-256 hex string",
+                )
+
+            calculated_digest = _compute_payload_digest(
+                content=content,
+                metadata=metadata_value,
+                provenance=provenance,
+                session_id=session_id,
+                work_item_id=work_item_id,
+            )
+            if payload_digest != calculated_digest:
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "payload_digest does not match the canonical store payload",
+                )
+
         payload = {
             "work_item_id": work_item_id,
             "session_id": session_id,
@@ -816,15 +911,9 @@ class MemoryAdapterClient:
             "metadata": metadata_value,
         }
         if idempotency_key is not None:
-            if not _valid_nonempty_text(idempotency_key, MAX_REQUEST_ID_BYTES):
-                raise MemoryAdapterError("INVALID_REQUEST", None, "idempotency_key must be non-empty and at most 128 bytes")
-            computed_digest = hashlib.sha256(_encode_json_bounded(payload, MAX_REQUEST_BYTES)).hexdigest()
-            if payload_digest is not None and payload_digest != computed_digest:
-                raise MemoryAdapterError("INVALID_REQUEST", None, "payload_digest does not match canonical store payload")
             payload["idempotency_key"] = idempotency_key
-            payload["payload_digest"] = computed_digest
-        elif payload_digest is not None:
-            raise MemoryAdapterError("INVALID_REQUEST", None, "payload_digest requires idempotency_key")
+            payload["payload_digest"] = payload_digest
+
         result = self._invoke("store", payload, request_id)
         memory_id = result.get("memory_id")
         if not isinstance(memory_id, str) or not memory_id:
@@ -838,29 +927,6 @@ class MemoryAdapterClient:
             work_item_id=work_item_id,
             session_id=session_id,
         )
-
-    def get_store_status(
-        self, *, work_item_id: str, session_id: str,
-        idempotency_key: str, payload_digest: str,
-    ) -> StoreStatus:
-        if not _valid_work_item_id(work_item_id):
-            raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
-        for name, value in (("session_id", session_id), ("idempotency_key", idempotency_key), ("payload_digest", payload_digest)):
-            if not _valid_nonempty_text(value, MAX_REQUEST_ID_BYTES):
-                raise MemoryAdapterError("INVALID_REQUEST", None, "%s must be non-empty and at most 128 bytes" % name)
-        result = self._invoke("get_store_status", {
-            "work_item_id": work_item_id,
-            "session_id": session_id,
-            "idempotency_key": idempotency_key,
-            "payload_digest": payload_digest,
-        }, str(uuid.uuid4()))
-        status = result.get("status")
-        if status not in {"PERSISTED", "FAILED", "OUTCOME_UNKNOWN", "NOT_FOUND", "IN_PROGRESS"}:
-            raise MemoryAdapterError("SERIALIZATION_ERROR", None, "invalid store status response")
-        memory_id = result.get("memory_id")
-        if status == "PERSISTED" and not _valid_nonempty_text(memory_id, MAX_REQUEST_ID_BYTES):
-            raise MemoryAdapterError("SERIALIZATION_ERROR", None, "persisted store status omitted memory_id")
-        return StoreStatus(status=status, memory_id=memory_id)
 
     def retrieve(
         self,
@@ -996,3 +1062,108 @@ class MemoryAdapterClient:
                     "memory adapter entry is malformed: %s" % exc,
                 )
         return RetrieveResult(entries=tuple(entries))
+    def get_store_status(
+        self,
+        *,
+        work_item_id: str,
+        session_id: str,
+        idempotency_key: str,
+        payload_digest: str,
+    ) -> StoreStatusResult:
+        if not _valid_work_item_id(work_item_id):
+            raise MemoryAdapterError(
+                "INVALID_ID", None,
+                "work_item_id must be wi_ followed by a UUIDv4",
+            )
+        if not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
+            raise MemoryAdapterError(
+                "INVALID_ID", None,
+                "session_id must be a non-empty string",
+            )
+        if not _valid_nonempty_text(idempotency_key, MAX_REQUEST_ID_BYTES):
+            raise MemoryAdapterError(
+                "INVALID_REQUEST", None,
+                "idempotency_key must be a non-empty string within the 128-byte limit",
+            )
+        if (
+            not isinstance(payload_digest, str)
+            or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
+        ):
+            raise MemoryAdapterError(
+                "INVALID_REQUEST", None,
+                "payload_digest must be a 64-character lowercase SHA-256 hex string",
+            )
+
+        request_id = str(uuid.uuid4())
+        payload = {
+            "work_item_id": work_item_id,
+            "session_id": session_id,
+            "idempotency_key": idempotency_key,
+            "payload_digest": payload_digest,
+        }
+
+        result = self._invoke("get_store_status", payload, request_id)
+        status = result.get("status")
+
+        if status == "NOT_FOUND":
+            return StoreStatusResult(status="NOT_FOUND")
+
+        if status == "IDEMPOTENCY_CONFLICT":
+            if "memory_id" in result:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "IDEMPOTENCY_CONFLICT response must not expose memory_id",
+                )
+            return StoreStatusResult(status="IDEMPOTENCY_CONFLICT")
+
+        if status == "PERSISTED":
+            memory_id = result.get("memory_id")
+            operation_type = result.get("operation_type")
+            returned_digest = result.get("payload_digest")
+
+            if not isinstance(memory_id, str) or not memory_id:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response has no valid memory_id",
+                )
+            if not isinstance(operation_type, str) or not operation_type:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response has no valid operation_type",
+                )
+            if operation_type != "store":
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response operation_type is not store",
+                )
+            if (
+                not isinstance(returned_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", returned_digest) is None
+            ):
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response has no valid payload_digest",
+                )
+            if returned_digest != payload_digest:
+                raise MemoryAdapterError(
+                    "SERIALIZATION_ERROR",
+                    request_id,
+                    "PERSISTED response payload_digest does not match request",
+                )
+            return StoreStatusResult(
+                status="PERSISTED",
+                memory_id=memory_id,
+                operation_type=operation_type,
+                payload_digest=returned_digest,
+            )
+
+        raise MemoryAdapterError(
+            "SERIALIZATION_ERROR",
+            request_id,
+            "get_store_status returned an unknown status %r" % (status,),
+        )
