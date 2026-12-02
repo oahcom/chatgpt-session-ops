@@ -404,6 +404,19 @@ class MCPEventsStore:
                     FOREIGN KEY(event_id) REFERENCES event_outbox(event_id),
                     FOREIGN KEY(subscription_id) REFERENCES event_subscriptions(id) ON DELETE CASCADE
                 );
+                CREATE TABLE IF NOT EXISTS github_work_item_pr_bindings (
+                    repository_full_name TEXT NOT NULL,
+                    pull_request_number INTEGER NOT NULL CHECK(pull_request_number > 0),
+                    work_item_id TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY(repository_full_name, pull_request_number, work_item_id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_github_pr_binding_lookup
+                    ON github_work_item_pr_bindings(repository_full_name, pull_request_number);
+                CREATE TABLE IF NOT EXISTS github_webhook_audit (
+                    audit_id TEXT PRIMARY KEY, delivery_id TEXT, event_name TEXT,
+                    outcome TEXT NOT NULL, reason TEXT NOT NULL, created_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS session_wakeup_inflight (
                     wakeup_id TEXT PRIMARY KEY,
                     event_id TEXT NOT NULL,
@@ -1107,12 +1120,14 @@ class MCPEventsStore:
         name = params.get("name")
         arguments = params.get("arguments") or {}
         delivery = params.get("delivery")
+        github_work_item_event = name in {"pr.check_completed", "review.submitted"}
         if name not in {
             "chatgpt.job.completed", "chatgpt.job.failed", "chatgpt.job.cancelled",
             "chatgpt.work_item.completed", "chatgpt.work_item.cancelled",
+            "pr.check_completed", "review.submitted",
         } or not isinstance(arguments, dict):
             raise ValueError("unsupported event or invalid arguments")
-        work_item_event = name.startswith("chatgpt.work_item.")
+        work_item_event = name.startswith("chatgpt.work_item.") or github_work_item_event
         filter_key = "work_item_id" if work_item_event else "job_id"
         if set(arguments) - {filter_key} or (
             filter_key in arguments
@@ -2104,6 +2119,73 @@ class MCPEventsStore:
         wakeup = self._dispatcher_wakeup
         if callable(wakeup):
             wakeup()
+
+    def register_github_pull_request(self, repository_full_name: str, pull_request_number: int, work_item_id: str) -> None:
+        """Register an explicit PR-to-WorkItem binding; no text inference is used."""
+        if (not isinstance(repository_full_name, str) or re.fullmatch(r"[^/\s]+/[^/\s]+", repository_full_name) is None
+                or type(pull_request_number) is not int or pull_request_number <= 0
+                or not isinstance(work_item_id, str) or re.fullmatch(r"wi_[0-9a-f]{36}", work_item_id) is None):
+            raise ValueError("invalid GitHub pull request binding")
+        with self._db() as db:
+            db.execute("INSERT OR IGNORE INTO github_work_item_pr_bindings(repository_full_name,pull_request_number,work_item_id,created_at) VALUES(?,?,?,?)",
+                       (repository_full_name, pull_request_number, work_item_id, float(self.clock())))
+
+    def resolve_github_work_item(self, repository_full_name: str, pull_request_number: int) -> str:
+        """Resolve an exact PR binding and reject zero or ambiguous matches."""
+        with self._db() as db:
+            rows = db.execute("SELECT work_item_id FROM github_work_item_pr_bindings WHERE repository_full_name=? AND pull_request_number=? ORDER BY work_item_id",
+                              (repository_full_name, pull_request_number)).fetchall()
+        if len(rows) != 1:
+            raise ValueError("github_work_item_match_count:%d" % len(rows))
+        return str(rows[0]["work_item_id"])
+
+    def audit_github_webhook(self, delivery_id: str | None, event_name: str | None, outcome: str, reason: str) -> None:
+        with self._db() as db:
+            db.execute("INSERT INTO github_webhook_audit(audit_id,delivery_id,event_name,outcome,reason,created_at) VALUES(?,?,?,?,?,?)",
+                       ("gwa_" + uuid.uuid4().hex, delivery_id, event_name, outcome, reason[:200], float(self.clock())))
+
+    def publish_github_event(self, event: Mapping[str, Any]) -> bool:
+        """Atomically insert a normalized GitHub event and matching deliveries."""
+        event_type, work_item_id = event.get("event_type"), event.get("work_item_id")
+        if event_type not in {"pr.check_completed", "review.submitted"} or not isinstance(work_item_id, str):
+            raise ValueError("invalid normalized GitHub event")
+        canonical = _canonical_json(dict(event))
+        event_key = str(event.get("idempotency_key", ""))
+        if re.fullmatch(r"[0-9a-f]{64}", event_key) is None:
+            raise ValueError("invalid GitHub idempotency key")
+        event_id = "evt_" + hashlib.sha256(event_key.encode("ascii")).hexdigest()[:32]
+        now = float(self.clock())
+        inserted = False
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            owner_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'").fetchone()
+            if owner_table is None:
+                raise ValueError("WorkItem ownership authority is unavailable")
+            owners = db.execute("SELECT tenant_id,owner_principal_id FROM work_item_owners WHERE work_item_id=?", (work_item_id,)).fetchall()
+            if len(owners) != 1:
+                raise ValueError("WorkItem owner is missing or ambiguous")
+            tenant_id, principal_id = owners[0]["tenant_id"], owners[0]["owner_principal_id"]
+            existing = db.execute("SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?", (event_key,)).fetchone()
+            expected = (event_id, tenant_id, principal_id, event_type, canonical)
+            if existing is not None:
+                actual = tuple(existing[k] for k in ("event_id", "tenant_id", "principal_id", "name", "data_json"))
+                if actual != expected:
+                    raise ValueError("github_event_integrity_conflict")
+            else:
+                db.execute("INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
+                           (event_id, event_key, tenant_id, principal_id, event_type, canonical, now))
+                subscriptions = db.execute("SELECT id,arguments_json,generation FROM event_subscriptions WHERE tenant_id=? AND principal_id=? AND name=? AND active=1 AND (expires_at IS NULL OR expires_at>?)",
+                                           (tenant_id, principal_id, event_type, int(now))).fetchall()
+                for sub in subscriptions:
+                    filters = json.loads(sub["arguments_json"])
+                    if filters.get("work_item_id") not in (None, work_item_id):
+                        continue
+                    db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES(?,?,'pending',?)",
+                               (event_id, sub["id"], sub["generation"]))
+                inserted = True
+        if inserted:
+            self.notify_dispatcher()
+        return inserted
 
     def delivery_metrics_snapshot(self) -> dict[str, int | float]:
         """Return delivery metrics with explicit pending/outstanding semantics.

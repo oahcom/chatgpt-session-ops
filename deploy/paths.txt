@@ -30,6 +30,7 @@ src/session_ops/session_rotation.py
 src/session_ops/sqlite_security.py
 src/session_ops/wakeup.py
 src/session_ops/github_event_normalizer.py
+src/session_ops/github_webhook_ingress.py
 
 # Runtime dependency declaration
 requirements-mcp.txt
