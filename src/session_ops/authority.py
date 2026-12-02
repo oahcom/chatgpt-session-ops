@@ -49,6 +49,7 @@ from src.session_ops.work_items import (
     WorkItemStatus,
     WorkItemStore,
     _row_to_work_item as _work_item_from_row,
+    validate_work_item_text,
 )
 from src.session_ops.terminal_predicate import initialize_terminal_schema
 
@@ -841,6 +842,8 @@ def _work_item_from_receipt(result: dict) -> WorkItem:
         github_issue_ref=issue_ref,
         github_ref_state=github_ref_state,
         kind=kind,
+        title=result.get("title"),
+        summary=result.get("summary"),
     )
 
 
@@ -2441,8 +2444,12 @@ class SecureWorkItemStore:
         idempotency_key: Optional[str] = None,
         issue_ref: GitHubIssueRef | None = None,
         kind: Optional[str] = None,
+        title: str | None = None,
+        summary: str | None = None,
     ) -> WorkItem:
         """Create WorkItem and owner row atomically; no intermediate orphan."""
+        title = validate_work_item_text(title, "title", 120)
+        summary = validate_work_item_text(summary, "summary", 500)
         normalized_ref = (
             validate_github_issue_ref(issue_ref)
             if issue_ref is not None
@@ -2480,6 +2487,8 @@ class SecureWorkItemStore:
             "github_issue_url": issue_url,
             "github_ref_state": github_ref_state,
             "kind": resolved_kind,
+            "title": title,
+            "summary": summary,
         }
 
         conn = self._connect()
@@ -2512,9 +2521,11 @@ class SecureWorkItemStore:
                         github_issue_number,
                         github_issue_url,
                         github_ref_state,
-                        kind
+                        kind,
+                        title,
+                        summary
                     )
-                    VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         work_item_id,
@@ -2525,6 +2536,8 @@ class SecureWorkItemStore:
                         issue_url,
                         github_ref_state,
                         resolved_kind,
+                        title,
+                        summary,
                     ),
                 )
             except sqlite3.IntegrityError as exc:
@@ -2586,6 +2599,8 @@ class SecureWorkItemStore:
             github_issue_ref=normalized_ref,
             github_ref_state=github_ref_state,
             kind=resolved_kind,
+            title=title,
+            summary=summary,
         )
 
     def get_work_item(self, principal: Principal, work_item_id: str) -> WorkItem:
@@ -2596,7 +2611,7 @@ class SecureWorkItemStore:
             row = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state, kind "
+                "github_issue_url, github_ref_state, kind, title, summary "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2629,7 +2644,8 @@ class SecureWorkItemStore:
             sql = (
                 "SELECT w.work_item_id, w.status, w.created_at, w.updated_at, "
                 "w.github_repository_full_name, w.github_issue_number, "
-                "w.github_issue_url, w.github_ref_state, w.kind "
+                "w.github_issue_url, w.github_ref_state, w.kind, "
+                "w.title, w.summary "
                 "FROM work_items AS w "
                 "JOIN work_item_owners AS o ON o.work_item_id = w.work_item_id "
                 "WHERE o.tenant_id = ? AND (o.owner_principal_id = ? OR EXISTS "
@@ -2672,13 +2688,21 @@ class SecureWorkItemStore:
         self,
         principal: Principal,
         work_item_id: str,
-        status: WorkItemStatus,
+        status: WorkItemStatus | None = None,
         expected_updated_at: Optional[str] = None,
         request_id: Optional[str] = None,
         idempotency_key: Optional[str] = None,
+        title: str | None = None,
+        summary: str | None = None,
     ) -> WorkItem:
         validate_work_item_id(work_item_id)
-        if status not in STATUSES:
+        title = validate_work_item_text(title, "title", 120)
+        summary = validate_work_item_text(summary, "summary", 500)
+        if status is None and title is None and summary is None:
+            raise AuthorityError(
+                "at least one of status, title, or summary is required"
+            )
+        if status is not None and status not in STATUSES:
             raise InvalidTransition("unknown status: %r" % (status,))
         if status in TERMINAL_STATUSES:
             raise InvalidTransition(
@@ -2692,13 +2716,15 @@ class SecureWorkItemStore:
             replay = self._operation_begin(
                 conn, principal, "work_item.update", operation_id,
                 {"work_item_id": work_item_id, "status": status,
+                 "title": title, "summary": summary,
                  "expected_updated_at": expected_updated_at},
             )
             if replay is not _NO_OPERATION_RECEIPT:
                 conn.execute("COMMIT")
                 return _work_item_from_receipt(replay)
             row = conn.execute(
-                "SELECT status, updated_at FROM work_items WHERE work_item_id = ?",
+                "SELECT status, updated_at, title, summary "
+                "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
             if row is None:
@@ -2706,25 +2732,63 @@ class SecureWorkItemStore:
             if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
                 raise AuthorityError("work item has changed; refresh and retry")
             current = row["status"]
-            if current != status:
-                if self._has_in_flight_work_item_submit(conn, work_item_id, principal.tenant_id, principal.principal_id):
-                    raise InvalidTransition(
-                        "WorkItem status cannot change while a submit Job is unresolved"
-                    )
-                if current in TERMINAL_STATUSES:
+            if current in TERMINAL_STATUSES:
+                if status is not None and current != status:
                     raise InvalidTransition(
                         "terminal work item %s cannot transition to %s"
                         % (work_item_id, status)
+                    )
+                if title is not None or summary is not None:
+                    raise InvalidTransition(
+                        "terminal work item %s cannot be updated" % work_item_id
+                    )
+                if status == current:
+                    stored = conn.execute(
+                        "SELECT work_item_id, status, created_at, updated_at, "
+                        "github_repository_full_name, github_issue_number, "
+                        "github_issue_url, github_ref_state, kind, title, summary "
+                        "FROM work_items WHERE work_item_id = ?",
+                        (work_item_id,),
+                    ).fetchone()
+                    result = {
+                        key: stored[key]
+                        for key in (
+                            "work_item_id", "status", "created_at", "updated_at",
+                            "github_repository_full_name", "github_issue_number",
+                            "github_issue_url", "github_ref_state", "kind",
+                            "title", "summary",
+                        )
+                    }
+                    self._operation_complete(
+                        conn, principal, "work_item.update", operation_id, result
+                    )
+                    conn.execute("COMMIT")
+                    return _row_to_work_item(stored)
+            if status is not None and current != status:
+                if self._has_in_flight_work_item_submit(conn, work_item_id, principal.tenant_id, principal.principal_id):
+                    raise InvalidTransition(
+                        "WorkItem status cannot change while a submit Job is unresolved"
                     )
                 if status not in ALLOWED_TRANSITIONS[current]:
                     raise InvalidTransition(
                         "transition %s -> %s is not allowed" % (current, status)
                     )
+            if (
+                (status is not None and current != status)
+                or (title is not None and title != row["title"])
+                or (summary is not None and summary != row["summary"])
+            ):
                 changed_at = _utc_now()
                 conn.execute(
-                    "UPDATE work_items SET status = ?, updated_at = ? "
-                    "WHERE work_item_id = ?",
-                    (status, changed_at, work_item_id),
+                    """
+                    UPDATE work_items
+                    SET status = COALESCE(?, status),
+                        title = COALESCE(?, title),
+                        summary = COALESCE(?, summary),
+                        updated_at = ?
+                    WHERE work_item_id = ?
+                    """,
+                    (status, title, summary, changed_at, work_item_id),
                 )
             self._audit(
                 conn, principal, "work_item.update", work_item_id=work_item_id,
@@ -2733,7 +2797,7 @@ class SecureWorkItemStore:
             stored = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state, kind "
+                "github_issue_url, github_ref_state, kind, title, summary "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2747,6 +2811,8 @@ class SecureWorkItemStore:
                 "github_issue_url": stored["github_issue_url"],
                 "github_ref_state": stored["github_ref_state"],
                 "kind": stored["kind"],
+                "title": stored["title"],
+                "summary": stored["summary"],
             }
             self._operation_complete(
                 conn, principal, "work_item.update", operation_id, result
@@ -2959,7 +3025,7 @@ class SecureWorkItemStore:
             stored = conn.execute(
                 "SELECT work_item_id, status, created_at, updated_at, "
                 "github_repository_full_name, github_issue_number, "
-                "github_issue_url, github_ref_state, kind "
+                "github_issue_url, github_ref_state, kind, title, summary "
                 "FROM work_items WHERE work_item_id = ?",
                 (work_item_id,),
             ).fetchone()
@@ -2971,6 +3037,8 @@ class SecureWorkItemStore:
                 "github_issue_url": stored["github_issue_url"],
                 "github_ref_state": stored["github_ref_state"],
                 "kind": stored["kind"],
+                "title": stored["title"],
+                "summary": stored["summary"],
             }
             self._operation_complete(conn, principal, tool_name, operation_id, result)
             conn.execute("COMMIT")
