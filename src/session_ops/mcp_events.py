@@ -1713,15 +1713,15 @@ class MCPEventsStore:
             " ORDER BY e.created_at,e.event_id,COALESCE(d.subscription_id,'') "
             "LIMIT ?"
         )
-        parameters.append(page_size + 1)
+        scan_limit = page_size * 10
+        parameters.append(scan_limit + 1)
 
         with self._db() as db:
             rows = db.execute(query, parameters).fetchall()
 
-        has_more = len(rows) > page_size
-        visible = rows[:page_size]
-        items: list[dict[str, Any]] = []
-        for row in visible:
+        scanned = rows[:scan_limit]
+        authorized: list[tuple[Any, dict[str, Any]]] = []
+        for row in scanned:
             try:
                 event_data = json.loads(row["data_json"])
             except (TypeError, ValueError) as exc:
@@ -1738,8 +1738,15 @@ class MCPEventsStore:
                 work_item_id=event_data.get("work_item_id"),
                 event_data=event_data,
             ) is not True:
-                raise PermissionError("event resource is no longer accessible")
+                continue
+            authorized.append((row, event_data))
+            if len(authorized) == page_size + 1:
+                break
 
+        has_more = len(authorized) > page_size or len(rows) > scan_limit
+        visible = authorized[:page_size]
+        items: list[dict[str, Any]] = []
+        for row, event_data in visible:
             version = event_data.get("terminal_version")
             if isinstance(version, bool) or not isinstance(version, int):
                 version = None
@@ -1771,8 +1778,14 @@ class MCPEventsStore:
             })
 
         next_cursor = None
-        if has_more and visible:
-            row = visible[-1]
+        if has_more and scanned:
+            # Keep the next authorized row reachable; otherwise all scanned
+            # rows were checked, so advancing to the batch end is safe.
+            row = (
+                visible[-1][0]
+                if len(authorized) > page_size
+                else scanned[-1]
+            )
             next_cursor = _encode_events_cursor({
                 "v": 1,
                 "tenant_id": tenant_id,
