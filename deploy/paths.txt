@@ -15,6 +15,7 @@ src/session_ops/github_issue_ref.py
 src/session_ops/mcp_auth.py
 src/session_ops/network_security.py
 src/session_ops/reconciliation.py
+src/session_ops/research_gate.py
 src/session_ops/mcp_server.py
 src/session_ops/scopes.py
 src/session_ops/mcp_events.py

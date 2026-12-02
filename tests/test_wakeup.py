@@ -185,6 +185,7 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
                 account="acct1",
                 target_role="Implementer",
                 transport=lambda _: mismatched,
+                research_gate={"classification": "SKIP_RESEARCH", "decision_status": "READY"},
             )
         self.assertEqual(raised.exception.code, FAIL_RECEIPT_INVALID)
         self.assertIs(raised.exception.retryable, False)
@@ -196,8 +197,18 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
             account="acct1",
             target_role="Implementer",
             transport=lambda _: json.dumps(matching),
+            research_gate={"classification": "SKIP_RESEARCH", "decision_status": "READY"},
         )
         self.assertEqual(result["work_item_id"], "wi-1")
+
+    def test_implementer_send_without_persisted_gate_is_rejected_before_transport(self):
+        calls = []
+        with self.assertRaisesRegex(TransportFailure, "research gate"):
+            send_session_wakeup(
+                make_state(), work_item_id="wi-1", account="acct1",
+                target_role="Implementer", transport=lambda request: calls.append(request),
+            )
+        self.assertEqual(calls, [])
 
     def test_receipt_parser_rejects_mismatched_work_item_directly(self):
         with self.assertRaisesRegex(ValueError, "work_item_id"):
@@ -223,6 +234,7 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
                 account="acct1",
                 target_role="Implementer",
                 transport=failing_transport,
+                research_gate={"classification": "SKIP_RESEARCH", "decision_status": "READY"},
             )
 
         self.assertIs(raised.exception, original)
@@ -232,7 +244,7 @@ class DecisionReceiptWorkItemBindingTests(unittest.TestCase):
 class ClosedNormativeSchemaTests(unittest.TestCase):
     def test_closed_roles_and_every_allowlisted_transition(self):
         from src.session_ops.wakeup import VALID_ROLES, ALLOWED_ROLE_TRANSITIONS
-        self.assertEqual(len(VALID_ROLES), 7)
+        self.assertEqual(len(VALID_ROLES), 8)
         for source, destinations in ALLOWED_ROLE_TRANSITIONS.items():
             self.assertIn(source, VALID_ROLES)
             for destination in destinations:

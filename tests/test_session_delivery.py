@@ -27,6 +27,16 @@ class SessionDeliveryTests(unittest.TestCase):
         self.store = mcp_events.MCPEventsStore(
             self.database, encryption_key=KEY, clock=lambda: self.now[0]
         )
+        # These historical delivery fixtures use deliberately noncanonical IDs
+        # and do not create WorkItems. Explicitly stub the persisted gate reader
+        # so they model a valid READY gate without creating a production bypass.
+        self._gate_reader = patch.object(
+            mcp_events.MCPEventsStore, "_load_research_gate",
+            autospec=True,
+            return_value={"classification": "SKIP_RESEARCH", "decision_status": "READY"},
+        )
+        self._gate_reader.start()
+        self.addCleanup(self._gate_reader.stop)
 
     def _subscribe(self):
         result = self.store.subscribe(AUTH, {

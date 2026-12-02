@@ -26,7 +26,7 @@ import uuid
 import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from src.session_ops.authority import UnconfirmedSession, validate_conversation_id
+from src.session_ops.authority import AuthorityError, UnconfirmedSession, validate_conversation_id
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -2324,6 +2324,57 @@ class MCPEventsStore:
             row = db.execute("SELECT * FROM so_wakeup_hops WHERE hop_id=?", (hop_id,)).fetchone()
         return dict(row) if row is not None else None
 
+    @staticmethod
+    def _research_gate_present_for_planner(gate: dict[str, Any] | None) -> bool:
+        if type(gate) is not dict or gate.get("classification") not in {
+            "SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"
+        }:
+            return False
+        return not (
+            gate.get("classification") == "DEEP_RESEARCH"
+            and gate.get("decision_status") != "READY"
+        )
+
+    @staticmethod
+    def _research_gate_ready_for_implementer(gate: dict[str, Any] | None) -> bool:
+        return (
+            type(gate) is dict
+            and gate.get("classification") in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}
+            and gate.get("decision_status") == "READY"
+        )
+
+    def _load_research_gate(self, work_item_id: str, *, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        """Read the authoritative persisted research gate from the WorkItem DB."""
+        from src.session_ops.authority import SecureWorkItemStore
+        try:
+            authority = SecureWorkItemStore(Path(self.database))
+            if conn is not None:
+                return authority.get_research_gate_for_current_scope_on_connection(conn, work_item_id)
+            return authority.get_research_gate_for_current_scope(work_item_id)
+        except (sqlite3.OperationalError, AuthorityError, ValueError):
+            # An absent gate table or invalid/unknown WorkItem record is
+            # equivalent to an absent persisted gate; every protected boundary
+            # rejects the Implementer handoff in that case.
+            return None
+
+    def _prior_hop_research_gate_valid(self, prior: Mapping[str, Any], now: int, *, conn: sqlite3.Connection | None = None) -> bool:
+        from src.session_ops.wakeup import parse_decision_receipt
+        gate = self._load_research_gate(prior["work_item_id"], conn=conn)
+        if prior["target_role"] == "Implementer" and not self._research_gate_ready_for_implementer(gate):
+            return False
+        if prior["target_role"] == "Planner" and not self._research_gate_present_for_planner(gate):
+            return False
+        try:
+            parse_decision_receipt(
+                prior["receipt_json"], expected_wakeup_id=prior["wakeup_event_id"],
+                expected_event_id=prior["event_id"], expected_work_item_id=prior["work_item_id"],
+                target_role=prior["target_role"], chain_depth=prior["chain_depth"],
+                now=now, expires_at=prior["receipt_expires_at"], research_gate=gate,
+            )
+            return True
+        except (ValueError, TypeError):
+            return False
+
     def get_wakeup_hop_receipt(self, hop_id: str) -> dict[str, Any]:
         """Load a receipt only while its persisted TTL remains valid."""
         row = self.get_wakeup_hop(hop_id)
@@ -2334,12 +2385,17 @@ class MCPEventsStore:
         if type(expires) is not int or expires <= row["created_at"] or expires <= now:
             raise ValueError("wakeup receipt has expired")
         from src.session_ops.wakeup import parse_decision_receipt
+        research_gate = self._load_research_gate(row["work_item_id"])
+        if row["target_role"] == "Implementer" and not self._research_gate_ready_for_implementer(research_gate):
+            raise ValueError("persisted research gate is missing or not READY; Implementer resume rejected")
+        if row["target_role"] == "Planner" and not self._research_gate_present_for_planner(research_gate):
+            raise ValueError("persisted ShouldResearch decision is missing; Planner resume rejected")
         return parse_decision_receipt(
             row["receipt_json"], expected_wakeup_id=row["wakeup_event_id"],
             expected_event_id=row["event_id"],
             expected_work_item_id=row["work_item_id"],
             target_role=row["target_role"], chain_depth=row["chain_depth"],
-            now=now, expires_at=expires,
+            now=now, expires_at=expires, research_gate=research_gate,
         )
 
     def reconcile_wakeup_hop(self, hop_id: str, *, runner=subprocess.run) -> dict[str, Any] | None:
@@ -2389,11 +2445,16 @@ class MCPEventsStore:
         if candidate is None:
             return None
         try:
+            research_gate = self._load_research_gate(hop["work_item_id"])
+            if hop["target_role"] == "Implementer" and not self._research_gate_ready_for_implementer(research_gate):
+                return None
+            if hop["target_role"] == "Planner" and not self._research_gate_present_for_planner(research_gate):
+                return None
             receipt = wakeup.parse_decision_receipt(
                 candidate, expected_wakeup_id=hop["wakeup_event_id"],
                 expected_event_id=hop["event_id"], expected_work_item_id=hop["work_item_id"],
                 target_role=hop["target_role"], chain_depth=hop["chain_depth"],
-                now=int(self.clock()),
+                now=int(self.clock()), research_gate=research_gate,
             )
         except (ValueError, TypeError):
             return None
@@ -2581,17 +2642,7 @@ class MCPEventsStore:
                     )))
                 )
                 if prior_reconciled:
-                    try:
-                        wakeup.parse_decision_receipt(
-                            prior["receipt_json"],
-                            expected_wakeup_id=prior["wakeup_event_id"],
-                            expected_event_id=prior["event_id"],
-                            expected_work_item_id=prior["work_item_id"],
-                            target_role=prior["target_role"], chain_depth=prior["chain_depth"],
-                            now=now, expires_at=prior["receipt_expires_at"],
-                        )
-                    except (ValueError, TypeError):
-                        prior_reconciled = False
+                    prior_reconciled = self._prior_hop_research_gate_valid(prior, now, conn=db)
                 if not prior_reconciled:
                     if created_new_hop:
                         db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
@@ -2648,12 +2699,14 @@ class MCPEventsStore:
             db.commit()
 
         try:
+            research_gate = self._load_research_gate(work_item_id)
             receipt = wakeup.send_session_wakeup(
                 payload,
                 work_item_id=work_item_id,
                 account=row["target_account"],
                 target_role=row["target_role"],
                 artifact_dir=Path(self.database).parent / "session-wakeup" / wakeup_id,
+                research_gate=research_gate,
             )
         except wakeup.TransportFailure as exc:
             code = exc.code
