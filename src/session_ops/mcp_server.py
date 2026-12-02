@@ -1839,9 +1839,11 @@ class MCPToolService:
                     "issue_ref": issue_ref,
                     "request_id": request_id,
                     "idempotency_key": args["idempotency_key"],
-                    "title": args.get("title"),
-                    "summary": args.get("summary"),
                 }
+                if "title" in args:
+                    create_kwargs["title"] = args["title"]
+                if "summary" in args:
+                    create_kwargs["summary"] = args["summary"]
                 if args["kind"] != "development" or issue_ref is None:
                     create_kwargs["kind"] = args["kind"]
                 result = self._run_db(
@@ -1922,16 +1924,21 @@ class MCPToolService:
                 data = _page_dict(result)
 
             elif name == "work_item.update":
+                update_kwargs = {
+                    "expected_updated_at": args.get("expected_updated_at"),
+                    "request_id": request_id,
+                    "idempotency_key": args["idempotency_key"],
+                }
+                if "title" in args:
+                    update_kwargs["title"] = args["title"]
+                if "summary" in args:
+                    update_kwargs["summary"] = args["summary"]
                 result = self._run_db(
                     lambda: self.store.set_status(
                         principal,
                         args["work_item_id"],
                         args.get("status"),
-                        expected_updated_at=args.get("expected_updated_at"),
-                        request_id=request_id,
-                        idempotency_key=args["idempotency_key"],
-                        title=args.get("title"),
-                        summary=args.get("summary"),
+                        **update_kwargs,
                     ),
                     mutation=True,
                 )
