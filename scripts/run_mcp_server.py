@@ -849,6 +849,20 @@ def _rollback_event_consumer_prompt_paths(client, prompt_paths: list[str]) -> No
         _cleanup_event_consumer_prompt_paths(client, conn, prompt_paths)
 
 
+def _load_github_webhook_secret(secret_file: str) -> bytes:
+    try:
+        secret = Path(secret_file).read_bytes().strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read SO_MCP_GITHUB_WEBHOOK_SECRET_FILE ({secret_file}): {exc}"
+        ) from exc
+    if not secret:
+        raise RuntimeError(
+            "SO_MCP_GITHUB_WEBHOOK_SECRET_FILE must not be empty"
+        )
+    return secret
+
+
 def create_application(
     config: dict[str, Any],
     *,
@@ -886,14 +900,17 @@ def create_application(
         events_store = MCPEventsStore(
             str(database_path), encryption_key=encryption_key
         )
-        secret_file = (
-            config.get("github_webhook_secret_file")
-            or os.environ.get("SO_MCP_GITHUB_WEBHOOK_SECRET_FILE")
-        )
-        try:
-            secret = Path(secret_file).read_bytes().strip() if secret_file else b""
-        except OSError:
-            secret = b""
+
+    secret_file = (
+        config.get("github_webhook_secret_file")
+        or os.environ.get("SO_MCP_GITHUB_WEBHOOK_SECRET_FILE")
+    )
+    if secret_file:
+        if events_store is None:
+            raise RuntimeError(
+                "SO_MCP_GITHUB_WEBHOOK_SECRET_FILE requires SO_MCP_EVENTS_KEY_FILE"
+            )
+        secret = _load_github_webhook_secret(str(secret_file))
         github_webhook_ingress = GitHubWebhookIngress(events_store, secret)
 
     store = SecureWorkItemStore(
