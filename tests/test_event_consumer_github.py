@@ -292,6 +292,17 @@ class GitHubEventConsumerTests(unittest.TestCase):
         self.assertEqual(receipt["state"], "skipped")
         self.assertEqual(calls, [])
 
+    def test_duplicate_active_session_links_are_skipped(self):
+        self.conn.execute(
+            "INSERT INTO session_links VALUES "
+            "('link-duplicate','session-1',?,'now',NULL)",
+            (WORK_ITEM,),
+        )
+        calls = []
+        receipt = self._consume(self._event(), calls)
+        self.assertEqual(receipt["state"], "skipped")
+        self.assertEqual(calls, [])
+
     def test_session_owner_mismatch_is_dead(self):
         self.conn.execute(
             "UPDATE chatgpt_session_owners SET tenant_id='tenant-other'"

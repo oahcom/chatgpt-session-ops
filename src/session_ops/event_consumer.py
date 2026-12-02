@@ -537,7 +537,7 @@ def consume_github(
 
     links = conn.execute(
         """
-        SELECT DISTINCT session_id
+        SELECT session_id
         FROM session_links
         WHERE work_item_id=? AND unlinked_at IS NULL
         """,
@@ -550,7 +550,7 @@ def consume_github(
             identity=identity,
             state="skipped",
             idempotency_key=idempotency_key,
-            detail="WorkItem must have exactly one distinct active session",
+            detail="WorkItem must have exactly one active session link",
             clock=clock,
         )
 
