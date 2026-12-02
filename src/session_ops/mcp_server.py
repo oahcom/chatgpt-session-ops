@@ -387,6 +387,28 @@ TOOL_SCHEMAS = {
         },
         ("work_item_id", "idempotency_key"),
     ),
+    "work_item.pr.bind": _object_schema(
+        {
+            "work_item_id": _WORK_ITEM_ID,
+            "repository_full_name": {
+                "type": "string",
+                "minLength": 3,
+                "maxLength": 255,
+                "pattern": r"^[^/\s]+/[^/\s]+$",
+            },
+            "pull_request_number": {
+                "type": "integer",
+                "minimum": 1,
+            },
+            "idempotency_key": _IDEMPOTENCY_KEY,
+        },
+        (
+            "work_item_id",
+            "repository_full_name",
+            "pull_request_number",
+            "idempotency_key",
+        ),
+    ),
     "work_item.finish": _object_schema(
         {
             "work_item_id": _WORK_ITEM_ID,
@@ -638,7 +660,7 @@ TOOL_SCHEMAS = {
 
 
 _DB_MUTATION_TOOLS = frozenset({
-    "work_item.create", "work_item.update", "work_item.finish",
+    "work_item.create", "work_item.update", "work_item.pr.bind", "work_item.finish",
     "work_item.spec.create", "work_item.accept",
     "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
 })
@@ -660,6 +682,7 @@ TOOL_DESCRIPTIONS = {
         "This is a local read-only operation and makes no upstream ChatGPT API calls."
     ),
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem. Requires write access to the WorkItem. A pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
     "work_item.finish": "Complete or cancel a WorkItem as its immutable owner; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.spec.create": "Create an immutable, versioned WorkItem specification with objective, scope, non-goals, acceptance criteria, priority, dependencies, optional source provenance, and required knowledge provenance (knowledge_commit and knowledge_digest). Pass a stable UUIDv4 idempotency_key.",
     "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
@@ -1820,6 +1843,12 @@ class MCPToolService:
                     )
             args = _validate_arguments(name, normalized_arguments)
 
+            if name == "work_item.pr.bind" and self.events_store is None:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "GitHub PR binding storage is not configured",
+                )
+
             if name == "work_item.activity.list":
                 section_scopes = {
                     "work_items": "session_ops.work_item.read",
@@ -2128,6 +2157,33 @@ class MCPToolService:
                     mutation=True,
                 )
                 data = _record_dict(result)
+
+            elif name == "work_item.pr.bind":
+                # Both stores must address the same SQLite file so that the
+                # authority checks, binding, and idempotency receipt share
+                # one BEGIN IMMEDIATE transaction.
+                events_database = getattr(self.events_store, "database", None)
+                authority_database = getattr(self.store, "database_path", None)
+                if (
+                    not isinstance(events_database, str)
+                    or authority_database is None
+                    or os.path.realpath(events_database)
+                    != os.path.realpath(str(authority_database))
+                ):
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "GitHub PR binding and WorkItem authority must share one database",
+                    )
+                data = self._run_db(
+                    lambda: self.events_store.bind_github_pull_request(
+                        principal,
+                        work_item_id=args["work_item_id"],
+                        repository_full_name=args["repository_full_name"],
+                        pull_request_number=args["pull_request_number"],
+                        idempotency_key=args["idempotency_key"],
+                    ),
+                    mutation=True,
+                )
 
             elif name == "work_item.finish":
                 finish_work_item_id = args["work_item_id"]
