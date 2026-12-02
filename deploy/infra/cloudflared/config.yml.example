@@ -1,0 +1,22 @@
+tunnel: <TUNNEL_ID>
+credentials-file: /etc/cloudflared/<TUNNEL_ID>.json
+no-autoupdate: true
+
+ingress:
+  # RMC MCP：转发到 Nginx（IP 配置），Nginx 再转到 Hub
+  - hostname: mcp.oachom0831.xyz
+    service: https://127.0.0.1:443
+    originRequest:
+      caPool: /etc/ssl/certs/ca-certificates.crt
+      originServerName: "mcp.oachom0831.xyz"
+      httpHostHeader: "mcp.oachom0831.xyz"
+  - hostname: so-mcp.oachom0831.xyz
+    service: https://127.0.0.1:443
+    originRequest:
+      caPool: /etc/ssl/certs/ca-certificates.crt
+      originServerName: "so-mcp.oachom0831.xyz"
+      httpHostHeader: "so-mcp.oachom0831.xyz"
+  # API relay
+  - hostname: api.oachom0831.xyz
+    service: http://127.0.0.1:2999
+  - service: http_status:404
