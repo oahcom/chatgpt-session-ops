@@ -36,6 +36,7 @@ from src.session_ops.mcp_server import MCPToolService, build_mcp_server
 from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.mcp_events import MCPEventsStore
+from src.session_ops.github_webhook_ingress import GitHubWebhookIngress
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
 from src.session_ops.terminal_predicate import (
     ExecutionReconcileSweeper,
@@ -618,10 +619,12 @@ class DeploymentASGI:
         background_tasks: Optional[list[Any]] = None,
         readiness_snapshot: Optional[Any] = None,
         shutdown_wait_timeout: Optional[float] = DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
+        github_webhook_ingress: Optional[Any] = None,
     ) -> None:
         self.inner = inner
         self.issuer = issuer
         self.audience = audience
+        self.github_webhook_ingress = github_webhook_ingress
         self.background_tasks = list(background_tasks or [])
         self.readiness_snapshot = readiness_snapshot
         self.shutdown_wait_timeout = shutdown_wait_timeout
@@ -788,6 +791,10 @@ class DeploymentASGI:
             await self._respond(scope, send, status_code, body)
             return
 
+        if self.github_webhook_ingress is not None and path == self.github_webhook_ingress.path:
+            await self.github_webhook_ingress(scope, receive, send)
+            return
+
         if path == self.metadata_path and method in ("GET", "HEAD"):
             await self._respond(
                 scope,
@@ -842,6 +849,20 @@ def _rollback_event_consumer_prompt_paths(client, prompt_paths: list[str]) -> No
         _cleanup_event_consumer_prompt_paths(client, conn, prompt_paths)
 
 
+def _load_github_webhook_secret(secret_file: str) -> bytes:
+    try:
+        secret = Path(secret_file).read_bytes().strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read SO_MCP_GITHUB_WEBHOOK_SECRET_FILE ({secret_file}): {exc}"
+        ) from exc
+    if not secret:
+        raise RuntimeError(
+            "SO_MCP_GITHUB_WEBHOOK_SECRET_FILE must not be empty"
+        )
+    return secret
+
+
 def create_application(
     config: dict[str, Any],
     *,
@@ -864,6 +885,7 @@ def create_application(
         raise RuntimeError(EVENTS_DB_ENV + " must be an absolute path")
 
     events_store = None
+    github_webhook_ingress = None
     if events_key_file:
         encryption_key = _load_events_encryption_key(events_key_file)
         if (
@@ -878,6 +900,18 @@ def create_application(
         events_store = MCPEventsStore(
             str(database_path), encryption_key=encryption_key
         )
+
+    secret_file = (
+        config.get("github_webhook_secret_file")
+        or os.environ.get("SO_MCP_GITHUB_WEBHOOK_SECRET_FILE")
+    )
+    if secret_file:
+        if events_store is None:
+            raise RuntimeError(
+                "SO_MCP_GITHUB_WEBHOOK_SECRET_FILE requires SO_MCP_EVENTS_KEY_FILE"
+            )
+        secret = _load_github_webhook_secret(str(secret_file))
+        github_webhook_ingress = GitHubWebhookIngress(events_store, secret)
 
     store = SecureWorkItemStore(
         database_path,
@@ -1027,6 +1061,7 @@ def create_application(
         background_tasks=background_tasks,
         readiness_snapshot=readiness_snapshot,
         shutdown_wait_timeout=DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
+        github_webhook_ingress=github_webhook_ingress,
     )
 
 
