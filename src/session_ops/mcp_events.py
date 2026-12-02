@@ -469,19 +469,6 @@ class MCPEventsStore:
                     )
                     """
                 )
-            db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS github_pr_binding_idempotency (
-                    tenant_id TEXT NOT NULL,
-                    principal_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL,
-                    argument_digest TEXT NOT NULL,
-                    result_json TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (tenant_id, principal_id, idempotency_key)
-                )
-                """
-            )
             subscription_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_subscriptions)")}
             if "generation" not in subscription_columns:
                 db.execute("ALTER TABLE event_subscriptions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
@@ -2377,8 +2364,39 @@ class MCPEventsStore:
                 or not isinstance(work_item_id, str) or re.fullmatch(r"wi_(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[0-9a-f]{36})", work_item_id) is None):
             raise ValueError("invalid GitHub pull request binding")
         with self._db() as db:
-            db.execute("INSERT OR IGNORE INTO github_work_item_pr_bindings(repository_full_name,pull_request_number,work_item_id,created_at) VALUES(?,?,?,?)",
-                       (repository_full_name, pull_request_number, work_item_id, float(self.clock())))
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                """
+                SELECT work_item_id
+                FROM github_work_item_pr_bindings
+                WHERE repository_full_name = ?
+                  AND pull_request_number = ?
+                """,
+                (repository_full_name, pull_request_number),
+            ).fetchall()
+            if existing:
+                if (
+                    len(existing) == 1
+                    and existing[0]["work_item_id"] == work_item_id
+                ):
+                    return
+                raise InvalidTransition(
+                    "GitHub pull request is already bound to another WorkItem"
+                )
+            db.execute(
+                """
+                INSERT INTO github_work_item_pr_bindings (
+                    repository_full_name, pull_request_number,
+                    work_item_id, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    repository_full_name,
+                    pull_request_number,
+                    work_item_id,
+                    float(self.clock()),
+                ),
+            )
 
     def list_work_item_pr_bindings(
         self, work_item_ids: Sequence[str], max_rows: int = 200
