@@ -1,7 +1,10 @@
 [Unit]
 Description=Import RMC OAuth realm into Keycloak
+# Offline-only manual import unit; never run alongside the Keycloak service.
 After=postgresql.service
 Requires=postgresql.service
+Conflicts=keycloak.service
+Before=keycloak.service
 [Service]
 Type=oneshot
 User=keycloak

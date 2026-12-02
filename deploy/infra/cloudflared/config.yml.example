@@ -7,12 +7,14 @@ ingress:
   - hostname: mcp.oachom0831.xyz
     service: https://127.0.0.1:443
     originRequest:
-      noTLSVerify: true
+      caPool: /etc/ssl/certs/ca-certificates.crt
+      originServerName: "mcp.oachom0831.xyz"
       httpHostHeader: "mcp.oachom0831.xyz"
   - hostname: so-mcp.oachom0831.xyz
     service: https://127.0.0.1:443
     originRequest:
-      noTLSVerify: true
+      caPool: /etc/ssl/certs/ca-certificates.crt
+      originServerName: "so-mcp.oachom0831.xyz"
       httpHostHeader: "so-mcp.oachom0831.xyz"
   # API relay
   - hostname: api.oachom0831.xyz
