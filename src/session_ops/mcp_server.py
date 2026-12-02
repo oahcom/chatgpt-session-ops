@@ -1120,6 +1120,15 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
                 raise ValueError("integer argument below minimum")
             if value > rule.get("maximum", value):
                 raise ValueError("integer argument above maximum")
+        elif expected == "number":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("number argument required")
+            if not math.isfinite(value):
+                raise ValueError("number argument must be finite")
+            if value < rule.get("minimum", value):
+                raise ValueError("number argument below minimum")
+            if value > rule.get("maximum", value):
+                raise ValueError("number argument above maximum")
         elif expected == "boolean":
             if not isinstance(value, bool):
                 raise ValueError("boolean argument required")
