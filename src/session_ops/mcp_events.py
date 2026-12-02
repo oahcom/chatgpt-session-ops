@@ -2326,9 +2326,14 @@ class MCPEventsStore:
 
     @staticmethod
     def _research_gate_present_for_planner(gate: dict[str, Any] | None) -> bool:
-        return type(gate) is dict and gate.get("classification") in {
+        if type(gate) is not dict or gate.get("classification") not in {
             "SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"
-        }
+        }:
+            return False
+        return not (
+            gate.get("classification") == "DEEP_RESEARCH"
+            and gate.get("decision_status") != "READY"
+        )
 
     @staticmethod
     def _research_gate_ready_for_implementer(gate: dict[str, Any] | None) -> bool:

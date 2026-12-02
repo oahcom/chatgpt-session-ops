@@ -91,8 +91,11 @@ class WakeupGateTests(unittest.TestCase):
                 research_gate={"classification": "DEEP_RESEARCH", "decision_status": "BLOCKED"})
         with self.assertRaisesRegex(ValueError, "ShouldResearch"):
             parse_decision_receipt(receipt, **dict(kwargs, current_role="Researcher"))
+        with self.assertRaisesRegex(ValueError, "Researcher path"):
+            parse_decision_receipt(receipt, **dict(kwargs, current_role="Researcher"),
+                research_gate={"classification": "DEEP_RESEARCH", "decision_status": "BLOCKED"})
         result = parse_decision_receipt(receipt, **dict(kwargs, current_role="Researcher"),
-            research_gate={"classification": "DEEP_RESEARCH", "decision_status": "BLOCKED"})
+            research_gate={"classification": "DEEP_RESEARCH", "decision_status": "READY"})
         self.assertEqual(result["next_role"], "Planner")
 
     def test_deep_ready_allows_implementer_handoff_validation(self):

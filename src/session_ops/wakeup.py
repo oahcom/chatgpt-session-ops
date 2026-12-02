@@ -316,8 +316,10 @@ def parse_decision_receipt(
     if target_role == "Planner" and source_role in {"Coordinator", "Researcher"}:
         if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
             raise ValueError("persisted ShouldResearch decision is required before Planner handoff")
-        if source_role == "Coordinator" and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+        if research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
             raise ValueError("DEEP_RESEARCH BLOCKED requires Researcher path before Planner")
+    if target_role == "Planner" and isinstance(research_gate, dict) and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+        raise ValueError("DEEP_RESEARCH BLOCKED requires Researcher path before Planner")
     next_role = value.get("next_role")
     if value["decision"] in ("CONTINUE", "RETRY", "ESCALATE"):
         if chain_depth >= MAX_CHAIN_DEPTH:
@@ -649,7 +651,7 @@ def send_session_wakeup(
     if target_role == "Planner" and source_role in {"Coordinator", "Researcher"}:
         if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
             raise TransportFailure(FAIL_RECEIPT_INVALID, "persisted ShouldResearch decision is required before Planner dispatch", False, delivery_status="CONFIRMED_NOT_SENT")
-        if source_role == "Coordinator" and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+        if research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
             raise TransportFailure(FAIL_RECEIPT_INVALID, "DEEP_RESEARCH BLOCKED requires Researcher path before Planner", False, delivery_status="CONFIRMED_NOT_SENT")
     if target_role == "Implementer":
         if type(research_gate) is not dict or research_gate.get("classification") not in {
