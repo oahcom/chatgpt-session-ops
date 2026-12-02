@@ -342,6 +342,8 @@ TOOL_SCHEMAS = {
                 "enum": ["development", "operational"],
                 "default": "development",
             },
+            "title": {"type": "string", "minLength": 1, "maxLength": 120},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
         ("idempotency_key",),
@@ -359,10 +361,12 @@ TOOL_SCHEMAS = {
         {
             "work_item_id": _WORK_ITEM_ID,
             "status": _MUTABLE_WORK_ITEM_STATUS,
+            "title": {"type": "string", "minLength": 1, "maxLength": 120},
+            "summary": {"type": "string", "minLength": 1, "maxLength": 500},
             "expected_updated_at": _ID,
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
-        ("work_item_id", "status", "idempotency_key"),
+        ("work_item_id", "idempotency_key"),
     ),
     "work_item.finish": _object_schema(
         {
@@ -1176,6 +1180,12 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
             raise ValueError(
                 "development WorkItems require a complete GitHub issue reference"
             )
+    if name == "work_item.update" and not any(
+        field in supplied for field in ("status", "title", "summary")
+    ):
+        raise ValueError(
+            "at least one of status, title, or summary is required"
+        )
     if name == "work_item.spec.create":
         supplied.setdefault("dependency_work_item_ids", [])
         supplied.setdefault("schema_version", 1)
@@ -1830,6 +1840,10 @@ class MCPToolService:
                     "request_id": request_id,
                     "idempotency_key": args["idempotency_key"],
                 }
+                if "title" in args:
+                    create_kwargs["title"] = args["title"]
+                if "summary" in args:
+                    create_kwargs["summary"] = args["summary"]
                 if args["kind"] != "development" or issue_ref is None:
                     create_kwargs["kind"] = args["kind"]
                 result = self._run_db(
@@ -1910,14 +1924,21 @@ class MCPToolService:
                 data = _page_dict(result)
 
             elif name == "work_item.update":
+                update_kwargs = {
+                    "expected_updated_at": args.get("expected_updated_at"),
+                    "request_id": request_id,
+                    "idempotency_key": args["idempotency_key"],
+                }
+                if "title" in args:
+                    update_kwargs["title"] = args["title"]
+                if "summary" in args:
+                    update_kwargs["summary"] = args["summary"]
                 result = self._run_db(
                     lambda: self.store.set_status(
                         principal,
                         args["work_item_id"],
-                        args["status"],
-                        expected_updated_at=args.get("expected_updated_at"),
-                        request_id=request_id,
-                        idempotency_key=args["idempotency_key"],
+                        args.get("status"),
+                        **update_kwargs,
                     ),
                     mutation=True,
                 )

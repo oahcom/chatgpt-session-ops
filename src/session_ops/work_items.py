@@ -106,6 +106,32 @@ class WorkItem:
     github_issue_ref: GitHubIssueRef | None = None
     github_ref_state: str = "legacy_unlinked"
     kind: WorkItemKind = "legacy_unclassified"
+    title: str | None = None
+    summary: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "title", validate_work_item_text(
+            self.title, "title", 120
+        ))
+        object.__setattr__(self, "summary", validate_work_item_text(
+            self.summary, "summary", 500
+        ))
+
+
+def validate_work_item_text(
+    value: str | None, field: str, max_length: int
+) -> str | None:
+    """Normalize optional descriptive metadata without accepting blank text."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("%s must be a string or None" % field)
+    value = value.strip()
+    if not value:
+        raise ValueError("%s must not be blank" % field)
+    if len(value) > max_length:
+        raise ValueError("%s must be at most %d characters" % (field, max_length))
+    return value
 
 
 @dataclass(frozen=True)
@@ -138,6 +164,8 @@ CREATE TABLE IF NOT EXISTS work_items (
         CHECK (github_ref_state IN ('linked', 'legacy_unlinked')),
     kind TEXT NOT NULL DEFAULT 'legacy_unclassified'
         CHECK (kind IN ('development', 'operational', 'legacy_unclassified')),
+    title TEXT,
+    summary TEXT,
     CHECK (
         (
             github_ref_state = 'legacy_unlinked'
@@ -426,6 +454,8 @@ def _row_to_work_item(row: sqlite3.Row | None) -> WorkItem | None:
         github_issue_ref=issue_ref,
         github_ref_state=github_ref_state,
         kind=row["kind"],
+        title=row["title"],
+        summary=row["summary"],
     )
 
 
@@ -510,6 +540,14 @@ class WorkItemStore:
                         " CHECK (kind IN"
                         " ('development', 'operational',"
                         " 'legacy_unclassified'))",
+                    ),
+                    (
+                        "title",
+                        "ALTER TABLE work_items ADD COLUMN title TEXT",
+                    ),
+                    (
+                        "summary",
+                        "ALTER TABLE work_items ADD COLUMN summary TEXT",
                     ),
                 )
 
@@ -693,8 +731,12 @@ class WorkItemStore:
         issue_ref: GitHubIssueRef | None = None,
         *,
         kind: str | None = None,
+        title: str | None = None,
+        summary: str | None = None,
     ) -> WorkItem:
         normalized_ref = _normalize_issue_ref(issue_ref)
+        title = validate_work_item_text(title, "title", 120)
+        summary = validate_work_item_text(summary, "summary", 500)
         resolved_kind = (
             kind
             if kind is not None
@@ -738,9 +780,11 @@ class WorkItemStore:
                             github_issue_number,
                             github_issue_url,
                             github_ref_state,
-                            kind
+                            kind,
+                            title,
+                            summary
                         )
-                        VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             work_item_id,
@@ -751,6 +795,8 @@ class WorkItemStore:
                             issue_url,
                             github_ref_state,
                             resolved_kind,
+                            title,
+                            summary,
                         ),
                     )
                 except sqlite3.IntegrityError as exc:
@@ -787,6 +833,8 @@ class WorkItemStore:
             github_issue_ref=normalized_ref,
             github_ref_state=github_ref_state,
             kind=resolved_kind,
+            title=title,
+            summary=summary,
         )
 
     def get_work_item(self, work_item_id: str) -> WorkItem | None:
@@ -803,7 +851,9 @@ class WorkItemStore:
                     github_issue_number,
                     github_issue_url,
                     github_ref_state,
-                    kind
+                    kind,
+                    title,
+                    summary
                 FROM work_items
                 WHERE work_item_id = ?
                 """,
@@ -813,9 +863,20 @@ class WorkItemStore:
             conn.close()
         return _row_to_work_item(row)
 
-    def set_status(self, work_item_id: str, status: WorkItemStatus) -> WorkItem:
+    def set_status(
+        self,
+        work_item_id: str,
+        status: WorkItemStatus | None = None,
+        *,
+        title: str | None = None,
+        summary: str | None = None,
+    ) -> WorkItem:
         validate_work_item_id(work_item_id)
-        if status not in STATUSES:
+        title = validate_work_item_text(title, "title", 120)
+        summary = validate_work_item_text(summary, "summary", 500)
+        if status is None and title is None and summary is None:
+            raise ValueError("at least one of status, title, or summary is required")
+        if status is not None and status not in STATUSES:
             raise InvalidTransition("unknown status: %r" % (status,))
         conn = self._connect()
         try:
@@ -830,19 +891,37 @@ class WorkItemStore:
                         "unknown work item: %s" % work_item_id
                     )
                 current = row["status"]
-                if current != status:
-                    if current in TERMINAL_STATUSES:
+                if current in TERMINAL_STATUSES:
+                    if status is not None and current != status:
                         raise InvalidTransition(
                             "terminal work item %s cannot transition to %s"
                             % (work_item_id, status)
                         )
-                    # No ALLOWED_TRANSITIONS check: for every non-terminal
-                    # current status the allowed set is exactly the remaining
-                    # legal statuses, so the branch could never fire.
+                    if title is not None or summary is not None:
+                        raise InvalidTransition(
+                            "terminal work item %s cannot be updated" % work_item_id
+                        )
+                    if status == current:
+                        stored = self._select_work_item(conn, work_item_id)
+                        conn.execute("COMMIT")
+                        return stored
+                if status is not None and current != status:
                     conn.execute(
-                        "UPDATE work_items SET status = ?, updated_at = ?"
-                        " WHERE work_item_id = ?",
-                        (status, _utc_now(), work_item_id),
+                        "UPDATE work_items SET status = ? WHERE work_item_id = ?",
+                        (status, work_item_id),
+                    )
+                if title is not None or summary is not None or (
+                    status is not None and current != status
+                ):
+                    conn.execute(
+                        """
+                        UPDATE work_items
+                        SET title = COALESCE(?, title),
+                            summary = COALESCE(?, summary),
+                            updated_at = ?
+                        WHERE work_item_id = ?
+                        """,
+                        (title, summary, _utc_now(), work_item_id),
                     )
                 stored = self._select_work_item(conn, work_item_id)
             except BaseException:
@@ -868,7 +947,9 @@ class WorkItemStore:
                 github_issue_number,
                 github_issue_url,
                 github_ref_state,
-                kind
+                kind,
+                title,
+                summary
             FROM work_items
             WHERE work_item_id = ?
             """,
