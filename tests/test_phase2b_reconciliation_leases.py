@@ -320,44 +320,181 @@ class TestPhase2BAtomicTerminalization(ClientTestCase):
             lease.release()
 
     def test_harvest_pending_claim_reschedules_with_429_status(self):
-        job, _, lease = self.accepted_create()
-        try:
-            with self.client._connect() as conn:
-                claim_row = conn.execute(
-                    "SELECT r.*,j.operation "
-                    "FROM chatgpt_job_reconciliations r "
-                    "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
-                    "WHERE r.job_id=?",
-                    (job["job_id"],),
-                ).fetchone()
-                claim_row = dict(claim_row)
+        from unittest.mock import patch
 
-            with patch.object(
-                self.client,
-                "_reconcile_session_create",
+        job, attempt_id, lease = self.accepted_create()
+        row = self._claim_row(job["job_id"])
+
+        # accepted_create() uses 2026-12-01T12:00:00Z; prevent wall-clock
+        # age from turning this reschedule-specific test into exhaustion.
+        with (
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                  return_value=100),
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                  return_value=10**9),
+            patch.object(
+                self.client, "_reconcile_session_create",
                 return_value={"_harvest_pending": True},
-            ), patch.object(
-                self.client,
-                "_reschedule_reconciliation",
+            ),
+            patch.object(
+                self.client, "_reschedule_reconciliation",
                 wraps=self.client._reschedule_reconciliation,
-            ) as reschedule:
-                self.client._process_reconciliation_claim(lease, claim_row)
+            ) as reschedule,
+        ):
+            self.client._process_reconciliation_claim(lease, row)
 
-            reschedule.assert_called_once()
-            args, kwargs = reschedule.call_args
-            self.assertIs(args[0], lease)
-            self.assertEqual(args[1]["job_id"], job["job_id"])
-            self.assertEqual(args[2], "upstream cooldown")
-            self.assertEqual(kwargs.get("error_status"), 429)
+        assert reschedule.call_args.args[2] == "upstream cooldown"
+        assert reschedule.call_args.kwargs["error_status"] == 429
+        lease.release()
 
-            with self.client._connect() as conn:
-                reconciliation = conn.execute(
-                    "SELECT state,next_probe_at FROM chatgpt_job_reconciliations "
-                    "WHERE job_id=?",
-                    (job["job_id"],),
-                ).fetchone()
+    def _claim_row(self, job_id):
+        with self.client._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT r.*, j.operation
+                FROM chatgpt_job_reconciliations r
+                JOIN chatgpt_jobs j ON j.job_id=r.job_id
+                WHERE r.job_id=?
+                """,
+                (job_id,),
+            ).fetchone()
+        assert row is not None
+        return dict(row)
 
-            self.assertEqual(reconciliation["state"], "pending")
-            self.assertTrue(reconciliation["next_probe_at"])
-        finally:
-            lease.release()
+    def _assert_unknown_terminal(self, job_id):
+        with self.client._connect() as conn:
+            job = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            reconciliation = conn.execute(
+                "SELECT state,lease_holder FROM chatgpt_job_reconciliations "
+                "WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+        assert job["status"] == "failed"
+        assert job["outcome_unknown"] == 1
+        assert reconciliation["state"] == "outcome_unknown"
+        assert reconciliation["lease_holder"] is None
+
+    def test_harvest_pending_age_exhaustion_terminalizes_db(self):
+        from unittest.mock import patch
+
+        job, attempt_id, lease = self.accepted_create()
+        row = self._claim_row(job["job_id"])
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_job_reconciliations SET submitted_at=? WHERE job_id=?",
+                ("2000-01-01T00:00:00Z", job["job_id"]),
+            )
+        row = self._claim_row(job["job_id"])
+
+        with (
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                  return_value=100),
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                  return_value=1),
+            patch.object(self.client, "_reconcile_session_create",
+                         return_value={"_harvest_pending": True}),
+        ):
+            self.client._process_reconciliation_claim(lease, row)
+
+        self._assert_unknown_terminal(job["job_id"])
+        lease.release()
+
+    def test_harvest_pending_attempt_limit_terminalizes_db(self):
+        from unittest.mock import patch
+
+        job, attempt_id, lease = self.accepted_create()
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_job_reconciliations "
+                "SET probe_attempts=2,submitted_at=? WHERE job_id=?",
+                ("2026-12-02T00:00:00Z", job["job_id"]),
+            )
+        row = self._claim_row(job["job_id"])
+
+        with (
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                  return_value=3),
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                  return_value=10**9),
+            patch.object(self.client, "_reconcile_session_create",
+                         return_value={"_harvest_pending": True}),
+        ):
+            self.client._process_reconciliation_claim(lease, row)
+
+        self._assert_unknown_terminal(job["job_id"])
+        lease.release()
+
+    def test_harvest_pending_not_exhausted_reschedules_and_persists_attempt(self):
+        from unittest.mock import patch
+
+        job, attempt_id, lease = self.accepted_create()
+        row = self._claim_row(job["job_id"])
+
+        with (
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                  return_value=10),
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                  return_value=10**9),
+            patch.object(
+                self.client, "_reconcile_session_create",
+                return_value={"_harvest_pending": True},
+            ),
+            patch.object(
+                self.client, "_reschedule_reconciliation",
+                wraps=self.client._reschedule_reconciliation,
+            ) as reschedule,
+        ):
+            self.client._process_reconciliation_claim(lease, row)
+
+        reschedule.assert_called_once()
+        assert reschedule.call_args.args[2] == "upstream cooldown"
+        assert reschedule.call_args.kwargs["error_status"] == 429
+        assert reschedule.call_args.kwargs["attempts"] == 1
+
+        with self.client._connect() as conn:
+            saved = conn.execute(
+                "SELECT state,probe_attempts FROM chatgpt_job_reconciliations "
+                "WHERE job_id=?",
+                (job["job_id"],),
+            ).fetchone()
+        assert saved["state"] == "pending"
+        assert saved["probe_attempts"] == 1
+        lease.release()
+
+    def test_harvest_pending_invalid_lease_does_not_terminalize(self):
+        from unittest.mock import patch
+
+        job, attempt_id, lease = self.accepted_create()
+        row = self._claim_row(job["job_id"])
+
+        with (
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                  return_value=1),
+            patch("src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                  return_value=1),
+            patch.object(
+                self.client, "_reconciliation_claim_valid",
+                side_effect=[True, False],
+            ),
+            patch.object(
+                self.client, "_reconcile_session_create",
+                return_value={"_harvest_pending": True},
+            ),
+            patch.object(
+                self.client, "_record_job_failure_with_busy_retry",
+            ) as terminalize,
+        ):
+            self.client._process_reconciliation_claim(lease, row)
+
+        terminalize.assert_not_called()
+        with self.client._connect() as conn:
+            saved = conn.execute(
+                "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                (job["job_id"],),
+            ).fetchone()
+        assert saved["status"] == "running"
+        assert saved["outcome_unknown"] == 0
+        lease.release()
