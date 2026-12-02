@@ -143,7 +143,7 @@ def normalize_github_webhook(
         provider_id = _required_positive_int(check_run.get("id"), "check_run.id")
         prs = check_run.get("pull_requests")
         pr = _single_pull_request(prs, repository)
-        source_event_type = "check_suite.completed"
+        source_event_type = "check_run.completed"
         normalized_event_type = "pr.check_completed"
         metadata = {
             "head_sha": _required_text(check_run.get("head_sha"), "check_run.head_sha"),

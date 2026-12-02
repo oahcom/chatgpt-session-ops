@@ -2063,6 +2063,10 @@ class MCPEventsStore:
                 db = self._connect()
                 try:
                     db.execute("BEGIN IMMEDIATE")
+                    from src.session_ops.event_consumer import (
+                        DEFAULT_CONSUMER_ID, GITHUB_WAKEUP_CONSUMER_ID,
+                        ensure_receipt_schema, consume, consume_github,
+                    )
                     ensure_receipt_schema(db)
                     # A durable NOT_SUBMITTED checkpoint is the sole automatic
                     # recovery case: promote its receipt for single-flight re-admission.
@@ -2089,14 +2093,31 @@ class MCPEventsStore:
                         FROM event_outbox AS e
                         LEFT JOIN {RECEIPT_TABLE} AS r
                           ON r.event_id=e.event_id AND r.consumer_id=?
-                        WHERE r.event_id IS NULL OR (
+                        WHERE e.name='chatgpt.work_item.completed' AND (
+                            r.event_id IS NULL OR (
                             r.state='retryable' AND r.next_attempt_at IS NOT NULL
                             AND r.next_attempt_at <= ?
-                        )
+                        ))
                         ORDER BY e.created_at, e.event_id
                         LIMIT ?
                         """,
                         (DEFAULT_CONSUMER_ID, scan_now, limit),
+                    ).fetchall()
+                    github_events = db.execute(
+                        f"""
+                        SELECT e.event_id,e.tenant_id,e.principal_id,e.name,e.data_json
+                        FROM event_outbox AS e
+                        LEFT JOIN {RECEIPT_TABLE} AS r
+                          ON r.event_id=e.event_id AND r.consumer_id=?
+                        WHERE e.name IN ('pr.check_completed','review.submitted')
+                          AND (r.event_id IS NULL OR (
+                            r.state='retryable' AND r.next_attempt_at IS NOT NULL
+                            AND r.next_attempt_at<=?
+                          ))
+                        ORDER BY e.created_at,e.event_id
+                        LIMIT ?
+                        """,
+                        (GITHUB_WAKEUP_CONSUMER_ID, scan_now, limit),
                     ).fetchall()
                     enqueued_count = 0
                     terminal_count = 0
@@ -2112,6 +2133,27 @@ class MCPEventsStore:
                             cleanup_prompt_paths=getattr(bridge, "cleanup_prompt_paths", None),
                         )
                         if receipt["state"] in {"enqueued", "skipped", "failed"}:
+                            processed += 1
+                            if receipt["state"] == "enqueued":
+                                enqueued_count += 1
+                            else:
+                                terminal_count += 1
+                        elif receipt["state"] == "retryable":
+                            retryable_count += 1
+                        if receipt["state"] == "enqueued" and receipt["job_id"]:
+                            job_ids.append(receipt["job_id"])
+                    for event in github_events:
+                        receipt = consume_github(
+                            db,
+                            event=event,
+                            enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
+                                conn, created_prompt_paths=created_prompt_paths, **kwargs
+                            ),
+                            clock=self.clock,
+                            created_prompt_paths=created_prompt_paths,
+                            cleanup_prompt_paths=getattr(bridge, "cleanup_prompt_paths", None),
+                        )
+                        if receipt["state"] in {"enqueued", "skipped", "dead", "failed"}:
                             processed += 1
                             if receipt["state"] == "enqueued":
                                 enqueued_count += 1

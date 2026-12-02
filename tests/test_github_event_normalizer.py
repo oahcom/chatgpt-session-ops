@@ -68,6 +68,7 @@ class GitHubWebhookNormalizerTests(unittest.TestCase):
         )
         self.assertEqual(result["event_type"], "pr.check_completed")
         self.assertEqual(result["provider_kind"], "check_run")
+        self.assertEqual(result["source_event_type"], "check_run.completed")
         self.assertEqual(result["provider_id"], 502)
 
     def test_review_submitted(self) -> None:
