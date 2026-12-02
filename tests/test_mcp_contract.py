@@ -90,6 +90,9 @@ class ToolScopeContractTests(unittest.TestCase):
 
     def test_chatgpt_tools_keep_their_dedicated_scope_contract(self):
         from src.session_ops.scopes import CHATGPT_SESSION_READ_SCOPE, CHATGPT_SESSION_WRITE_SCOPE
+        self.assertEqual(
+            TOOL_REQUIRED_SCOPES["work_item.pr.bind"], ("session_ops.work_item.write",)
+        )
         self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.create"], (CHATGPT_SESSION_WRITE_SCOPE,))
         self.assertEqual(TOOL_REQUIRED_SCOPES["chatgpt.session.send"], (CHATGPT_SESSION_WRITE_SCOPE,))
         for name in ("chatgpt.session.list", "chatgpt.session.read", "chatgpt.job.get"):
@@ -1052,7 +1055,8 @@ class MCPContractTests(unittest.TestCase):
     def test_all_database_mutations_advertise_required_idempotency_key(self):
         for name in (
             "work_item.create", "work_item.update", "work_item.finish",
-            "work_item.grant", "work_item.revoke", "session.link", "session.unlink",
+            "work_item.pr.bind", "work_item.grant", "work_item.revoke",
+            "session.link", "session.unlink",
         ):
             with self.subTest(tool=name):
                 self.assertIn("idempotency_key", TOOL_SCHEMAS[name]["required"])

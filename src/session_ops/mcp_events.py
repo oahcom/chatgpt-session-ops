@@ -26,7 +26,13 @@ import uuid
 import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from src.session_ops.authority import AuthorityError, UnconfirmedSession, validate_conversation_id
+from src.session_ops.authority import (
+    AuthorityError,
+    InvalidTransition,
+    NotAuthorized,
+    UnconfirmedSession,
+    validate_conversation_id,
+)
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -439,6 +445,30 @@ class MCPEventsStore:
             # transaction. executescript() is limited to the idempotent
             # bootstrap above; it is not used for transactional migrations.
             db.execute("BEGIN IMMEDIATE")
+            # Older installations may contain ambiguous bindings created by
+            # the legacy registration API. Preserve those rows (the resolver
+            # already fails closed for them), but enforce PR uniqueness on
+            # clean databases. bind_github_pull_request() also checks this
+            # invariant under BEGIN IMMEDIATE on every database.
+            ambiguous_pr = db.execute(
+                """
+                SELECT 1
+                FROM github_work_item_pr_bindings
+                GROUP BY repository_full_name, pull_request_number
+                HAVING COUNT(DISTINCT work_item_id) > 1
+                LIMIT 1
+                """
+            ).fetchone()
+            if ambiguous_pr is None:
+                db.execute(
+                    """
+                    CREATE UNIQUE INDEX IF NOT EXISTS
+                        ux_github_pr_binding_one_work_item
+                    ON github_work_item_pr_bindings(
+                        repository_full_name, pull_request_number
+                    )
+                    """
+                )
             subscription_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_subscriptions)")}
             if "generation" not in subscription_columns:
                 db.execute("ALTER TABLE event_subscriptions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
@@ -2133,6 +2163,200 @@ class MCPEventsStore:
         if callable(wakeup):
             wakeup()
 
+    def bind_github_pull_request(
+        self,
+        principal: Any,
+        *,
+        work_item_id: str,
+        repository_full_name: str,
+        pull_request_number: int,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        """Atomically authorize and bind one GitHub PR to one WorkItem."""
+        if (
+            not isinstance(work_item_id, str)
+            or re.fullmatch(
+                r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-"
+                r"[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                work_item_id,
+            ) is None
+            or not isinstance(repository_full_name, str)
+            or len(repository_full_name) > 255
+            or re.fullmatch(r"[^/\s]+/[^/\s]+", repository_full_name) is None
+            or type(pull_request_number) is not int
+            or pull_request_number < 1
+            or not isinstance(idempotency_key, str)
+            or re.fullmatch(
+                r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-"
+                r"[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+                idempotency_key,
+            ) is None
+            or not isinstance(getattr(principal, "tenant_id", None), str)
+            or not isinstance(getattr(principal, "principal_id", None), str)
+        ):
+            raise ValueError("invalid GitHub pull request binding")
+
+        arguments = {
+            "work_item_id": work_item_id,
+            "repository_full_name": repository_full_name,
+            "pull_request_number": pull_request_number,
+        }
+        argument_digest = hashlib.sha256(
+            _canonical_json(arguments).encode("utf-8")
+        ).hexdigest()
+        now = float(self.clock())
+
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+
+            # Ownership and grant checks are performed in this transaction,
+            # against the same database as the binding and its receipt.
+            authority = db.execute(
+                """
+                SELECT o.tenant_id, o.owner_principal_id, w.status
+                FROM work_item_owners AS o
+                JOIN work_items AS w ON w.work_item_id = o.work_item_id
+                WHERE o.work_item_id = ?
+                """,
+                (work_item_id,),
+            ).fetchone()
+            if authority is None or authority["tenant_id"] != principal.tenant_id:
+                raise NotAuthorized()
+
+            is_owner = authority["owner_principal_id"] == principal.principal_id
+            has_write_grant = db.execute(
+                """
+                SELECT 1
+                FROM work_item_grants
+                WHERE work_item_id = ?
+                  AND principal_id = ?
+                  AND scope = 'write'
+                LIMIT 1
+                """,
+                (work_item_id, principal.principal_id),
+            ).fetchone() is not None
+            if not is_owner and not has_write_grant:
+                raise NotAuthorized()
+
+            # Replays are authorized before returning their stored result.
+            # This allows a committed operation to be replayed even if the
+            # WorkItem subsequently became terminal.
+            receipt = db.execute(
+                """
+                SELECT argument_digest, result_json
+                FROM authority_operation_receipts
+                WHERE tenant_id = ?
+                  AND principal_id = ?
+                  AND tool_name = 'work_item.pr.bind'
+                  AND request_id = ?
+                """,
+                (
+                    principal.tenant_id,
+                    principal.principal_id,
+                    idempotency_key,
+                ),
+            ).fetchone()
+            if receipt is not None:
+                if receipt["argument_digest"] != argument_digest:
+                    raise InvalidTransition(
+                        "idempotency key conflicts with different binding arguments"
+                    )
+                if receipt["result_json"] is None:
+                    raise InvalidTransition(
+                        "binding operation receipt is incomplete"
+                    )
+                return json.loads(receipt["result_json"])
+
+            if authority["status"] in ("completed", "cancelled"):
+                raise InvalidTransition(
+                    "terminal WorkItems cannot receive GitHub PR bindings"
+                )
+
+            # Use the existing authority operation-receipt contract. The
+            # receipt and binding are committed or rolled back together.
+            db.execute(
+                """
+                INSERT INTO authority_operation_receipts (
+                    tenant_id, principal_id, tool_name, request_id,
+                    argument_digest, state, result_json, created_at,
+                    completed_at
+                ) VALUES (?, ?, 'work_item.pr.bind', ?, ?,
+                          'in_progress', NULL, ?, NULL)
+                """,
+                (
+                    principal.tenant_id,
+                    principal.principal_id,
+                    idempotency_key,
+                    argument_digest,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+            existing = db.execute(
+                """
+                SELECT work_item_id
+                FROM github_work_item_pr_bindings
+                WHERE repository_full_name = ?
+                  AND pull_request_number = ?
+                """,
+                (repository_full_name, pull_request_number),
+            ).fetchall()
+            if existing:
+                if len(existing) != 1 or existing[0]["work_item_id"] != work_item_id:
+                    raise InvalidTransition(
+                        "GitHub pull request is already bound to another WorkItem"
+                    )
+                created = False
+            else:
+                db.execute(
+                    """
+                    INSERT INTO github_work_item_pr_bindings (
+                        repository_full_name, pull_request_number,
+                        work_item_id, created_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        repository_full_name,
+                        pull_request_number,
+                        work_item_id,
+                        now,
+                    ),
+                )
+                created = True
+
+            result = {
+                "work_item_id": work_item_id,
+                "repository_full_name": repository_full_name,
+                "pull_request_number": pull_request_number,
+                "created": created,
+            }
+            encoded_result = _canonical_json(result)
+            changed = db.execute(
+                """
+                UPDATE authority_operation_receipts
+                SET state = 'completed',
+                    result_json = ?,
+                    completed_at = ?
+                WHERE tenant_id = ?
+                  AND principal_id = ?
+                  AND tool_name = 'work_item.pr.bind'
+                  AND request_id = ?
+                  AND state = 'in_progress'
+                """,
+                (
+                    encoded_result,
+                    datetime.now(timezone.utc).isoformat(),
+                    principal.tenant_id,
+                    principal.principal_id,
+                    idempotency_key,
+                ),
+            ).rowcount
+            if changed != 1:
+                raise AuthorityError(
+                    "GitHub PR binding receipt could not be completed atomically"
+                )
+            return result
+
     def register_github_pull_request(self, repository_full_name: str, pull_request_number: int, work_item_id: str) -> None:
         """Register an explicit PR-to-WorkItem binding; no text inference is used."""
         if (not isinstance(repository_full_name, str) or re.fullmatch(r"[^/\s]+/[^/\s]+", repository_full_name) is None
@@ -2140,8 +2364,39 @@ class MCPEventsStore:
                 or not isinstance(work_item_id, str) or re.fullmatch(r"wi_(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[0-9a-f]{36})", work_item_id) is None):
             raise ValueError("invalid GitHub pull request binding")
         with self._db() as db:
-            db.execute("INSERT OR IGNORE INTO github_work_item_pr_bindings(repository_full_name,pull_request_number,work_item_id,created_at) VALUES(?,?,?,?)",
-                       (repository_full_name, pull_request_number, work_item_id, float(self.clock())))
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                """
+                SELECT work_item_id
+                FROM github_work_item_pr_bindings
+                WHERE repository_full_name = ?
+                  AND pull_request_number = ?
+                """,
+                (repository_full_name, pull_request_number),
+            ).fetchall()
+            if existing:
+                if (
+                    len(existing) == 1
+                    and existing[0]["work_item_id"] == work_item_id
+                ):
+                    return
+                raise InvalidTransition(
+                    "GitHub pull request is already bound to another WorkItem"
+                )
+            db.execute(
+                """
+                INSERT INTO github_work_item_pr_bindings (
+                    repository_full_name, pull_request_number,
+                    work_item_id, created_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    repository_full_name,
+                    pull_request_number,
+                    work_item_id,
+                    float(self.clock()),
+                ),
+            )
 
     def list_work_item_pr_bindings(
         self, work_item_ids: Sequence[str], max_rows: int = 200
