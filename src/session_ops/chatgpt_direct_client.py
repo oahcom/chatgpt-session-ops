@@ -4788,6 +4788,62 @@ class ChatGPTDirectClient:
                 self._harvest_in_flight_accounts.discard(account)
             self._harvest_wakeup.set()
 
+    def _finalize_or_reschedule_reconciliation(
+        self, lease, row, job, *, probe_started, error, status, error_type,
+        permanent=False,
+    ) -> None:
+        job_id = row["job_id"]
+        attempts = int(row["probe_attempts"] or 0) + 1
+        try:
+            submitted = datetime.fromisoformat(
+                row["submitted_at"].replace("Z", "+00:00")
+            )
+            age = max(
+                0.0,
+                (datetime.now(timezone.utc) - submitted).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            age = reconcile_max_age_seconds()
+
+        exhausted = (
+            attempts >= reconcile_max_attempts()
+            or age >= reconcile_max_age_seconds()
+        )
+        logger.info(
+            "chatgpt_reconciliation_probe outcome=%s status=%s attempt=%d latency_seconds=%.3f error_type=%s",
+            "permanent" if permanent else ("exhausted" if exhausted else "transient"),
+            status if isinstance(status, int) else "none",
+            attempts,
+            time.monotonic() - probe_started,
+            error_type,
+        )
+
+        if permanent or exhausted:
+            if not self._reconciliation_claim_valid(lease, job_id):
+                return
+            self._record_job_failure_with_busy_retry(
+                job_id,
+                "OUTCOME_UNKNOWN",
+                unknown=True,
+                attempt_id=(
+                    job.get("active_attempt_id")
+                    if row["operation"] == "session.create"
+                    else None
+                ),
+                pre_commit_guard=lambda: self._reconciliation_claim_valid(
+                    lease, job_id
+                ),
+                reconciliation_lease=lease,
+                reconciliation_attempts=attempts,
+                reconciliation_error=error,
+            )
+            self._notify_events_dispatcher()
+            self._notify_job_waiters()
+        else:
+            self._reschedule_reconciliation(
+                lease, row, error, attempts=attempts, error_status=status
+            )
+
     def _process_reconciliation_claim(self, lease, row: dict) -> None:
         job_id = row["job_id"]
         probe_started = time.monotonic()
@@ -4806,7 +4862,13 @@ class ChatGPTDirectClient:
                     reconcile_lease=lease, account_lock_held=True,
                 )
                 if isinstance(result, dict) and result.get("_harvest_pending"):
-                    self._reschedule_reconciliation(lease, row, "upstream cooldown", error_status=429)
+                    self._finalize_or_reschedule_reconciliation(
+                        lease, row, job,
+                        probe_started=probe_started,
+                        error="upstream cooldown",
+                        status=429,
+                        error_type="UpstreamRateLimited",
+                    )
                     return
                 if result.get("_terminalized"):
                     logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
@@ -4871,19 +4933,6 @@ class ChatGPTDirectClient:
         except Exception as exc:
             status = getattr(exc, "status", None)
             permanent = status in (404, 401, 403)
-            attempts = int(row["probe_attempts"] or 0) + 1
-            try:
-                submitted = datetime.fromisoformat(row["submitted_at"].replace("Z", "+00:00"))
-                age = max(0.0, (datetime.now(timezone.utc) - submitted).total_seconds())
-            except (TypeError, ValueError, OverflowError):
-                age = reconcile_max_age_seconds()
-            exhausted = attempts >= reconcile_max_attempts() or age >= reconcile_max_age_seconds()
-            logger.info(
-                "chatgpt_reconciliation_probe outcome=%s status=%s attempt=%d latency_seconds=%.3f error_type=%s",
-                "permanent" if permanent else ("exhausted" if exhausted else "transient"),
-                status if isinstance(status, int) else "none", attempts,
-                time.monotonic() - probe_started, type(exc).__name__,
-            )
             if status in (401, 403):
                 self._mark_account_auth_unavailable(row["account_id"], "reconciliation GET rejected pinned account")
             if status == 429:
@@ -4891,20 +4940,14 @@ class ChatGPTDirectClient:
                 self._cooldown_bound_account_after_429(
                     row["account_id"], cooldown_seconds=retry_after
                 )
-            if permanent or exhausted:
-                if not self._reconciliation_claim_valid(lease, job_id):
-                    return
-                self._record_job_failure_with_busy_retry(
-                    job_id, "OUTCOME_UNKNOWN", unknown=True,
-                    attempt_id=job.get("active_attempt_id") if row["operation"] == "session.create" else None,
-                    pre_commit_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
-                    reconciliation_lease=lease, reconciliation_attempts=attempts,
-                    reconciliation_error=type(exc).__name__,
-                )
-                self._notify_events_dispatcher()
-                self._notify_job_waiters()
-            else:
-                self._reschedule_reconciliation(lease, row, type(exc).__name__, attempts=attempts, error_status=status)
+            self._finalize_or_reschedule_reconciliation(
+                lease, row, job,
+                probe_started=probe_started,
+                error=type(exc).__name__,
+                status=status,
+                error_type=type(exc).__name__,
+                permanent=permanent,
+            )
         finally:
             session = getattr(api, "session", None) if api is not None else None
             close = getattr(session, "close", None)
