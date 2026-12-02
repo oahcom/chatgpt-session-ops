@@ -308,11 +308,16 @@ def parse_decision_receipt(
         raise ValueError("current_role is not an allowed role")
     if type(chain_depth) is not int or not 0 <= chain_depth <= MAX_CHAIN_DEPTH:
         raise ValueError("receipt chain depth is invalid")
-    if target_role == "Implementer" and source_role in {"Coordinator", "Planner"} and research_gate is not None:
+    if target_role == "Implementer" and source_role in {"Coordinator", "Planner"}:
         if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
-            raise ValueError("research gate classification is malformed")
-        if research_gate["classification"] == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
-            raise ValueError("DEEP_RESEARCH gate is not READY; Implementer dispatch rejected")
+            raise ValueError("persisted ShouldResearch decision is required for Implementer handoff")
+        if research_gate.get("decision_status") != "READY":
+            raise ValueError("research gate is not READY; Implementer dispatch rejected")
+    if target_role == "Planner" and source_role in {"Coordinator", "Researcher"}:
+        if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
+            raise ValueError("persisted ShouldResearch decision is required before Planner handoff")
+        if source_role == "Coordinator" and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+            raise ValueError("DEEP_RESEARCH BLOCKED requires Researcher path before Planner")
     next_role = value.get("next_role")
     if value["decision"] in ("CONTINUE", "RETRY", "ESCALATE"):
         if chain_depth >= MAX_CHAIN_DEPTH:
@@ -639,6 +644,13 @@ def send_session_wakeup(
     runner=subprocess.run, reply_reader=None,
     artifact_dir: str | Path | None = None, research_gate=None,
 ):
+    state = validate_wakeup_state(dict(payload))
+    source_role = state["routing"].get("current_role")
+    if target_role == "Planner" and source_role in {"Coordinator", "Researcher"}:
+        if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
+            raise TransportFailure(FAIL_RECEIPT_INVALID, "persisted ShouldResearch decision is required before Planner dispatch", False, delivery_status="CONFIRMED_NOT_SENT")
+        if source_role == "Coordinator" and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+            raise TransportFailure(FAIL_RECEIPT_INVALID, "DEEP_RESEARCH BLOCKED requires Researcher path before Planner", False, delivery_status="CONFIRMED_NOT_SENT")
     if target_role == "Implementer":
         if type(research_gate) is not dict or research_gate.get("classification") not in {
             "SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"
@@ -654,7 +666,6 @@ def send_session_wakeup(
                 "research gate is not READY; Implementer dispatch rejected",
                 False, delivery_status="CONFIRMED_NOT_SENT",
             )
-    state = validate_wakeup_state(dict(payload))
     request = build_transport_input(
         state, work_item_id=work_item_id,
         account=account, target_role=target_role,
