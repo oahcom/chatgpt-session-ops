@@ -182,7 +182,8 @@ def normalize_github_webhook(
     work_item_id = resolve_work_item(repository_name, pr_number)
     work_item_id = _required_text(work_item_id, "resolved work_item_id")
 
-    identity = f"github:{provider_kind}:{provider_id}:completed"
+    identity_action = "submitted" if provider_kind == "pull_request_review" else "completed"
+    identity = f"github:{provider_kind}:{provider_id}:{identity_action}"
     return {
         "schema_version": 1,
         "delivery_id": delivery_id,
