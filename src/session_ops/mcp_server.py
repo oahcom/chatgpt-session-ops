@@ -9,6 +9,8 @@ MCP SDK runtime: mcp==2.3.0
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import asyncio
 import hashlib
 import json
@@ -357,6 +359,23 @@ TOOL_SCHEMAS = {
         "page_size": _PAGE_SIZE,
         "cursor": _CURSOR,
     }),
+    "work_item.activity.list": _object_schema({
+        "recent_window_days": {
+            "type": "integer", "minimum": 1, "maximum": 30, "default": 7,
+        },
+        "work_items_limit": {
+            "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
+        },
+        "conversations_limit": {
+            "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
+        },
+        "jobs_per_conversation": {
+            "type": "integer", "minimum": 1, "maximum": 10, "default": 3,
+        },
+        "include_terminal_work_items": {
+            "type": "boolean", "default": False,
+        },
+    }),
     "work_item.update": _object_schema(
         {
             "work_item_id": _WORK_ITEM_ID,
@@ -635,6 +654,11 @@ TOOL_DESCRIPTIONS = {
     "work_item.create": "Create a WorkItem owned by the authenticated principal. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.get": "Get a WorkItem visible to the authenticated principal.",
     "work_item.list": "List visible WorkItems using keyset pagination.",
+    "work_item.activity.list": (
+        "Read a best-effort, tenant- and principal-scoped activity snapshot. "
+        "Sections are independently authorized by existing read scopes. "
+        "This is a local read-only operation and makes no upstream ChatGPT API calls."
+    ),
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.finish": "Complete or cancel a WorkItem as its immutable owner; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.spec.create": "Create an immutable, versioned WorkItem specification with objective, scope, non-goals, acceptance criteria, priority, dependencies, optional source provenance, and required knowledge provenance (knowledge_commit and knowledge_digest). Pass a stable UUIDv4 idempotency_key.",
@@ -1158,6 +1182,12 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         supplied["include_unlinked"] = False
     if name == "session.context" and "limit" not in supplied:
         supplied["limit"] = MAX_CONTEXT_ENTRIES
+    if name == "work_item.activity.list":
+        supplied.setdefault("recent_window_days", 7)
+        supplied.setdefault("work_items_limit", 20)
+        supplied.setdefault("conversations_limit", 20)
+        supplied.setdefault("jobs_per_conversation", 3)
+        supplied.setdefault("include_terminal_work_items", False)
     if "account" in properties and "account" not in supplied:
         supplied["account"] = "auto"
     if name == "chatgpt.session.read" and "limit" not in supplied:
@@ -1790,7 +1820,162 @@ class MCPToolService:
                     )
             args = _validate_arguments(name, normalized_arguments)
 
-            if name == "work_item.submit":
+            if name == "work_item.activity.list":
+                section_scopes = {
+                    "work_items": "session_ops.work_item.read",
+                    "sessions": "session_ops.session.read",
+                    "conversations": "session_ops.chatgpt.session.read",
+                }
+                held = auth.scopes.intersection(section_scopes.values())
+                if not held:
+                    raise ScopeError(tuple(section_scopes.values()))
+
+                def unavailable(scope):
+                    return {
+                        "available": False,
+                        "reason": "missing_scope",
+                        "required_scope": scope,
+                    }
+
+                data = {
+                    "consistency": "best_effort",
+                    "generated_at": datetime.now(timezone.utc).isoformat().replace(
+                        "+00:00", "Z"
+                    ),
+                    "limits": {
+                        "recent_window_days": args.get("recent_window_days", 7),
+                        "work_items_limit": args.get("work_items_limit", 20),
+                        "conversations_limit": args.get("conversations_limit", 20),
+                        "jobs_per_conversation": args.get("jobs_per_conversation", 3),
+                        "include_terminal_work_items": args.get(
+                            "include_terminal_work_items", False
+                        ),
+                    },
+                    "omitted_counts": {
+                        "work_items": 0, "links": 0, "assignments": 0,
+                        "pr_bindings": 0, "conversations": 0, "jobs": 0,
+                    },
+                    "truncated": False,
+                    "as_of": {},
+                }
+
+                if section_scopes["work_items"] in held:
+                    work_snapshot = self._run_db(
+                        lambda: self.store.list_activity(
+                            principal,
+                            limit=data["limits"]["work_items_limit"],
+                            include_terminal=data["limits"][
+                                "include_terminal_work_items"
+                            ],
+                        )
+                    )
+                    visible_ids = [
+                        item["work_item_id"] for item in work_snapshot["items"]
+                    ]
+                    bindings = {}
+                    if self.events_store is not None and visible_ids:
+                        pr_snapshot = self._run_db(
+                            lambda: self.events_store.list_work_item_pr_bindings(
+                                visible_ids
+                            )
+                        )
+                        bindings = pr_snapshot["bindings"]
+                        data["omitted_counts"]["pr_bindings"] = pr_snapshot[
+                            "omitted_count"
+                        ]
+                    for item in work_snapshot["items"]:
+                        item["pr_bindings"] = bindings.get(
+                            item["work_item_id"], []
+                        )
+                    data["work_items"] = {
+                        "available": True,
+                        "items": work_snapshot["items"],
+                    }
+                    data["omitted_counts"]["work_items"] = work_snapshot[
+                        "omitted_count"
+                    ]
+                    data["as_of"]["work_items"] = work_snapshot["as_of"]
+                else:
+                    data["work_items"] = unavailable(
+                        section_scopes["work_items"]
+                    )
+
+                if section_scopes["sessions"] in held:
+                    if section_scopes["work_items"] not in held:
+                        data["sessions"] = unavailable(
+                            section_scopes["work_items"]
+                        )
+                    else:
+                        data["sessions"] = {
+                            "available": True,
+                            "links": work_snapshot["links"],
+                            "assignments": work_snapshot["assignments"],
+                        }
+                        data["omitted_counts"]["links"] = work_snapshot[
+                            "omitted_links"
+                        ]
+                        data["omitted_counts"]["assignments"] = work_snapshot[
+                            "omitted_assignments"
+                        ]
+                        data["as_of"]["sessions"] = work_snapshot["as_of"]
+                else:
+                    data["sessions"] = unavailable(
+                        section_scopes["sessions"]
+                    )
+
+                if section_scopes["conversations"] in held:
+                    activity_method = getattr(
+                        self._session_ops(), "list_activity_jobs", None
+                    )
+                    if not callable(activity_method):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "local ChatGPT activity listing is unavailable",
+                        )
+                    jobs_snapshot = self._run_db(
+                        lambda: activity_method(
+                            tenant_id=principal.tenant_id,
+                            principal_id=principal.principal_id,
+                            recent_window_days=data["limits"][
+                                "recent_window_days"
+                            ],
+                            max_conversations=data["limits"][
+                                "conversations_limit"
+                            ],
+                            max_jobs_per_conversation=data["limits"][
+                                "jobs_per_conversation"
+                            ],
+                        )
+                    )
+                    data["conversations"] = {
+                        "available": True,
+                        "items": jobs_snapshot["conversations"],
+                    }
+                    data["pending_conversation_jobs"] = {
+                        "available": True,
+                        "items": jobs_snapshot["pending_conversation_jobs"],
+                    }
+                    data["omitted_counts"]["conversations"] = jobs_snapshot[
+                        "omitted_counts"
+                    ]["conversations"]
+                    data["omitted_counts"]["jobs"] = jobs_snapshot[
+                        "omitted_counts"
+                    ]["jobs"]
+                    data["as_of"]["conversations"] = jobs_snapshot["as_of"]
+                    data["truncated"] = jobs_snapshot["truncated"]
+                else:
+                    data["conversations"] = unavailable(
+                        section_scopes["conversations"]
+                    )
+                    data["pending_conversation_jobs"] = unavailable(
+                        section_scopes["conversations"]
+                    )
+
+                data["truncated"] = any(
+                    count > 0 for count in data["omitted_counts"].values()
+                )
+
+            elif name == "work_item.submit":
                 session_ops = self._session_ops()
                 submit_method = getattr(
                     session_ops, "prepare_work_item_submit_intent", None

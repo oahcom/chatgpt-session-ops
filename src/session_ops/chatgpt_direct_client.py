@@ -985,6 +985,10 @@ class ChatGPTDirectClient:
                 BEGIN SELECT RAISE(ABORT, 'invalid session.create receipt state transition'); END;
                 CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_owner
                     ON chatgpt_jobs(tenant_id, principal_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_owner_created
+                    ON chatgpt_jobs(
+                        tenant_id, principal_id, created_at DESC, job_id DESC
+                    );
                 CREATE TABLE IF NOT EXISTS chatgpt_work_item_attempts (
                     attempt_id TEXT PRIMARY KEY NOT NULL
                         CHECK(length(attempt_id)=40 AND substr(attempt_id,1,4)='att_'),
@@ -6209,6 +6213,168 @@ class ChatGPTDirectClient:
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "job not found")
         return self._job_payload(row)
+
+    def list_activity_jobs(
+        self,
+        tenant_id,
+        principal_id,
+        *,
+        recent_window_days=7,
+        max_conversations=20,
+        max_jobs_per_conversation=3,
+    ):
+        """Read local Job activity only; this method never contacts ChatGPT."""
+        for name, value, maximum in (
+            ("recent_window_days", recent_window_days, 30),
+            ("max_conversations", max_conversations, 50),
+            ("max_jobs_per_conversation", max_jobs_per_conversation, 10),
+        ):
+            if type(value) is not int or not 1 <= value <= maximum:
+                raise SessionOpsError(
+                    "INVALID_ARGUMENT", "%s is outside its allowed range" % name
+                )
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "tenant_id is required")
+        if not isinstance(principal_id, str) or not principal_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "principal_id is required")
+
+        generated = datetime.now(timezone.utc)
+        cutoff = (
+            generated.timestamp() - recent_window_days * 86400
+        )
+        cutoff_text = datetime.fromtimestamp(
+            cutoff, timezone.utc
+        ).isoformat().replace("+00:00", "Z")
+        as_of = generated.isoformat().replace("+00:00", "Z")
+        where = """
+            tenant_id = ? AND principal_id = ?
+            AND (
+                status IN ('queued', 'running')
+                OR outcome_unknown = 1
+                OR created_at >= ?
+            )
+        """
+        identity = (tenant_id, principal_id, cutoff_text)
+
+        def project(row):
+            created = datetime.fromisoformat(
+                row["created_at"].replace("Z", "+00:00")
+            )
+            age = max(0, int((generated - created).total_seconds()))
+            status = row["status"]
+            stale = (
+                (status == "queued" and age > 300)
+                or (status == "running" and age > 900)
+            )
+            return {
+                "job_id": row["job_id"],
+                "operation": row["operation"],
+                "status": status,
+                "created_at": row["created_at"],
+                "started_at": row["started_at"],
+                "completed_at": row["completed_at"],
+                "outcome_unknown": bool(row["outcome_unknown"]),
+                "age_seconds": age,
+                "stale_hint": stale,
+            }
+
+        with self._connect() as conn:
+            total_conversations, total_conversation_jobs = conn.execute(
+                """
+                SELECT COUNT(DISTINCT conversation_id), COUNT(*)
+                FROM chatgpt_jobs
+                WHERE """ + where + """
+                  AND conversation_id IS NOT NULL
+                """,
+                identity,
+            ).fetchone()
+            conversation_rows = conn.execute(
+                """
+                SELECT conversation_id,
+                       MAX(created_at) AS last_job_at,
+                       COUNT(*) AS total_job_count,
+                       SUM(CASE WHEN status IN ('queued','running')
+                                      OR outcome_unknown = 1
+                                THEN 1 ELSE 0 END) AS unresolved_job_count
+                FROM chatgpt_jobs
+                WHERE """ + where + """
+                  AND conversation_id IS NOT NULL
+                GROUP BY conversation_id
+                ORDER BY last_job_at DESC, conversation_id DESC
+                LIMIT ?
+                """,
+                (*identity, max_conversations),
+            ).fetchall()
+            conversations = []
+            for group in conversation_rows:
+                rows = conn.execute(
+                    """
+                    SELECT job_id, operation, status, created_at,
+                           started_at, completed_at, outcome_unknown
+                    FROM chatgpt_jobs
+                    WHERE """ + where + """
+                      AND conversation_id = ?
+                    ORDER BY CASE
+                                 WHEN status IN ('queued','running')
+                                      OR outcome_unknown = 1 THEN 0
+                                 ELSE 1
+                             END ASC,
+                             created_at DESC, job_id DESC
+                    LIMIT ?
+                    """,
+                    (*identity, group["conversation_id"],
+                     max_jobs_per_conversation),
+                ).fetchall()
+                conversations.append({
+                    "conversation_id": group["conversation_id"],
+                    "last_job_at": group["last_job_at"],
+                    "total_job_count": int(group["total_job_count"]),
+                    "unresolved_job_count": int(
+                        group["unresolved_job_count"] or 0
+                    ),
+                    "jobs": [project(row) for row in rows],
+                })
+
+            pending_total = conn.execute(
+                "SELECT COUNT(*) FROM chatgpt_jobs WHERE " + where
+                + " AND conversation_id IS NULL",
+                identity,
+            ).fetchone()[0]
+            pending_rows = conn.execute(
+                """
+                SELECT job_id, operation, status, created_at,
+                       started_at, completed_at, outcome_unknown
+                FROM chatgpt_jobs
+                WHERE """ + where + """
+                  AND conversation_id IS NULL
+                ORDER BY CASE
+                             WHEN status IN ('queued','running')
+                                  OR outcome_unknown = 1 THEN 0
+                             ELSE 1
+                         END ASC,
+                         created_at DESC, job_id DESC
+                LIMIT ?
+                """,
+                (*identity, max_jobs_per_conversation),
+            ).fetchall()
+
+        omitted_conversations = max(0, int(total_conversations) - len(conversation_rows))
+        omitted_jobs = (
+            int(total_conversation_jobs)
+            - sum(len(conversation["jobs"]) for conversation in conversations)
+            + int(pending_total)
+            - len(pending_rows)
+        )
+        return {
+            "conversations": conversations,
+            "pending_conversation_jobs": [project(row) for row in pending_rows],
+            "omitted_counts": {
+                "conversations": omitted_conversations,
+                "jobs": omitted_jobs,
+            },
+            "truncated": bool(omitted_conversations or omitted_jobs),
+            "as_of": as_of,
+        }
 
     def wait_jobs(
         self,

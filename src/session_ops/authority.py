@@ -2684,6 +2684,180 @@ class SecureWorkItemStore:
             )
         return Page((_row_to_work_item(row) for row in visible), next_cursor)
 
+    def list_activity(
+        self,
+        principal: Principal,
+        *,
+        limit: int = 20,
+        include_terminal: bool = False,
+    ) -> dict[str, Any]:
+        """Return a bounded activity snapshot for WorkItems visible to principal."""
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise AuthorityError("activity limit must be in 1..50")
+        if type(include_terminal) is not bool:
+            raise AuthorityError("include_terminal must be a boolean")
+
+        now = _utc_now()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            sql = """
+                SELECT
+                    w.work_item_id, w.kind, w.status, w.title, w.summary,
+                    w.github_repository_full_name, w.github_issue_number,
+                    w.created_at, w.updated_at,
+                    (
+                        SELECT json_object(
+                            'version', s.spec_version,
+                            'objective', s.objective,
+                            'scope', s.scope,
+                            'priority', s.priority
+                        )
+                        FROM work_item_specs AS s
+                        WHERE s.work_item_id = w.work_item_id
+                        ORDER BY s.spec_version DESC
+                        LIMIT 1
+                    ) AS latest_spec
+                FROM work_items AS w
+                JOIN work_item_owners AS o
+                  ON o.work_item_id = w.work_item_id
+                WHERE o.tenant_id = ?
+                  AND (
+                      o.owner_principal_id = ?
+                      OR EXISTS (
+                          SELECT 1 FROM work_item_grants AS g
+                          WHERE g.work_item_id = w.work_item_id
+                            AND g.principal_id = ?
+                            AND g.scope = 'read'
+                      )
+                  )
+            """
+            params: list[Any] = [
+                principal.tenant_id,
+                principal.principal_id,
+                principal.principal_id,
+            ]
+            count_sql = """
+                SELECT COUNT(*)
+                FROM work_items AS w
+                JOIN work_item_owners AS o
+                  ON o.work_item_id = w.work_item_id
+                WHERE o.tenant_id = ?
+                  AND (
+                      o.owner_principal_id = ?
+                      OR EXISTS (
+                          SELECT 1 FROM work_item_grants AS g
+                          WHERE g.work_item_id = w.work_item_id
+                            AND g.principal_id = ?
+                            AND g.scope = 'read'
+                      )
+                  )
+            """
+            if not include_terminal:
+                sql += " AND w.status IN ('active', 'paused')"
+                count_sql += " AND w.status IN ('active', 'paused')"
+            total_count = conn.execute(count_sql, params).fetchone()[0]
+            sql += " ORDER BY w.updated_at DESC, w.work_item_id ASC LIMIT ?"
+            visible = conn.execute(sql, (*params, limit)).fetchall()
+            visible_ids = [row["work_item_id"] for row in visible]
+
+            links: list[dict[str, Any]] = []
+            assignments: list[dict[str, Any]] = []
+            total_links = 0
+            total_assignments = 0
+            if visible_ids:
+                placeholders = ",".join("?" for _ in visible_ids)
+                total_links = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM session_links
+                    WHERE work_item_id IN ({placeholders})
+                      AND unlinked_at IS NULL
+                    """,
+                    visible_ids,
+                ).fetchone()[0]
+                total_assignments = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM session_assignments
+                    WHERE work_item_id IN ({placeholders})
+                      AND status = 'active'
+                      AND session_id IS NOT NULL
+                    """,
+                    visible_ids,
+                ).fetchone()[0]
+                links = [
+                    dict(row)
+                    for row in conn.execute(
+                        f"""
+                        SELECT link_id, work_item_id, session_id, linked_at
+                        FROM session_links
+                        WHERE work_item_id IN ({placeholders})
+                          AND unlinked_at IS NULL
+                        ORDER BY linked_at DESC, link_id
+                        LIMIT 200
+                        """,
+                        visible_ids,
+                    ).fetchall()
+                ]
+                assignments = [
+                    dict(row)
+                    for row in conn.execute(
+                        f"""
+                        SELECT assignment_id, work_item_id, session_id, role, status
+                        FROM session_assignments
+                        WHERE work_item_id IN ({placeholders})
+                          AND status = 'active'
+                          AND session_id IS NOT NULL
+                        ORDER BY created_at DESC, assignment_id
+                        LIMIT 200
+                        """,
+                        visible_ids,
+                    ).fetchall()
+                ]
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+        items = []
+        for row in visible:
+            spec = json.loads(row["latest_spec"]) if row["latest_spec"] else None
+            repository = row["github_repository_full_name"]
+            issue_number = row["github_issue_number"]
+            items.append({
+                "work_item_id": row["work_item_id"],
+                "kind": row["kind"],
+                "status": row["status"],
+                "title": row["title"],
+                "summary": row["summary"],
+                "github_issue_ref": (
+                    {
+                        "repository_full_name": repository,
+                        "issue_number": issue_number,
+                    }
+                    if repository is not None and issue_number is not None
+                    else None
+                ),
+                "created_at": row["created_at"],
+                "updated_at": row["updated_at"],
+                "spec_state": "present" if spec is not None else "missing",
+                "spec": spec,
+                "pr_bindings": [],
+            })
+        return {
+            "items": items,
+            "links": links,
+            "assignments": assignments,
+            "omitted_count": max(0, int(total_count) - len(visible)),
+            "omitted_links": max(0, int(total_links) - len(links)),
+            "omitted_assignments": max(
+                0, int(total_assignments) - len(assignments)
+            ),
+            "as_of": now,
+        }
+
     def set_status(
         self,
         principal: Principal,

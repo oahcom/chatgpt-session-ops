@@ -2137,11 +2137,65 @@ class MCPEventsStore:
         """Register an explicit PR-to-WorkItem binding; no text inference is used."""
         if (not isinstance(repository_full_name, str) or re.fullmatch(r"[^/\s]+/[^/\s]+", repository_full_name) is None
                 or type(pull_request_number) is not int or pull_request_number <= 0
-                or not isinstance(work_item_id, str) or re.fullmatch(r"wi_[0-9a-f]{36}", work_item_id) is None):
+                or not isinstance(work_item_id, str) or re.fullmatch(r"wi_(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|[0-9a-f]{36})", work_item_id) is None):
             raise ValueError("invalid GitHub pull request binding")
         with self._db() as db:
             db.execute("INSERT OR IGNORE INTO github_work_item_pr_bindings(repository_full_name,pull_request_number,work_item_id,created_at) VALUES(?,?,?,?)",
                        (repository_full_name, pull_request_number, work_item_id, float(self.clock())))
+
+    def list_work_item_pr_bindings(
+        self, work_item_ids: Sequence[str], max_rows: int = 200
+    ) -> dict[str, Any]:
+        """Return explicit PR bindings only for the supplied visible WorkItems."""
+        if (
+            type(max_rows) is not int
+            or not 1 <= max_rows <= 500
+            or isinstance(work_item_ids, (str, bytes))
+            or not isinstance(work_item_ids, (list, tuple))
+            or len(work_item_ids) > 50
+            or any(
+                not isinstance(item, str)
+                or re.fullmatch(r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", item) is None
+                for item in work_item_ids
+            )
+        ):
+            raise ValueError("work_item_ids must contain at most 50 valid WorkItem IDs")
+        if not work_item_ids:
+            return {"bindings": {}, "omitted_count": 0}
+        placeholders = ",".join("?" for _ in work_item_ids)
+        with self._db() as db:
+            total_rows = db.execute(
+                f"""
+                SELECT COUNT(*) FROM github_work_item_pr_bindings
+                WHERE work_item_id IN ({placeholders})
+                """,
+                list(work_item_ids),
+            ).fetchone()[0]
+            rows = db.execute(
+                f"""
+                SELECT work_item_id, repository_full_name,
+                       pull_request_number, created_at
+                FROM github_work_item_pr_bindings
+                WHERE work_item_id IN ({placeholders})
+                ORDER BY work_item_id, created_at, repository_full_name,
+                         pull_request_number
+                LIMIT ?
+                """,
+                (*work_item_ids, max_rows),
+            ).fetchall()
+        result: dict[str, list[dict[str, Any]]] = {
+            work_item_id: [] for work_item_id in work_item_ids
+        }
+        for row in rows:
+            result[row["work_item_id"]].append({
+                "repository_full_name": row["repository_full_name"],
+                "pull_request_number": row["pull_request_number"],
+                "created_at": row["created_at"],
+            })
+        return {
+            "bindings": result,
+            "omitted_count": max(0, int(total_rows) - len(rows)),
+        }
 
     def resolve_github_work_item(self, repository_full_name: str, pull_request_number: int) -> str:
         """Resolve an exact PR binding and reject zero or ambiguous matches."""
