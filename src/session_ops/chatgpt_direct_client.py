@@ -3403,7 +3403,7 @@ class ChatGPTDirectClient:
                     result = self._run_operation(row)
             else:
                 result = self._run_operation(row)
-            if row["operation"] == "work_item.submit.v1" and isinstance(result, dict) and result.get("_reconcile_pending"):
+            if row["operation"] in ("work_item.submit.v1", "session.create") and isinstance(result, dict) and result.get("_reconcile_pending"):
                 # The HTTP-200 checkpoint and pending reconciliation row were
                 # committed in the response-header callback. Release this
                 # submit worker now; a separate GET-only worker owns the rest.
