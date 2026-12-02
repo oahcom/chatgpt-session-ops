@@ -1,0 +1,11 @@
+[Unit]
+Description=Import RMC OAuth realm into Keycloak
+After=postgresql.service
+Requires=postgresql.service
+[Service]
+Type=oneshot
+User=keycloak
+Group=keycloak
+WorkingDirectory=/opt/keycloak
+EnvironmentFile=/etc/keycloak/keycloak.env
+ExecStart=/opt/keycloak/bin/kc.sh import --file=/opt/keycloak/data/rmc-realm.json --override=true
