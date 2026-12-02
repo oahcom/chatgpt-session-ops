@@ -2132,7 +2132,7 @@ class MCPEventsStore:
 
     def list_work_item_pr_bindings(
         self, work_item_ids: Sequence[str], max_rows: int = 200
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> dict[str, Any]:
         """Return explicit PR bindings only for the supplied visible WorkItems."""
         if (
             type(max_rows) is not int
@@ -2148,9 +2148,16 @@ class MCPEventsStore:
         ):
             raise ValueError("work_item_ids must contain at most 50 valid WorkItem IDs")
         if not work_item_ids:
-            return {}
+            return {"bindings": {}, "omitted_count": 0}
         placeholders = ",".join("?" for _ in work_item_ids)
         with self._db() as db:
+            total_rows = db.execute(
+                f"""
+                SELECT COUNT(*) FROM github_work_item_pr_bindings
+                WHERE work_item_id IN ({placeholders})
+                """,
+                list(work_item_ids),
+            ).fetchone()[0]
             rows = db.execute(
                 f"""
                 SELECT work_item_id, repository_full_name,
@@ -2172,7 +2179,10 @@ class MCPEventsStore:
                 "pull_request_number": row["pull_request_number"],
                 "created_at": row["created_at"],
             })
-        return result
+        return {
+            "bindings": result,
+            "omitted_count": max(0, int(total_rows) - len(rows)),
+        }
 
     def resolve_github_work_item(self, repository_full_name: str, pull_request_number: int) -> str:
         """Resolve an exact PR binding and reject zero or ambiguous matches."""

@@ -1852,7 +1852,8 @@ class MCPToolService:
                         ),
                     },
                     "omitted_counts": {
-                        "work_items": 0, "conversations": 0, "jobs": 0,
+                        "work_items": 0, "links": 0, "assignments": 0,
+                        "pr_bindings": 0, "conversations": 0, "jobs": 0,
                     },
                     "truncated": False,
                     "as_of": {},
@@ -1873,11 +1874,15 @@ class MCPToolService:
                     ]
                     bindings = {}
                     if self.events_store is not None and visible_ids:
-                        bindings = self._run_db(
+                        pr_snapshot = self._run_db(
                             lambda: self.events_store.list_work_item_pr_bindings(
                                 visible_ids
                             )
                         )
+                        bindings = pr_snapshot["bindings"]
+                        data["omitted_counts"]["pr_bindings"] = pr_snapshot[
+                            "omitted_count"
+                        ]
                     for item in work_snapshot["items"]:
                         item["pr_bindings"] = bindings.get(
                             item["work_item_id"], []
@@ -1906,6 +1911,12 @@ class MCPToolService:
                             "links": work_snapshot["links"],
                             "assignments": work_snapshot["assignments"],
                         }
+                        data["omitted_counts"]["links"] = work_snapshot[
+                            "omitted_links"
+                        ]
+                        data["omitted_counts"]["assignments"] = work_snapshot[
+                            "omitted_assignments"
+                        ]
                         data["as_of"]["sessions"] = work_snapshot["as_of"]
                 else:
                     data["sessions"] = unavailable(
@@ -1951,10 +1962,7 @@ class MCPToolService:
                         "omitted_counts"
                     ]["jobs"]
                     data["as_of"]["conversations"] = jobs_snapshot["as_of"]
-                    data["truncated"] = (
-                        data["omitted_counts"]["work_items"] > 0
-                        or jobs_snapshot["truncated"]
-                    )
+                    data["truncated"] = jobs_snapshot["truncated"]
                 else:
                     data["conversations"] = unavailable(
                         section_scopes["conversations"]
@@ -1963,11 +1971,8 @@ class MCPToolService:
                         section_scopes["conversations"]
                     )
 
-                data["truncated"] = bool(
-                    data["truncated"]
-                    or data["omitted_counts"]["work_items"]
-                    or data["omitted_counts"]["conversations"]
-                    or data["omitted_counts"]["jobs"]
+                data["truncated"] = any(
+                    count > 0 for count in data["omitted_counts"].values()
                 )
 
             elif name == "work_item.submit":

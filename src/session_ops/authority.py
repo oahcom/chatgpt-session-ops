@@ -2763,8 +2763,27 @@ class SecureWorkItemStore:
 
             links: list[dict[str, Any]] = []
             assignments: list[dict[str, Any]] = []
+            total_links = 0
+            total_assignments = 0
             if visible_ids:
                 placeholders = ",".join("?" for _ in visible_ids)
+                total_links = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM session_links
+                    WHERE work_item_id IN ({placeholders})
+                      AND unlinked_at IS NULL
+                    """,
+                    visible_ids,
+                ).fetchone()[0]
+                total_assignments = conn.execute(
+                    f"""
+                    SELECT COUNT(*) FROM session_assignments
+                    WHERE work_item_id IN ({placeholders})
+                      AND status = 'active'
+                      AND session_id IS NOT NULL
+                    """,
+                    visible_ids,
+                ).fetchone()[0]
                 links = [
                     dict(row)
                     for row in conn.execute(
@@ -2832,6 +2851,10 @@ class SecureWorkItemStore:
             "links": links,
             "assignments": assignments,
             "omitted_count": max(0, int(total_count) - len(visible)),
+            "omitted_links": max(0, int(total_links) - len(links)),
+            "omitted_assignments": max(
+                0, int(total_assignments) - len(assignments)
+            ),
             "as_of": now,
         }
 

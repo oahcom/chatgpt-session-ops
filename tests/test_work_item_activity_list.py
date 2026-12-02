@@ -149,6 +149,52 @@ class WorkItemActivityListTests(unittest.TestCase):
         )
         self.assertEqual(len(data["pending_conversation_jobs"]["items"]), 1)
 
+    def test_pr_binding_limit_reports_omitted_rows(self):
+        item = self.create_item()
+        self.events.register_github_pull_request(
+            "oahcom/chatgpt-session-ops", 12, item.work_item_id
+        )
+        self.events.register_github_pull_request(
+            "oahcom/chatgpt-session-ops", 13, item.work_item_id
+        )
+
+        snapshot = self.events.list_work_item_pr_bindings(
+            [item.work_item_id], max_rows=1
+        )
+
+        self.assertEqual(len(snapshot["bindings"][item.work_item_id]), 1)
+        self.assertEqual(snapshot["omitted_count"], 1)
+
+    def test_activity_truncated_when_pr_bindings_or_links_are_omitted(self):
+        item = self.create_item()
+        for omitted_field in ("pr_bindings", "links"):
+            with self.subTest(omitted_field=omitted_field):
+                work_snapshot = {
+                    "items": [{"work_item_id": item.work_item_id}],
+                    "links": [],
+                    "assignments": [],
+                    "omitted_count": 0,
+                    "omitted_links": 1 if omitted_field == "links" else 0,
+                    "omitted_assignments": 0,
+                    "as_of": "2026-12-02T00:00:00Z",
+                }
+                self.store.list_activity = Mock(return_value=work_snapshot)
+                self.events.list_work_item_pr_bindings = Mock(return_value={
+                    "bindings": {item.work_item_id: []},
+                    "omitted_count": 1 if omitted_field == "pr_bindings" else 0,
+                })
+
+                result = self.call((
+                    "session_ops.work_item.read",
+                    "session_ops.session.read",
+                ))
+
+                self.assertTrue(result["ok"])
+                self.assertTrue(result["data"]["truncated"])
+                self.assertEqual(
+                    result["data"]["omitted_counts"][omitted_field], 1
+                )
+
     def test_partial_scopes_report_unavailable_sections(self):
         result = self.call(("session_ops.work_item.read",))
         self.assertTrue(result["ok"])
