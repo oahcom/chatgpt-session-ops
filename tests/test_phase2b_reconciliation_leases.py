@@ -281,3 +281,83 @@ class TestPhase2BAtomicTerminalization(ClientTestCase):
             saved = conn.execute("SELECT j.status,q.state FROM chatgpt_jobs j JOIN chatgpt_job_reconciliations q ON q.job_id=j.job_id WHERE j.job_id=?", (job["job_id"],)).fetchone()
         self.assertEqual(tuple(saved), ("running", "leased"))
         lease.release()
+
+    def test_429_clamps_pending_reconciliation_probe(self):
+        job, _, lease = self.accepted_create()
+        try:
+            old_probe_at = "2020-01-01T00:00:00Z"
+            with self.client._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_job_reconciliations "
+                    "SET state='pending',next_probe_at=? WHERE job_id=?",
+                    (old_probe_at, job["job_id"]),
+                )
+                conn.commit()
+
+            with patch.object(self.client, "_jitter_fn", return_value=0.5):
+                self.client._record_harvest_rate_limit("acct1", retry_after=120)
+
+            with self.client._connect() as conn:
+                row = conn.execute(
+                    "SELECT state,next_probe_at FROM chatgpt_job_reconciliations "
+                    "WHERE job_id=?",
+                    (job["job_id"],),
+                ).fetchone()
+
+            self.assertEqual(row["state"], "pending")
+            self.assertNotEqual(row["next_probe_at"], old_probe_at)
+
+            from datetime import datetime
+
+            old_epoch = datetime.fromisoformat(
+                old_probe_at.replace("Z", "+00:00")
+            ).timestamp()
+            actual_epoch = datetime.fromisoformat(
+                row["next_probe_at"].replace("Z", "+00:00")
+            ).timestamp()
+            self.assertGreater(actual_epoch, old_epoch)
+        finally:
+            lease.release()
+
+    def test_harvest_pending_claim_reschedules_with_429_status(self):
+        job, _, lease = self.accepted_create()
+        try:
+            with self.client._connect() as conn:
+                claim_row = conn.execute(
+                    "SELECT r.*,j.operation "
+                    "FROM chatgpt_job_reconciliations r "
+                    "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                    "WHERE r.job_id=?",
+                    (job["job_id"],),
+                ).fetchone()
+                claim_row = dict(claim_row)
+
+            with patch.object(
+                self.client,
+                "_reconcile_session_create",
+                return_value={"_harvest_pending": True},
+            ), patch.object(
+                self.client,
+                "_reschedule_reconciliation",
+                wraps=self.client._reschedule_reconciliation,
+            ) as reschedule:
+                self.client._process_reconciliation_claim(lease, claim_row)
+
+            reschedule.assert_called_once()
+            args, kwargs = reschedule.call_args
+            self.assertIs(args[0], lease)
+            self.assertEqual(args[1]["job_id"], job["job_id"])
+            self.assertEqual(args[2], "upstream cooldown")
+            self.assertEqual(kwargs.get("error_status"), 429)
+
+            with self.client._connect() as conn:
+                reconciliation = conn.execute(
+                    "SELECT state,next_probe_at FROM chatgpt_job_reconciliations "
+                    "WHERE job_id=?",
+                    (job["job_id"],),
+                ).fetchone()
+
+            self.assertEqual(reconciliation["state"], "pending")
+            self.assertTrue(reconciliation["next_probe_at"])
+        finally:
+            lease.release()

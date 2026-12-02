@@ -4516,6 +4516,29 @@ class ChatGPTDirectClient:
                     if current_epoch < target_epoch:
                         conn.execute("UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
                                      (target, row["job_id"]))
+                rows = conn.execute(
+                    "SELECT job_id,next_probe_at "
+                    "FROM chatgpt_job_reconciliations "
+                    "WHERE account_id=? AND state IN ('pending','leased')",
+                    (account,),
+                ).fetchall()
+                for row in rows:
+                    current = row["next_probe_at"]
+                    try:
+                        current_epoch = (
+                            datetime.fromisoformat(
+                                current.replace("Z", "+00:00")
+                            ).timestamp() if current else 0.0
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        current_epoch = 0.0
+                    if current_epoch < target_epoch:
+                        conn.execute(
+                            "UPDATE chatgpt_job_reconciliations "
+                            "SET next_probe_at=?,updated_at=? "
+                            "WHERE job_id=? AND state IN ('pending','leased')",
+                            (target, _now(), row["job_id"]),
+                        )
         except Exception:
             logger.exception("chatgpt_harvest_429_schedule_clamp_failed account=%s", account)
         return cooldown_until, cooldown_seconds
@@ -4783,7 +4806,7 @@ class ChatGPTDirectClient:
                     reconcile_lease=lease, account_lock_held=True,
                 )
                 if isinstance(result, dict) and result.get("_harvest_pending"):
-                    self._reschedule_reconciliation(lease, row, "upstream cooldown")
+                    self._reschedule_reconciliation(lease, row, "upstream cooldown", error_status=429)
                     return
                 if result.get("_terminalized"):
                     logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
@@ -5097,11 +5120,17 @@ class ChatGPTDirectClient:
                 "SELECT tenant_id,principal_id FROM chatgpt_session_owners WHERE conversation_id=?",
                 (row["conversation_id"],),
             ).fetchone()
-        if (not work_item_id or not owner or owner["work_item_id"] != work_item_id
-                or owner["tenant_id"] != row["tenant_id"]
-                or owner["owner_principal_id"] != row["principal_id"]
-                or not session_owner or session_owner["tenant_id"] != row["tenant_id"]
+        if (not session_owner or session_owner["tenant_id"] != row["tenant_id"]
                 or session_owner["principal_id"] != row["principal_id"]):
+            raise SessionOpsError("PERMISSION_DENIED", "harvest WorkItem/session scope is not owned by this Job")
+        if not work_item_id and not links:
+            if row["operation"] != "work_item.submit.v1":
+                return
+            raise SessionOpsError("PERMISSION_DENIED", "harvest WorkItem/session scope is not owned by this Job")
+        if (not work_item_id or len(links) != 1 or not owner
+                or owner["work_item_id"] != work_item_id
+                or owner["tenant_id"] != row["tenant_id"]
+                or owner["owner_principal_id"] != row["principal_id"]):
             raise SessionOpsError("PERMISSION_DENIED", "harvest WorkItem/session scope is not owned by this Job")
         captured_at = captured_at or row["completed_at"] or _now()
         key = "so-harvest-" + hashlib.sha256(row["job_id"].encode()).hexdigest()[:48]
@@ -6177,7 +6206,7 @@ class ChatGPTDirectClient:
             try:
                 if (
                     not isinstance(wait_cursor, str)
-                    or not 1 <= len(wait_cursor) <= 512
+                    or not 1 <= len(wait_cursor) <= 4096
                     or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
                 ):
                     raise ValueError("invalid cursor encoding")
@@ -6388,6 +6417,7 @@ class ChatGPTDirectClient:
         messages = []
         found_anchor = after_message_id is None
         for message_id, role, content in rows:
+            message_id = str(message_id) if message_id is not None else ""
             if after_message_id is not None and not found_anchor:
                 if message_id == after_message_id:
                     found_anchor = True

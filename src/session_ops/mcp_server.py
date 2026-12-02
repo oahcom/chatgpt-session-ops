@@ -561,7 +561,7 @@ TOOL_SCHEMAS = {
                 "wait_cursor": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 512,
+                    "maxLength": 4096,
                     "pattern": "^[A-Za-z0-9_-]+$",
                 },
             }
@@ -2327,7 +2327,7 @@ class MCPToolService:
                     raise _ProtocolError("dependency job wait jobs is malformed")
                 if (
                     not isinstance(wait_cursor, str)
-                    or not 1 <= len(wait_cursor) <= 512
+                    or not 1 <= len(wait_cursor) <= 4096
                     or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
                 ):
                     raise _ProtocolError("dependency job wait wait_cursor is malformed")
@@ -2402,8 +2402,12 @@ class MCPToolService:
                 return _error("RESOURCE_EXHAUSTED", request_id)
             return envelope
 
-        except BaseException as exc:
+        except Exception as exc:
             code, details = _exception_code(exc)
+            if code == "INTERNAL":
+                logger.exception(
+                    "mcp_tool_internal_error tool=%s request_id=%s", name, request_id
+                )
             return _error(code, request_id, details)
 
     def _session_ops(self) -> Any:
