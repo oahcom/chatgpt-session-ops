@@ -6279,6 +6279,15 @@ class ChatGPTDirectClient:
             }
 
         with self._connect() as conn:
+            total_conversations, total_conversation_jobs = conn.execute(
+                """
+                SELECT COUNT(DISTINCT conversation_id), COUNT(*)
+                FROM chatgpt_jobs
+                WHERE """ + where + """
+                  AND conversation_id IS NOT NULL
+                """,
+                identity,
+            ).fetchone()
             conversation_rows = conn.execute(
                 """
                 SELECT conversation_id,
@@ -6292,15 +6301,12 @@ class ChatGPTDirectClient:
                   AND conversation_id IS NOT NULL
                 GROUP BY conversation_id
                 ORDER BY last_job_at DESC, conversation_id DESC
+                LIMIT ?
                 """,
-                identity,
+                (*identity, max_conversations),
             ).fetchall()
-            selected = conversation_rows[:max_conversations]
             conversations = []
-            omitted_jobs = sum(
-                int(row["total_job_count"]) for row in conversation_rows[max_conversations:]
-            )
-            for group in selected:
+            for group in conversation_rows:
                 rows = conn.execute(
                     """
                     SELECT job_id, operation, status, created_at,
@@ -6308,15 +6314,17 @@ class ChatGPTDirectClient:
                     FROM chatgpt_jobs
                     WHERE """ + where + """
                       AND conversation_id = ?
-                    ORDER BY created_at DESC, job_id DESC
+                    ORDER BY CASE
+                                 WHEN status IN ('queued','running')
+                                      OR outcome_unknown = 1 THEN 0
+                                 ELSE 1
+                             END ASC,
+                             created_at DESC, job_id DESC
                     LIMIT ?
                     """,
                     (*identity, group["conversation_id"],
                      max_jobs_per_conversation),
                 ).fetchall()
-                omitted_jobs += max(
-                    0, int(group["total_job_count"]) - len(rows)
-                )
                 conversations.append({
                     "conversation_id": group["conversation_id"],
                     "last_job_at": group["last_job_at"],
@@ -6339,15 +6347,23 @@ class ChatGPTDirectClient:
                 FROM chatgpt_jobs
                 WHERE """ + where + """
                   AND conversation_id IS NULL
-                ORDER BY created_at DESC, job_id DESC
+                ORDER BY CASE
+                             WHEN status IN ('queued','running')
+                                  OR outcome_unknown = 1 THEN 0
+                             ELSE 1
+                         END ASC,
+                         created_at DESC, job_id DESC
                 LIMIT ?
                 """,
                 (*identity, max_jobs_per_conversation),
             ).fetchall()
-            omitted_jobs += max(0, int(pending_total) - len(pending_rows))
 
-        omitted_conversations = max(
-            0, len(conversation_rows) - max_conversations
+        omitted_conversations = max(0, int(total_conversations) - len(conversation_rows))
+        omitted_jobs = (
+            int(total_conversation_jobs)
+            - sum(len(conversation["jobs"]) for conversation in conversations)
+            + int(pending_total)
+            - len(pending_rows)
         )
         return {
             "conversations": conversations,

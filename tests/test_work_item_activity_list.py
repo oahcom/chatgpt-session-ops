@@ -195,6 +195,24 @@ class WorkItemActivityListTests(unittest.TestCase):
         self.assertEqual(group["unresolved_job_count"], 1)
         self.assertTrue(group["jobs"][0]["outcome_unknown"])
 
+    def test_unresolved_job_is_retained_ahead_of_newer_terminal_jobs(self):
+        for _ in range(3):
+            self.add_job(status="succeeded", age_days=0)
+        unresolved_job_id = self.add_job(
+            status="failed", age_days=1, outcome_unknown=1,
+        )
+
+        result = self.client.list_activity_jobs(
+            "tenant-a", "principal-a",
+            max_jobs_per_conversation=2,
+        )
+
+        jobs = result["conversations"][0]["jobs"]
+        self.assertEqual(len(jobs), 2)
+        self.assertIn(unresolved_job_id, [job["job_id"] for job in jobs])
+        unresolved = next(job for job in jobs if job["job_id"] == unresolved_job_id)
+        self.assertTrue(unresolved["outcome_unknown"])
+
     def test_stale_hint_is_observation_only(self):
         job_id = self.add_job(status="running", age_days=1)
         result = self.client.list_activity_jobs("tenant-a", "principal-a")

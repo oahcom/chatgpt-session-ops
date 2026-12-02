@@ -2131,11 +2131,13 @@ class MCPEventsStore:
                        (repository_full_name, pull_request_number, work_item_id, float(self.clock())))
 
     def list_work_item_pr_bindings(
-        self, work_item_ids: Sequence[str]
+        self, work_item_ids: Sequence[str], max_rows: int = 200
     ) -> dict[str, list[dict[str, Any]]]:
         """Return explicit PR bindings only for the supplied visible WorkItems."""
         if (
-            isinstance(work_item_ids, (str, bytes))
+            type(max_rows) is not int
+            or not 1 <= max_rows <= 500
+            or isinstance(work_item_ids, (str, bytes))
             or not isinstance(work_item_ids, (list, tuple))
             or len(work_item_ids) > 50
             or any(
@@ -2157,8 +2159,9 @@ class MCPEventsStore:
                 WHERE work_item_id IN ({placeholders})
                 ORDER BY work_item_id, created_at, repository_full_name,
                          pull_request_number
+                LIMIT ?
                 """,
-                list(work_item_ids),
+                (*work_item_ids, max_rows),
             ).fetchall()
         result: dict[str, list[dict[str, Any]]] = {
             work_item_id: [] for work_item_id in work_item_ids

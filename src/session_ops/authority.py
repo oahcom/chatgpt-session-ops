@@ -2737,11 +2737,28 @@ class SecureWorkItemStore:
                 principal.principal_id,
                 principal.principal_id,
             ]
+            count_sql = """
+                SELECT COUNT(*)
+                FROM work_items AS w
+                JOIN work_item_owners AS o
+                  ON o.work_item_id = w.work_item_id
+                WHERE o.tenant_id = ?
+                  AND (
+                      o.owner_principal_id = ?
+                      OR EXISTS (
+                          SELECT 1 FROM work_item_grants AS g
+                          WHERE g.work_item_id = w.work_item_id
+                            AND g.principal_id = ?
+                            AND g.scope = 'read'
+                      )
+                  )
+            """
             if not include_terminal:
                 sql += " AND w.status IN ('active', 'paused')"
-            sql += " ORDER BY w.updated_at DESC, w.work_item_id ASC"
-            rows = conn.execute(sql, params).fetchall()
-            visible = rows[:limit]
+                count_sql += " AND w.status IN ('active', 'paused')"
+            total_count = conn.execute(count_sql, params).fetchone()[0]
+            sql += " ORDER BY w.updated_at DESC, w.work_item_id ASC LIMIT ?"
+            visible = conn.execute(sql, (*params, limit)).fetchall()
             visible_ids = [row["work_item_id"] for row in visible]
 
             links: list[dict[str, Any]] = []
@@ -2757,6 +2774,7 @@ class SecureWorkItemStore:
                         WHERE work_item_id IN ({placeholders})
                           AND unlinked_at IS NULL
                         ORDER BY linked_at DESC, link_id
+                        LIMIT 200
                         """,
                         visible_ids,
                     ).fetchall()
@@ -2771,6 +2789,7 @@ class SecureWorkItemStore:
                           AND status = 'active'
                           AND session_id IS NOT NULL
                         ORDER BY created_at DESC, assignment_id
+                        LIMIT 200
                         """,
                         visible_ids,
                     ).fetchall()
@@ -2812,7 +2831,7 @@ class SecureWorkItemStore:
             "items": items,
             "links": links,
             "assignments": assignments,
-            "omitted_count": max(0, len(rows) - limit),
+            "omitted_count": max(0, int(total_count) - len(visible)),
             "as_of": now,
         }
 
