@@ -4477,6 +4477,8 @@ PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
 _PROXY_CACHE = {}
 _PROXY_CACHE_FILE_SIGNATURE = object()
 _UNSET = object()
+_ACCOUNT_PROXY_CACHE = {}
+_ACCOUNT_PROXY_LOCK = threading.RLock()
 
 # Multi-proxy failover state is deliberately process-local.  monotonic()
 # prevents wall-clock adjustments from extending or shortening cooldowns.
@@ -4621,6 +4623,8 @@ def _proxy_file_signature():
 def _invalidate_proxy_cache(signature=_UNSET):
     global _PROXY_CACHE_FILE_SIGNATURE
     _PROXY_CACHE.clear()
+    with _ACCOUNT_PROXY_LOCK:
+        _ACCOUNT_PROXY_CACHE.clear()
     if signature is _UNSET:
         signature = _proxy_file_signature()
     _PROXY_CACHE_FILE_SIGNATURE = signature
@@ -4706,7 +4710,39 @@ def _proxy_alive(url, host="chatgpt.com", port=443, timeout=6):
         return False, "%s: %s" % (type(e).__name__, e)
 
 
-def resolve_proxy_info(refresh=False):
+def resolve_proxy_info(refresh=False, account=None):
+    raw = os.environ.get("CHATGPT_ACCOUNT_PROXY_MAP")
+    if account and raw:
+        try:
+            mapping = json.loads(raw)
+            if not isinstance(mapping, dict):
+                raise ValueError
+            for name, value in mapping.items():
+                if (not isinstance(name, str) or not name.strip()
+                        or not isinstance(value, str) or not value.strip()
+                        or "://" not in value):
+                    raise ValueError
+                normalize_proxy(value)
+        except (ValueError, TypeError):
+            print("CHATGPT_ACCOUNT_PROXY_MAP 配置非法（须为账号到有效代理 URL 的 JSON 对象）",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(3)
+        if account in mapping:
+            key = (account, raw, _proxy_file_signature())
+            with _ACCOUNT_PROXY_LOCK:
+                if refresh:
+                    _ACCOUNT_PROXY_CACHE.pop(key, None)
+                if key not in _ACCOUNT_PROXY_CACHE:
+                    _ACCOUNT_PROXY_CACHE[key] = {
+                        "url": normalize_proxy(mapping[account]),
+                        "source": "env:CHATGPT_ACCOUNT_PROXY_MAP",
+                        "config": load_proxy_config(), "_multi_proxy": False,
+                    }
+                return dict(_ACCOUNT_PROXY_CACHE[key])
+    return _resolve_global_proxy_info(refresh)
+
+
+def _resolve_global_proxy_info(refresh=False):
     """返回 {url, source}；url 为空表示没有可用出口。结果进程内缓存。"""
     signature = _proxy_file_signature()
     if refresh or signature != _PROXY_CACHE_FILE_SIGNATURE:
@@ -4819,8 +4855,8 @@ def resolve_proxy_info(refresh=False):
     return _PROXY_CACHE
 
 
-def resolve_proxy(refresh=False):
-    return resolve_proxy_info(refresh)["url"]
+def resolve_proxy(refresh=False, account=None):
+    return resolve_proxy_info(refresh, account=account)["url"]
 
 
 def allow_direct():
@@ -4830,9 +4866,9 @@ def allow_direct():
     return bool(load_proxy_config().get("allow_direct"))
 
 
-def require_proxy(refresh=False):
+def require_proxy(refresh=False, account=None):
     """取出口；取不到就拒绝联网（fail-closed），并给出三条可用配法。"""
-    info = resolve_proxy_info(refresh)
+    info = resolve_proxy_info(refresh, account=account)
     if info["url"]:
         return info["url"]
     if allow_direct():
@@ -4862,7 +4898,7 @@ def save_proxy_config(url):
             os.chmod(PROXY_FILE, 0o600)
     except OSError:
         pass
-    _PROXY_CACHE.clear()
+    _invalidate_proxy_cache()
     return cfg
 
 
@@ -5476,8 +5512,8 @@ class ChatGPTAPI:
             )
         # 出口：全部网络动作统一从 CHATGPT_PROXY / proxy.json 取，取不到就拒绝联网。
         # 支持 http/https/socks5/socks5h；本机地址（CDP、本地闸口）自动绕过。
-        info = resolve_proxy_info()
-        self.proxy = require_proxy()
+        info = resolve_proxy_info(account=account)
+        self.proxy = require_proxy(account=account)
         self.proxy_source = info.get("source", "")
         self._opener = build_opener_for(self.proxy, CTX)
         self.last_headers = {}
@@ -5685,7 +5721,9 @@ class ChatGPTAPI:
         if failed_url:
             _proxy_mark_cooldown(failed_url, "repair_proxy transport failure")
         try:
-            info = resolve_proxy_info(refresh=True)
+            info = resolve_proxy_info(
+                refresh=True, account=getattr(self, "account", None)
+            )
             url = info.get("url") or ""
         except SystemExit:
             url = ""
