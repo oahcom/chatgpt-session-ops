@@ -82,6 +82,7 @@ class SessionTransportTests(unittest.TestCase):
             target_role="Implementer",
             runner=runner,
             reply_reader=reply_reader,
+            research_gate={"classification": "SKIP_RESEARCH", "decision_status": "READY"},
         )
 
     def test_200_with_matching_receipt(self):

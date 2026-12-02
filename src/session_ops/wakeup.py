@@ -26,9 +26,10 @@ MAX_ATTEMPTS = 5
 RETRY_BACKOFF_SECONDS = (5, 15, 45, 135, 300)
 MAX_WAKEUP_PROMPT_BYTES = 64 * 1024
 ALLOWED_DECISIONS = frozenset({"CONTINUE", "RETRY", "BLOCK", "FINISH", "ESCALATE"})
-VALID_ROLES = frozenset({"Coordinator", "Planner", "Implementer", "Worker", "Reviewer", "Verifier", "Operator"})
+VALID_ROLES = frozenset({"Coordinator", "Researcher", "Planner", "Implementer", "Worker", "Reviewer", "Verifier", "Operator"})
 ALLOWED_ROLE_TRANSITIONS = MappingProxyType({
-    "Coordinator": frozenset({"Planner", "Implementer", "Worker", "Reviewer", "Verifier", "Operator"}),
+    "Coordinator": frozenset({"Researcher", "Planner", "Implementer", "Worker", "Reviewer", "Verifier", "Operator"}),
+    "Researcher": frozenset({"Planner", "Coordinator"}),
     "Planner": frozenset({"Implementer", "Worker", "Reviewer", "Coordinator"}),
     "Implementer": frozenset({"Reviewer", "Verifier", "Coordinator"}),
     "Worker": frozenset({"Reviewer", "Verifier", "Coordinator"}),
@@ -274,7 +275,7 @@ def build_transport_input(payload, *, work_item_id, account, target_role):
 def parse_decision_receipt(
     value, *, expected_wakeup_id, expected_event_id, expected_work_item_id,
     target_role="Implementer", current_role=None, chain_depth=0,
-    now=None, expires_at=None,
+    now=None, expires_at=None, research_gate=None,
 ):
     if isinstance(value, bytes):
         try:
@@ -307,6 +308,11 @@ def parse_decision_receipt(
         raise ValueError("current_role is not an allowed role")
     if type(chain_depth) is not int or not 0 <= chain_depth <= MAX_CHAIN_DEPTH:
         raise ValueError("receipt chain depth is invalid")
+    if target_role == "Implementer" and source_role in {"Coordinator", "Planner"} and research_gate is not None:
+        if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
+            raise ValueError("research gate classification is malformed")
+        if research_gate["classification"] == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+            raise ValueError("DEEP_RESEARCH gate is not READY; Implementer dispatch rejected")
     next_role = value.get("next_role")
     if value["decision"] in ("CONTINUE", "RETRY", "ESCALATE"):
         if chain_depth >= MAX_CHAIN_DEPTH:
@@ -631,8 +637,23 @@ def send_session_wakeup(
     payload, *, work_item_id, account, target_role,
     transport: Callable[[Mapping[str, Any]], Any] | None = None,
     runner=subprocess.run, reply_reader=None,
-    artifact_dir: str | Path | None = None,
+    artifact_dir: str | Path | None = None, research_gate=None,
 ):
+    if target_role == "Implementer":
+        if type(research_gate) is not dict or research_gate.get("classification") not in {
+            "SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"
+        }:
+            raise TransportFailure(
+                FAIL_RECEIPT_INVALID,
+                "persisted research gate is required for Implementer dispatch",
+                False, delivery_status="CONFIRMED_NOT_SENT",
+            )
+        if research_gate.get("decision_status") != "READY":
+            raise TransportFailure(
+                FAIL_RECEIPT_INVALID,
+                "research gate is not READY; Implementer dispatch rejected",
+                False, delivery_status="CONFIRMED_NOT_SENT",
+            )
     state = validate_wakeup_state(dict(payload))
     request = build_transport_input(
         state, work_item_id=work_item_id,
@@ -657,6 +678,7 @@ def send_session_wakeup(
             target_role=target_role,
             current_role=state["routing"].get("current_role"),
             chain_depth=state["routing"]["chain_depth"],
+            research_gate=research_gate,
         )
         return WakeupReceipt(parsed, session_id=session_id)
     except (ValueError, TypeError) as exc:
