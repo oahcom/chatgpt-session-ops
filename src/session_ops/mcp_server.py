@@ -1605,12 +1605,39 @@ class MCPToolService:
         session_ops: Any = None,
         work_item_submit_enabled: Optional[bool] = None,
         events_store: Any = None,
+        memory_capability_key: bytes | None = None,
+        memory_capability_signer: Any = None,
+        memory_capability_enabled: bool | None = None,
     ):
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
 
         self.store = store
         self.events_store = events_store
+        if memory_capability_enabled is None:
+            memory_capability_enabled = _read_bool_env(
+                "SO_MCP_MEMORY_CAPABILITY_ENABLED", default=False
+            )
+        if not isinstance(memory_capability_enabled, bool):
+            raise ValueError("memory_capability_enabled must be a boolean")
+        if memory_capability_key is None:
+            raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY")
+            if raw_key:
+                try:
+                    memory_capability_key = bytes.fromhex(raw_key)
+                except ValueError as exc:
+                    raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded") from exc
+        if memory_capability_signer is not None and not callable(memory_capability_signer):
+            raise ValueError("memory_capability_signer must be callable")
+        if memory_capability_enabled and memory_capability_key is None and memory_capability_signer is None:
+            raise ValueError("capability mode requires SO_MCP_MEMORY_CAPABILITY_KEY or a signer")
+        if memory_capability_key is not None and (
+            not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
+        ):
+            raise ValueError("memory capability signing key must contain at least 32 bytes")
+        self.memory_capability_enabled = memory_capability_enabled or memory_capability_key is not None or memory_capability_signer is not None
+        self.memory_capability_key = memory_capability_key
+        self.memory_capability_signer = memory_capability_signer
 
         if memory_adapter is None:
             self.memory_adapter_command = None
@@ -1892,6 +1919,7 @@ class MCPToolService:
                 finish_status = args["status"]
 
                 memory_session_id = None
+                memory_capability_snapshot = None
                 memory_degraded_code = None
 
                 # Resolve and authorize the transport Session before finish:
@@ -1920,6 +1948,9 @@ class MCPToolService:
                             == finish_work_item_id
                         ):
                             memory_session_id = request_session_id
+                            memory_capability_snapshot = self._memory_capability_snapshot(
+                                principal, active_link, scope="write"
+                            )
                         else:
                             memory_degraded_code = "SCOPE_VIOLATION"
 
@@ -2001,6 +2032,7 @@ class MCPToolService:
                             session_id=memory_session_id,
                             content=evidence_content,
                             provenance=provenance,
+                            capability_snapshot=memory_capability_snapshot,
                         )
 
                         data["memory_receipt"] = {
@@ -2026,6 +2058,16 @@ class MCPToolService:
                             "ADAPTER_UNAVAILABLE",
                             "ADAPTER_TIMEOUT",
                             "ADAPTER_CRASHED",
+                            "CAPABILITY_MISSING",
+                            "CAPABILITY_INVALID",
+                            "CAPABILITY_KEY_UNAVAILABLE",
+                            "CAPABILITY_EXPIRED",
+                            "CAPABILITY_DEPTH_EXCEEDED",
+                            "CAPABILITY_SCOPE_DENIED",
+                            "CAPABILITY_OPERATION_DENIED",
+                            "CAPABILITY_SESSION_DENIED",
+                            "CAPABILITY_ISSUER_DENIED",
+                            "CAPABILITY_AUDIENCE_DENIED",
                             "UNKNOWN_ERROR_CODE",
                         }
 
@@ -2361,6 +2403,37 @@ class MCPToolService:
             return self.session_ops
         raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "local ChatGPT session client was not configured at startup")
 
+    def _memory_capability_snapshot(
+        self, principal: Any, link: Any, *, scope: str
+    ) -> Any:
+        if not self.memory_capability_enabled:
+            return None
+        from src.session_ops.capability import CapabilityAuthoritySnapshot
+        if link is None or not getattr(link, "link_id", None):
+            raise SessionOpsError("PERMISSION_DENIED", "active authorized SessionLink is required for capability issuance")
+        return CapabilityAuthoritySnapshot(
+            principal_id=principal.principal_id,
+            tenant_id=principal.tenant_id,
+            work_item_id=link.work_item_id,
+            session_id=link.session_id,
+            scope=scope,
+            session_link_active=True,
+        )
+
+    def _memory_client(self, timeout_seconds: float) -> Any:
+        from src.session_ops.memory_adapter_client import MemoryAdapterClient
+        if not self.memory_capability_enabled:
+            return MemoryAdapterClient(
+                self.memory_adapter_command,
+                timeout_seconds=timeout_seconds,
+            )
+        return MemoryAdapterClient(
+            self.memory_adapter_command,
+            timeout_seconds=timeout_seconds,
+            capability_key=self.memory_capability_key,
+            capability_signer=self.memory_capability_signer,
+        )
+
     def _store_memory(
         self,
         *,
@@ -2369,6 +2442,7 @@ class MCPToolService:
         content: str,
         provenance: "MemoryProvenance",
         metadata: dict | None = None,
+        capability_snapshot: Any = None,
     ) -> "StoredMemory":
         """Store explicitly authorized, deterministic SO evidence in MA.
 
@@ -2377,10 +2451,7 @@ class MCPToolService:
         credential. MA failure never changes WorkItem state. SO provides no
         cross-process atomicity with MA.
         """
-        from src.session_ops.memory_adapter_client import (
-            MemoryAdapterClient,
-            MemoryProvenance,
-        )
+        from src.session_ops.memory_adapter_client import MemoryProvenance
 
         if self.memory_adapter_command is None:
             raise ValueError("memory adapter is not configured")
@@ -2455,18 +2526,18 @@ class MCPToolService:
             if "_so_contract" in metadata:
                 raise ValueError("metadata contains a reserved key")
 
-        client = MemoryAdapterClient(
-            self.memory_adapter_command,
-            timeout_seconds=ADAPTER_DEADLINE_SECONDS,
-        )
+        client = self._memory_client(ADAPTER_DEADLINE_SECONDS)
 
-        return client.store(
-            work_item_id=work_item_id,
-            session_id=session_id,
-            content=content,
-            provenance=provenance,
-            metadata=metadata,
-        )
+        store_kwargs = {
+            "work_item_id": work_item_id,
+            "session_id": session_id,
+            "content": content,
+            "provenance": provenance,
+            "metadata": metadata,
+        }
+        if self.memory_capability_enabled:
+            store_kwargs["capability_snapshot"] = capability_snapshot
+        return client.store(**store_kwargs)
 
     def _session_context(
         self,
@@ -2504,22 +2575,22 @@ class MCPToolService:
         if adapter_timeout <= 0:
             raise _DeadlineExceeded("request deadline exceeded")
 
-        from src.session_ops.memory_adapter_client import (
-            MemoryAdapterClient,
-            MemoryAdapterError,
+        from src.session_ops.memory_adapter_client import MemoryAdapterError
+
+        client = self._memory_client(adapter_timeout)
+        capability_snapshot = self._memory_capability_snapshot(
+            principal, link, scope="read"
         )
 
-        client = MemoryAdapterClient(
-            self.memory_adapter_command,
-            timeout_seconds=adapter_timeout,
-        )
-
-        retrieved = client.retrieve(
-            work_item_id=link.work_item_id,
-            session_id=session_id,
-            query=query,
-            limit=min(limit, MAX_CONTEXT_ENTRIES),
-        )
+        retrieve_kwargs = {
+            "work_item_id": link.work_item_id,
+            "session_id": None if self.memory_capability_enabled else session_id,
+            "query": query,
+            "limit": min(limit, MAX_CONTEXT_ENTRIES),
+        }
+        if self.memory_capability_enabled:
+            retrieve_kwargs["capability_snapshot"] = capability_snapshot
+        retrieved = client.retrieve(**retrieve_kwargs)
 
         if len(retrieved.entries) > MAX_CONTEXT_ENTRIES:
             raise _ResourceExhausted(
@@ -2532,7 +2603,10 @@ class MCPToolService:
         for entry in retrieved.entries:
             if (
                 entry.work_item_id != link.work_item_id
-                or entry.session_id != session_id
+                or (
+                    not self.memory_capability_enabled
+                    and entry.session_id != session_id
+                )
             ):
                 raise MemoryAdapterError(
                     "SCOPE_VIOLATION",

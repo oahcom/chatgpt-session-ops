@@ -70,6 +70,16 @@ KNOWN_ERROR_CODES: frozenset[str] = frozenset(
         "ADAPTER_UNAVAILABLE",
         "ADAPTER_TIMEOUT",
         "ADAPTER_CRASHED",
+        "CAPABILITY_MISSING",
+        "CAPABILITY_INVALID",
+        "CAPABILITY_KEY_UNAVAILABLE",
+        "CAPABILITY_EXPIRED",
+        "CAPABILITY_DEPTH_EXCEEDED",
+        "CAPABILITY_SCOPE_DENIED",
+        "CAPABILITY_OPERATION_DENIED",
+        "CAPABILITY_SESSION_DENIED",
+        "CAPABILITY_ISSUER_DENIED",
+        "CAPABILITY_AUDIENCE_DENIED",
         "IDEMPOTENCY_CONFLICT",
     }
 )
@@ -612,6 +622,11 @@ class MemoryAdapterClient:
         *,
         timeout_seconds: float = 10.0,
         contract_version: str = CONTRACT_VERSION,
+        capability_key: bytes | None = None,
+        capability_signer: Any = None,
+        capability_enabled: bool | None = None,
+        capability_snapshot_provider: Any = None,
+        capability_ttl_seconds: int = 300,
     ) -> None:
         if (not isinstance(command, (list, tuple)) or not command
                 or any(not isinstance(part, str) or not part for part in command)):
@@ -642,7 +657,77 @@ class MemoryAdapterClient:
 
         self.command = tuple(command)
         self.timeout_seconds = timeout_value
+        if capability_key is not None and capability_signer is not None:
+            raise ValueError("configure capability_key or capability_signer, not both")
+        if capability_key is not None and (
+            not isinstance(capability_key, bytes) or len(capability_key) < 32
+        ):
+            raise ValueError("capability_key must contain at least 32 bytes")
+        if capability_signer is not None and not callable(capability_signer):
+            raise ValueError("capability_signer must be callable")
+        if capability_snapshot_provider is not None and not callable(capability_snapshot_provider):
+            raise ValueError("capability_snapshot_provider must be callable")
+        if capability_enabled is not None and not isinstance(capability_enabled, bool):
+            raise ValueError("capability_enabled must be a boolean")
+        self.capability_enabled = bool(
+            capability_key is not None or capability_signer is not None or capability_enabled
+        )
+        if self.capability_enabled and capability_key is None and capability_signer is None:
+            raise ValueError("capability mode requires a signing key or signer")
+        if type(capability_ttl_seconds) is not int or not 1 <= capability_ttl_seconds <= 900:
+            raise ValueError("capability_ttl_seconds must be between 1 and 900")
         self.contract_version = contract_version
+        self.capability_key = capability_key
+        self.capability_signer = capability_signer
+        self.capability_snapshot_provider = capability_snapshot_provider
+        self.capability_ttl_seconds = capability_ttl_seconds
+
+    def _issue_request_capability(
+        self, operation: str, snapshot: Any, current_spawn_depth: int
+    ) -> dict[str, Any] | None:
+        if self.capability_key is None and self.capability_signer is None:
+            return None
+        if snapshot is None:
+            raise MemoryAdapterError(
+                "CAPABILITY_SCOPE_DENIED", None,
+                "verified authority snapshot is required when capability signing is enabled",
+            )
+        if type(current_spawn_depth) is not int or current_spawn_depth != 0:
+            raise MemoryAdapterError(
+                "CAPABILITY_DEPTH_EXCEEDED", None,
+                "current spawn depth exceeds the configured capability boundary",
+            )
+        try:
+            if self.capability_signer is not None:
+                capability = self.capability_signer(
+                    snapshot=snapshot, operation=operation,
+                    current_spawn_depth=current_spawn_depth,
+                    ttl_seconds=self.capability_ttl_seconds,
+                )
+            else:
+                from src.session_ops.capability import issue_capability
+                capability = issue_capability(
+                    snapshot, self.capability_key,
+                    ttl_seconds=self.capability_ttl_seconds,
+                )
+            from src.session_ops.capability import verify_capability
+            key = self.capability_key
+            if key is not None:
+                verify_capability(capability, key)
+            if operation not in capability.get("operations", []):
+                raise ValueError("issued capability does not authorize the requested operation")
+            if current_spawn_depth != capability.get("current_spawn_depth"):
+                raise ValueError("issued capability spawn depth does not match request")
+            if (
+                capability.get("work_item_ids") != [snapshot.work_item_id]
+                or capability.get("session_ids") != [snapshot.session_id]
+            ):
+                raise ValueError("issued capability scope does not match authority snapshot")
+            return capability
+        except Exception as exc:
+            raise MemoryAdapterError(
+                "CAPABILITY_INVALID", None, "capability issuance failed closed"
+            ) from exc
 
     # -- protocol ---------------------------------------------------------
 
@@ -651,6 +736,10 @@ class MemoryAdapterClient:
         operation: str,
         payload: dict[str, object],
         request_id: str,
+        *,
+        capability_snapshot: Any = None,
+        current_spawn_depth: int = 0,
+        capability_session_id: str | None = None,
     ) -> dict[str, object]:
         contract_version = self.contract_version
 
@@ -678,6 +767,28 @@ class MemoryAdapterClient:
             "operation": operation,
             "payload": payload,
         }
+        if self.capability_enabled:
+            required_operation = "memory.store" if operation == "store" else "memory.retrieve"
+            if capability_snapshot is None and self.capability_snapshot_provider is not None:
+                try:
+                    capability_snapshot = self.capability_snapshot_provider(
+                        work_item_id=payload.get("work_item_id"),
+                        session_id=(
+                            capability_session_id
+                            if capability_session_id is not None
+                            else payload.get("session_id")
+                        ),
+                        operation=required_operation,
+                        current_spawn_depth=current_spawn_depth,
+                    )
+                except Exception as exc:
+                    raise MemoryAdapterError(
+                        "CAPABILITY_SCOPE_DENIED", request_id,
+                        "authority snapshot resolution failed closed",
+                    ) from exc
+            request["capability"] = self._issue_request_capability(
+                required_operation, capability_snapshot, current_spawn_depth
+            )
         try:
             request_bytes = _encode_json_bounded(request, MAX_REQUEST_BYTES, newline=True)
         except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
@@ -822,6 +933,8 @@ class MemoryAdapterClient:
         idempotency_key: str | None = None,
         payload_digest: str | None = None,
         request_id: str | None = None,
+        capability_snapshot: Any = None,
+        current_spawn_depth: int = 0,
     ) -> StoredMemory:
         if not _valid_work_item_id(work_item_id):
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
@@ -914,7 +1027,12 @@ class MemoryAdapterClient:
             payload["idempotency_key"] = idempotency_key
             payload["payload_digest"] = payload_digest
 
-        result = self._invoke("store", payload, request_id)
+        result = self._invoke(
+            "store", payload, request_id,
+            capability_snapshot=capability_snapshot,
+            current_spawn_depth=current_spawn_depth,
+            capability_session_id=session_id,
+        )
         memory_id = result.get("memory_id")
         if not isinstance(memory_id, str) or not memory_id:
             raise MemoryAdapterError(
@@ -936,6 +1054,8 @@ class MemoryAdapterClient:
         session_id: str | None = None,
         limit: int = 10,
         threshold: float = 0.34,
+        capability_snapshot: Any = None,
+        current_spawn_depth: int = 0,
     ) -> RetrieveResult:
         if not _valid_work_item_id(work_item_id):
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
@@ -962,9 +1082,14 @@ class MemoryAdapterClient:
             "limit": limit,
             "threshold": threshold,
         }
-        if session_id is not None:
+        if session_id is not None and not self.capability_enabled:
             payload["session_id"] = session_id
-        result = self._invoke("retrieve", payload, request_id)
+        result = self._invoke(
+            "retrieve", payload, request_id,
+            capability_snapshot=capability_snapshot,
+            current_spawn_depth=current_spawn_depth,
+            capability_session_id=session_id,
+        )
         raw_entries = result.get("entries")
         if not isinstance(raw_entries, list):
             raise MemoryAdapterError(
@@ -1002,7 +1127,11 @@ class MemoryAdapterClient:
                     "memory adapter returned an entry with a missing or invalid "
                     "session_id",
                 )
-            if session_id is not None and entry_session_id != session_id:
+            if (
+                session_id is not None
+                and entry_session_id != session_id
+                and not self.capability_enabled
+            ):
                 raise MemoryAdapterError(
                     "SCOPE_VIOLATION",
                     request_id,
@@ -1069,6 +1198,8 @@ class MemoryAdapterClient:
         session_id: str,
         idempotency_key: str,
         payload_digest: str,
+        capability_snapshot: Any = None,
+        current_spawn_depth: int = 0,
     ) -> StoreStatusResult:
         if not _valid_work_item_id(work_item_id):
             raise MemoryAdapterError(
@@ -1102,7 +1233,12 @@ class MemoryAdapterClient:
             "payload_digest": payload_digest,
         }
 
-        result = self._invoke("get_store_status", payload, request_id)
+        result = self._invoke(
+            "get_store_status", payload, request_id,
+            capability_snapshot=capability_snapshot,
+            current_spawn_depth=current_spawn_depth,
+            capability_session_id=session_id,
+        )
         status = result.get("status")
 
         if status == "NOT_FOUND":

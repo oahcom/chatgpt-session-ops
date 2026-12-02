@@ -756,15 +756,13 @@ class CrossRepoContractTest(unittest.TestCase):
 
             self.assertEqual(
                 so_error.code,
-                UNKNOWN_ERROR_CODE,
-                "SO mapped MA CAPABILITY_MISSING to %r instead of "
-                "UNKNOWN_ERROR_CODE"
+                "CAPABILITY_MISSING",
+                "SO did not preserve MA CAPABILITY_MISSING; actual code=%r"
                 % so_error.code,
             )
-            self.assertEqual(
+            self.assertIsNone(
                 so_error.raw_code,
-                "CAPABILITY_MISSING",
-                "SO did not preserve the actual MA error code; "
+                "Recognized MA error code should not populate raw_code; "
                 "SO code=%r raw_code=%r"
                 % (so_error.code, so_error.raw_code),
             )
