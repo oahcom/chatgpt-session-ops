@@ -7,6 +7,10 @@ import unittest
 from types import SimpleNamespace
 
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from src.session_ops.authority import Principal
+from src.session_ops.mcp_auth import AuthContext
+from src.session_ops.mcp_server import MCPToolService
+from src.session_ops.scopes import CHATGPT_SESSION_WRITE_SCOPE
 
 
 TENANT = "tenant-a"
@@ -295,6 +299,87 @@ class SessionCreateAutoLinkTests(unittest.TestCase):
         self.assertFalse(result["linked"])
         self.assertEqual(result["reason"], "invalid_work_item_arguments")
         self.assertEqual(self._active_link_count(), 0)
+
+
+
+class SessionCreateDispatchGuardTests(unittest.TestCase):
+    def _dispatch(self, *, session_database, store_database, scopes=None):
+        enqueue_calls = []
+
+        class SessionOps:
+            database_path = session_database
+
+            def enqueue(self, *args, **kwargs):
+                enqueue_calls.append((args, kwargs))
+
+            def get_job(self, *args, **kwargs):
+                return None
+
+            def list_sessions(self, *args, **kwargs):
+                return []
+
+            def read_session(self, *args, **kwargs):
+                return None
+
+        store = SimpleNamespace(database_path=store_database)
+        service = MCPToolService(store, session_ops=SessionOps())
+        auth = AuthContext(
+            Principal(TENANT, OWNER),
+            set(scopes if scopes is not None else {
+                CHATGPT_SESSION_WRITE_SCOPE,
+                "session_ops.work_item.write",
+            }),
+            "issuer",
+            OWNER,
+            "realm",
+        )
+        result = service.dispatch(
+            "chatgpt.session.create",
+            {"work_item_id": WORK_ITEM_ID},
+            auth,
+        )
+        return result, enqueue_calls
+
+    def _assert_dispatch_error(self, result, enqueue_calls, code):
+        self.assertIn(code, json.dumps(result, default=str))
+        self.assertEqual(enqueue_calls, [])
+
+    def test_missing_session_ops_database_path_fails_closed(self):
+        result, enqueue_calls = self._dispatch(
+            session_database=None,
+            store_database="/tmp/session-create-work-items.db",
+        )
+        self._assert_dispatch_error(
+            result, enqueue_calls, "DEPENDENCY_UNAVAILABLE"
+        )
+
+    def test_missing_store_database_path_fails_closed(self):
+        result, enqueue_calls = self._dispatch(
+            session_database="/tmp/session-create-work-items.db",
+            store_database=None,
+        )
+        self._assert_dispatch_error(
+            result, enqueue_calls, "DEPENDENCY_UNAVAILABLE"
+        )
+
+    def test_mismatched_database_paths_fail_closed(self):
+        result, enqueue_calls = self._dispatch(
+            session_database="/tmp/session-create-queue.db",
+            store_database="/tmp/session-create-authority.db",
+        )
+        self._assert_dispatch_error(
+            result, enqueue_calls, "DEPENDENCY_UNAVAILABLE"
+        )
+
+    def test_missing_work_item_write_scope_denies_dispatch(self):
+        result, enqueue_calls = self._dispatch(
+            session_database="/tmp/session-create-work-items.db",
+            store_database="/tmp/session-create-work-items.db",
+            scopes={CHATGPT_SESSION_WRITE_SCOPE},
+        )
+        self._assert_dispatch_error(
+            result, enqueue_calls, "PERMISSION_DENIED"
+        )
 
 
 if __name__ == "__main__":

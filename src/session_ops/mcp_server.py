@@ -2482,9 +2482,9 @@ class MCPToolService:
                     session_database = getattr(session_store, "database_path", None)
                     store_database = getattr(self.store, "database_path", None)
                     if (
-                        session_database is not None
-                        and store_database is not None
-                        and os.path.realpath(str(session_database))
+                        session_database is None
+                        or store_database is None
+                        or os.path.realpath(str(session_database))
                         != os.path.realpath(str(store_database))
                     ):
                         raise SessionOpsError(
@@ -2493,19 +2493,6 @@ class MCPToolService:
                         )
 
                     def validate_work_item_link():
-                        if store_database is None:
-                            work_item = self.store.get_work_item(principal, work_item_id)
-                            status = (
-                                work_item.get("status")
-                                if isinstance(work_item, dict)
-                                else getattr(work_item, "status", None)
-                            )
-                            if status in ("completed", "cancelled"):
-                                raise InvalidTransition(
-                                    "terminal WorkItems cannot be linked to new sessions"
-                                )
-                            return
-
                         connection = sqlite3.connect(str(store_database))
                         connection.row_factory = sqlite3.Row
                         try:
