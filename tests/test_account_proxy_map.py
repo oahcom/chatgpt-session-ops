@@ -10,9 +10,224 @@ import scripts.chatgpt_send as m
 def clean_proxy_state(monkeypatch):
     monkeypatch.delenv("CHATGPT_PROXY", raising=False)
     monkeypatch.delenv("CHATGPT_ACCOUNT_PROXY_MAP", raising=False)
+    monkeypatch.delenv("CHATGPT_PROXY_PORT_POOL", raising=False)
+    m._proxy_cooldown_reset()
     m._invalidate_proxy_cache()
     yield
+    m._proxy_cooldown_reset()
     m._invalidate_proxy_cache()
+
+
+def _pool_accounts(monkeypatch, accounts, disabled=(), unavailable=()):
+    monkeypatch.setattr(m, "_rotation_primary", lambda: list(accounts))
+    monkeypatch.setattr(m, "load_rotation", lambda: {
+        "operator_disabled": list(disabled),
+        "unavailable": {
+            a: {"epoch": m.time.time(), "ttl": 3600}
+            for a in unavailable
+        },
+    })
+
+
+def test_pool_assigns_distinct_ports_in_account_order(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct3", "acct1", "acct2"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7903")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+    got = [m.resolve_proxy_info(account=a)["url"]
+           for a in ("acct1", "acct2", "acct3")]
+    assert got == ["http://127.0.0.1:7901", "http://127.0.0.1:7902",
+                   "http://127.0.0.1:7903"]
+
+
+def test_pool_skips_disabled_and_unavailable_accounts(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1", "acct2", "acct3", "acct4"],
+                   disabled=["acct1"], unavailable=["acct2"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7902")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+    assert m.resolve_proxy_info(account="acct3")["url"].endswith(":7901")
+    assert m.resolve_proxy_info(account="acct4")["url"].endswith(":7902")
+    assert m.resolve_proxy_info(account="acct1")["source"] != "env:CHATGPT_PROXY_PORT_POOL"
+
+
+def test_pool_compresses_accounts_over_usable_ports(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1", "acct2", "acct3", "acct4"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7904")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: port in (7901, 7903))
+    got = [m.resolve_proxy_info(account=a)["url"]
+           for a in ("acct1", "acct2", "acct3", "acct4")]
+    assert got == ["http://127.0.0.1:7901", "http://127.0.0.1:7903",
+                   "http://127.0.0.1:7901", "http://127.0.0.1:7903"]
+
+
+def test_pool_all_down_falls_back_to_global(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7902")
+    monkeypatch.setenv("CHATGPT_PROXY", "http://global.example:8080")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: False)
+    assert m.resolve_proxy_info(account="acct1")["url"] == "http://global.example:8080"
+
+
+def test_explicit_map_overrides_pool(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7902")
+    monkeypatch.setenv("CHATGPT_ACCOUNT_PROXY_MAP",
+                       json.dumps({"acct1": "socks5h://127.0.0.1:9001"}))
+    monkeypatch.setattr(m, "_tcp_alive", lambda *args: pytest.fail("pool probe called"))
+    assert m.resolve_proxy_info(account="acct1")["url"] == "socks5h://127.0.0.1:9001"
+
+
+@pytest.mark.parametrize("account,map_key", [
+    ("default", "acct1"),
+    ("acct1", "default"),
+])
+def test_account_map_alias_precedes_pool_without_probe(monkeypatch, account, map_key):
+    monkeypatch.setenv("CHATGPT_ACCOUNT_PROXY_MAP",
+                       json.dumps({map_key: "http://mapped.example:8080"}))
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7901")
+    monkeypatch.setattr(m, "_tcp_alive",
+                        lambda *a: pytest.fail("pool probe called"))
+    info = m.resolve_proxy_info(account=account)
+    assert info["url"] == "http://mapped.example:8080"
+    assert info["source"] == "env:CHATGPT_ACCOUNT_PROXY_MAP"
+
+
+def test_invalid_pool_fails_closed_without_echoing_config(monkeypatch, capsys):
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://user:secret@host:99999-1")
+    with pytest.raises(SystemExit) as exc:
+        m.resolve_proxy_info(account="acct1")
+    assert exc.value.code == 3
+    assert "secret" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("pool", [
+    "http://user@host:8000-8001",
+    "http://host name:8000-8001",
+    "http://[::::]:8000-8001",
+])
+def test_invalid_pool_host_fails_closed(monkeypatch, pool):
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", pool)
+    with pytest.raises(SystemExit) as exc:
+        m.resolve_proxy_info(account="acct1")
+    assert exc.value.code == 3
+
+
+def test_pool_probe_cache_ttl_and_refresh(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7901")
+    calls = []
+    monkeypatch.setattr(m, "_tcp_alive", lambda *args: calls.append(args) or True)
+    m.resolve_proxy_info(account="acct1")
+    m.resolve_proxy_info(account="acct1")
+    assert len(calls) == 1
+    m.resolve_proxy_info(refresh=True, account="acct1")
+    assert len(calls) == 2
+    m._invalidate_proxy_cache()
+    m.resolve_proxy_info(account="acct1")
+    assert len(calls) == 3
+
+
+def test_pool_probe_checks_ttl_with_fresh_clock_inside_port_lock(monkeypatch):
+    key = ("http", "127.0.0.1", 7901)
+    m._POOL_PROBE_CACHE[key] = (2.0, True)
+    ticks = iter((0.0, 3.0, 3.1))
+    monkeypatch.setattr(m._proxy_time, "monotonic", lambda: next(ticks))
+    monkeypatch.setattr(m, "_proxy_cooldown_remaining", lambda *a: 0)
+    calls = []
+    monkeypatch.setattr(m, "_tcp_alive",
+                        lambda h, p: calls.append((h, p)) or True)
+    assert m._usable_pool_ports("http", "127.0.0.1", [7901]) == [
+        "http://127.0.0.1:7901"
+    ]
+    assert calls == [("127.0.0.1", 7901)]
+
+
+def test_pool_probe_does_not_cache_result_after_invalidation(monkeypatch):
+    key = ("http", "127.0.0.1", 7901)
+    def probe(host, port):
+        m._invalidate_proxy_cache()
+        return True
+    monkeypatch.setattr(m, "_tcp_alive", probe)
+    assert m._usable_pool_ports("http", "127.0.0.1", [7901]) == [
+        "http://127.0.0.1:7901"
+    ]
+    assert key not in m._POOL_PROBE_CACHE
+
+
+def test_concurrent_pool_resolution_shares_probe_cache(monkeypatch):
+    _pool_accounts(monkeypatch, [f"acct{i}" for i in range(1, 11)])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7910")
+    calls = []
+    monkeypatch.setattr(m, "_tcp_alive", lambda h, p: calls.append(p) or True)
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        results = list(pool.map(
+            lambda i: m.resolve_proxy_info(account=f"acct{i}")["url"],
+            range(1, 11),
+        ))
+    assert len(set(results)) == 10
+    assert len(calls) == 10
+
+
+def test_repair_proxy_keeps_account_and_avoids_cooled_pool_port(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1", "acct2"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7902")
+    monkeypatch.setattr(m, "_tcp_alive", lambda h, p: True)
+    monkeypatch.setattr(m, "build_opener_for", lambda *a: ("opener", a[0]))
+    api = object.__new__(m.ChatGPTAPI)
+    api.account = "acct1"
+    api.proxy = "http://127.0.0.1:7901"
+    result = api.repair_proxy()
+    assert api.account == "acct1"
+    assert result == "http://127.0.0.1:7902"
+
+
+def test_pool_ipv6_and_default_alias(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://[::1]:7901-7901")
+    seen = []
+    monkeypatch.setattr(m, "_tcp_alive", lambda h, p: seen.append((h, p)) or True)
+    assert m.resolve_proxy_info(account="default")["url"] == "http://[::1]:7901"
+    assert seen == [("::1", 7901)]
+
+
+def test_pool_none_account_validates_then_uses_global(monkeypatch):
+    monkeypatch.setenv("CHATGPT_PROXY", "http://global.example:8080")
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "bad")
+    with pytest.raises(SystemExit) as exc:
+        m.resolve_proxy_info(account=None)
+    assert exc.value.code == 3
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7901")
+    assert m.resolve_proxy_info(account=None)["url"] == "http://global.example:8080"
+
+
+@pytest.mark.parametrize("pool", [
+    "http://127.0.0.1:7910-7901", "http://127.0.0.1:0-1",
+    "http://127.0.0.1:65535-65536", "http://127.0.0.1:7000-7300",
+])
+def test_pool_rejects_invalid_port_ranges(monkeypatch, pool):
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", pool)
+    with pytest.raises(SystemExit) as exc:
+        m.resolve_proxy_info(account=None)
+    assert exc.value.code == 3
+
+
+def test_pool_rotation_failure_falls_back_global(monkeypatch):
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7901")
+    monkeypatch.setenv("CHATGPT_PROXY", "http://global.example:8080")
+    monkeypatch.setattr(m, "load_rotation", lambda: (_ for _ in ()).throw(RuntimeError()))
+    assert m.resolve_proxy_info(account="acct1")["url"] == "http://global.example:8080"
+
+
+def test_repair_proxy_all_pool_ports_cooled_uses_global(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7902")
+    monkeypatch.setenv("CHATGPT_PROXY", "http://global.example:8080")
+    monkeypatch.setattr(m, "_tcp_alive", lambda *a: True)
+    monkeypatch.setattr(m, "build_opener_for", lambda *a: ("opener", a[0]))
+    for port in (7901, 7902):
+        m._proxy_mark_cooldown("http://127.0.0.1:%d" % port)
+    api = object.__new__(m.ChatGPTAPI)
+    api.account, api.proxy = "acct1", "http://127.0.0.1:7901"
+    assert api.repair_proxy() == "http://global.example:8080"
 
 
 def test_account_proxy_map_selects_account(monkeypatch):
