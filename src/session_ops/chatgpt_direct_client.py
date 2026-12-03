@@ -1153,6 +1153,12 @@ class ChatGPTDirectClient:
                     health_migrated INTEGER NOT NULL
                 );
             """)
+            # Schema setup is required in every role. Gateway must not run
+            # versioned migrations or mutate existing job/receipt state.
+            ensure_reconciliation_schema(conn)
+            if getattr(self, "execution_mode", "all") == "gateway":
+                return
+
             # Versioned append-only session.create Attempt migration.
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
@@ -1342,13 +1348,6 @@ class ChatGPTDirectClient:
                 "OR (OLD.http_status IS NOT NULL AND OLD.http_status IS NOT NEW.http_status) "
                 "BEGIN SELECT RAISE(ABORT, 'WorkItem submit acceptance checkpoint is immutable'); END"
             )
-            # Schema setup is required in every role. Crash recovery below is
-            # exclusively a Worker responsibility; Gateway must remain read-only
-            # with respect to durable job and receipt state during startup.
-            ensure_reconciliation_schema(conn)
-            if getattr(self, "execution_mode", "all") == "gateway":
-                return
-
             # The durable POST marker divides safe pre-send recovery from an
             # ambiguous remote side effect. PREPARED has not crossed the POST
             # boundary and may be re-queued; POST_STARTED must never replay.

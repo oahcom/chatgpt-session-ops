@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import sqlite3
 from datetime import datetime, timezone
 import threading
 import time
@@ -751,3 +752,117 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
             release_lock.assert_not_called()
 
         worker._release_process_lock()
+
+    def test_gateway_does_not_migrate_legacy_v0_session_create_receipts(self):
+        conn = sqlite3.connect(self.db)
+        try:
+            conn.executescript("""
+                CREATE TABLE chatgpt_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    operation TEXT NOT NULL,
+                    idempotency_key TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    conversation_id TEXT,
+                    requested_account TEXT,
+                    resolved_account TEXT,
+                    prompt_path TEXT,
+                    created_at TEXT NOT NULL,
+                    started_at TEXT,
+                    completed_at TEXT,
+                    result_json TEXT,
+                    error_json TEXT,
+                    outcome_unknown INTEGER NOT NULL DEFAULT 0,
+                    terminal_version INTEGER NOT NULL DEFAULT 0,
+                    arguments_json TEXT NOT NULL DEFAULT '{}',
+                    UNIQUE(tenant_id, principal_id, operation, idempotency_key)
+                );
+
+                CREATE TABLE chatgpt_session_create_receipts (
+                    job_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    requested_account TEXT NOT NULL,
+                    account TEXT,
+                    state TEXT NOT NULL,
+                    user_message_id TEXT,
+                    submitted_at TEXT,
+                    http_status INTEGER,
+                    conversation_id TEXT,
+                    archive_path TEXT,
+                    archive_sha256 TEXT,
+                    archive_size INTEGER,
+                    created_at TEXT NOT NULL
+                );
+
+                INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, requested_account, created_at
+                ) VALUES (
+                    'legacy-job', 'legacy-tenant', 'legacy-principal',
+                    'session.create', 'legacy-key', 'running', 'acct1',
+                    '2026-12-01T00:00:00Z'
+                );
+
+                INSERT INTO chatgpt_session_create_receipts (
+                    job_id, tenant_id, principal_id, requested_account,
+                    state, created_at
+                ) VALUES (
+                    'legacy-job', 'legacy-tenant', 'legacy-principal',
+                    'acct1', 'POST_STARTED', '2026-12-01T00:00:00Z'
+                );
+
+                PRAGMA user_version = 0;
+            """)
+            conn.commit()
+        finally:
+            conn.close()
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        with gateway._connect() as conn:
+            self.assertEqual(
+                conn.execute("PRAGMA user_version").fetchone()[0],
+                0,
+            )
+
+            receipt_columns = {
+                row["name"]
+                for row in conn.execute(
+                    "PRAGMA table_info(chatgpt_session_create_receipts)"
+                )
+            }
+            self.assertNotIn("attempt_id", receipt_columns)
+
+            receipt = conn.execute(
+                """
+                SELECT job_id, state
+                FROM chatgpt_session_create_receipts
+                WHERE job_id='legacy-job'
+                """
+            ).fetchone()
+            job = conn.execute(
+                """
+                SELECT status, active_attempt_id
+                FROM chatgpt_jobs
+                WHERE job_id='legacy-job'
+                """
+            ).fetchone() if "active_attempt_id" in {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+            } else conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id='legacy-job'"
+            ).fetchone()
+
+        self.assertEqual(dict(receipt), {
+            "job_id": "legacy-job",
+            "state": "POST_STARTED",
+        })
+        self.assertEqual(job["status"], "running")
+        if "active_attempt_id" in job.keys():
+            self.assertIsNone(job["active_attempt_id"])
