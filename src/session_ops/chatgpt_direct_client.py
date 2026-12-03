@@ -43,6 +43,10 @@ _LOGGER = logging.getLogger("so-mcp.chatgpt-direct")
 
 CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS = 5
 
+CHATGPT_AUTH_RECOVERY_SCAN_INTERVAL_SECONDS = 30.0
+CHATGPT_AUTH_RECOVERY_PROBE_COOLDOWN_SECONDS = 60.0
+CHATGPT_AUTH_RECOVERY_PROBE_TIMEOUT_SECONDS = 15.0
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = "", *, retryable: bool = False, status=None):
@@ -392,6 +396,11 @@ class ChatGPTDirectClient:
         self._harvest_executor: ThreadPoolExecutor | None = None
         self._harvest_thread: threading.Thread | None = None
         self._emergency_unavailable_accounts = set()
+
+        self._auth_recovery_lock = threading.Lock()
+        self._auth_recovery_last_scan_at: float = 0.0
+        self._auth_recovery_seen_fingerprints: dict[str, str] = {}
+        self._auth_recovery_next_probe_at: dict[str, float] = {}
         self._emergency_quarantine_deadlines = {}
         self._quarantine_storage_failed = False
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
@@ -1602,6 +1611,68 @@ class ChatGPTDirectClient:
             finally:
                 os.close(directory_fd)
 
+    def _credential_fingerprint_with_mtime(self, account: str) -> tuple[str, float] | None:
+        import hashlib
+        import re
+        import stat
+
+        if not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
+            return None
+
+        if self.accounts_dir.is_symlink():
+            return None
+
+        source = self.accounts_dir / account
+
+        if account == "acct1" and not source.is_dir():
+            source = self.accounts_dir.parent
+            if source.is_symlink():
+                return None
+
+        if source.is_symlink() or not source.is_dir():
+            return None
+
+        digest = hashlib.sha256()
+        max_mtime = 0.0
+
+        for filename in ("access_token.txt", "cookies.json"):
+            path = source / filename
+            fd = None
+
+            try:
+                fd = os.open(
+                    path,
+                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                )
+                st = os.fstat(fd)
+
+                if not stat.S_ISREG(st.st_mode):
+                    return None
+
+                digest.update(filename.encode("utf-8") + b"\0")
+                digest.update(str(st.st_size).encode("ascii") + b"\0")
+
+                with os.fdopen(fd, "rb") as handle:
+                    fd = None
+                    while True:
+                        chunk = handle.read(65536)
+                        if not chunk:
+                            break
+                        digest.update(chunk)
+
+                max_mtime = max(max_mtime, st.st_mtime)
+
+            except OSError:
+                return None
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+        return digest.hexdigest(), max_mtime
+
     def _mark_account_auth_unavailable(self, account: str, reason: str) -> bool:
         """Durably exclude an account after an authoritative upstream 401."""
         if not account or not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
@@ -1625,6 +1696,16 @@ class ChatGPTDirectClient:
                 account,
                 reason,
             )
+
+            try:
+                fp_info = self._credential_fingerprint_with_mtime(account)
+            except Exception:
+                fp_info = None
+
+            if fp_info is not None:
+                with self._auth_recovery_lock:
+                    self._auth_recovery_seen_fingerprints[account] = fp_info[0]
+
             return True
         except Exception:
             # A 401 is authoritative. If the durable health transition cannot
@@ -5553,6 +5634,260 @@ class ChatGPTDirectClient:
                 self._harvest_in_flight_accounts.discard(account_key)
             self._harvest_wakeup.set()
 
+    def _probe_and_recover_auth_unavailable_accounts(
+        self,
+        *,
+        force: bool = False,
+    ) -> list[str]:
+        if self._closed or getattr(self, "_quarantine_storage_failed", False):
+            return []
+
+        now_monotonic = time.monotonic()
+
+        with self._auth_recovery_lock:
+            if (
+                not force
+                and self._auth_recovery_last_scan_at > 0.0
+                and now_monotonic - self._auth_recovery_last_scan_at
+                < CHATGPT_AUTH_RECOVERY_SCAN_INTERVAL_SECONDS
+            ):
+                return []
+
+            self._auth_recovery_last_scan_at = now_monotonic
+
+        with self._db_lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT account, updated_at
+                FROM chatgpt_account_health
+                WHERE state='auth_unavailable'
+                ORDER BY account
+                """
+            ).fetchall()
+
+        active_auth_unavailable = {row["account"] for row in rows}
+
+        with self._auth_recovery_lock:
+            for account in list(self._auth_recovery_seen_fingerprints):
+                if account not in active_auth_unavailable:
+                    self._auth_recovery_seen_fingerprints.pop(account, None)
+
+            for account in list(self._auth_recovery_next_probe_at):
+                if account not in active_auth_unavailable:
+                    self._auth_recovery_next_probe_at.pop(account, None)
+
+        if not rows:
+            return []
+
+        operator_disabled = set(
+            self._load_rotation_state().get("operator_disabled", [])
+        )
+
+        recovered = []
+
+        for row in rows:
+            account = row["account"]
+
+            if (
+                self._closed
+                or account in operator_disabled
+                or not re.fullmatch(r"acct[1-9][0-9]*", str(account))
+            ):
+                continue
+
+            fp_info = self._credential_fingerprint_with_mtime(account)
+            if fp_info is None:
+                continue
+
+            fp, max_mtime = fp_info
+
+            try:
+                updated_at = row["updated_at"]
+                updated_epoch = (
+                    datetime.fromisoformat(
+                        updated_at.replace("Z", "+00:00")
+                    ).astimezone(timezone.utc).timestamp()
+                    if updated_at
+                    else 0.0
+                )
+            except (TypeError, ValueError, AttributeError, OverflowError):
+                updated_epoch = 0.0
+
+            with self._auth_recovery_lock:
+                seen_fp = self._auth_recovery_seen_fingerprints.get(account)
+
+                if seen_fp is None:
+                    if (
+                        not force
+                        and updated_epoch > 0.0
+                        and max_mtime <= updated_epoch
+                    ):
+                        self._auth_recovery_seen_fingerprints[account] = fp
+                        continue
+                elif seen_fp == fp and not force:
+                    continue
+
+                if (
+                    not force
+                    and time.monotonic()
+                    < self._auth_recovery_next_probe_at.get(account, 0.0)
+                ):
+                    continue
+
+            try:
+                self._sync_runtime_accounts()
+            except Exception:
+                logger.exception(
+                    "chatgpt_account_auth_probe_runtime_sync_error",
+                    extra={"account": account},
+                )
+                with self._auth_recovery_lock:
+                    self._auth_recovery_next_probe_at[account] = (
+                        time.monotonic()
+                        + CHATGPT_AUTH_RECOVERY_PROBE_COOLDOWN_SECONDS
+                    )
+                continue
+
+            fp_after_sync = self._credential_fingerprint_with_mtime(account)
+            if fp_after_sync is None or fp_after_sync[0] != fp:
+                logger.warning(
+                    "chatgpt_account_auth_probe_generation_changed",
+                    extra={"account": account, "stage": "post_sync"},
+                )
+                continue
+
+            api = None
+            status = None
+
+            try:
+                api = self._cli.ChatGPTAPI(account=account)
+                status, _body = api.req(
+                    "GET",
+                    self._cli.API_BASE + "/backend-api/models",
+                    timeout=CHATGPT_AUTH_RECOVERY_PROBE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.exception(
+                    "chatgpt_account_auth_probe_error",
+                    extra={"account": account},
+                )
+                with self._auth_recovery_lock:
+                    self._auth_recovery_next_probe_at[account] = (
+                        time.monotonic()
+                        + CHATGPT_AUTH_RECOVERY_PROBE_COOLDOWN_SECONDS
+                    )
+                continue
+            finally:
+                if api is not None:
+                    try:
+                        close_session = getattr(
+                            getattr(api, "session", None),
+                            "close",
+                            None,
+                        )
+                        if callable(close_session):
+                            close_session()
+                    except Exception:
+                        logger.exception(
+                            "chatgpt_account_auth_probe_close_session_error",
+                            extra={"account": account},
+                        )
+
+            fp_after_probe = self._credential_fingerprint_with_mtime(account)
+            if fp_after_probe is None or fp_after_probe[0] != fp:
+                logger.warning(
+                    "chatgpt_account_auth_probe_generation_changed",
+                    extra={"account": account, "stage": "post_probe"},
+                )
+                continue
+
+            if status == 200:
+                recovered_now = False
+
+                def recover_if_not_disabled(state):
+                    nonlocal recovered_now
+
+                    if account in set(state.get("operator_disabled", [])):
+                        return
+
+                    with self._db_lock, self._connect() as conn:
+                        cur = conn.execute(
+                            """
+                            UPDATE chatgpt_account_health
+                            SET state='active',
+                                reason='auto-recovered after credential refresh and read-only probe',
+                                updated_at=?
+                            WHERE account=? AND state='auth_unavailable'
+                            """,
+                            (_now(), account),
+                        )
+
+                    if cur.rowcount == 1:
+                        unavailable = state.get("unavailable")
+                        if isinstance(unavailable, dict):
+                            unavailable.pop(account, None)
+
+                        failures = state.setdefault("failures", {})
+                        if not isinstance(failures, dict):
+                            failures = {}
+                            state["failures"] = failures
+
+                        failures[account] = 0
+                        recovered_now = True
+
+                try:
+                    self._cli.mutate_rotation(recover_if_not_disabled)
+                except Exception:
+                    logger.exception(
+                        "chatgpt_account_auth_recovery_rotation_update_error",
+                        extra={"account": account},
+                    )
+                    continue
+
+                if recovered_now:
+                    with self._auth_recovery_lock:
+                        self._auth_recovery_seen_fingerprints.pop(account, None)
+                        self._auth_recovery_next_probe_at.pop(account, None)
+
+                    logger.info(
+                        "chatgpt_account_auth_recovered",
+                        extra={"account": account},
+                    )
+                    recovered.append(account)
+
+            elif status in (401, 403):
+                with self._auth_recovery_lock:
+                    self._auth_recovery_seen_fingerprints[account] = fp
+                    self._auth_recovery_next_probe_at.pop(account, None)
+
+                logger.info(
+                    "chatgpt_account_auth_probe_rejected",
+                    extra={"account": account, "status": status},
+                )
+
+            else:
+                retry_after = (
+                    self._retry_after_seconds(api)
+                    if status == 429
+                    else CHATGPT_AUTH_RECOVERY_PROBE_COOLDOWN_SECONDS
+                )
+
+                with self._auth_recovery_lock:
+                    self._auth_recovery_next_probe_at[account] = (
+                        time.monotonic() + retry_after
+                    )
+
+                logger.info(
+                    "chatgpt_account_auth_probe_deferred",
+                    extra={
+                        "account": account,
+                        "status": status,
+                        "retry_after": retry_after,
+                    },
+                )
+
+        return recovered
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
@@ -5560,6 +5895,7 @@ class ChatGPTDirectClient:
                 self._harvest_wakeup.clear()
                 self._sweep_stuck_submitting_jobs()
                 self._dispatch_due_reconciliations()
+                self._probe_and_recover_auth_unavailable_accounts()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
                     due = conn.execute(
