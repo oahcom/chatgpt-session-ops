@@ -2477,9 +2477,79 @@ class MCPToolService:
                 create_prompt = "ping"
                 work_item_id = args.get("work_item_id")
                 if work_item_id is not None:
-                    # Authorize the WorkItem before consulting MA. Scope and
-                    # authorization failures are never treated as outages.
-                    self._run_db(lambda: self.store.get_work_item(principal, work_item_id))
+                    auth.require("session_ops.work_item.write")
+                    session_store = self._session_ops()
+                    session_database = getattr(session_store, "database_path", None)
+                    store_database = getattr(self.store, "database_path", None)
+                    if (
+                        session_database is not None
+                        and store_database is not None
+                        and os.path.realpath(str(session_database))
+                        != os.path.realpath(str(store_database))
+                    ):
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "ChatGPT session queue and WorkItem authority must share one database",
+                        )
+
+                    def validate_work_item_link():
+                        if store_database is None:
+                            work_item = self.store.get_work_item(principal, work_item_id)
+                            status = (
+                                work_item.get("status")
+                                if isinstance(work_item, dict)
+                                else getattr(work_item, "status", None)
+                            )
+                            if status in ("completed", "cancelled"):
+                                raise InvalidTransition(
+                                    "terminal WorkItems cannot be linked to new sessions"
+                                )
+                            return
+
+                        connection = sqlite3.connect(str(store_database))
+                        connection.row_factory = sqlite3.Row
+                        try:
+                            work_item = connection.execute(
+                                "SELECT o.tenant_id, o.owner_principal_id, w.status "
+                                "FROM work_item_owners AS o "
+                                "JOIN work_items AS w ON w.work_item_id = o.work_item_id "
+                                "WHERE o.work_item_id = ?",
+                                (work_item_id,),
+                            ).fetchone()
+                            if (
+                                work_item is None
+                                or work_item["tenant_id"] != principal.tenant_id
+                            ):
+                                raise NotAuthorized()
+
+                            is_owner = (
+                                work_item["owner_principal_id"] == principal.principal_id
+                            )
+                            has_write_grant = connection.execute(
+                                "SELECT 1 FROM work_item_grants "
+                                "WHERE work_item_id=? AND principal_id=? "
+                                "AND scope='write' LIMIT 1",
+                                (work_item_id, principal.principal_id),
+                            ).fetchone() is not None
+                            if not is_owner and not has_write_grant:
+                                raise NotAuthorized()
+                            if work_item["status"] in ("completed", "cancelled"):
+                                raise InvalidTransition(
+                                    "terminal WorkItems cannot be linked to new sessions"
+                                )
+                            active_link = connection.execute(
+                                "SELECT 1 FROM session_links "
+                                "WHERE work_item_id=? AND unlinked_at IS NULL LIMIT 1",
+                                (work_item_id,),
+                            ).fetchone()
+                            if active_link is not None:
+                                raise InvalidTransition(
+                                    "WorkItem already has an active session link"
+                                )
+                        finally:
+                            connection.close()
+
+                    self._run_db(validate_work_item_link)
                     if self.memory_adapter_command is not None:
                         from src.session_ops.memory_adapter_client import (
                             MemoryAdapterClient, MemoryAdapterError,
