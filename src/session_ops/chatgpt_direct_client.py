@@ -5094,7 +5094,7 @@ class ChatGPTDirectClient:
                 conn.rollback()
                 return
 
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE chatgpt_job_reconciliations
                 SET state = 'pending',
@@ -5106,6 +5106,15 @@ class ChatGPTDirectClient:
                   AND state = 'leased'
                   AND lease_holder = ?
                   AND lease_fencing_token = ?
+                  AND EXISTS (
+                      SELECT 1
+                      FROM chatgpt_reconcile_leases l
+                      WHERE l.account_id =
+                            chatgpt_job_reconciliations.account_id
+                        AND l.lease_holder = ?
+                        AND l.fencing_token = ?
+                        AND l.expires_at > ?
+                  )
                 """,
                 (
                     next_probe_at,
@@ -5113,8 +5122,14 @@ class ChatGPTDirectClient:
                     job_id,
                     lease.holder,
                     lease.fencing_token,
+                    lease.holder,
+                    lease.fencing_token,
+                    now_ts,
                 ),
             )
+            if cur.rowcount != 1:
+                conn.rollback()
+                return
             conn.commit()
 
     def _dispatch_due_reconciliations(self) -> int:

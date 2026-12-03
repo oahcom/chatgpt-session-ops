@@ -30,65 +30,47 @@ def reconcile(api, **kwargs):
 
 
 class ListConversations429Tests(ClientTestCase):
-    def test_cutoff_stops_after_complete_old_page(self):
-        api = api_stub()
-        pages = [
-            {"items": [
-                {"id": "new", "update_time": 30},
-                {"id": "mid", "update_time": 20},
-            ], "has_more": True},
-            {"items": [
-                {"id": "old1", "update_time": 10},
-                {"id": "old2", "update_time": 5},
-            ], "has_more": True},
-            {"items": [{"id": "later", "update_time": 1}], "has_more": False},
-        ]
-        api.req.side_effect = [
-            (200, json.dumps(page)) for page in pages
-        ]
-        rows, status, _ = api.list_conversations(
-            page_size=2, max_pages=10, min_updated_epoch=15,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(
-            [r["id"] for r in rows], ["new", "mid", "old1", "old2"]
-        )
-        self.assertEqual(api.req.call_count, 2)
-
-    def test_bad_timestamps_refuse_early_stop(self):
-        cases = (
-            [{"id": "x"}, {"id": "y", "update_time": 10}],
-            [{"id": "x", "update_time": "bad"},
-             {"id": "y", "update_time": 10}],
-            [{"id": "x", "update_time": 20},
-             {"id": "y", "update_time": 30}],
-        )
-        for items in cases:
-            with self.subTest(items=items):
-                api = api_stub()
-                api.req.side_effect = [
-                    (200, json.dumps({"items": items, "has_more": True})),
-                    (200, json.dumps({"items": [], "has_more": False})),
-                ]
-                _, status, _ = api.list_conversations(
-                    page_size=2, max_pages=10, min_updated_epoch=15,
-                )
-                self.assertEqual(status, 200)
-                self.assertEqual(api.req.call_count, 2)
-
-    def test_deadline_stops_pagination(self):
+    def test_deadline_stops_pagination_and_clamps_request_timeouts(self):
         api = api_stub()
         api.req.return_value = (
-            200, json.dumps({"items": [], "has_more": True})
+            200, json.dumps({"items": [{"id": "a"}, {"id": "b"}], "has_more": True})
         )
         with patch.object(chatgpt_send.time, "monotonic",
-                          side_effect=[1.0, 2.0]):
-            rows, status, _ = api.list_conversations(
-                page_size=2, max_pages=10, min_updated_epoch=15,
-                deadline_monotonic=1.5,
+                          side_effect=[10.0, 12.5]):
+            _, status, _ = api.list_conversations(
+                page_size=2, max_pages=10,
+                timeout=15, total_timeout=25, connect_timeout=5, read_timeout=15,
+                deadline_monotonic=12.0,
             )
-        self.assertFalse(rows)
-        self.assertLessEqual(api.req.call_count, 1)
+        self.assertEqual(status, 0)
+        self.assertEqual(api.req.call_count, 1)
+        kwargs = api.req.call_args.kwargs
+        for name in ("timeout", "total_timeout",
+                     "connect_timeout", "read_timeout"):
+            self.assertLessEqual(kwargs[name], 2.0)
+
+    def test_candidate_get_clamps_timeouts_to_remaining_deadline(self):
+        api = api_stub()
+        candidate_id = str(uuid.uuid4())
+        api.list_conversations = Mock(return_value=(
+            [{"id": candidate_id}], 200, None
+        ))
+        api.req.return_value = (200, '{"mapping":{}}')
+
+        with patch.object(chatgpt_send.time, "monotonic",
+                          return_value=10.0):
+            try:
+                reconcile(api, max_probe_seconds=3.0)
+            except chatgpt_send.WorkItemSubmitEvidenceError:
+                pass
+
+        self.assertEqual(api.req.call_count, 1)
+        method = api.req.call_args.args[0]
+        self.assertEqual(method, "GET")
+        kwargs = api.req.call_args.kwargs
+        for name in ("timeout", "total_timeout",
+                     "connect_timeout", "read_timeout"):
+            self.assertLessEqual(kwargs[name], 3.0)
 
 
 class Reconcile429Tests(ClientTestCase):
@@ -154,7 +136,7 @@ class Reconcile429Tests(ClientTestCase):
 class ReconciliationWorkerTests(ClientTestCase):
     def setUp(self):
         super().setUp()
-        self.client = self.make_client(enable_async_harvest=True)
+        self.client = self.make_client(enable_async_harvest=False)
 
     def enqueue_row(self, state="pending",
                     next_probe_at="2000-01-01T00:00:00Z", attempts=0,

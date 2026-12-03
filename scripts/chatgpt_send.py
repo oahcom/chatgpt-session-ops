@@ -6211,20 +6211,43 @@ class ChatGPTAPI:
                     time.sleep(self._retry_after(20, body))
         return None, None
 
-    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, min_updated_epoch=None, deadline_monotonic=None):
+    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None):
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
 
         conversations, seen = [], set()
         for page in range(max_pages):
-            if deadline_monotonic is not None and time.monotonic() >= deadline_monotonic:
-                return conversations, 0, "conversation list probe deadline exceeded"
+            remaining = None
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    return conversations, 0, "conversation list probe deadline exceeded"
+            req_timeout = (
+                min(timeout, remaining)
+                if remaining is not None and timeout is not None
+                else (remaining if remaining is not None else timeout)
+            )
+            req_total_timeout = (
+                min(total_timeout, remaining)
+                if remaining is not None and total_timeout is not None
+                else (remaining if remaining is not None else total_timeout)
+            )
+            req_connect_timeout = (
+                min(connect_timeout, remaining)
+                if remaining is not None and connect_timeout is not None
+                else connect_timeout
+            )
+            req_read_timeout = (
+                min(read_timeout, remaining)
+                if remaining is not None and read_timeout is not None
+                else read_timeout
+            )
             query = urlencode({"offset": page * page_size, "limit": page_size, "sort": "updated"})
             status, body = self.req(
                 "GET", API_BASE + "/backend-api/conversations?" + query,
-                timeout=timeout, total_timeout=total_timeout,
-                connect_timeout=connect_timeout, read_timeout=read_timeout,
+                timeout=req_timeout, total_timeout=req_total_timeout,
+                connect_timeout=req_connect_timeout, read_timeout=req_read_timeout,
             )
             if status != 200:
                 return conversations, status, body
@@ -6257,46 +6280,6 @@ class ChatGPTAPI:
                 fresh += 1
             if not items or fresh == 0 or len(items) < page_size:
                 return conversations, status, ""
-            if min_updated_epoch is not None:
-                page_epochs = []
-                valid_timestamps = True
-                for item in items:
-                    if not isinstance(item, dict):
-                        valid_timestamps = False
-                        break
-                    updated = (
-                        item.get("update_time")
-                        or item.get("updated_at")
-                        or item.get("create_time")
-                    )
-                    try:
-                        if isinstance(updated, bool):
-                            raise ValueError("boolean timestamp")
-                        if isinstance(updated, (int, float)):
-                            updated_epoch = float(updated)
-                            if not math.isfinite(updated_epoch):
-                                raise ValueError("non-finite timestamp")
-                        elif isinstance(updated, str):
-                            updated_epoch = datetime.fromisoformat(
-                                updated.replace("Z", "+00:00")
-                            ).timestamp()
-                            if not math.isfinite(updated_epoch):
-                                raise ValueError("non-finite timestamp")
-                        else:
-                            raise ValueError("missing timestamp")
-                    except (TypeError, ValueError, OverflowError):
-                        valid_timestamps = False
-                        break
-                    page_epochs.append(updated_epoch)
-                if (
-                    valid_timestamps
-                    and all(
-                        page_epochs[index] >= page_epochs[index + 1]
-                        for index in range(len(page_epochs) - 1)
-                    )
-                    and all(epoch < min_updated_epoch for epoch in page_epochs)
-                ):
-                    return conversations, status, ""
         return conversations, 200, "page limit reached; result may be incomplete"
 
     # ---------- PoW ----------
@@ -9344,14 +9327,35 @@ def reconcile_session_create(
         except Exception:
             continue
         for retry_index in range(4):
-            _check_deadline()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkItemSubmitEvidenceError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create reconciliation probe deadline exceeded",
+                        True,
+                        status=0,
+                    )
+                request_timeouts = {
+                    "timeout": min(15, remaining),
+                    "total_timeout": min(25, remaining),
+                    "connect_timeout": min(5, remaining),
+                    "read_timeout": min(15, remaining),
+                }
+            else:
+                request_timeouts = {
+                    "timeout": 15,
+                    "total_timeout": 25,
+                    "connect_timeout": 5,
+                    "read_timeout": 15,
+                }
             try:
                 api.last_failure_retry_after = None
             except Exception:
                 pass
             status, raw_body = api.req(
                 "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
-                timeout=15, total_timeout=25, connect_timeout=5, read_timeout=15,
+                **request_timeouts,
             )
             if (
                 status == 200
