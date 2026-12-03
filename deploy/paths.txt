@@ -1,40 +1,39 @@
-# Runtime files synchronized by svc-deploy so-mcp
-scripts/archive_legacy_sender_state.py
-scripts/chatgpt_send.py
-scripts/check_so_mcp_events_health.py
-scripts/continue_full.py
-scripts/deploy_so_mcp.py
-scripts/extract_auth.py
-scripts/install_export.py
-scripts/install_mcp.py
-scripts/mcp_connector.py
-scripts/migrate_legacy_session_state.py
-scripts/pow_solver.py
-scripts/rotate_session.py
+# Runtime entry point
 scripts/run_mcp_server.py
-scripts/so_mcp_health_report.py
-scripts/so_mcp_latency_report.py
+
+# In-process ChatGPT execution dependencies
+scripts/chatgpt_send.py
+scripts/pow_solver.py
+
+
+# Application package
 src/session_ops/__init__.py
 src/session_ops/authority.py
 src/session_ops/capability.py
 src/session_ops/chatgpt_direct_client.py
-src/session_ops/event_consumer.py
-src/session_ops/event_reconciler.py
-src/session_ops/github_event_normalizer.py
 src/session_ops/github_issue_ref.py
-src/session_ops/github_webhook_ingress.py
 src/session_ops/mcp_auth.py
-src/session_ops/mcp_event_dispatcher.py
-src/session_ops/mcp_events.py
-src/session_ops/mcp_server.py
-src/session_ops/memory_adapter_client.py
 src/session_ops/network_security.py
 src/session_ops/reconciliation.py
 src/session_ops/research_gate.py
+src/session_ops/mcp_server.py
 src/session_ops/scopes.py
+src/session_ops/mcp_events.py
+src/session_ops/mcp_event_dispatcher.py
+src/session_ops/event_consumer.py
+src/session_ops/event_reconciler.py
+src/session_ops/memory_adapter_client.py
+src/session_ops/terminal_predicate.py
+src/session_ops/work_items.py
 src/session_ops/session_retirement.py
 src/session_ops/session_rotation.py
 src/session_ops/sqlite_security.py
-src/session_ops/terminal_predicate.py
 src/session_ops/wakeup.py
-src/session_ops/work_items.py
+src/session_ops/github_event_normalizer.py
+src/session_ops/github_webhook_ingress.py
+
+# Runtime dependency declaration
+requirements-mcp.txt
+
+# Deployment integrity verifier
+tools/verify_deploy.py
