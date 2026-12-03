@@ -208,3 +208,207 @@ class Test401CredentialRefreshAutoRecovery(ClientTestCase):
         self.assertEqual(self._health_state()[0], "active")
         api.req.assert_called_once()
         api.session.close.assert_called_once()
+
+    def test_credential_change_during_probe_does_not_suppress_or_recover_stale_generation(self):
+        self._write_credentials()
+        self._mark_unavailable()
+        fp_v1 = self.client._credential_fingerprint_with_mtime("acct1")[0]
+
+        self._write_credentials(token="token-v2")
+        fp_v2 = self.client._credential_fingerprint_with_mtime("acct1")[0]
+
+        api = Mock()
+        api.session.close = Mock()
+
+        def change_credentials_during_probe(*args, **kwargs):
+            self._write_credentials(token="token-v3")
+            return 401, {}
+
+        api.req.side_effect = change_credentials_during_probe
+
+        patch_api = patch.object(
+            self.client._cli,
+            "ChatGPTAPI",
+            Mock(return_value=api),
+        )
+        self.addCleanup(patch_api.stop)
+        patch_api.start()
+
+        self.client._auth_recovery_last_scan_at = 0.0
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertEqual(
+            self.client._auth_recovery_seen_fingerprints.get("acct1"),
+            fp_v1,
+        )
+        self.assertNotEqual(
+            self.client._auth_recovery_seen_fingerprints.get("acct1"),
+            fp_v2,
+        )
+        self.assertEqual(self._health_state()[0], "auth_unavailable")
+
+        api.req.side_effect = lambda *args, **kwargs: (
+            self._write_credentials(token="token-v4") or (200, {})
+        )
+
+        self.client._auth_recovery_last_scan_at = 0.0
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertEqual(self._health_state()[0], "auth_unavailable")
+        self.assertEqual(
+            self.client._auth_recovery_seen_fingerprints.get("acct1"),
+            fp_v1,
+        )
+
+
+    def test_concurrent_operator_disabled_inside_mutate_rotation_blocks_sqlite_recovery(self):
+        self._write_credentials()
+        self._mark_unavailable()
+        self._write_credentials(token="token-v2")
+
+        api = Mock()
+        api.req.return_value = (200, {})
+        api.session.close = Mock()
+
+        patch_api = patch.object(
+            self.client._cli,
+            "ChatGPTAPI",
+            Mock(return_value=api),
+        )
+        self.addCleanup(patch_api.stop)
+        patch_api.start()
+
+        original_mutate_rotation = self.client._cli.mutate_rotation
+
+        def mutate_with_operator_disable(callback):
+            def wrapped(state):
+                disabled = set(state.get("operator_disabled", []))
+                disabled.add("acct1")
+                state["operator_disabled"] = sorted(disabled)
+                callback(state)
+
+            return original_mutate_rotation(wrapped)
+
+        patch_mutate = patch.object(
+            self.client._cli,
+            "mutate_rotation",
+            side_effect=mutate_with_operator_disable,
+        )
+        self.addCleanup(patch_mutate.stop)
+        patch_mutate.start()
+
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertEqual(self._health_state()[0], "auth_unavailable")
+
+        rotation = self._rotation_state()
+        self.assertIn("acct1", rotation["operator_disabled"])
+
+
+    def test_sync_runtime_and_close_session_exceptions_do_not_corrupt_state_or_crash(self):
+        self._write_credentials()
+        self._mark_unavailable()
+        fp_v1 = self.client._credential_fingerprint_with_mtime("acct1")[0]
+        self._write_credentials(token="token-v2")
+
+        sync_patch = patch.object(
+            self.client,
+            "_sync_runtime_accounts",
+            side_effect=RuntimeError("runtime sync failed"),
+        )
+        self.addCleanup(sync_patch.stop)
+        sync_patch.start()
+
+        api_factory = Mock()
+        patch_api = patch.object(
+            self.client._cli,
+            "ChatGPTAPI",
+            api_factory,
+        )
+        self.addCleanup(patch_api.stop)
+        patch_api.start()
+
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertEqual(self._health_state()[0], "auth_unavailable")
+        self.assertIn("acct1", self.client._auth_recovery_next_probe_at)
+        self.assertEqual(
+            self.client._auth_recovery_seen_fingerprints.get("acct1"),
+            fp_v1,
+        )
+        api_factory.assert_not_called()
+
+        sync_patch.stop()
+
+        api = Mock()
+        api.req.return_value = (200, {})
+        api.session.close.side_effect = RuntimeError("close failed")
+
+        api_factory.return_value = api
+        self.client._auth_recovery_last_scan_at = 0.0
+
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, ["acct1"])
+        self.assertEqual(self._health_state()[0], "active")
+        api.req.assert_called_once()
+        api.session.close.assert_called_once()
+
+
+    def test_stale_suppression_cleared_when_account_leaves_auth_unavailable(self):
+        self._write_credentials()
+        self._mark_unavailable()
+        self._write_credentials(token="token-v2")
+
+        api = Mock()
+        api.req.return_value = (401, {})
+        api.session.close = Mock()
+
+        patch_api = patch.object(
+            self.client._cli,
+            "ChatGPTAPI",
+            Mock(return_value=api),
+        )
+        self.addCleanup(patch_api.stop)
+        patch_api.start()
+
+        self.client._auth_recovery_last_scan_at = 0.0
+        recovered = self.client._probe_and_recover_auth_unavailable_accounts(
+            force=True
+        )
+
+        self.assertEqual(recovered, [])
+        self.assertIn("acct1", self.client._auth_recovery_seen_fingerprints)
+
+        with self.client._db_lock, self.client._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_account_health
+                SET state='active',
+                    reason='externally recovered',
+                    updated_at=?
+                WHERE account=?
+                """,
+                ("2026-12-03T10:00:00+00:00", "acct1"),
+            )
+
+        self.client._auth_recovery_last_scan_at = 0.0
+        self.client._probe_and_recover_auth_unavailable_accounts(force=True)
+
+        self.assertNotIn("acct1", self.client._auth_recovery_seen_fingerprints)
+        self.assertNotIn("acct1", self.client._auth_recovery_next_probe_at)
+        self.assertEqual(self._health_state()[0], "active")
