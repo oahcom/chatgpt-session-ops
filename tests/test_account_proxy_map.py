@@ -56,7 +56,7 @@ def test_pool_compresses_accounts_over_usable_ports(monkeypatch):
     got = [m.resolve_proxy_info(account=a)["url"]
            for a in ("acct1", "acct2", "acct3", "acct4")]
     assert got == ["http://127.0.0.1:7901", "http://127.0.0.1:7903",
-                   "http://127.0.0.1:7901", "http://127.0.0.1:7903"]
+                   "http://127.0.0.1:7903", "http://127.0.0.1:7901"]
 
 
 def test_pool_all_down_falls_back_to_global(monkeypatch):

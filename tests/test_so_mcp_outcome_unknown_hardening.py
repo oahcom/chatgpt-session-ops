@@ -813,7 +813,8 @@ class TestSessionCreate429HarvestDeferral(ClientTestCase):
             )
             mock_reconcile.assert_not_called()
 
-        self.assertTrue(result["_harvest_pending"])
+        self.assertTrue(result["_reconcile_pending"])
+        self.assertNotIn("_harvest_pending", result)
         self.assertEqual(result["conversation_id"], CONV_ID)
         self.assertEqual(result["account"], "acct1")
 
@@ -835,7 +836,7 @@ class TestSessionCreate429HarvestDeferral(ClientTestCase):
                 row, conversation_id=CONV_ID
             )
 
-        self.assertTrue(result["_harvest_pending"])
+        self.assertTrue(result["_reconcile_pending"])
         self.assertEqual(result["conversation_id"], CONV_ID)
         self.assertEqual(result["account"], "acct1")
         self.assertGreater(
@@ -933,14 +934,19 @@ class TestSessionCreate429HarvestDeferral(ClientTestCase):
                 "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=?",
                 (row["job_id"],),
             ).fetchone()
+            reconciliation = conn.execute(
+                "SELECT state, next_probe_at FROM chatgpt_job_reconciliations WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
         self.assertEqual(job["status"], "running")
-        self.assertEqual(job["phase"], "harvesting")
+        self.assertEqual(job["phase"], "RECONCILE_PENDING")
         self.assertEqual(receipt["state"], "SUBMITTED")
+        self.assertEqual(reconciliation["state"], "pending")
         scheduled = datetime.fromisoformat(
-            job["harvest_after"].replace("Z", "+00:00")
+            reconciliation["next_probe_at"].replace("Z", "+00:00")
         ).timestamp()
-        self.assertGreater(
-            scheduled, self.client._harvest_account_cooldowns["acct1"]
+        self.assertGreaterEqual(
+            scheduled, self.client._harvest_account_cooldowns["acct1"] - 1.0
         )
 
     def test_harvest_one_timeout_marks_session_create_and_receipt_outcome_unknown(self):

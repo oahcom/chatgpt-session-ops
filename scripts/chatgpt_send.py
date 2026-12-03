@@ -4817,7 +4817,18 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
     if not usable:
         return None
     index = accounts.index(account)
-    url = usable[index % len(usable)]
+    usable_set = set(usable)
+    netloc = "[%s]" % host if ":" in host else host
+    url = next(
+        (
+            "%s://%s:%d" % (scheme, netloc, ports[(index + offset) % len(ports)])
+            for offset in range(len(ports))
+            if "%s://%s:%d" % (scheme, netloc, ports[(index + offset) % len(ports)]) in usable_set
+        ),
+        None,
+    )
+    if url is None:
+        return None
     return {
         "url": url,
         "source": "env:CHATGPT_PROXY_PORT_POOL",
@@ -10170,7 +10181,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         failed_proxy = getattr(api, "proxy", "") or ""
         if not failed_proxy:
             try:
-                failed_proxy = resolve_proxy_info().get("url") or ""
+                failed_proxy = resolve_proxy_info(account=name).get("url") or ""
             except (SystemExit, ValueError):
                 failed_proxy = ""
         if failed_proxy:
@@ -10501,6 +10512,13 @@ def create_chat_rotating(
             return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
 
         if status == 200 and work_item_context and work_item_context.get("return_after_submitted"):
+            def mark_submitted(s):
+                primary = _rotation_primary()
+                if name in primary:
+                    s["cursor"] = (primary.index(name) + 1) % len(primary)
+                s["unavailable"].pop(name, None)
+
+            st.update(mutate_rotation(mark_submitted))
             return finish(0, "RECONCILE_PENDING", None, name)
 
         if status == 200:
