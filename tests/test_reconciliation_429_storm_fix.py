@@ -414,3 +414,37 @@ class ReconciliationWorkerTests(ClientTestCase):
             self.client._maybe_log_reconciliation_metrics(changed)
             self.client._maybe_log_reconciliation_metrics(changed)
         self.assertEqual(log.call_count, 3)
+
+    def test_reconcile_session_create_caller_omits_max_probe_seconds(self):
+        from unittest.mock import create_autospec, patch
+
+        admitted, _ = self.enqueue_row()
+        job_id = admitted["job_id"]
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET prompt_path='/tmp/p.txt' WHERE job_id=?",
+                (job_id,),
+            )
+            conn.commit()
+            job = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+        api = Mock()
+        reconcile = create_autospec(
+            chatgpt_send.reconcile_session_create,
+            side_effect=chatgpt_send.WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "test", True, status=404
+            ),
+        )
+        with (
+            patch.object(self.client._cli, "ChatGPTAPI", return_value=api),
+            patch.object(self.client._cli, "load_prompt_text", return_value="test"),
+            patch.object(self.client._cli, "reconcile_session_create", reconcile),
+            self.assertRaises(Exception),
+        ):
+            self.client._reconcile_session_create(job)
+
+        kwargs = reconcile.call_args.kwargs
+        self.assertIs(kwargs["retry_429"], False)
+        self.assertEqual(kwargs["candidate_pacing_seconds"], 0.25)
+        self.assertNotIn("max_probe_seconds", kwargs)
