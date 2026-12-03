@@ -416,7 +416,7 @@ class ReconciliationWorkerTests(ClientTestCase):
         self.assertEqual(log.call_count, 3)
 
     def test_reconcile_session_create_caller_omits_max_probe_seconds(self):
-        from unittest.mock import Mock, patch
+        from unittest.mock import create_autospec, patch
 
         admitted, _ = self.enqueue_row()
         job_id = admitted["job_id"]
@@ -430,8 +430,8 @@ class ReconciliationWorkerTests(ClientTestCase):
                 "SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)
             ).fetchone()
         api = Mock()
-        reconcile = Mock(
-            spec=chatgpt_send.reconcile_session_create,
+        reconcile = create_autospec(
+            chatgpt_send.reconcile_session_create,
             side_effect=chatgpt_send.WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "test", True, status=404
             ),
