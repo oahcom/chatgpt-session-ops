@@ -10,6 +10,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -53,9 +54,25 @@ UVICORN_KEEP_ALIVE_ENV = "SO_MCP_UVICORN_KEEP_ALIVE_SEC"
 DEFAULT_UVICORN_KEEP_ALIVE_SEC = 75
 STATELESS_HTTP_ENV = "SO_MCP_STATELESS_HTTP"
 DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC = 5.0
+DEFAULT_WORKER_SHUTDOWN_WAIT_TIMEOUT_SEC = 60.0
+WORKER_SHUTDOWN_WAIT_TIMEOUT_ENV = "SO_MCP_WORKER_SHUTDOWN_WAIT_SEC"
 
 SERVICE_ROLE_ENV = "SO_MCP_ROLE"
 VALID_SERVICE_ROLES = frozenset(("all", "gateway", "worker"))
+
+
+
+def _load_worker_shutdown_wait_timeout() -> float:
+    raw = os.environ.get(WORKER_SHUTDOWN_WAIT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_WORKER_SHUTDOWN_WAIT_TIMEOUT_SEC
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_WORKER_SHUTDOWN_WAIT_TIMEOUT_SEC
+    if not math.isfinite(value):
+        return DEFAULT_WORKER_SHUTDOWN_WAIT_TIMEOUT_SEC
+    return min(1800.0, max(1.0, value))
 
 
 def load_service_role(override: Optional[str] = None) -> str:
@@ -945,9 +962,17 @@ def create_application(
                 EVENTS_DB_ENV
                 + " must use the WorkItem database for atomic completion events"
             )
-        events_store = MCPEventsStore(
-            str(database_path), encryption_key=encryption_key
-        )
+        if role == "gateway":
+            events_store = MCPEventsStore(
+                str(database_path),
+                encryption_key=encryption_key,
+                recover_inflight=False,
+            )
+        else:
+            events_store = MCPEventsStore(
+                str(database_path),
+                encryption_key=encryption_key,
+            )
 
     secret_file = (
         config.get("github_webhook_secret_file")
@@ -1134,7 +1159,7 @@ def run_worker(
     *,
     stop_event: Any = None,
     session_ops: Any = None,
-) -> None:
+) -> bool:
     import signal
     import threading
 
@@ -1170,7 +1195,8 @@ def run_worker(
                 + " must use the WorkItem database for atomic completion events"
             )
         events_store = MCPEventsStore(
-            str(database_path), encryption_key=encryption_key
+            str(database_path),
+            encryption_key=encryption_key,
         )
 
     store = SecureWorkItemStore(
@@ -1278,6 +1304,7 @@ def run_worker(
         signal.signal(signal.SIGTERM, request_stop)
         signal.signal(signal.SIGINT, request_stop)
 
+    worker_shutdown_timeout = _load_worker_shutdown_wait_timeout()
     started_tasks: list[Any] = []
     try:
         for task in tasks:
@@ -1291,9 +1318,14 @@ def run_worker(
             except (TypeError, ValueError):
                 stop_parameters = {}
             if "wait_timeout" in stop_parameters:
-                task.stop(wait_timeout=DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC)
+                task.stop(wait_timeout=worker_shutdown_timeout)
             else:
                 task.stop()
+
+    return any(
+        getattr(task, "_shutdown_timed_out", False)
+        for task in started_tasks
+    )
 
 
 def main() -> None:
@@ -1323,7 +1355,17 @@ def main() -> None:
             config["role"] = role
 
         if role == "worker":
-            run_worker(config)
+            worker_timed_out = run_worker(config)
+            if worker_timed_out:
+                logger.warning(
+                    "Worker shutdown timed out; exiting immediately so "
+                    "the OS releases the process lock and in-flight work "
+                    "can be recovered on next startup"
+                )
+                logging.shutdown()
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os._exit(0)
             return
 
         app = create_application(config)

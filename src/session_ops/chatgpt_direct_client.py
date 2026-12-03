@@ -608,7 +608,11 @@ class ChatGPTDirectClient:
             if getattr(self, "execution_mode", "all") != "gateway":
                 self._clear_worker_heartbeat()
             try:
-                self._release_process_lock()
+                # A timed-out worker may still have live threads using the
+                # database. Keep its process lock until process exit so a
+                # replacement Worker cannot start concurrently.
+                if not getattr(self, "_shutdown_timed_out", False):
+                    self._release_process_lock()
             finally:
                 try:
                     self._release_process_cli_owner()
@@ -1338,6 +1342,13 @@ class ChatGPTDirectClient:
                 "OR (OLD.http_status IS NOT NULL AND OLD.http_status IS NOT NEW.http_status) "
                 "BEGIN SELECT RAISE(ABORT, 'WorkItem submit acceptance checkpoint is immutable'); END"
             )
+            # Schema setup is required in every role. Crash recovery below is
+            # exclusively a Worker responsibility; Gateway must remain read-only
+            # with respect to durable job and receipt state during startup.
+            ensure_reconciliation_schema(conn)
+            if getattr(self, "execution_mode", "all") == "gateway":
+                return
+
             # The durable POST marker divides safe pre-send recovery from an
             # ambiguous remote side effect. PREPARED has not crossed the POST
             # boundary and may be re-queued; POST_STARTED must never replay.
@@ -1430,7 +1441,6 @@ class ChatGPTDirectClient:
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (finalized["job_id"], finalized["prompt_path"]),
                     )
-            ensure_reconciliation_schema(conn)
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='failed' AND operation='session.create' "

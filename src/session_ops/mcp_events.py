@@ -298,6 +298,7 @@ class MCPEventsStore:
         max_hops_per_work_item: int = 16,
         max_consecutive_non_progress_hops: int = 4,
         max_inflight_hops_per_work_item: int = 1,
+        recover_inflight: bool = True,
     ) -> None:
         for name, value in (
             ("max_hops_per_work_item", max_hops_per_work_item),
@@ -309,6 +310,7 @@ class MCPEventsStore:
         self.max_hops_per_work_item = max_hops_per_work_item
         self.max_consecutive_non_progress_hops = max_consecutive_non_progress_hops
         self.max_inflight_hops_per_work_item = max_inflight_hops_per_work_item
+        self._recover_inflight = bool(recover_inflight)
         if database == ":memory:":
             raise ValueError("MCP Events requires a file-backed SQLite database")
         self.database = (
@@ -870,7 +872,13 @@ class MCPEventsStore:
             """)
             # A DISPATCHING row at process startup has no recorded result; it
             # may have crossed the remote acceptance boundary. Never replay it.
-            db.execute("UPDATE so_wakeup_hops SET dispatch_state='OUTCOME_UNKNOWN', updated_at=strftime('%s','now') WHERE dispatch_state='DISPATCHING'")
+            if self._recover_inflight:
+                db.execute(
+                    "UPDATE so_wakeup_hops "
+                    "SET dispatch_state='OUTCOME_UNKNOWN', "
+                    "updated_at=strftime('%s','now') "
+                    "WHERE dispatch_state='DISPATCHING'"
+                )
             db.execute(
                 "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
                 "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
@@ -879,10 +887,11 @@ class MCPEventsStore:
             db.commit()
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database)
-        db = sqlite3.connect(self.database, timeout=5)
+        db = sqlite3.connect(self.database, timeout=10.0)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA busy_timeout=10000")
             secure_sqlite_artifacts(self.database)
             return db
         except BaseException:

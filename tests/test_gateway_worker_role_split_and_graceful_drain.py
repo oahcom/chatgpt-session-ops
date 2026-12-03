@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import threading
 import time
 import uuid
+import scripts.run_mcp_server as run_mcp_server
+from scripts.run_mcp_server import run_worker
 from pathlib import Path
 from unittest.mock import Mock, patch
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
@@ -661,3 +663,91 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
         self.assertTrue(preserved["present"])
         self.assertEqual(preserved["pid"], foreign_pid)
         self.assertFalse(preserved["stale"])
+
+    def test_gateway_startup_does_not_recover_worker_jobs_or_receipts(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        with (
+            patch.object(worker, "_validate_create_account"),
+            patch.object(worker._executor, "submit"),
+        ):
+            created = worker.enqueue(
+                principal_id="gateway-recovery-principal",
+                tenant_id="gateway-recovery-tenant",
+                operation="session.create",
+                arguments={"account": "acct1", "prompt": "test"},
+                idempotency_key=str(uuid.uuid4()),
+            )
+
+        job_id = created["job_id"]
+        expected_harvest_after = "2099-01-01T00:00:00Z"
+
+        with worker._db_lock, worker._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_jobs
+                SET status='running',
+                    started_at='2026-12-03T00:00:00Z',
+                    phase='harvesting',
+                    harvest_after=?
+                WHERE job_id=?
+                """,
+                (expected_harvest_after, job_id),
+            )
+            conn.execute(
+                """
+                UPDATE chatgpt_session_create_receipts
+                SET state='POST_STARTED'
+                WHERE job_id=?
+                """,
+                (job_id,),
+            )
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        with gateway._connect() as conn:
+            job = conn.execute(
+                """
+                SELECT status, harvest_after
+                FROM chatgpt_jobs
+                WHERE job_id=?
+                """,
+                (job_id,),
+            ).fetchone()
+            receipt = conn.execute(
+                """
+                SELECT state
+                FROM chatgpt_session_create_receipts
+                WHERE job_id=?
+                """,
+                (job_id,),
+            ).fetchone()
+
+        self.assertIsNotNone(job)
+        self.assertIsNotNone(receipt)
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["harvest_after"], expected_harvest_after)
+        self.assertEqual(receipt["state"], "POST_STARTED")
+
+    def test_timed_out_stop_does_not_release_worker_process_lock(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        worker._shutdown_timed_out = True
+
+        with patch.object(worker, "_release_process_lock") as release_lock:
+            worker.stop(wait_timeout=0.01)
+            release_lock.assert_not_called()
+
+        worker._release_process_lock()

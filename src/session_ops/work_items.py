@@ -471,14 +471,12 @@ class WorkItemStore:
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database_path)
         conn = sqlite3.connect(
-            str(self.database_path), isolation_level=None, timeout=5.0
+            str(self.database_path), isolation_level=None, timeout=10.0
         )
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA journal_mode = WAL")
-            # WAL/SHM can be created by the journal-mode transition above.
+            conn.execute("PRAGMA busy_timeout = 10000")
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:
@@ -488,6 +486,9 @@ class WorkItemStore:
     def initialize(self) -> None:
         conn = self._connect()
         try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            # The one-time WAL transition may create sidecar files.
+            secure_sqlite_artifacts(self.database_path)
             # executescript() establishes the base tables and existing
             # indexes/triggers. The GitHub Issue index is deliberately created
             # only after the migration below, because an older deployed
