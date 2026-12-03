@@ -627,6 +627,27 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertNotIn("mcp-session-id", headers)
                 self.assertIn("result", initialized)
+                from src.session_ops.mcp_server import (
+                    MCP_SERVER_INSTRUCTIONS,
+                    TOOL_DESCRIPTIONS,
+                )
+
+                instructions = initialized["result"].get("instructions")
+                self.assertEqual(instructions, MCP_SERVER_INSTRUCTIONS)
+                for semantic in (
+                    "GitHub",
+                    "Server MCP (Rmc)",
+                    "so-mcp",
+                    "UUIDv4",
+                    "chatgpt.job.wait",
+                    "wait_cursor",
+                    "chatgpt.session.read",
+                    "63 KB",
+                    "work_item.spec.create",
+                    "work_item.accept",
+                    "chatgpt.events.list/ack",
+                ):
+                    self.assertIn(semantic, instructions)
 
                 # Subsequent request succeeds with no mcp-session-id header.
                 status, headers, listed = await send_rpc({
@@ -638,6 +659,45 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertNotIn("mcp-session-id", headers)
                 self.assertIn("tools", listed["result"])
+                listed_tools = listed["result"]["tools"]
+                expected_names = {
+                    "work_item.create",
+                    "work_item.get",
+                    "work_item.list",
+                    "work_item.activity.list",
+                    "work_item.update",
+                    "work_item.pr.bind",
+                    "work_item.finish",
+                    "work_item.spec.create",
+                    "work_item.spec.get",
+                    "work_item.accept",
+                    "work_item.grant",
+                    "work_item.revoke",
+                    "session.link",
+                    "session.unlink",
+                    "session.list",
+                    "session.context",
+                    "session.deliverability",
+                    "session.rotation.get",
+                    "chatgpt.session.create",
+                    "chatgpt.session.list",
+                    "chatgpt.session.send",
+                    "chatgpt.job.get",
+                    "chatgpt.job.wait",
+                    "chatgpt.session.read",
+                }
+                self.assertEqual(
+                    {tool["name"] for tool in listed_tools},
+                    expected_names,
+                )
+                descriptions = {
+                    tool["name"]: tool.get("description")
+                    for tool in listed_tools
+                }
+                self.assertEqual(
+                    descriptions,
+                    {name: TOOL_DESCRIPTIONS[name] for name in expected_names},
+                )
 
         asyncio.run(run_stateless())
 

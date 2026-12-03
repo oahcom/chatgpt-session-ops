@@ -87,6 +87,36 @@ logger = logging.getLogger(__name__)
 MCP_SERVER_NAME = "chatgpt-session-ops"
 MCP_SERVER_VERSION = "0.1.0"
 
+MCP_SERVER_INSTRUCTIONS = (
+    "Remote ChatGPT sessions have three built-in tools: the GitHub tool for "
+    "repositories, Issues, PRs and CI (including code changes); Server MCP "
+    "(Rmc) for authorized server runtime, files and logs; and so-mcp for "
+    "ChatGPT WorkItems, session collaboration and context retrieval. Do not "
+    "paste an entire repository when GitHub access suffices. For unpushed "
+    "pre-push diffs, inline the diff and explicitly forbid checking an older "
+    "remote branch.\n\n"
+    "Prefer reusing a healthy same-task session: call "
+    "chatgpt.session.list, then chatgpt.session.send. Create a session only "
+    "for context isolation or a distinct role; an independent final reviewer "
+    "must use a different session/account from the author. Every send/create "
+    "requires a fresh UUIDv4 idempotency_key; reuse that key only for retries.\n\n"
+    "Standard async flow: session.send/create returns a job_id. Wait with "
+    "chatgpt.job.wait (usually timeout_seconds=30..60, include_reply=false); "
+    "continue timed-out waits with the returned wait_cursor. Do not busy-poll "
+    "job.get: use it for a single status/error diagnostic. After completion, "
+    "read the full answer with chatgpt.session.read(conversation_id, limit=1), "
+    "or use after_message_id for incremental reads. For long answers, request "
+    "concise or chunked output to stay below the MCP 63 KB response limit.\n\n"
+    "Use work_item.create -> work_item.spec.create -> session.link -> "
+    "work_item.pr.bind -> work_item.accept -> work_item.finish for formal "
+    "multi-step engineering delivery requiring spec provenance, separate "
+    "worker/reviewer roles, PR binding, acceptance evidence and cross-session "
+    "session.context memory. For lightweight delegation, one-off reviews or "
+    "quick questions, use chatgpt.session.list/send, job.wait and session.read "
+    "directly. Use chatgpt.events.list/ack for event-driven outbox consumption "
+    "and delivery acknowledgement, not as a substitute for job.wait."
+)
+
 _DB_EXECUTOR = ThreadPoolExecutor(
     max_workers=8,
     thread_name_prefix="session-ops-db",
@@ -679,29 +709,29 @@ TOOL_DESCRIPTIONS = {
         "Submit a prompt to the existing owner-bound conversation for a visible WorkItem. "
         "The authenticated principal and tenant are derived from the MCP token; "
         "caller-supplied identity fields and unlinked conversations are rejected. "
-        "This creates a durable Attempt and asynchronous Job; poll chatgpt.job.get "
-        "with the returned job_id. Reuse the same UUIDv4 idempotency_key across retries."
+        "This creates a durable Attempt and asynchronous Job; wait with chatgpt.job.wait, "
+        "then read the session reply. Reuse the same UUIDv4 idempotency_key across retries."
     ),
-    "work_item.create": "Create a WorkItem owned by the authenticated principal. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "work_item.get": "Get a WorkItem visible to the authenticated principal.",
-    "work_item.list": "List visible WorkItems using keyset pagination.",
+    "work_item.create": "Create a WorkItem owned by the authenticated principal for formal multi-step delivery; follow with work_item.spec.create and session.link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.get": "Get a WorkItem visible to the authenticated principal; inspect its specification, linked sessions and activity before continuing its workflow.",
+    "work_item.list": "List visible WorkItems using keyset pagination; use this first to find and resume an existing item rather than creating a duplicate.",
     "work_item.activity.list": (
         "Read a best-effort, tenant- and principal-scoped activity snapshot. "
         "Sections are independently authorized by existing read scopes. "
         "This is a local read-only operation and makes no upstream ChatGPT API calls."
     ),
-    "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem. Requires write access to the WorkItem. A pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
-    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "work_item.spec.create": "Create an immutable, versioned WorkItem specification with objective, scope, non-goals, acceptance criteria, priority, dependencies, optional source provenance, and required knowledge provenance (knowledge_commit and knowledge_digest). Pass a stable UUIDv4 idempotency_key.",
+    "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency; use for workflow progress and prefer work_item.accept for recording formal acceptance. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem after the PR exists; a pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
+    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.spec.create": "Create the immutable, versioned specification for a formal WorkItem before assigning sessions; include objective, scope, non-goals, acceptance criteria, dependencies and required knowledge provenance. Pass a stable UUIDv4 idempotency_key.",
     "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
-    "work_item.accept": "Record immutable acceptance of a WorkItem specification using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references, and the expected WorkItem updated_at value. Pass a stable UUIDv4 idempotency_key.",
+    "work_item.accept": "Record immutable acceptance after independent review, using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references and expected updated_at. Pass a stable UUIDv4 idempotency_key; follow with work_item.finish.",
     "work_item.grant": "Grant a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.revoke": "Revoke a same-tenant principal read or write access. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "session.link": "Link a confirmed session to a visible WorkItem using its verified attempt_id. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "session.link": "Link a confirmed worker or reviewer session to a visible WorkItem using its verified attempt_id; use after creating the WorkItem specification. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "session.unlink": "Unlink only the exact active link returned by session.list. expected_link_id is mandatory to prevent a stale unlink from removing a newer link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
-    "session.list": "List sessions linked to a visible WorkItem.",
-    "session.context": "Retrieve memory only through the authorized active session link.",
+    "session.list": "List sessions linked to a visible WorkItem; inspect existing links before creating or linking another session.",
+    "session.context": "Retrieve memory only through the authorized active session link; use to restore relevant cross-session WorkItem context before continuing.",
     "session.deliverability": (
         "Check whether a session is active, retired, or unknown. "
         "Unknown results do not disclose another WorkItem's ownership."
@@ -711,28 +741,34 @@ TOOL_DESCRIPTIONS = {
         "owns its WorkItem."
     ),
     "chatgpt.session.create": (
-        "Queue creation of a remote ChatGPT session. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second operation."
+        "Queue creation of a remote ChatGPT session only when context isolation or a distinct role is required; otherwise list and reuse a healthy session. Every call needs a fresh UUIDv4 idempotency_key, reused across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection."
     ),
     "chatgpt.session.list": (
-        "List remote ChatGPT sessions owned by the authenticated principal."
+        "List remote ChatGPT sessions owned by the authenticated principal; call before creating a session to find a healthy same-task session to reuse."
     ),
     "chatgpt.session.send": (
         "Queue a prompt for a remote ChatGPT session and return a job id. "
-        "Success means the job was persisted, not that the remote answered. New clients must persist and reuse the same UUIDv4 idempotency_key across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection; a new session or request ID may enqueue a second send."
+        "Success means the job was persisted, not that the remote answered. "
+        "Use job.wait on the returned job_id, then session.read for the reply. "
+        "Every call needs a fresh UUIDv4 idempotency_key, reused across retries "
+        "and reconnects; a new key represents a new send."
     ),
-    "chatgpt.job.get": "Get the status and result summary of a queued ChatGPT job.",
+    "chatgpt.job.get": "Get one status or error diagnostic for a queued ChatGPT job; prefer chatgpt.job.wait for waiting rather than repeatedly polling this tool.",
     "chatgpt.job.wait": (
         "Block until one or more ChatGPT jobs reach terminal states (succeeded or failed). "
         "Accepts exactly one of job_id or job_ids (1..16 unique jobs). "
         "wait_mode='all' waits for all jobs; wait_mode='any' returns when any job finishes. "
+        "Recommended after session.send/create: use timeout_seconds=30..60 and include_reply=false; "
         "timeout_seconds defaults to 180 (max 240). When include_reply is true, succeeded jobs "
         "include latest_reply (up to 32768 chars, best-effort). "
-        "To continue observing after a timeout, pass the same wait_cursor on the next call; "
+        "To continue after a timeout, pass the returned wait_cursor; "
         "a timeout does not change Job state or resubmit the remote POST."
     ),
     "chatgpt.session.read": (
         "Read harvested messages from a remote ChatGPT session owned by the "
-        "authenticated principal."
+        "authenticated principal. After job.wait reports completion, use limit=1 "
+        "for the latest full reply or after_message_id for incremental retrieval; "
+        "request concise or chunked replies when approaching the 63 KB MCP response limit."
     ),
     "chatgpt.events.list": (
         "Read the authenticated principal's event outbox and per-subscription delivery "
@@ -740,7 +776,8 @@ TOOL_DESCRIPTIONS = {
         "and optional name, job_id, work_item_id, status, and after_created_at filters. "
         "The cursor is valid only with the same caller and filters. is_dead_letter is "
         "true exactly when delivery_status is failed. Events without subscriptions are "
-        "returned with subscription_id and delivery_status null. This tool is read-only."
+        "returned with subscription_id and delivery_status null. This tool is read-only. "
+        "Use for event-driven outbox consumption, not as a substitute for chatgpt.job.wait."
     ),
     "chatgpt.events.ack": (
         "Acknowledge an existing event delivery as delivered or failed. subscription_id "
@@ -751,7 +788,8 @@ TOOL_DESCRIPTIONS = {
         "generation change returns CONFLICT. Acknowledgement only changes event_deliveries "
         "to delivered or failed; it never changes event_outbox, deletes events, or resends "
         "callbacks. No create, update, delete, redeliver, or subscription-management tools "
-        "are exposed through this interface."
+        "are exposed through this interface. Use for event-driven delivery acknowledgement, "
+        "not as a substitute for chatgpt.job.wait."
     ),
 }
 
@@ -3153,6 +3191,7 @@ def build_mcp_server(
     server = Server(
         MCP_SERVER_NAME,
         version=MCP_SERVER_VERSION,
+        instructions=MCP_SERVER_INSTRUCTIONS,
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )
