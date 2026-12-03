@@ -4068,6 +4068,151 @@ class ChatGPTDirectClient:
             retryable=True,
         )
 
+    def _auto_link_work_item_locked(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        current_job: Any,
+        conversation_id: str,
+        linked_at: str,
+    ) -> dict[str, Any] | None:
+        try:
+            arguments = json.loads(current_job["arguments_json"])
+        except (TypeError, ValueError):
+            return {"linked": False, "reason": "invalid_work_item_arguments"}
+        if not isinstance(arguments, dict):
+            return {"linked": False, "reason": "invalid_work_item_arguments"}
+
+        work_item_id = arguments.get("work_item_id")
+        if work_item_id is None:
+            return None
+        if not isinstance(work_item_id, str) or re.fullmatch(
+            r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            work_item_id,
+        ) is None:
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "invalid_work_item_arguments",
+            }
+
+        required_tables = {
+            row["name"]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if not {
+            "work_items",
+            "work_item_owners",
+            "work_item_grants",
+            "session_links",
+            "session_retirements",
+        }.issubset(required_tables):
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "authority_schema_unavailable",
+            }
+
+        work_item = conn.execute(
+            "SELECT o.tenant_id, o.owner_principal_id, w.status "
+            "FROM work_item_owners AS o "
+            "JOIN work_items AS w ON w.work_item_id = o.work_item_id "
+            "WHERE o.work_item_id = ?",
+            (work_item_id,),
+        ).fetchone()
+        if (
+            work_item is None
+            or work_item["tenant_id"] != current_job["tenant_id"]
+        ):
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "not_authorized",
+            }
+        is_owner = (
+            work_item["owner_principal_id"] == current_job["principal_id"]
+        )
+        has_write_grant = conn.execute(
+            "SELECT 1 FROM work_item_grants "
+            "WHERE work_item_id=? AND principal_id=? AND scope='write' LIMIT 1",
+            (work_item_id, current_job["principal_id"]),
+        ).fetchone() is not None
+        if not is_owner and not has_write_grant:
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "not_authorized",
+            }
+        if work_item["status"] in ("completed", "cancelled"):
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "work_item_terminal",
+            }
+
+        retired = conn.execute(
+            "SELECT 1 FROM session_retirements "
+            "WHERE session_id=? LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if retired is not None:
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "session_retired",
+            }
+
+        session_rows = conn.execute(
+            "SELECT link_id, work_item_id FROM session_links "
+            "WHERE session_id=? AND unlinked_at IS NULL",
+            (conversation_id,),
+        ).fetchall()
+        work_item_rows = conn.execute(
+            "SELECT link_id, session_id FROM session_links "
+            "WHERE work_item_id=? AND unlinked_at IS NULL",
+            (work_item_id,),
+        ).fetchall()
+        if len(session_rows) == 1 and len(work_item_rows) == 1:
+            if (
+                session_rows[0]["work_item_id"] == work_item_id
+                and work_item_rows[0]["session_id"] == conversation_id
+                and session_rows[0]["link_id"] == work_item_rows[0]["link_id"]
+            ):
+                return {
+                    "linked": True,
+                    "reused": True,
+                    "work_item_id": work_item_id,
+                    "link_id": session_rows[0]["link_id"],
+                }
+        if session_rows:
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "session_already_linked",
+            }
+        if work_item_rows:
+            return {
+                "linked": False,
+                "work_item_id": work_item_id,
+                "reason": "work_item_already_linked",
+            }
+
+        link_id = "sl_" + str(uuid.uuid4())
+        conn.execute(
+            "INSERT INTO session_links "
+            "(link_id, session_id, work_item_id, linked_at, unlinked_at) "
+            "VALUES (?, ?, ?, ?, NULL)",
+            (link_id, conversation_id, work_item_id, linked_at),
+        )
+        return {
+            "linked": True,
+            "reused": False,
+            "work_item_id": work_item_id,
+            "link_id": link_id,
+        }
+
     def _reconcile_session_create(self, row, conversation_id=None, lease_guard=None, reconcile_lease=None, account_lock_held=False):
         """Recover an accepted create through GET under the account submit lock."""
         job_id = row["job_id"]
@@ -4244,6 +4389,9 @@ class ChatGPTDirectClient:
                     conn.execute("INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,?,?)",
                                  (result["conversation_id"], current_job["tenant_id"], current_job["principal_id"], account, _now()))
                     term_at = _now()
+                    link_outcome = self._auto_link_work_item_locked(conn, current_job=current_job, conversation_id=result["conversation_id"], linked_at=term_at)
+                    if link_outcome is not None:
+                        result["work_item_link"] = link_outcome
                     job_update = conn.execute(
                         "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
                         "WHERE job_id=? AND status='running' AND active_attempt_id=?",
