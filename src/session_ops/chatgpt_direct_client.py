@@ -384,6 +384,9 @@ class ChatGPTDirectClient:
         self._harvest_account_429_generations: dict[str, int] = {}
         self._harvest_in_flight_lock = threading.Lock()
         self._harvest_in_flight_accounts: set[str] = set()
+        self._reconcile_metrics_log_lock = threading.Lock()
+        self._reconcile_metrics_last_at: float | None = None
+        self._reconcile_metrics_last_key: tuple | None = None
         self._harvest_executor: ThreadPoolExecutor | None = None
         self._harvest_thread: threading.Thread | None = None
         self._emergency_unavailable_accounts = set()
@@ -4255,6 +4258,7 @@ class ChatGPTDirectClient:
                 )
                 return {
                     "_harvest_pending": True,
+                    "_cooldown_deferred": True,
                     "conversation_id": conversation_id,
                     "account": account,
                 }
@@ -4327,12 +4331,38 @@ class ChatGPTDirectClient:
                     api = self._cli.ChatGPTAPI(account=account)
                     prompt_text = self._cli.load_prompt_text(prompt_path)
                     rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                    if self.enable_async_harvest and self._get_harvest_cooldown_until(account) > time.time():
+                        return {
+                            "_harvest_pending": True,
+                            "_cooldown_deferred": True,
+                            "conversation_id": conversation_id,
+                            "account": account,
+                        }
                     if lease_guard is not None and not lease_guard():
                         raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before GET")
-                    result = self._cli.reconcile_session_create(
-                        api, prompt_path, prompt_text, receipt["user_message_id"], receipt["submitted_at"],
-                        conversation_id=conversation_id,
+                    import inspect
+
+                    reconcile_fn = self._cli.reconcile_session_create
+                    try:
+                        params = inspect.signature(reconcile_fn).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    accepts_kwargs = any(
+                        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    )
+                    options = {
+                        name: value for name, value in (
+                            ("retry_429", False),
+                            ("max_probe_seconds", 25.0),
+                            ("candidate_pacing_seconds", 0.25),
+                        )
+                        if name in params or accepts_kwargs
+                    }
+                    result = reconcile_fn(
+                        api, prompt_path, prompt_text, receipt["user_message_id"],
+                        receipt["submitted_at"], conversation_id=conversation_id,
                         archive_key=hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32],
+                        **options,
                     )
                     self._clear_harvest_rate_limit_strikes(account, rate_limit_gen)
 
@@ -4795,18 +4825,28 @@ class ChatGPTDirectClient:
         with self._connect() as conn:
             counts = conn.execute(
                 "SELECT "
-                "SUM(CASE WHEN state='pending' AND next_probe_at<=? THEN 1 ELSE 0 END) AS pending_due, "
-                "SUM(CASE WHEN state='pending' AND next_probe_at>? THEN 1 ELSE 0 END) AS pending_not_due, "
-                "SUM(CASE WHEN state='leased' THEN 1 ELSE 0 END) AS leased, "
-                "SUM(CASE WHEN state='outcome_unknown' THEN 1 ELSE 0 END) AS outcome_unknown, "
-                "SUM(CASE WHEN state IN ('pending','leased') THEN 1 ELSE 0 END) AS outstanding, "
-                "SUM(CASE WHEN state IN ('pending','leased') THEN probe_attempts ELSE 0 END) AS probe_attempts_total, "
-                "MIN(CASE WHEN state IN ('pending','leased') THEN submitted_at END) AS oldest_active_submitted_at "
-                "FROM chatgpt_job_reconciliations",
+                "SUM(CASE WHEN r.state='pending' AND r.next_probe_at<=? "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS pending_due, "
+                "SUM(CASE WHEN r.state='pending' AND r.next_probe_at>? "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS pending_not_due, "
+                "SUM(CASE WHEN r.state='leased' "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS leased, "
+                "SUM(CASE WHEN r.state='outcome_unknown' THEN 1 ELSE 0 END) AS outcome_unknown, "
+                "SUM(CASE WHEN r.state IN ('pending','leased') "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS outstanding, "
+                "SUM(CASE WHEN r.state IN ('pending','leased') "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' "
+                "THEN r.probe_attempts ELSE 0 END) AS probe_attempts_total, "
+                "MIN(CASE WHEN r.state IN ('pending','leased') "
+                "AND j.status='running' AND j.phase='RECONCILE_PENDING' "
+                "THEN r.submitted_at END) AS oldest_active_submitted_at "
+                "FROM chatgpt_job_reconciliations r "
+                "LEFT JOIN chatgpt_jobs j ON j.job_id=r.job_id",
                 (now_ts, now_ts),
             ).fetchone()
             expired = conn.execute(
-                "SELECT COUNT(*) AS n FROM chatgpt_reconcile_leases WHERE expires_at<=?", (now_ts,)
+                "SELECT COUNT(*) AS n FROM chatgpt_reconcile_leases WHERE expires_at<=?",
+                (now_ts,),
             ).fetchone()["n"]
         oldest_age = 0.0
         if counts["oldest_active_submitted_at"]:
@@ -4826,19 +4866,264 @@ class ChatGPTDirectClient:
             "expired_account_leases": int(expired or 0),
         }
 
+    def _cleanup_orphaned_reconciliations(self) -> int:
+        now_ts = _now()
+        updated_count = 0
+
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                """
+                SELECT
+                    r.job_id,
+                    r.state,
+                    r.lease_holder,
+                    r.lease_fencing_token,
+                    j.status AS job_status
+                FROM chatgpt_job_reconciliations r
+                JOIN chatgpt_jobs j ON j.job_id = r.job_id
+                LEFT JOIN chatgpt_reconcile_leases l
+                    ON l.account_id = r.account_id
+                WHERE j.status IN ('succeeded', 'failed')
+                  AND (
+                      r.state = 'pending'
+                      OR (
+                          r.state = 'leased'
+                          AND (
+                              l.expires_at IS NULL
+                              OR l.expires_at <= ?
+                          )
+                      )
+                  )
+                LIMIT 100
+                """,
+                (now_ts,),
+            ).fetchall()
+
+            for row in rows:
+                target_state = (
+                    "completed"
+                    if row["job_status"] == "succeeded"
+                    else "outcome_unknown"
+                )
+                if row["state"] == "pending":
+                    cur = conn.execute(
+                        """
+                        UPDATE chatgpt_job_reconciliations
+                        SET state = ?,
+                            lease_holder = NULL,
+                            lease_fencing_token = NULL,
+                            updated_at = ?
+                        WHERE job_id = ?
+                          AND state = 'pending'
+                          AND EXISTS (
+                              SELECT 1
+                              FROM chatgpt_jobs j
+                              WHERE j.job_id =
+                                  chatgpt_job_reconciliations.job_id
+                                AND j.status = ?
+                          )
+                        """,
+                        (target_state, now_ts, row["job_id"], row["job_status"]),
+                    )
+                elif row["state"] == "leased":
+                    cur = conn.execute(
+                        """
+                        UPDATE chatgpt_job_reconciliations
+                        SET state = ?,
+                            lease_holder = NULL,
+                            lease_fencing_token = NULL,
+                            updated_at = ?
+                        WHERE job_id = ?
+                          AND state = 'leased'
+                          AND lease_holder IS ?
+                          AND lease_fencing_token IS ?
+                          AND EXISTS (
+                              SELECT 1
+                              FROM chatgpt_jobs j
+                              WHERE j.job_id =
+                                  chatgpt_job_reconciliations.job_id
+                                AND j.status = ?
+                          )
+                          AND NOT EXISTS (
+                              SELECT 1
+                              FROM chatgpt_reconcile_leases l
+                              WHERE l.account_id =
+                                  chatgpt_job_reconciliations.account_id
+                                AND l.expires_at > ?
+                          )
+                        """,
+                        (
+                            target_state,
+                            now_ts,
+                            row["job_id"],
+                            row["lease_holder"],
+                            row["lease_fencing_token"],
+                            row["job_status"],
+                            now_ts,
+                        ),
+                    )
+                else:
+                    continue
+
+                if cur.rowcount == 1:
+                    updated_count += 1
+
+            conn.commit()
+
+        return updated_count
+
+    def _maybe_log_reconciliation_metrics(self, metrics: dict) -> bool:
+        lock = getattr(self, "_reconcile_metrics_log_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            try:
+                self._reconcile_metrics_log_lock = lock
+            except Exception:
+                pass
+
+        key = (
+            metrics["pending_due"],
+            metrics["pending_not_due"],
+            metrics["leased"],
+            metrics["outstanding"],
+            metrics["outcome_unknown"],
+        )
+        now_mono = time.monotonic()
+        with lock:
+            last_at = getattr(self, "_reconcile_metrics_last_at", None)
+            last_key = getattr(self, "_reconcile_metrics_last_key", None)
+            if (
+                last_at is not None
+                and key == last_key
+                and now_mono - last_at < 60.0
+            ):
+                return False
+
+            logger.info(
+                "chatgpt_reconciliation_metrics pending_due=%d pending_not_due=%d leased=%d "
+                "outstanding=%d outcome_unknown=%d probe_attempts_total=%d "
+                "oldest_active_age_seconds=%.3f expired_account_leases=%d",
+                metrics["pending_due"],
+                metrics["pending_not_due"],
+                metrics["leased"],
+                metrics["outstanding"],
+                metrics["outcome_unknown"],
+                metrics["probe_attempts_total"],
+                metrics["oldest_active_age_seconds"],
+                metrics["expired_account_leases"],
+            )
+            self._reconcile_metrics_last_at = now_mono
+            self._reconcile_metrics_last_key = key
+            return True
+
+    def _release_cooldown_deferred_reconciliation(
+        self, lease, row: dict, job: dict | None = None
+    ) -> None:
+        job_id = row["job_id"]
+        try:
+            submitted = datetime.fromisoformat(
+                str(row["submitted_at"]).replace("Z", "+00:00")
+            )
+            age = max(
+                0.0,
+                (datetime.now(timezone.utc) - submitted).total_seconds(),
+            )
+        except (TypeError, ValueError, OverflowError, AttributeError):
+            age = reconcile_max_age_seconds()
+
+        if age >= reconcile_max_age_seconds():
+            if job is None:
+                with self._db_lock, self._connect() as conn:
+                    fetched = conn.execute(
+                        "SELECT * FROM chatgpt_jobs WHERE job_id = ?",
+                        (job_id,),
+                    ).fetchone()
+                    job = dict(fetched) if fetched is not None else None
+
+            if job is None or job["status"] != "running":
+                return
+            if not self._reconciliation_claim_valid(lease, job_id):
+                return
+
+            self._record_job_failure_with_busy_retry(
+                job_id,
+                "OUTCOME_UNKNOWN",
+                unknown=True,
+                attempt_id=(
+                    job.get("active_attempt_id")
+                    if row["operation"] == "session.create"
+                    else None
+                ),
+                pre_commit_guard=lambda: self._reconciliation_claim_valid(
+                    lease, job_id
+                ),
+                reconciliation_lease=lease,
+                reconciliation_attempts=int(row["probe_attempts"] or 0),
+                reconciliation_error=(
+                    "reconciliation age exhausted during upstream cooldown"
+                ),
+            )
+            self._notify_events_dispatcher()
+            self._notify_job_waiters()
+            return
+
+        cooldown_until = self._get_harvest_cooldown_until(row["account_id"])
+        target_epoch = max(time.time(), cooldown_until) + max(
+            0.0, float(self._jitter_fn(0.5, 3.0))
+        )
+        candidate_next_probe = self._format_harvest_after(target_epoch)
+        next_probe_at = candidate_next_probe
+
+        existing_next_probe_at = row.get("next_probe_at")
+        if existing_next_probe_at:
+            try:
+                existing = datetime.fromisoformat(
+                    str(existing_next_probe_at).replace("Z", "+00:00")
+                )
+                existing_epoch = existing.timestamp()
+                if existing_epoch > target_epoch:
+                    next_probe_at = existing_next_probe_at
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+        now_ts = _now()
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._reconciliation_claim_valid(lease, job_id):
+                conn.rollback()
+                return
+
+            conn.execute(
+                """
+                UPDATE chatgpt_job_reconciliations
+                SET state = 'pending',
+                    next_probe_at = ?,
+                    lease_holder = NULL,
+                    lease_fencing_token = NULL,
+                    updated_at = ?
+                WHERE job_id = ?
+                  AND state = 'leased'
+                  AND lease_holder = ?
+                  AND lease_fencing_token = ?
+                """,
+                (
+                    next_probe_at,
+                    now_ts,
+                    job_id,
+                    lease.holder,
+                    lease.fencing_token,
+                ),
+            )
+            conn.commit()
+
     def _dispatch_due_reconciliations(self) -> int:
         """Dispatch bounded, account-isolated workers for durable due rows."""
         if self._closed:
             return 0
+        self._cleanup_orphaned_reconciliations()
         metrics = self._reconciliation_metrics_snapshot()
-        logger.info(
-            "chatgpt_reconciliation_metrics pending_due=%d pending_not_due=%d leased=%d "
-            "outstanding=%d outcome_unknown=%d probe_attempts_total=%d "
-            "oldest_active_age_seconds=%.3f expired_account_leases=%d",
-            metrics["pending_due"], metrics["pending_not_due"], metrics["leased"],
-            metrics["outstanding"], metrics["outcome_unknown"], metrics["probe_attempts_total"],
-            metrics["oldest_active_age_seconds"], metrics["expired_account_leases"],
-        )
+        self._maybe_log_reconciliation_metrics(metrics)
         now_ts = _now()
         with self._db_lock, self._connect() as conn:
             accounts = conn.execute(
@@ -4925,10 +5210,17 @@ class ChatGPTDirectClient:
                     if changed.rowcount == 1:
                         claimed.append(dict(row))
                 conn.commit()
+            account_cooling_down = self._get_harvest_cooldown_until(account) > time.time()
             for row in claimed:
                 if self._closed:
                     break
+                if account_cooling_down or self._get_harvest_cooldown_until(account) > time.time():
+                    self._release_cooldown_deferred_reconciliation(lease, row)
+                    account_cooling_down = True
+                    continue
                 self._process_reconciliation_claim(lease, row)
+                if self._get_harvest_cooldown_until(account) > time.time():
+                    account_cooling_down = True
         except Exception:
             logger.exception("chatgpt_reconcile_account_worker_error")
         finally:
@@ -5013,6 +5305,9 @@ class ChatGPTDirectClient:
                     job, lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
                     reconcile_lease=lease, account_lock_held=True,
                 )
+                if isinstance(result, dict) and result.get("_cooldown_deferred"):
+                    self._release_cooldown_deferred_reconciliation(lease, row, job)
+                    return
                 if isinstance(result, dict) and result.get("_harvest_pending"):
                     self._finalize_or_reschedule_reconciliation(
                         lease, row, job,
