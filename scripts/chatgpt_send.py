@@ -4479,6 +4479,11 @@ _PROXY_CACHE_FILE_SIGNATURE = object()
 _UNSET = object()
 _ACCOUNT_PROXY_CACHE = {}
 _ACCOUNT_PROXY_LOCK = threading.RLock()
+_POOL_PROBE_CACHE = {}
+_POOL_PROBE_LOCK = threading.RLock()
+_POOL_PORT_LOCKS = {}
+_POOL_PROBE_GEN = 0
+_POOL_PROBE_TTL = 2.0
 
 # Multi-proxy failover state is deliberately process-local.  monotonic()
 # prevents wall-clock adjustments from extending or shortening cooldowns.
@@ -4622,9 +4627,13 @@ def _proxy_file_signature():
 
 def _invalidate_proxy_cache(signature=_UNSET):
     global _PROXY_CACHE_FILE_SIGNATURE
+    global _POOL_PROBE_GEN
     _PROXY_CACHE.clear()
     with _ACCOUNT_PROXY_LOCK:
         _ACCOUNT_PROXY_CACHE.clear()
+    with _POOL_PROBE_LOCK:
+        _POOL_PROBE_CACHE.clear()
+        _POOL_PROBE_GEN += 1
     if signature is _UNSET:
         signature = _proxy_file_signature()
     _PROXY_CACHE_FILE_SIGNATURE = signature
@@ -4710,6 +4719,113 @@ def _proxy_alive(url, host="chatgpt.com", port=443, timeout=6):
         return False, "%s: %s" % (type(e).__name__, e)
 
 
+def _parse_proxy_port_pool(raw):
+    match = re.fullmatch(
+        r"(https?|socks5h?)://(\[[0-9a-fA-F:]+\]|[^:/?#]+):([0-9]+)-([0-9]+)",
+        (raw or "").strip(),
+    )
+    if not match:
+        raise ValueError("invalid port pool")
+    scheme, host, first, last = match.groups()
+    import ipaddress
+    if host.startswith("["):
+        try:
+            address = ipaddress.ip_address(host[1:-1])
+        except ValueError:
+            raise ValueError("invalid pool host") from None
+        if address.version != 6:
+            raise ValueError("invalid pool host")
+        netloc = host
+        host = host[1:-1]
+    else:
+        labels = host.split(".")
+        if (not re.fullmatch(r"[A-Za-z0-9.-]+", host)
+                or any(not re.fullmatch(
+                    r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?", label
+                ) for label in labels)):
+            raise ValueError("invalid pool host")
+        netloc = host
+    first, last = int(first), int(last)
+    if not (1 <= first <= last <= 65535) or last - first > 255:
+        raise ValueError("invalid port range")
+    try:
+        normalize_proxy("%s://%s:%d" % (scheme, netloc, first))
+    except ValueError:
+        raise ValueError("invalid pool host") from None
+    return scheme, host.strip("[]"), list(range(first, last + 1))
+
+
+def _usable_pool_ports(scheme, host, ports, refresh=False):
+    now = _proxy_time.monotonic()
+    usable = []
+    for port in ports:
+        netloc = "[%s]" % host if ":" in host else host
+        url = "%s://%s:%d" % (scheme, netloc, port)
+        if _proxy_cooldown_remaining(url, now) > 0:
+            continue
+        key = (scheme, host, port)
+        with _POOL_PROBE_LOCK:
+            port_lock = _POOL_PORT_LOCKS.setdefault(key, threading.Lock())
+        with port_lock:
+            with _POOL_PROBE_LOCK:
+                cached = _POOL_PROBE_CACHE.get(key)
+                gen = _POOL_PROBE_GEN
+            check_now = _proxy_time.monotonic()
+            if not refresh and cached and cached[0] > check_now:
+                alive = cached[1]
+            else:
+                alive = _tcp_alive(host, port)
+                with _POOL_PROBE_LOCK:
+                    if _POOL_PROBE_GEN == gen:
+                        _POOL_PROBE_CACHE[key] = (
+                            _proxy_time.monotonic() + _POOL_PROBE_TTL, alive
+                        )
+        if alive and _proxy_cooldown_remaining(url) <= 0:
+            usable.append(url)
+    return usable
+
+
+def _resolve_account_pool_proxy_info(refresh=False, account=None):
+    raw = os.environ.get("CHATGPT_PROXY_PORT_POOL")
+    if not raw:
+        return None
+    try:
+        scheme, host, ports = _parse_proxy_port_pool(raw)
+    except (TypeError, ValueError):
+        print("CHATGPT_PROXY_PORT_POOL 配置非法（须为 scheme://host:first-last）",
+              file=sys.stderr, flush=True)
+        raise SystemExit(3)
+    # account=None 用于全局 CLI：仍校验池配置，但不分配账号槽位。
+    if account is None:
+        return None
+    try:
+        account = normalize_account_identity(account)
+    except ValueError:
+        return None
+    try:
+        state = load_rotation()
+        accounts = sorted(
+            set(_rotation_primary()) - set(_as_seq(state.get("operator_disabled", []))),
+            key=_account_sort_key,
+        )
+        accounts = [a for a in accounts if not is_unavailable(state, a)]
+    except Exception:
+        return None
+    if account not in accounts:
+        return None
+    usable = _usable_pool_ports(scheme, host, ports, refresh=refresh)
+    if not usable:
+        return None
+    index = accounts.index(account)
+    url = usable[index % len(usable)]
+    return {
+        "url": url,
+        "source": "env:CHATGPT_PROXY_PORT_POOL",
+        "config": load_proxy_config(),
+        "_multi_proxy": len(usable) > 1,
+    }
+
+
 def resolve_proxy_info(refresh=False, account=None):
     raw = os.environ.get("CHATGPT_ACCOUNT_PROXY_MAP")
     if account and raw:
@@ -4727,18 +4843,31 @@ def resolve_proxy_info(refresh=False, account=None):
             print("CHATGPT_ACCOUNT_PROXY_MAP 配置非法（须为账号到有效代理 URL 的 JSON 对象）",
                   file=sys.stderr, flush=True)
             raise SystemExit(3)
-        if account in mapping:
-            key = (account, raw, _proxy_file_signature())
+        map_account = account if account in mapping else None
+        if map_account is None:
+            try:
+                canonical = normalize_account_identity(account)
+            except ValueError:
+                canonical = None
+            if canonical in mapping:
+                map_account = canonical
+            elif canonical == "acct1" and "default" in mapping:
+                map_account = "default"
+        if map_account is not None:
+            key = (map_account, raw, _proxy_file_signature())
             with _ACCOUNT_PROXY_LOCK:
                 if refresh:
                     _ACCOUNT_PROXY_CACHE.pop(key, None)
                 if key not in _ACCOUNT_PROXY_CACHE:
                     _ACCOUNT_PROXY_CACHE[key] = {
-                        "url": normalize_proxy(mapping[account]),
+                        "url": normalize_proxy(mapping[map_account]),
                         "source": "env:CHATGPT_ACCOUNT_PROXY_MAP",
                         "config": load_proxy_config(), "_multi_proxy": False,
                     }
                 return dict(_ACCOUNT_PROXY_CACHE[key])
+    pooled = _resolve_account_pool_proxy_info(refresh, account)
+    if pooled is not None:
+        return pooled
     return _resolve_global_proxy_info(refresh)
 
 
