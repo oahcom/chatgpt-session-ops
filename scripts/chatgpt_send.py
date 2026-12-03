@@ -6211,18 +6211,43 @@ class ChatGPTAPI:
                     time.sleep(self._retry_after(20, body))
         return None, None
 
-    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None):
+    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None):
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
 
         conversations, seen = [], set()
         for page in range(max_pages):
+            remaining = None
+            if deadline_monotonic is not None:
+                remaining = deadline_monotonic - time.monotonic()
+                if remaining <= 0:
+                    return conversations, 0, "conversation list probe deadline exceeded"
+            req_timeout = (
+                min(timeout, remaining)
+                if remaining is not None and timeout is not None
+                else (remaining if remaining is not None else timeout)
+            )
+            req_total_timeout = (
+                min(total_timeout, remaining)
+                if remaining is not None and total_timeout is not None
+                else (remaining if remaining is not None else total_timeout)
+            )
+            req_connect_timeout = (
+                min(connect_timeout, remaining)
+                if remaining is not None and connect_timeout is not None
+                else connect_timeout
+            )
+            req_read_timeout = (
+                min(read_timeout, remaining)
+                if remaining is not None and read_timeout is not None
+                else read_timeout
+            )
             query = urlencode({"offset": page * page_size, "limit": page_size, "sort": "updated"})
             status, body = self.req(
                 "GET", API_BASE + "/backend-api/conversations?" + query,
-                timeout=timeout, total_timeout=total_timeout,
-                connect_timeout=connect_timeout, read_timeout=read_timeout,
+                timeout=req_timeout, total_timeout=req_total_timeout,
+                connect_timeout=req_connect_timeout, read_timeout=req_read_timeout,
             )
             if status != 200:
                 return conversations, status, body
@@ -9123,13 +9148,33 @@ def _verify_work_item_mapping(
     return assistant_message_id
 
 
-def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, submitted_at, conversation_id=None, archive_key=None):
+def reconcile_session_create(
+    api, prompt_file, prompt_text, user_message_id, submitted_at,
+    conversation_id=None, archive_key=None, *, retry_429=True,
+    max_probe_seconds=None, candidate_pacing_seconds=0.0,
+):
     """GET-only reconciliation for an accepted session.create POST.
 
     A candidate is accepted only when its mapping contains the exact durable
     user_message_id and exact prompt, plus one terminal direct-child assistant
     response. This function never issues a conversation POST.
     """
+    deadline = (
+        time.monotonic() + max(0.0, float(max_probe_seconds))
+        if max_probe_seconds is not None else None
+    )
+
+    def _check_deadline():
+        if deadline is not None and time.monotonic() >= deadline:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "session.create reconciliation probe deadline exceeded",
+                True,
+                status=0,
+            )
+
+    pacing = max(0.0, float(candidate_pacing_seconds or 0.0))
+
     try:
         parsed_user_id = uuid.UUID(user_message_id)
     except (TypeError, ValueError, AttributeError) as exc:
@@ -9182,28 +9227,48 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
 
     def _is_retryable_get_status(status):
         return type(status) is int and (
-            status in (429, 0) or 500 <= status < 600
+            status == 0 or 500 <= status < 600
+            or (retry_429 and status == 429)
         )
+
+    def _retry_sleep(delay):
+        if deadline is None:
+            time.sleep(delay)
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "session.create reconciliation probe deadline exceeded",
+                True,
+                status=0,
+            )
+        time.sleep(min(delay, remaining))
+        _check_deadline()
 
     if conversation_id:
         candidates = [{"id": conversation_id}]
     else:
         for retry_index in range(4):
+            _check_deadline()
             try:
                 api.last_failure_retry_after = None
             except Exception:
                 pass
-            conversations, list_status, detail = api.list_conversations(
-                page_size=100, max_pages=100, timeout=15, total_timeout=25,
-                connect_timeout=5, read_timeout=15,
-            )
+            list_kwargs = {
+                "page_size": 100, "max_pages": 100, "timeout": 15,
+                "total_timeout": 25, "connect_timeout": 5, "read_timeout": 15,
+            }
+            if deadline is not None:
+                list_kwargs["deadline_monotonic"] = deadline
+            conversations, list_status, detail = api.list_conversations(**list_kwargs)
             if (
                 list_status == 200
                 or not _is_retryable_get_status(list_status)
                 or retry_index == 3
             ):
                 break
-            time.sleep(_get_retry_delay(retry_index))
+            _retry_sleep(_get_retry_delay(retry_index))
         if list_status != 200 or detail:
             err = WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
@@ -9244,20 +9309,53 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
     api._require_secure_reply_archive = True
     api.last_user_message_id = user_message_id
     matches = []
-    for item in candidates:
+    for candidate_index, item in enumerate(candidates):
+        if candidate_index > 0:
+            if deadline is not None and time.monotonic() + pacing >= deadline:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN",
+                    "session.create reconciliation probe deadline exceeded",
+                    True,
+                    status=0,
+                )
+            if pacing > 0:
+                time.sleep(pacing)
+        _check_deadline()
         candidate_id = item.get("id")
         try:
             validate_conversation_id(candidate_id)
         except Exception:
             continue
         for retry_index in range(4):
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise WorkItemSubmitEvidenceError(
+                        "OUTCOME_UNKNOWN",
+                        "session.create reconciliation probe deadline exceeded",
+                        True,
+                        status=0,
+                    )
+                request_timeouts = {
+                    "timeout": min(15, remaining),
+                    "total_timeout": min(25, remaining),
+                    "connect_timeout": min(5, remaining),
+                    "read_timeout": min(15, remaining),
+                }
+            else:
+                request_timeouts = {
+                    "timeout": 15,
+                    "total_timeout": 25,
+                    "connect_timeout": 5,
+                    "read_timeout": 15,
+                }
             try:
                 api.last_failure_retry_after = None
             except Exception:
                 pass
             status, raw_body = api.req(
                 "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
-                timeout=15, total_timeout=25, connect_timeout=5, read_timeout=15,
+                **request_timeouts,
             )
             if (
                 status == 200
@@ -9265,7 +9363,7 @@ def reconcile_session_create(api, prompt_file, prompt_text, user_message_id, sub
                 or retry_index == 3
             ):
                 break
-            time.sleep(_get_retry_delay(retry_index))
+            _retry_sleep(_get_retry_delay(retry_index))
         if status != 200:
             err = WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
