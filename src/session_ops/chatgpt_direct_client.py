@@ -51,6 +51,7 @@ VALID_EXECUTION_MODES = frozenset(("all", "gateway", "worker"))
 CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS = 0.5
 CHATGPT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS = 60.0
+CHATGPT_WORKER_HEARTBEAT_MAX_FUTURE_SKEW_SECONDS = 5.0
 
 
 class SessionOpsError(RuntimeError):
@@ -604,6 +605,8 @@ class ChatGPTDirectClient:
                             len(alive_harvest_workers),
                         )
         finally:
+            if getattr(self, "execution_mode", "all") != "gateway":
+                self._clear_worker_heartbeat()
             try:
                 self._release_process_lock()
             finally:
@@ -825,7 +828,7 @@ class ChatGPTDirectClient:
                 os.close(child_fd)
         finally:
             os.close(runtime_dir_fd)
-        if self.execution_mode != "gateway":
+        if getattr(self, "execution_mode", "all") != "gateway":
             self._sync_runtime_accounts()
 
     def _sync_runtime_accounts(self):
@@ -2000,7 +2003,7 @@ class ChatGPTDirectClient:
     def _active_accounts(self):
         # The vault is intentionally read-only. Validate cookie/token structure
         # from the runtime mirror; writable state remains under runtime_dir.
-        if self.execution_mode != "gateway":
+        if getattr(self, "execution_mode", "all") != "gateway":
             self._sync_runtime_accounts()
         # Validate the canonical vault paths, not the runtime mirror: runtime
         # credential links intentionally point back to the vault, while the
@@ -6073,21 +6076,22 @@ class ChatGPTDirectClient:
         return dispatched
 
     def _record_worker_heartbeat(self, *, force: bool = False) -> None:
-        if self.execution_mode == "gateway" or self._closed:
-            return
-
-        now_mono = time.monotonic()
         if (
-            not force
-            and self._worker_heartbeat_last_at > 0.0
-            and (
-                now_mono - self._worker_heartbeat_last_at
-                < CHATGPT_WORKER_HEARTBEAT_INTERVAL_SECONDS
-            )
+            getattr(self, "execution_mode", "all") == "gateway"
+            or getattr(self, "_closed", False)
         ):
             return
 
-        self._worker_heartbeat_seq += 1
+        now_mono = time.monotonic()
+        last_at = getattr(self, "_worker_heartbeat_last_at", 0.0)
+        if (
+            not force
+            and last_at > 0.0
+            and now_mono - last_at < CHATGPT_WORKER_HEARTBEAT_INTERVAL_SECONDS
+        ):
+            return
+
+        seq = getattr(self, "_worker_heartbeat_seq", 0) + 1
         try:
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -6101,16 +6105,37 @@ class ChatGPTDirectClient:
                         updated_at = excluded.updated_at
                     """,
                     (
-                        self.execution_mode,
+                        "worker",
                         os.getpid(),
-                        self._worker_heartbeat_seq,
+                        seq,
                         _now(),
                     ),
                 )
+            self._worker_heartbeat_seq = seq
             self._worker_heartbeat_last_at = now_mono
         except Exception:
             logger.warning(
                 "Unable to record ChatGPT worker heartbeat",
+                exc_info=True,
+            )
+
+    def _clear_worker_heartbeat(self) -> None:
+        if getattr(self, "execution_mode", "all") == "gateway":
+            return
+
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """
+                    DELETE FROM chatgpt_worker_heartbeat
+                    WHERE worker_role = 'worker' AND pid = ?
+                    """,
+                    (os.getpid(),),
+                )
+        except Exception:
+            # Heartbeat cleanup must never make graceful shutdown fail.
+            logger.warning(
+                "Unable to clear ChatGPT worker heartbeat during shutdown",
                 exc_info=True,
             )
 
@@ -6124,7 +6149,8 @@ class ChatGPTDirectClient:
                 """
                 SELECT worker_role, pid, loop_seq, updated_at
                 FROM chatgpt_worker_heartbeat
-                WHERE worker_role = 'worker'
+                WHERE worker_role IN ('worker', 'all')
+                ORDER BY updated_at DESC
                 LIMIT 1
                 """
             ).fetchone()
@@ -6140,14 +6166,24 @@ class ChatGPTDirectClient:
             }
 
         updated_at = row["updated_at"]
-        age_seconds: float | None
         try:
-            parsed = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+            parsed = datetime.fromisoformat(
+                str(updated_at).replace("Z", "+00:00")
+            )
             if parsed.tzinfo is None:
                 parsed = parsed.replace(tzinfo=timezone.utc)
             epoch = parsed.astimezone(timezone.utc).timestamp()
-            age_seconds = round(max(0.0, time.time() - epoch), 1)
-            stale = age_seconds > float(stale_after_seconds)
+            delta = time.time() - epoch
+
+            if delta < -CHATGPT_WORKER_HEARTBEAT_MAX_FUTURE_SKEW_SECONDS:
+                age_seconds = round(delta, 1)
+                stale = True
+            elif delta < 0:
+                age_seconds = 0.0
+                stale = False
+            else:
+                age_seconds = round(delta, 1)
+                stale = age_seconds > float(stale_after_seconds)
         except (TypeError, ValueError, OverflowError, OSError):
             age_seconds = None
             stale = True

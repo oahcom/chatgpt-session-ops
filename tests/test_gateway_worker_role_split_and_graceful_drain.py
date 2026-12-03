@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+from datetime import datetime, timezone
 import threading
 import time
 import uuid
@@ -486,3 +488,176 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
         status, body = self._readyz_for_gateway(gateway)
         self.assertEqual(status, 503)
         self.assertIn("worker_stale", body["reasons"])
+
+    def test_role_all_heartbeat_is_visible_to_gateway(self):
+        worker = self.make_client(
+            execution_mode="all",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        worker._record_worker_heartbeat(force=True)
+
+        snapshot = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(snapshot["present"])
+        self.assertFalse(snapshot["stale"])
+        self.assertEqual(snapshot["pid"], os.getpid())
+        self.assertEqual(snapshot["loop_seq"], 1)
+
+        status, body = self._readyz_for_gateway(gateway)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+        self.assertEqual(body["reasons"], [])
+
+    def test_worker_heartbeat_within_future_clock_skew_is_fresh(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        worker._record_worker_heartbeat(force=True)
+
+        now = time.time()
+        future_timestamp = datetime.fromtimestamp(
+            now + 2.0,
+            tz=timezone.utc,
+        ).isoformat()
+
+        with gateway._db_lock, gateway._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_worker_heartbeat
+                SET updated_at = ?
+                WHERE worker_role = 'worker'
+                """,
+                (future_timestamp,),
+            )
+
+        with patch(
+            "src.session_ops.chatgpt_direct_client.time.time",
+            return_value=now,
+        ):
+            snapshot = gateway.worker_heartbeat_snapshot()
+            self.assertTrue(snapshot["present"])
+            self.assertFalse(snapshot["stale"])
+            self.assertEqual(snapshot["age_seconds"], 0.0)
+
+            status, body = self._readyz_for_gateway(gateway)
+
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+        self.assertEqual(body["reasons"], [])
+
+    def test_worker_heartbeat_beyond_future_clock_skew_is_stale(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        worker._record_worker_heartbeat(force=True)
+
+        now = time.time()
+        future_timestamp = datetime.fromtimestamp(
+            now + 30.0,
+            tz=timezone.utc,
+        ).isoformat()
+
+        with gateway._db_lock, gateway._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_worker_heartbeat
+                SET updated_at = ?
+                WHERE worker_role = 'worker'
+                """,
+                (future_timestamp,),
+            )
+
+        with patch(
+            "src.session_ops.chatgpt_direct_client.time.time",
+            return_value=now,
+        ):
+            snapshot = gateway.worker_heartbeat_snapshot()
+            self.assertTrue(snapshot["present"])
+            self.assertTrue(snapshot["stale"])
+            self.assertEqual(snapshot["age_seconds"], -30.0)
+
+            status, body = self._readyz_for_gateway(gateway)
+
+        self.assertEqual(status, 503)
+        self.assertIn("worker_stale", body["reasons"])
+
+    def test_worker_stop_clears_own_heartbeat_but_preserves_other_pid(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+
+        worker._record_worker_heartbeat(force=True)
+        self.assertTrue(gateway.worker_heartbeat_snapshot()["present"])
+
+        worker.stop()
+
+        missing = gateway.worker_heartbeat_snapshot()
+        self.assertFalse(missing["present"])
+        status, body = self._readyz_for_gateway(gateway)
+        self.assertEqual(status, 503)
+        self.assertIn("worker_heartbeat_missing", body["reasons"])
+
+        foreign_pid = os.getpid() + 10000
+        with gateway._db_lock, gateway._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chatgpt_worker_heartbeat (
+                    worker_role, pid, loop_seq, updated_at
+                ) VALUES ('worker', ?, 7, ?)
+                ON CONFLICT(worker_role) DO UPDATE SET
+                    pid = excluded.pid,
+                    loop_seq = excluded.loop_seq,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    foreign_pid,
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+        replacement_worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(replacement_worker.stop)
+
+        # Its shutdown must not delete a row owned by a different PID.
+        replacement_worker.stop()
+
+        preserved = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(preserved["present"])
+        self.assertEqual(preserved["pid"], foreign_pid)
+        self.assertFalse(preserved["stale"])
