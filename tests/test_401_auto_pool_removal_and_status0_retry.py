@@ -276,3 +276,148 @@ class AuthUnavailableAndTransientRetryTests(ClientTestCase):
         self.assertEqual(raised.exception.code, "OUTCOME_UNKNOWN")
         self.assertEqual(raised.exception.status, 404)
         self.assertFalse(raised.exception.retryable)
+
+    def test_reconcile_session_create_status0_uses_authoritative_db_attempts_over_stale_row(self):
+        job_id, row = self._create_job(harvest_attempts=0)
+        stale_row = dict(row)
+        self.assertEqual(stale_row["harvest_attempts"], 0)
+
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET harvest_attempts=? WHERE job_id=?",
+                (CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS, job_id),
+            )
+            conn.commit()
+
+        with self.assertRaises(SessionOpsError) as raised:
+            self._run_reconcile(stale_row, self._mock_reconcile(0))
+
+        self.assertEqual(raised.exception.code, "OUTCOME_UNKNOWN")
+        self.assertEqual(raised.exception.status, 0)
+        self.assertFalse(raised.exception.retryable)
+
+    def test_harvest_session_create_one_atomic_cap_fails_closed_when_db_already_at_max(self):
+        job_id, row = self._create_job(harvest_attempts=0)
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET harvest_attempts=? WHERE job_id=?",
+                (CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS, job_id),
+            )
+            conn.commit()
+
+        with patch.object(
+            self.client,
+            "_reconcile_session_create",
+            return_value={
+                "_harvest_pending": True,
+                "_transient_retry": True,
+                "conversation_id": row["conversation_id"],
+                "account": "acct1",
+            },
+        ):
+            self.client._harvest_session_create_one(
+                row,
+                attempts=CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+                elapsed_seconds=5.0,
+            )
+
+        with self.client._connect() as conn:
+            failed = conn.execute(
+                """SELECT status,error_json,outcome_unknown,harvest_attempts
+                   FROM chatgpt_jobs WHERE job_id=?""",
+                (job_id,),
+            ).fetchone()
+
+        self.assertEqual(
+            failed["harvest_attempts"],
+            CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+        )
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["outcome_unknown"], 1)
+        error = json.loads(failed["error_json"])
+        self.assertEqual(error["code"], "OUTCOME_UNKNOWN")
+        self.assertFalse(error["retryable"])
+
+    def test_harvest_one_401_notification_error_preserves_terminal_failure(self):
+        conv_id = str(uuid.uuid4())
+        self.client._store_owner(conv_id, "t1", "p1", "acct1")
+        with (
+            patch.object(self.client._executor, "submit"),
+            patch.object(
+                self.client._cli,
+                "discover_configured_accounts",
+                return_value=["acct1"],
+            ),
+        ):
+            admitted = self.client.enqueue(
+                principal_id="p1",
+                tenant_id="t1",
+                operation="session.send",
+                arguments={
+                    "account": "acct1",
+                    "prompt": "durable prompt",
+                    "conversation_id": conv_id,
+                },
+                idempotency_key="k-" + uuid.uuid4().hex,
+            )
+        job_id = admitted["job_id"]
+        now_iso = self._now_iso()
+        with self.client._connect() as conn:
+            conn.execute(
+                """UPDATE chatgpt_jobs
+                   SET status='running', phase='harvesting',
+                       resolved_account='acct1', conversation_id=?,
+                       submitted_at=?, harvest_attempts=0,
+                       harvest_after='2999-01-01T00:00:00Z'
+                   WHERE job_id=?""",
+                (conv_id, now_iso, job_id),
+            )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+
+        api = Mock()
+        api.live_tail_once.return_value = (None, None, 401, "unauthorized")
+        with (
+            patch.object(self.client._cli, "ChatGPTAPI", return_value=api),
+            patch.object(
+                self.client,
+                "_notify_events_dispatcher",
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            self.client._harvest_one(row)
+
+        self.assertEqual(
+            self.client._account_health("acct1")[0],
+            "auth_unavailable",
+        )
+        with self.client._connect() as conn:
+            failed = conn.execute(
+                "SELECT status,error_json FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+
+        self.assertEqual(failed["status"], "failed")
+        error = json.loads(failed["error_json"])
+        self.assertEqual(error["code"], "UNAUTHENTICATED")
+        self.assertFalse(error["retryable"])
+
+    def test_mark_account_auth_unavailable_db_failure_fails_closed(self):
+        with patch.object(
+            self.client,
+            "_connect",
+            side_effect=RuntimeError("db down"),
+        ):
+            self.assertFalse(
+                self.client._mark_account_auth_unavailable("acct1", "401")
+            )
+
+        self.assertTrue(self.client._quarantine_storage_failed)
+        self.assertIn("acct1", self.client._emergency_unavailable_accounts)
+        with self.assertRaises(SessionOpsError) as raised:
+            self.client._active_accounts()
+
+        self.assertEqual(raised.exception.code, "DEPENDENCY_UNAVAILABLE")
