@@ -41,6 +41,8 @@ from src.session_ops.reconciliation import (
 
 _LOGGER = logging.getLogger("so-mcp.chatgpt-direct")
 
+CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS = 5
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = "", *, retryable: bool = False, status=None):
@@ -1600,31 +1602,10 @@ class ChatGPTDirectClient:
             finally:
                 os.close(directory_fd)
 
-    def _mark_account_auth_unavailable(self, account: str, reason: str) -> None:
-        if not account or not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
-            return
-        with self._db_lock, self._connect() as conn:
-            conn.execute(
-                """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
-                   VALUES(?, 'auth_unavailable', ?, ?)
-                   ON CONFLICT(account) DO UPDATE SET
-                       state=CASE WHEN chatgpt_account_health.state='operator_disabled' THEN chatgpt_account_health.state ELSE excluded.state END,
-                       reason=CASE WHEN chatgpt_account_health.state='operator_disabled' THEN chatgpt_account_health.reason ELSE excluded.reason END,
-                       updated_at=excluded.updated_at""",
-                (account, reason, _now()),
-            )
-        logger.warning("chatgpt_account_marked_auth_unavailable account=%s reason=%s", account, reason)
-
-    def _account_health(self, account: str) -> tuple[str, str]:
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT state, reason FROM chatgpt_account_health WHERE account=?",
-                (account,),
-            ).fetchone()
-        return (row["state"], row["reason"]) if row else ("active", "")
-
     def _mark_account_auth_unavailable(self, account: str, reason: str) -> bool:
         """Durably exclude an account after an authoritative upstream 401."""
+        if not account or not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
+            return False
         updated_at = _now()
         try:
             with self._db_lock, self._connect() as conn:
@@ -1639,6 +1620,11 @@ class ChatGPTDirectClient:
                            updated_at=excluded.updated_at""",
                     (account, reason, updated_at),
                 )
+            logger.warning(
+                "chatgpt_account_marked_auth_unavailable account=%s reason=%s",
+                account,
+                reason,
+            )
             return True
         except Exception:
             # A 401 is authoritative. If the durable health transition cannot
@@ -1656,6 +1642,14 @@ class ChatGPTDirectClient:
                 flush=True,
             )
             return False
+
+    def _account_health(self, account: str) -> tuple[str, str]:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT state, reason FROM chatgpt_account_health WHERE account=?",
+                (account,),
+            ).fetchone()
+        return (row["state"], row["reason"]) if row else ("active", "")
 
     def _retry_after_seconds(self, api, body=None) -> float:
         retry_after = getattr(api, "_retry_after", None)
@@ -3455,17 +3449,64 @@ class ChatGPTDirectClient:
                         harvest_after = self._format_harvest_after(target_epoch)
                     else:
                         harvest_after = now_ts
-                with self._db_lock, self._connect() as conn:
-                    conn.execute(
-                        """UPDATE chatgpt_jobs
-                           SET phase='harvesting',
-                               conversation_id=COALESCE(?, conversation_id),
-                               resolved_account=?,
-                               submitted_at=?,
-                               harvest_after=?
-                           WHERE job_id=? AND status='running'""",
-                        (ack_conv_id, ack_account, now_ts, harvest_after, job_id),
-                    )
+                if result.get("_transient_retry"):
+                    with self._db_lock, self._connect() as conn:
+                        cur = conn.execute(
+                            """UPDATE chatgpt_jobs
+                               SET phase='harvesting',
+                                   conversation_id=COALESCE(?, conversation_id),
+                                   resolved_account=?,
+                                   submitted_at=?,
+                                   harvest_after=?,
+                                   harvest_attempts=COALESCE(harvest_attempts, 0) + 1
+                               WHERE job_id=?
+                                 AND status='running'
+                                 AND COALESCE(harvest_attempts, 0) < ?""",
+                            (
+                                ack_conv_id,
+                                ack_account,
+                                now_ts,
+                                harvest_after,
+                                job_id,
+                                CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+                            ),
+                        )
+                    if cur.rowcount == 0:
+                        self._record_job_failure_with_busy_retry(
+                            job_id,
+                            "OUTCOME_UNKNOWN",
+                            unknown=True,
+                            retryable=False,
+                            attempt_id=(
+                                row["active_attempt_id"]
+                                if row["operation"] == "session.create"
+                                else None
+                            ),
+                        )
+                        for notify in (
+                            self._notify_events_dispatcher,
+                            self._notify_job_waiters,
+                        ):
+                            try:
+                                notify()
+                            except Exception:
+                                logger.exception(
+                                    "chatgpt_harvest_notify_error job_id=%s",
+                                    job_id,
+                                )
+                        return
+                else:
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            """UPDATE chatgpt_jobs
+                               SET phase='harvesting',
+                                   conversation_id=COALESCE(?, conversation_id),
+                                   resolved_account=?,
+                                   submitted_at=?,
+                                   harvest_after=?
+                               WHERE job_id=? AND status='running'""",
+                            (ack_conv_id, ack_account, now_ts, harvest_after, job_id),
+                        )
                 self._harvest_wakeup.set()
                 logger.info(
                     "chatgpt_job_submitted_for_harvest job_id=%s op=%s account=%s conv_id=%s",
@@ -4457,7 +4498,41 @@ class ChatGPTDirectClient:
         except SessionOpsError:
             raise
         except Exception as exc:
-            if getattr(exc, "status", None) == 429:
+            status = getattr(exc, "status", None)
+            if status == 401:
+                self._mark_account_auth_unavailable(
+                    account,
+                    "session.create GET reconciliation upstream HTTP 401; credentials rejected",
+                )
+            if status == 0 and self.enable_async_harvest and reconcile_lease is None:
+                with self._connect() as conn:
+                    db_row = conn.execute(
+                        "SELECT harvest_attempts FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                harvest_attempts = (
+                    int(db_row["harvest_attempts"] or 0)
+                    if db_row is not None
+                    else 0
+                )
+                if harvest_attempts < CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS:
+                    logger.warning(
+                        "chatgpt_create_reconcile_transient_retry job_id=%s account=%s conv_id=%s status=0 attempt=%d/%d exc_type=%s detail=%s",
+                        job_id,
+                        account,
+                        conversation_id or "-",
+                        harvest_attempts + 1,
+                        CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return {
+                        "_harvest_pending": True,
+                        "_transient_retry": True,
+                        "conversation_id": conversation_id,
+                        "account": account,
+                    }
+            if status == 429:
                 _cooldown_until, cooldown_seconds = self._record_harvest_rate_limit(
                     account, getattr(exc, "retry_after", None)
                 )
@@ -4480,7 +4555,7 @@ class ChatGPTDirectClient:
                 job_id,
                 account,
                 conversation_id or "-",
-                getattr(exc, "status", None),
+                status,
                 type(exc).__name__,
                 exc,
             )
@@ -4488,7 +4563,7 @@ class ChatGPTDirectClient:
                 "OUTCOME_UNKNOWN",
                 "session.create GET-only reconciliation failed",
                 retryable=False,
-                status=getattr(exc, "status", None),
+                status=status,
             ) from exc
         finally:
             session = getattr(api, "session", None) if api is not None else None
@@ -5841,6 +5916,7 @@ class ChatGPTDirectClient:
             deferred_cooldown_until = None
             deferred_pacing_until = None
             rate_limit_result = None
+            auth_failed = False
             with self._get_harvest_get_lock(account):
                 cooldown_until = self._get_harvest_cooldown_until(account)
                 if cooldown_until > time.time():
@@ -5867,6 +5943,39 @@ class ChatGPTDirectClient:
                             self._clear_harvest_rate_limit_strikes(
                                 account, rate_limit_gen
                             )
+                        elif status == 401:
+                            auth_failed = True
+
+            if auth_failed:
+                self._mark_account_auth_unavailable(
+                    account,
+                    "ChatGPT harvest GET upstream HTTP 401; credentials rejected",
+                )
+                logger.warning(
+                    "chatgpt_harvest_auth_failed job_id=%s account=%s conv_id=%s",
+                    job_id,
+                    account,
+                    conversation_id,
+                )
+                self._record_job_failure_with_busy_retry(
+                    job_id,
+                    "UNAUTHENTICATED",
+                    unknown=False,
+                    retryable=False,
+                    attempt_id=row["active_attempt_id"] if is_session_create else None,
+                )
+                for notify in (
+                    self._notify_events_dispatcher,
+                    self._notify_job_waiters,
+                ):
+                    try:
+                        notify()
+                    except Exception:
+                        logger.exception(
+                            "chatgpt_harvest_notify_error job_id=%s",
+                            job_id,
+                        )
+                return
 
             if deferred_cooldown_until is not None:
                 next_ts = self._format_harvest_after(
@@ -5995,23 +6104,65 @@ class ChatGPTDirectClient:
             )
             if isinstance(result, dict) and result.get("_harvest_pending"):
                 cooldown_until = self._get_harvest_cooldown_until(account)
-                if cooldown_until > time.time():
-                    next_ts = self._format_harvest_after(
-                        cooldown_until + self._jitter_fn(0.5, 3.0)
-                    )
-                else:
+                if result.get("_transient_retry"):
                     backoff_s = self._compute_harvest_backoff_seconds(
-                        attempts, elapsed_seconds
+                        attempts, elapsed_seconds, is_error=True
                     )
-                    next_ts = self._format_harvest_after(time.time() + backoff_s)
-                next_epoch = datetime.fromisoformat(next_ts.replace("Z", "+00:00")).timestamp()
-                if cooldown_until > 0:
-                    next_ts = self._format_harvest_after(max(next_epoch, cooldown_until) + self._jitter_fn(0.5, 3.0))
-                with self._db_lock, self._connect() as conn:
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
-                        (next_ts, job_id),
-                    )
+                    next_epoch = time.time() + backoff_s
+                    if cooldown_until > next_epoch:
+                        next_epoch = cooldown_until + self._jitter_fn(0.5, 3.0)
+                    next_ts = self._format_harvest_after(next_epoch)
+                    with self._db_lock, self._connect() as conn:
+                        cur = conn.execute(
+                            """UPDATE chatgpt_jobs
+                               SET harvest_attempts=COALESCE(harvest_attempts, 0) + 1,
+                                   harvest_after=?
+                               WHERE job_id=?
+                                 AND status='running'
+                                 AND COALESCE(harvest_attempts, 0) < ?""",
+                            (
+                                next_ts,
+                                job_id,
+                                CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+                            ),
+                        )
+                    if cur.rowcount == 0:
+                        self._record_job_failure_with_busy_retry(
+                            job_id,
+                            "OUTCOME_UNKNOWN",
+                            unknown=True,
+                            retryable=False,
+                            attempt_id=attempt_id,
+                        )
+                        for notify in (
+                            self._notify_events_dispatcher,
+                            self._notify_job_waiters,
+                        ):
+                            try:
+                                notify()
+                            except Exception:
+                                logger.exception(
+                                    "chatgpt_harvest_notify_error job_id=%s",
+                                    job_id,
+                                )
+                else:
+                    if cooldown_until > time.time():
+                        next_ts = self._format_harvest_after(
+                            cooldown_until + self._jitter_fn(0.5, 3.0)
+                        )
+                    else:
+                        backoff_s = self._compute_harvest_backoff_seconds(
+                            attempts, elapsed_seconds
+                        )
+                        next_ts = self._format_harvest_after(time.time() + backoff_s)
+                    next_epoch = datetime.fromisoformat(next_ts.replace("Z", "+00:00")).timestamp()
+                    if cooldown_until > 0:
+                        next_ts = self._format_harvest_after(max(next_epoch, cooldown_until) + self._jitter_fn(0.5, 3.0))
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
+                            (next_ts, job_id),
+                        )
                 return
             final_conv_id = result.get("conversation_id") or conversation_id
             final_account = result.get("account") or account
@@ -6349,14 +6500,14 @@ class ChatGPTDirectClient:
                     account = create_result.get("account")
                     terminal_cause = create_result.get("terminal_cause")
                     outcomes = create_result.get("outcomes") or {}
-                    if terminal_cause == "RECONCILE_PENDING":
-                        return {"_reconcile_pending": True, "user_message_id": None, "http_status": 200}
                     for failed_account in active:
                         if outcomes.get(failed_account) == 401:
                             self._mark_account_auth_unavailable(
                                 failed_account,
                                 "ChatGPT session.create upstream HTTP 401; credentials rejected",
                             )
+                    if terminal_cause == "RECONCILE_PENDING":
+                        return {"_reconcile_pending": True, "user_message_id": None, "http_status": 200}
                     if terminal_cause == "SUCCESS":
                         if (
                             not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
