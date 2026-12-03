@@ -4353,7 +4353,6 @@ class ChatGPTDirectClient:
                     options = {
                         name: value for name, value in (
                             ("retry_429", False),
-                            ("max_probe_seconds", 25.0),
                             ("candidate_pacing_seconds", 0.25),
                         )
                         if name in params or accepts_kwargs
