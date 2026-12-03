@@ -608,7 +608,11 @@ class ChatGPTDirectClient:
             if getattr(self, "execution_mode", "all") != "gateway":
                 self._clear_worker_heartbeat()
             try:
-                self._release_process_lock()
+                # A timed-out worker may still have live threads using the
+                # database. Keep its process lock until process exit so a
+                # replacement Worker cannot start concurrently.
+                if not getattr(self, "_shutdown_timed_out", False):
+                    self._release_process_lock()
             finally:
                 try:
                     self._release_process_cli_owner()
@@ -1149,6 +1153,12 @@ class ChatGPTDirectClient:
                     health_migrated INTEGER NOT NULL
                 );
             """)
+            # Schema setup is required in every role. Gateway must not run
+            # versioned migrations or mutate existing job/receipt state.
+            ensure_reconciliation_schema(conn)
+            if getattr(self, "execution_mode", "all") == "gateway":
+                return
+
             # Versioned append-only session.create Attempt migration.
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version not in (0, 1):
@@ -1430,7 +1440,6 @@ class ChatGPTDirectClient:
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (finalized["job_id"], finalized["prompt_path"]),
                     )
-            ensure_reconciliation_schema(conn)
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='failed' AND operation='session.create' "

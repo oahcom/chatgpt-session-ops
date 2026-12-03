@@ -3032,6 +3032,23 @@ class MCPToolService:
         }
 
 
+READ_ONLY_TOOLS = frozenset({
+    "work_item.get",
+    "work_item.list",
+    "work_item.activity.list",
+    "work_item.spec.get",
+    "session.list",
+    "session.context",
+    "session.deliverability",
+    "session.rotation.get",
+    "chatgpt.session.list",
+    "chatgpt.session.read",
+    "chatgpt.job.get",
+    "chatgpt.job.wait",
+    "chatgpt.events.list",
+})
+
+
 def build_mcp_server(
     service: MCPToolService,
     token_provider: JWTVerifier,
@@ -3075,14 +3092,38 @@ def build_mcp_server(
     challenge_scope = MCP_BEARER_CHALLENGE_SCOPE
 
     async def on_list_tools(ctx: Any, params: Any) -> Any:
-        tools = [
-            types.Tool(
-                name=name,
-                description=TOOL_DESCRIPTIONS[name],
-                input_schema=TOOL_SCHEMAS[name],
-            )
-            for name in service.list_tool_names()
-        ]
+        tool_annotations_type = getattr(types, "ToolAnnotations", None)
+        tools = []
+
+        for name in service.list_tool_names():
+            tool_kwargs: dict[str, Any] = {
+                "name": name,
+                "description": TOOL_DESCRIPTIONS[name],
+                "input_schema": TOOL_SCHEMAS[name],
+            }
+
+            if tool_annotations_type is not None:
+                if name in READ_ONLY_TOOLS:
+                    tool_kwargs["annotations"] = tool_annotations_type(
+                        readOnlyHint=True,
+                        destructiveHint=False,
+                        idempotentHint=True,
+                        openWorldHint=False,
+                    )
+                else:
+                    tool_kwargs["annotations"] = tool_annotations_type(
+                        readOnlyHint=False,
+                        destructiveHint=False,
+                        openWorldHint=(
+                            name in (
+                                "chatgpt.session.create",
+                                "chatgpt.session.send",
+                                "work_item.submit",
+                            )
+                        ),
+                    )
+
+            tools.append(types.Tool(**tool_kwargs))
 
         return types.ListToolsResult(tools=tools)
 
