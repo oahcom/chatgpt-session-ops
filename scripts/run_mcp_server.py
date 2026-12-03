@@ -54,6 +54,22 @@ DEFAULT_UVICORN_KEEP_ALIVE_SEC = 75
 STATELESS_HTTP_ENV = "SO_MCP_STATELESS_HTTP"
 DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC = 5.0
 
+SERVICE_ROLE_ENV = "SO_MCP_ROLE"
+VALID_SERVICE_ROLES = frozenset(("all", "gateway", "worker"))
+
+
+def load_service_role(override: Optional[str] = None) -> str:
+    role = override
+    if role is None:
+        role = os.environ.get(SERVICE_ROLE_ENV, "all")
+    role = str(role).strip().lower()
+    if role not in VALID_SERVICE_ROLES:
+        raise RuntimeError(
+            f"Invalid service role {role!r}; expected one of "
+            f"{sorted(VALID_SERVICE_ROLES)}"
+        )
+    return role
+
 #: The only keys a principal-directory entry may carry.
 PRINCIPAL_DIRECTORY_FIELDS = frozenset({"principal_id", "tenant_id", "enabled"})
 
@@ -473,6 +489,10 @@ def load_config() -> dict[str, Any]:
         "memory_adapter_command": memory_adapter_command,
     }
 
+    raw_role = os.environ.get(SERVICE_ROLE_ENV)
+    if raw_role is not None and raw_role.strip():
+        config["role"] = load_service_role(raw_role)
+
     # Only present when SO_MCP_PRINCIPAL_DIRECTORY is set, so the unset case
     # stays byte-identical to the deny-all default.
     principal_directory = load_principal_directory()
@@ -639,6 +659,11 @@ class DeploymentASGI:
             {"status": "ok"},
             separators=(",", ":"),
         ).encode("utf-8")
+        self._draining = False
+        self._draining_body = json.dumps(
+            {"status": "draining"},
+            separators=(",", ":"),
+        ).encode("utf-8")
 
         self._metadata_body = json.dumps(
             {
@@ -699,7 +724,7 @@ class DeploymentASGI:
         task.stop()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") == "lifespan" and self.background_tasks:
+        if scope.get("type") == "lifespan":
             started_tasks: list[Any] = []
             stop_attempted_tasks: set[int] = set()
 
@@ -710,6 +735,7 @@ class DeploymentASGI:
                         task.start()
                         started_tasks.append(task)
                 elif message.get("type") == "lifespan.shutdown":
+                    self._draining = True
                     for task in reversed(started_tasks):
                         task_id = id(task)
                         if task_id in stop_attempted_tasks:
@@ -721,6 +747,7 @@ class DeploymentASGI:
             try:
                 await self.inner(scope, receive_with_task_lifecycle, send)
             finally:
+                self._draining = True
                 for task in reversed(started_tasks):
                     task_id = id(task)
                     if task_id not in stop_attempted_tasks:
@@ -739,12 +766,21 @@ class DeploymentASGI:
             await self._respond(
                 scope,
                 send,
-                200,
-                self._health_body,
+                503 if self._draining else 200,
+                self._draining_body if self._draining else self._health_body,
             )
             return
 
         if path == "/readyz" and method in ("GET", "HEAD"):
+            if self._draining:
+                await self._respond(
+                    scope,
+                    send,
+                    503,
+                    self._draining_body,
+                )
+                return
+
             if self.readiness_snapshot is None:
                 readiness = {"status": "ready", "events": {"enabled": False}}
                 status_code = 200
@@ -761,14 +797,15 @@ class DeploymentASGI:
                         if isinstance(last_loop_at, (int, float)) else None
                     )
                     reasons = []
-                    if not running:
-                        reasons.append("dispatcher_stopped")
-                    if int(dispatcher.get("consecutive_errors", 0) or 0) > 0:
-                        reasons.append("dispatcher_errors")
-                    if loop_age is not None and loop_age > 60:
-                        reasons.append("dispatcher_stale")
-                    if loop_age is None and int(outbox.get("pending", 0) or 0) > 0:
-                        reasons.append("dispatcher_not_progressing")
+                    if event_snapshot.get("role") != "gateway":
+                        if not running:
+                            reasons.append("dispatcher_stopped")
+                        if int(dispatcher.get("consecutive_errors", 0) or 0) > 0:
+                            reasons.append("dispatcher_errors")
+                        if loop_age is not None and loop_age > 60:
+                            reasons.append("dispatcher_stale")
+                        if loop_age is None and int(outbox.get("pending", 0) or 0) > 0:
+                            reasons.append("dispatcher_not_progressing")
                     if int(outbox.get("oldest_pending_age_seconds", 0) or 0) > 120:
                         reasons.append("old_pending_deliveries")
                     if int(outbox.get("retry_exhausted", 0) or 0) > 0:
@@ -869,6 +906,11 @@ def create_application(
     session_ops: Any = None,
 ) -> Any:
     """Initialize the canonical DB, direct ChatGPT client, and optional Events."""
+    role = load_service_role(config.get("role"))
+    if role == "worker":
+        raise RuntimeError(
+            "create_application cannot be called with role='worker'; use run_worker()"
+        )
     database_value = str(config["database_path"])
     events_key_file = os.environ.get(EVENTS_KEY_FILE_ENV, "").strip()
     events_db_path = os.environ.get(EVENTS_DB_ENV, "").strip()
@@ -937,7 +979,9 @@ def create_application(
 
     if session_ops is None:
         session_ops = ChatGPTDirectClient.from_env(
-            store.database_path, events_store=events_store
+            store.database_path,
+            events_store=events_store,
+            execution_mode=role,
         )
     logging.getLogger("so-mcp").info(
         "ChatGPT session engine: in-process repository adapter"
@@ -954,13 +998,22 @@ def create_application(
     if isinstance(session_ops, ChatGPTDirectClient):
         background_tasks.append(session_ops)
 
-    reconciler = ExecutionUnknownReconciler(store.connection_factory())
-    reconcile_sweeper = ExecutionReconcileSweeper(reconciler)
-    background_tasks.append(reconcile_sweeper)
-
     readiness_snapshot = None
+    reconciler = None
+    reconcile_sweeper = None
 
-    if events_store is not None:
+    if role == "all":
+        reconciler = ExecutionUnknownReconciler(store.connection_factory())
+        reconcile_sweeper = ExecutionReconcileSweeper(reconciler)
+        background_tasks.append(reconcile_sweeper)
+
+    if role == "gateway" and events_store is not None:
+        readiness_snapshot = lambda: {
+            "role": "gateway",
+            "store": events_store.health_snapshot(),
+        }
+
+    if events_store is not None and role == "all":
 
         def authorize_event(
             *,
@@ -1065,7 +1118,176 @@ def create_application(
     )
 
 
+def run_worker(
+    config: dict[str, Any],
+    *,
+    stop_event: Any = None,
+    session_ops: Any = None,
+) -> None:
+    import signal
+    import threading
+
+    role = load_service_role(config.get("role", "worker"))
+    if role != "worker":
+        raise RuntimeError("run_worker requires role='worker'")
+
+    database_value = str(config["database_path"])
+    events_key_file = os.environ.get(EVENTS_KEY_FILE_ENV, "").strip()
+    events_db_path = os.environ.get(EVENTS_DB_ENV, "").strip()
+    if events_db_path and not events_key_file:
+        raise RuntimeError(EVENTS_DB_ENV + " requires " + EVENTS_KEY_FILE_ENV)
+    if database_value == ":memory:" and events_key_file:
+        raise RuntimeError("MCP Events requires a file-backed WorkItem database")
+    database_path = (
+        Path(database_value)
+        if database_value == ":memory:"
+        else Path(os.path.abspath(os.path.expanduser(database_value)))
+    )
+    if events_db_path and not Path(events_db_path).is_absolute():
+        raise RuntimeError(EVENTS_DB_ENV + " must be an absolute path")
+
+    events_store = None
+    if events_key_file:
+        encryption_key = _load_events_encryption_key(events_key_file)
+        if (
+            events_db_path
+            and Path(os.path.abspath(os.path.expanduser(events_db_path)))
+            != database_path
+        ):
+            raise RuntimeError(
+                EVENTS_DB_ENV
+                + " must use the WorkItem database for atomic completion events"
+            )
+        events_store = MCPEventsStore(
+            str(database_path), encryption_key=encryption_key
+        )
+
+    store = SecureWorkItemStore(
+        database_path,
+        principal_directory=config.get("principal_directory"),
+        completion_event_publisher=(
+            events_store.publish_work_item_terminal_in_transaction
+            if events_store is not None
+            else None
+        ),
+        completion_event_notifier=(
+            events_store.notify_dispatcher if events_store is not None else None
+        ),
+    )
+    store.initialize()
+
+    if session_ops is None:
+        session_ops = ChatGPTDirectClient.from_env(
+            store.database_path,
+            events_store=events_store,
+            execution_mode="worker",
+        )
+
+    reconcile_sweeper = ExecutionReconcileSweeper(
+        ExecutionUnknownReconciler(store.connection_factory())
+    )
+    tasks: list[Any] = []
+    if isinstance(session_ops, ChatGPTDirectClient):
+        tasks.append(session_ops)
+    tasks.append(reconcile_sweeper)
+
+    if events_store is not None:
+        def authorize_event(
+            *,
+            tenant_id: str,
+            principal_id: str,
+            event_name: str,
+            job_id: str | None,
+            work_item_id: str | None,
+            event_data: dict[str, Any],
+        ) -> bool:
+            return _authorize_event_resource(
+                store,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                event_name=event_name,
+                job_id=job_id,
+                work_item_id=work_item_id,
+                event_data=event_data,
+            )
+
+        consumer = None
+        event_reconciler = None
+        if isinstance(session_ops, ChatGPTDirectClient):
+            from src.session_ops.event_reconciler import EventReconciler
+
+            class _WorkerEnqueueBridge:
+                def __init__(self, client: ChatGPTDirectClient) -> None:
+                    self.client = client
+
+                def enqueue_locked(self, conn, *, created_prompt_paths, **kwargs):
+                    with self.client._db_lock:
+                        return self.client._enqueue_locked(
+                            conn,
+                            created_prompt_paths=created_prompt_paths,
+                            **kwargs,
+                        )
+
+                def on_commit(self, job_ids: list[str]) -> None:
+                    for job_id in job_ids:
+                        self.client._dispatch_queued_work_item_job(job_id)
+                    if job_ids:
+                        self.client._notify_job_waiters()
+
+                def cleanup_prompt_paths(self, conn, prompt_paths: list[str]) -> None:
+                    _cleanup_event_consumer_prompt_paths(self.client, conn, prompt_paths)
+
+                def on_rollback(self, prompt_paths: list[str]) -> None:
+                    try:
+                        _rollback_event_consumer_prompt_paths(self.client, prompt_paths)
+                    except Exception as exc:
+                        logging.getLogger("so-mcp").error(
+                            "event_consumer_rollback_prompt_cleanup_failed error=%s",
+                            type(exc).__name__,
+                        )
+
+            events_store.set_enqueue_bridge(_WorkerEnqueueBridge(session_ops))
+            consumer = events_store.consume_pending
+            event_reconciler = EventReconciler(session_ops).reconcile_pending
+
+        dispatcher = MCPEventDispatcher(
+            events_store,
+            authorize=authorize_event,
+            consumer=consumer,
+            reconciler=event_reconciler,
+        )
+        tasks.append(dispatcher)
+
+    if stop_event is None:
+        stop_event = threading.Event()
+
+        def request_stop(signum, frame):
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+
+    started_tasks: list[Any] = []
+    try:
+        for task in tasks:
+            task.start()
+            started_tasks.append(task)
+        stop_event.wait()
+    finally:
+        for task in reversed(started_tasks):
+            try:
+                stop_parameters = inspect.signature(task.stop).parameters
+            except (TypeError, ValueError):
+                stop_parameters = {}
+            if "wait_timeout" in stop_parameters:
+                task.stop(wait_timeout=DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC)
+            else:
+                task.stop()
+
+
 def main() -> None:
+    import argparse
+
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
@@ -1075,7 +1297,24 @@ def main() -> None:
     logger = logging.getLogger("so-mcp")
 
     try:
+        parser = argparse.ArgumentParser()
+        parser.add_argument(
+            "--role",
+            choices=("all", "gateway", "worker"),
+            default=None,
+        )
+        args, _ = parser.parse_known_args()
         config = load_config()
+        role = load_service_role(
+            args.role if args.role is not None else config.get("role")
+        )
+        if args.role is not None:
+            config["role"] = role
+
+        if role == "worker":
+            run_worker(config)
+            return
+
         app = create_application(config)
     except Exception:
         logger.exception("Session Ops MCP startup failed")

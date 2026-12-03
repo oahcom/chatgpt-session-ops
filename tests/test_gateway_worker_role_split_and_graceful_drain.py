@@ -1,0 +1,372 @@
+import asyncio
+import json
+import threading
+import time
+import uuid
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from scripts.run_mcp_server import (
+    DeploymentASGI,
+    load_service_role,
+)
+from tests.test_so_mcp_p2_speed import ClientTestCase
+
+
+class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
+    def _seed_acct1(self):
+        account_dir = self.accounts / "acct1"
+        account_dir.mkdir(parents=True, exist_ok=True)
+        (account_dir / "access_token.txt").write_text(
+            "test-access-token",
+            encoding="utf-8",
+        )
+        (account_dir / "cookies.json").write_text(
+            "{}",
+            encoding="utf-8",
+        )
+
+    def test_wait_jobs_returns_gracefully_with_cursor_on_stop(self):
+        client = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(client.stop)
+
+        principal_id = "graceful-stop-principal"
+        tenant_id = "graceful-stop-tenant"
+
+        execute_patch = patch.object(
+            client,
+            "_execute_job",
+            return_value=None,
+        )
+        execute_patch.start()
+        self.addCleanup(execute_patch.stop)
+
+        accounts_patch = patch.object(
+            client,
+            "_active_accounts",
+            return_value=["acct1"],
+        )
+        accounts_patch.start()
+        self.addCleanup(accounts_patch.stop)
+
+        result = client.enqueue(
+            principal_id=principal_id,
+            tenant_id=tenant_id,
+            operation="session.create",
+            arguments={},
+            idempotency_key=str(uuid.uuid4()),
+        )
+        job_id = result["job_id"]
+
+        outcome = {}
+
+        def wait():
+            started_at = time.monotonic()
+            try:
+                outcome["result"] = client.wait_jobs(
+                    principal_id=principal_id,
+                    tenant_id=tenant_id,
+                    job_ids=[job_id],
+                    timeout_seconds=60,
+                )
+            except Exception as exc:
+                outcome["error"] = exc
+            finally:
+                outcome["elapsed"] = time.monotonic() - started_at
+
+        thread = threading.Thread(target=wait, daemon=True)
+        thread.start()
+
+        time.sleep(0.1)
+        client.stop()
+        thread.join(timeout=2)
+
+        assert not thread.is_alive()
+        assert "error" not in outcome, outcome.get("error")
+        assert outcome["elapsed"] < 1.0
+
+        response = outcome["result"]
+        assert response["timed_out"] is True
+        assert response["wait_cursor"]
+        assert response["next_poll_after_ms"] == 1000
+
+    def test_deployment_asgi_healthz_and_readyz_return_503_when_draining(self):
+        class BackgroundTask:
+            def __init__(self):
+                self.started = False
+                self.stopped = False
+
+            def start(self):
+                self.started = True
+
+            def stop(self, wait_timeout=None):
+                self.stopped = True
+
+        task = BackgroundTask()
+
+        async def inner(scope, receive, send):
+            if scope["type"] == "lifespan":
+                while True:
+                    message = await receive()
+                    if message["type"] == "lifespan.startup":
+                        await send({"type": "lifespan.startup.complete"})
+                    elif message["type"] == "lifespan.shutdown":
+                        await send({"type": "lifespan.shutdown.complete"})
+                        return
+            else:
+                await receive()
+
+        app = DeploymentASGI(
+            inner,
+            issuer="https://issuer.example",
+            audience="https://so-mcp.example/so-mcp",
+            background_tasks=[task],
+            readiness_snapshot=lambda: {
+                "role": "gateway",
+                "store": {
+                    "outbox": {
+                        "pending": 0,
+                        "oldest_pending_age_seconds": 0,
+                        "retry_exhausted": 0,
+                    }
+                },
+            },
+        )
+
+        async def exercise():
+            lifespan_messages = iter(
+                [
+                    {"type": "lifespan.startup"},
+                    {"type": "lifespan.shutdown"},
+                ]
+            )
+            lifespan_responses = []
+
+            async def lifespan_receive():
+                return next(lifespan_messages)
+
+            async def lifespan_send(message):
+                lifespan_responses.append(message)
+
+            await app(
+                {"type": "lifespan"},
+                lifespan_receive,
+                lifespan_send,
+            )
+
+            assert task.started
+            assert task.stopped
+            assert app._draining is True
+
+            async def request(path):
+                messages = []
+
+                async def receive():
+                    return {
+                        "type": "http.request",
+                        "body": b"",
+                        "more_body": False,
+                    }
+
+                async def send(message):
+                    messages.append(message)
+
+                await app(
+                    {
+                        "type": "http",
+                        "method": "GET",
+                        "path": path,
+                        "headers": [],
+                        "query_string": b"",
+                        "server": ("localhost", 8000),
+                        "scheme": "http",
+                    },
+                    receive,
+                    send,
+                )
+                return messages
+
+            for path in ("/healthz", "/readyz"):
+                messages = await request(path)
+                assert messages[0]["status"] == 503
+                assert json.loads(messages[1]["body"]) == {
+                    "status": "draining"
+                }
+
+        asyncio.run(exercise())
+
+    def test_gateway_and_worker_coexist_on_same_db_and_runtime_dir_and_process_queued_job(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+
+        self.addCleanup(worker.stop)
+        self.addCleanup(gateway.stop)
+
+        assert gateway._executor is None
+        assert not gateway._process_cli_owner_acquired
+
+        principal_id = "coexist-principal"
+        tenant_id = "coexist-tenant"
+
+        accounts_patch = patch.object(
+            gateway,
+            "_active_accounts",
+            return_value=["acct1"],
+        )
+        accounts_patch.start()
+        self.addCleanup(accounts_patch.stop)
+
+        result = gateway.enqueue(
+            principal_id=principal_id,
+            tenant_id=tenant_id,
+            operation="session.create",
+            arguments={},
+            idempotency_key=str(uuid.uuid4()),
+        )
+        job_id = result["job_id"]
+
+        with gateway._connect() as conn:
+            row = conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+
+        assert row is not None
+        assert row["status"] == "queued"
+
+        submitted = []
+        submitted_event = threading.Event()
+
+        def execute_job(candidate_job_id, *args, **kwargs):
+            submitted.append(candidate_job_id)
+            submitted_event.set()
+
+        execute_patch = patch.object(
+            worker,
+            "_execute_job",
+            side_effect=execute_job,
+        )
+        execute_patch.start()
+        self.addCleanup(execute_patch.stop)
+
+        dispatched = worker._dispatch_queued_jobs()
+
+        assert dispatched >= 1
+        assert submitted_event.wait(timeout=2)
+        assert job_id in submitted
+
+        with gateway._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_jobs
+                SET status = 'succeeded',
+                    terminal_version = 1
+                WHERE job_id = ?
+                """,
+                (job_id,),
+            )
+            conn.commit()
+
+        response = gateway.wait_jobs(
+            principal_id=principal_id,
+            tenant_id=tenant_id,
+            job_ids=[job_id],
+            timeout_seconds=1,
+        )
+
+        assert response["timed_out"] is False
+
+    def test_load_service_role_and_gateway_mode_skips_dispatcher_and_readyz_ok(self):
+        assert load_service_role("all") == "all"
+        assert load_service_role("gateway") == "gateway"
+        assert load_service_role("worker") == "worker"
+
+        with pytest.raises(RuntimeError):
+            load_service_role("invalid")
+
+        async def inner(scope, receive, send):
+            await receive()
+
+        app = DeploymentASGI(
+            inner,
+            issuer="https://issuer.example",
+            audience="https://so-mcp.example/so-mcp",
+            background_tasks=[],
+            readiness_snapshot=lambda: {
+                "role": "gateway",
+                "store": {
+                    "outbox": {
+                        "pending": 0,
+                        "oldest_pending_age_seconds": 0,
+                        "retry_exhausted": 0,
+                    }
+                },
+            },
+        )
+
+        async def exercise():
+            messages = []
+
+            async def receive():
+                return {
+                    "type": "http.request",
+                    "body": b"",
+                    "more_body": False,
+                }
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/readyz",
+                    "headers": [],
+                    "query_string": b"",
+                    "server": ("localhost", 8000),
+                    "scheme": "http",
+                },
+                receive,
+                send,
+            )
+
+            assert messages[0]["status"] == 200
+            body = json.loads(messages[1]["body"])
+            assert body["status"] == "ready"
+            assert body["reasons"] == []
+
+        asyncio.run(exercise())
+
+    def test_deploy_paths_txt_entries_all_exist(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        paths_file = repository_root / "deploy" / "paths.txt"
+
+        assert paths_file.is_file()
+
+        entries = [
+            line.strip()
+            for line in paths_file.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+        assert entries
+
+        missing = [
+            entry
+            for entry in entries
+            if not (repository_root / entry).exists()
+        ]
+
+        assert not missing, f"Missing deploy paths: {missing}"

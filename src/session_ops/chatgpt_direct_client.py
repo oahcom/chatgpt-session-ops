@@ -47,6 +47,9 @@ CHATGPT_AUTH_RECOVERY_SCAN_INTERVAL_SECONDS = 30.0
 CHATGPT_AUTH_RECOVERY_PROBE_COOLDOWN_SECONDS = 60.0
 CHATGPT_AUTH_RECOVERY_PROBE_TIMEOUT_SECONDS = 15.0
 
+VALID_EXECUTION_MODES = frozenset(("all", "gateway", "worker"))
+CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS = 0.5
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = "", *, retryable: bool = False, status=None):
@@ -314,6 +317,7 @@ class ChatGPTDirectClient:
         jitter_fn=None,
         completion_event_publisher: Any | None = None,
         memory_adapter_command: Any | None = None,
+        execution_mode: str = "all",
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -405,40 +409,49 @@ class ChatGPTDirectClient:
         self._quarantine_storage_failed = False
         self._emergency_quarantine_path = self.runtime_dir / "account-quarantine.json"
         self._quarantine_fatal_path = self.runtime_dir / ".account-quarantine-fatal"
+        if execution_mode not in VALID_EXECUTION_MODES:
+            raise ValueError(
+                f"execution_mode must be one of {sorted(VALID_EXECUTION_MODES)!r}"
+            )
+        self.execution_mode = execution_mode
+        self._executor = None
         self._process_cli_owner_acquired = False
         self._process_lock_files = ()
-        if not _PROCESS_CLI_OWNER_LOCK.acquire(blocking=False):
-            raise SessionOpsError(
-                "SERVICE_UNAVAILABLE",
-                "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
-            )
-        self._process_cli_owner_acquired = True
+        if self.execution_mode != "gateway":
+            if not _PROCESS_CLI_OWNER_LOCK.acquire(blocking=False):
+                raise SessionOpsError(
+                    "SERVICE_UNAVAILABLE",
+                    "another ChatGPTDirectClient instance already owns the process-global CLI runtime",
+                )
+            self._process_cli_owner_acquired = True
         try:
-            self._process_lock_files = self._acquire_process_lock()
-            self._process_cli_owner_finalizer = weakref.finalize(
-                self,
-                _finalize_process_cli_owner,
-                self._process_lock_files,
-                _PROCESS_CLI_OWNER_LOCK,
-            )
-            self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
+            if self.execution_mode != "gateway":
+                self._process_lock_files = self._acquire_process_lock()
+                self._process_cli_owner_finalizer = weakref.finalize(
+                    self,
+                    _finalize_process_cli_owner,
+                    self._process_lock_files,
+                    _PROCESS_CLI_OWNER_LOCK,
+                )
+                self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
-            if self.enable_async_harvest:
-                self._harvest_executor = ThreadPoolExecutor(
-                    max_workers=min(8, max(2, int(self.max_workers))),
-                    thread_name_prefix="chatgpt-harvest-worker",
-                )
-                self._harvest_thread = threading.Thread(
-                    target=self._harvest_loop,
-                    name="chatgpt-harvest",
-                    daemon=True,
-                )
-                self._harvest_thread.start()
-            self._recover_queued_jobs()
-            self._recover_finalization_jobs()
+            if self.execution_mode != "gateway":
+                if self.enable_async_harvest:
+                    self._harvest_executor = ThreadPoolExecutor(
+                        max_workers=min(8, max(2, int(self.max_workers))),
+                        thread_name_prefix="chatgpt-harvest-worker",
+                    )
+                    self._harvest_thread = threading.Thread(
+                        target=self._harvest_loop,
+                        name="chatgpt-harvest",
+                        daemon=True,
+                    )
+                    self._harvest_thread.start()
+                self._recover_queued_jobs()
+                self._recover_finalization_jobs()
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             try:
@@ -456,7 +469,13 @@ class ChatGPTDirectClient:
             raise
 
     @classmethod
-    def from_env(cls, database_path: str | Path, *, events_store: Any = None):
+    def from_env(
+        cls,
+        database_path: str | Path,
+        *,
+        events_store: Any = None,
+        execution_mode: str | None = None,
+    ):
         root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
         raw_workers = os.environ.get("SO_MCP_CHATGPT_WORKERS", "6").strip()
         try:
@@ -481,6 +500,11 @@ class ChatGPTDirectClient:
             allow_multi_worker=True,
             enable_async_harvest=True,
             events_store=events_store,
+            execution_mode=(
+                execution_mode
+                if execution_mode is not None
+                else os.environ.get("SO_MCP_ROLE", "all")
+            ),
         )
 
 
@@ -512,15 +536,22 @@ class ChatGPTDirectClient:
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
         self._harvest_wakeup.set()
+        self._notify_job_waiters()
         try:
             if wait_timeout is None:
-                self._executor.shutdown(wait=True, cancel_futures=True)
-                harvest_timeout = 5.0
+                if self._executor is not None:
+                    self._executor.shutdown(wait=True, cancel_futures=True)
+                    harvest_timeout = 5.0
+                else:
+                    harvest_timeout = 0.0
             else:
                 bounded_timeout = max(0.0, float(wait_timeout))
                 deadline = time.monotonic() + bounded_timeout
-                self._executor.shutdown(wait=False, cancel_futures=True)
-                threads = list(getattr(self._executor, "_threads", ()))
+                if self._executor is not None:
+                    self._executor.shutdown(wait=False, cancel_futures=True)
+                    threads = list(getattr(self._executor, "_threads", ()))
+                else:
+                    threads = []
                 for thread in threads:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
@@ -2452,10 +2483,11 @@ class ChatGPTDirectClient:
                 Path(path).unlink(missing_ok=True)
             raise
         if result.get("status") == "queued":
-            try:
-                self._executor.submit(self._execute_job, result["job_id"])
-            except RuntimeError:
-                pass
+            if self._executor is not None:
+                try:
+                    self._executor.submit(self._execute_job, result["job_id"])
+                except RuntimeError:
+                    pass
             self._notify_job_waiters()
         return result
 
@@ -2476,6 +2508,8 @@ class ChatGPTDirectClient:
         Executor shutdown races leave the Job queued for the next process start;
         they must never roll back or misreport the already durable Attempt.
         """
+        if self._executor is None:
+            return False
         try:
             self._executor.submit(self._execute_job, job_id)
         except RuntimeError:
@@ -2484,6 +2518,8 @@ class ChatGPTDirectClient:
 
     def _dispatch_finalization_job(self, job_id):
         """Best-effort local-only retry for an already durable receipt."""
+        if self._executor is None:
+            return False
         try:
             self._executor.submit(self._finalize_work_item_job, job_id)
         except RuntimeError:
@@ -5994,11 +6030,42 @@ class ChatGPTDirectClient:
 
         return recovered
 
+    def _dispatch_queued_jobs(self) -> int:
+        if self.execution_mode != "worker" or self._executor is None or self._closed:
+            return 0
+
+        dispatched = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT job_id
+                FROM chatgpt_jobs
+                WHERE status = 'queued'
+                ORDER BY created_at, job_id
+                LIMIT 50
+                """
+            ).fetchall()
+
+        for row in rows:
+            if self._closed:
+                break
+
+            job_id = row["job_id"]
+            with self._active_job_workers_lock:
+                if job_id in self._active_job_workers:
+                    continue
+
+            if self._dispatch_queued_work_item_job(job_id):
+                dispatched += 1
+
+        return dispatched
+
     def _harvest_loop(self) -> None:
         while not self._closed:
             try:
                 # Clear before querying so a concurrent wakeup is not lost.
                 self._harvest_wakeup.clear()
+                self._dispatch_queued_jobs()
                 self._sweep_stuck_submitting_jobs()
                 self._dispatch_due_reconciliations()
                 self._probe_and_recover_auth_unavailable_accounts()
@@ -6103,6 +6170,11 @@ class ChatGPTDirectClient:
                     except (TypeError, ValueError, OverflowError):
                         wait_seconds = 0.25
 
+                if self.execution_mode == "worker":
+                    wait_seconds = min(
+                        wait_seconds,
+                        CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS,
+                    )
                 self._harvest_wakeup.wait(timeout=wait_seconds)
             except Exception:
                 logger.exception("chatgpt_harvest_loop_error")
@@ -7535,6 +7607,9 @@ class ChatGPTDirectClient:
                 terminal_count = sum(1 for j in snapshots if j["status"] in terminal_states)
                 completed = (terminal_count >= 1) if wait_mode == "any" else (terminal_count == len(job_ids))
                 if completed:
+                    break
+                if self._closed:
+                    timed_out = True
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
