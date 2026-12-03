@@ -4,7 +4,8 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
 import pytest
 
@@ -370,3 +371,118 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
         ]
 
         assert not missing, f"Missing deploy paths: {missing}"
+
+    def _readyz_for_gateway(self, gateway):
+        async def inner(scope, receive, send):
+            await receive()
+
+        app = DeploymentASGI(
+            inner,
+            issuer="https://issuer.example",
+            audience="https://so-mcp.example/so-mcp",
+            background_tasks=[],
+            readiness_snapshot=lambda: {
+                "role": "gateway",
+                "store": {
+                    "outbox": {
+                        "pending": 0,
+                        "oldest_pending_age_seconds": 0,
+                        "retry_exhausted": 0,
+                    }
+                },
+                "worker": gateway.worker_heartbeat_snapshot(),
+            },
+        )
+
+        async def exercise():
+            messages = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(message):
+                messages.append(message)
+
+            await app(
+                {
+                    "type": "http",
+                    "method": "GET",
+                    "path": "/readyz",
+                    "headers": [],
+                    "query_string": b"",
+                    "server": ("localhost", 8000),
+                    "scheme": "http",
+                },
+                receive,
+                send,
+            )
+            return messages[0]["status"], json.loads(messages[1]["body"])
+
+        return asyncio.run(exercise())
+
+    def test_gateway_mode_does_not_sync_runtime_accounts_on_init_or_active_check(self):
+        with patch.object(
+            ChatGPTDirectClient,
+            "_sync_runtime_accounts",
+            new=Mock(),
+        ) as sync_runtime_accounts:
+            gateway = self.make_client(
+                execution_mode="gateway",
+                enable_async_harvest=False,
+            )
+            self.addCleanup(gateway.stop)
+            sync_runtime_accounts.assert_not_called()
+
+            gateway._active_accounts()
+
+            sync_runtime_accounts.assert_not_called()
+
+    def test_worker_heartbeat_recorded_and_gateway_readyz_detects_missing_fresh_and_stale(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(worker.stop)
+        self.addCleanup(gateway.stop)
+
+        missing = gateway.worker_heartbeat_snapshot()
+        self.assertFalse(missing["present"])
+        self.assertTrue(missing["stale"])
+
+        status, body = self._readyz_for_gateway(gateway)
+        self.assertEqual(status, 503)
+        self.assertIn("worker_heartbeat_missing", body["reasons"])
+
+        worker._record_worker_heartbeat(force=True)
+
+        fresh = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(fresh["present"])
+        self.assertFalse(fresh["stale"])
+        self.assertEqual(fresh["loop_seq"], 1)
+
+        status, body = self._readyz_for_gateway(gateway)
+        self.assertEqual(status, 200)
+        self.assertEqual(body["status"], "ready")
+        self.assertEqual(body["reasons"], [])
+
+        with gateway._db_lock, gateway._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_worker_heartbeat
+                SET updated_at = ?
+                WHERE worker_role = 'worker'
+                """,
+                ("2020-01-01T00:00:00+00:00",),
+            )
+
+        stale = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(stale["present"])
+        self.assertTrue(stale["stale"])
+
+        status, body = self._readyz_for_gateway(gateway)
+        self.assertEqual(status, 503)
+        self.assertIn("worker_stale", body["reasons"])

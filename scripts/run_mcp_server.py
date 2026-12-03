@@ -810,6 +810,12 @@ class DeploymentASGI:
                         reasons.append("old_pending_deliveries")
                     if int(outbox.get("retry_exhausted", 0) or 0) > 0:
                         reasons.append("retry_exhausted")
+                    worker = event_snapshot.get("worker")
+                    if event_snapshot.get("role") == "gateway" and isinstance(worker, dict):
+                        if worker.get("present") is False:
+                            reasons.append("worker_heartbeat_missing")
+                        elif worker.get("stale") is True:
+                            reasons.append("worker_stale")
                     healthy = not reasons
                     readiness = {
                         "status": "ready" if healthy else "degraded",
@@ -1007,11 +1013,16 @@ def create_application(
         reconcile_sweeper = ExecutionReconcileSweeper(reconciler)
         background_tasks.append(reconcile_sweeper)
 
-    if role == "gateway" and events_store is not None:
-        readiness_snapshot = lambda: {
-            "role": "gateway",
-            "store": events_store.health_snapshot(),
-        }
+    if role == "gateway" and (events_store is not None or isinstance(session_ops, ChatGPTDirectClient)):
+        def _gateway_readiness_snapshot() -> dict[str, Any]:
+            snapshot: dict[str, Any] = {"role": "gateway"}
+            if events_store is not None:
+                snapshot["store"] = events_store.health_snapshot()
+            if isinstance(session_ops, ChatGPTDirectClient):
+                snapshot["worker"] = session_ops.worker_heartbeat_snapshot()
+            return snapshot
+
+        readiness_snapshot = _gateway_readiness_snapshot
 
     if events_store is not None and role == "all":
 
