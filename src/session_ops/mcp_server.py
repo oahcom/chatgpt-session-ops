@@ -107,7 +107,16 @@ _AUTH_VERIFY_SLOTS = threading.BoundedSemaphore(
 # times out. Keep them off asyncio's shared default executor and bound both
 # active and submitted work. Slots are released only when the real worker
 # thread exits, not when its awaiting MCP coroutine is cancelled.
-_CHATGPT_READ_WORKERS = 2
+def _bounded_chatgpt_read_workers() -> int:
+    raw = os.environ.get("SO_MCP_CHATGPT_READ_WORKERS", "4").strip()
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        workers = 4
+    return max(1, min(16, workers))
+
+
+_CHATGPT_READ_WORKERS = _bounded_chatgpt_read_workers()
 _CHATGPT_READ_EXECUTOR = ThreadPoolExecutor(
     max_workers=_CHATGPT_READ_WORKERS,
     thread_name_prefix="session-ops-chatgpt-read",

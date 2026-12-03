@@ -6,6 +6,7 @@ import unittest
 from src.session_ops.authority import Principal
 from src.session_ops.mcp_auth import AuthContext
 from src.session_ops.mcp_server import (
+    _CHATGPT_READ_WORKERS,
     _CHATGPT_READ_INFLIGHT_KEYS,
     _CHATGPT_READ_INFLIGHT_LOCK,
     _ResourceExhausted,
@@ -128,12 +129,11 @@ class ChatGPTReadAdmissionTests(unittest.TestCase):
         asyncio.run(scenario())
 
     def test_distinct_reads_can_use_bounded_capacity_concurrently(self):
-        started = threading.Barrier(2)
+        count = _CHATGPT_READ_WORKERS
+        started = threading.Barrier(count)
         release = threading.Event()
-        keys = (
-            ("chatgpt.session.read", "issuer", "realm", "subject", "tenant", "principal", "conv-a"),
-            ("chatgpt.session.read", "issuer", "realm", "subject", "tenant", "principal", "conv-b"),
-        )
+        keys = [("chatgpt.session.read", "issuer", "realm", "subject",
+                 "tenant", "principal", f"conv-{i}") for i in range(count)]
 
         def worker():
             started.wait(timeout=2)
@@ -145,6 +145,6 @@ class ChatGPTReadAdmissionTests(unittest.TestCase):
         with self.assertRaises(_ResourceExhausted):
             _submit_chatgpt_read(lambda: "overflow", key=("other",))
         release.set()
-        self.assertEqual([future.result(timeout=2) for future in futures], ["done", "done"])
+        self.assertEqual([f.result(timeout=2) for f in futures], ["done"] * count)
         for key in keys:
             self._wait_key_released(key)

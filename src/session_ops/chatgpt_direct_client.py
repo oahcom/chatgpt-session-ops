@@ -1385,13 +1385,16 @@ class ChatGPTDirectClient:
                         "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
                         (finalized["job_id"], finalized["prompt_path"]),
                     )
+            ensure_reconciliation_schema(conn)
             conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='failed' AND operation='session.create' "
                 "AND outcome_unknown=1 AND EXISTS ("
                 "SELECT 1 FROM chatgpt_session_create_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.attempt_id=chatgpt_jobs.active_attempt_id "
                 "AND r.state IN ('SUBMITTED','OUTCOME_UNKNOWN') AND r.submitted_at IS NOT NULL "
-                "AND r.http_status=200 AND r.user_message_id IS NOT NULL)"
+                "AND r.http_status=200 AND r.user_message_id IS NOT NULL) "
+                "AND NOT EXISTS (SELECT 1 FROM chatgpt_job_reconciliations r "
+                "WHERE r.job_id = chatgpt_jobs.job_id AND r.state = 'outcome_unknown')"
             )
             conn.execute(
                 "UPDATE chatgpt_work_item_submit_receipts SET state='OUTCOME_UNKNOWN' "
@@ -1415,10 +1418,6 @@ class ChatGPTDirectClient:
                         except OSError as exc:
                             logger.warning("prompt_cleanup_failed job_id=%s stage=startup_recovery exc=%s", stale["job_id"], type(exc).__name__)
                 conn.execute("UPDATE chatgpt_jobs SET prompt_path=NULL WHERE status IN ('succeeded','failed') AND prompt_path IS NOT NULL AND operation NOT IN ('work_item.submit.v1','session.create')")
-            # Additive Phase 2B tables.  Keep this after chatgpt_jobs exists and
-            # before the connection is released; CREATE IF NOT EXISTS makes
-            # startup/restart migration idempotent.
-            ensure_reconciliation_schema(conn)
 
         if legacy_database_path:
             legacy = Path(legacy_database_path)
@@ -1696,6 +1695,27 @@ class ChatGPTDirectClient:
                 account,
                 reason,
             )
+            try:
+                rotation_reason = f"HTTP 401 auth_unavailable: {reason}"
+                rotation = self._cli.mutate_rotation(
+                    lambda state: self._cli.mark_unavailable(
+                        state, account, rotation_reason
+                    )
+                )
+                if (
+                    not isinstance(rotation, dict)
+                    or account not in rotation.get("unavailable", {})
+                ):
+                    logger.warning(
+                        "chatgpt_account_rotation_unavailable_sync_failed account=%s",
+                        account,
+                    )
+            except Exception:
+                logger.warning(
+                    "chatgpt_account_rotation_unavailable_sync_failed account=%s",
+                    account,
+                    exc_info=True,
+                )
 
             try:
                 fp_info = self._credential_fingerprint_with_mtime(account)
@@ -4338,6 +4358,67 @@ class ChatGPTDirectClient:
             "link_id": link_id,
         }
 
+    def _defer_session_create_reconciliation(
+        self, row, receipt, *, next_probe_at, conversation_id=None
+    ):
+        """Keep non-lease create recovery inside the bounded reconciliation queue."""
+        job_id = row["job_id"]
+        now_ts = _now()
+        next_probe_at = self._format_harvest_after(
+            max(float(next_probe_at), time.time() + 5.0)
+        )
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            existing = conn.execute(
+                "SELECT state FROM chatgpt_job_reconciliations WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+            invalid_state = (
+                job is None
+                or job["status"] != "running"
+                or (
+                    existing
+                    and existing["state"] in ("completed", "outcome_unknown")
+                )
+            )
+            if invalid_state:
+                conn.execute("ROLLBACK")
+            else:
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING',"
+                    "conversation_id=COALESCE(?,conversation_id),resolved_account=? "
+                    "WHERE job_id=? AND status='running'",
+                    (conversation_id, receipt["account"], job_id),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
+                    "(job_id,account_id,user_message_id,submitted_at,http_status,"
+                    "state,next_probe_at,updated_at) "
+                    "VALUES(?,?,?,?,200,'pending',?,?)",
+                    (job_id, receipt["account"], receipt["user_message_id"],
+                     receipt["submitted_at"], next_probe_at, now_ts),
+                )
+                conn.execute(
+                    "UPDATE chatgpt_job_reconciliations SET next_probe_at=?,updated_at=? "
+                    "WHERE job_id=? AND state='pending'",
+                    (next_probe_at, now_ts, job_id),
+                )
+                conn.execute("COMMIT")
+        if invalid_state:
+            raise SessionOpsError(
+                "OUTCOME_UNKNOWN",
+                "Terminal or non-running session-create job cannot return to RECONCILE_PENDING",
+            )
+        self._harvest_wakeup.set()
+        return {
+            "_reconcile_pending": True,
+            "conversation_id": conversation_id,
+            "account": receipt["account"],
+        }
+
     def _reconcile_session_create(self, row, conversation_id=None, lease_guard=None, reconcile_lease=None, account_lock_held=False):
         """Recover an accepted create through GET under the account submit lock."""
         job_id = row["job_id"]
@@ -4352,6 +4433,7 @@ class ChatGPTDirectClient:
                 (job_id, attempt_id),
             ).fetchone()
 
+        receipt = None
         if (
             not initial_receipt
             or initial_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN", "FINALIZED")
@@ -4378,6 +4460,11 @@ class ChatGPTDirectClient:
                     conversation_id or "-",
                     max(0.0, cooldown_until - time.time()),
                 )
+                if reconcile_lease is None:
+                    return self._defer_session_create_reconciliation(
+                        row, initial_receipt, next_probe_at=cooldown_until,
+                        conversation_id=conversation_id,
+                    )
                 return {
                     "_harvest_pending": True,
                     "_cooldown_deferred": True,
@@ -4454,6 +4541,12 @@ class ChatGPTDirectClient:
                     prompt_text = self._cli.load_prompt_text(prompt_path)
                     rate_limit_gen = self._get_harvest_rate_limit_generation(account)
                     if self.enable_async_harvest and self._get_harvest_cooldown_until(account) > time.time():
+                        if reconcile_lease is None:
+                            return self._defer_session_create_reconciliation(
+                                row, receipt,
+                                next_probe_at=self._get_harvest_cooldown_until(account),
+                                conversation_id=conversation_id,
+                            )
                         return {
                             "_harvest_pending": True,
                             "_cooldown_deferred": True,
@@ -4614,22 +4707,29 @@ class ChatGPTDirectClient:
                         "account": account,
                     }
             if status == 429:
+                rate_limit_account = (receipt or initial_receipt)["account"]
                 _cooldown_until, cooldown_seconds = self._record_harvest_rate_limit(
-                    account, getattr(exc, "retry_after", None)
+                    rate_limit_account, getattr(exc, "retry_after", None)
                 )
                 logger.warning(
                     "chatgpt_create_reconcile_rate_limited job_id=%s account=%s conv_id=%s cooldown=%.1fs defer_to_harvest=%s",
                     job_id,
-                    account,
+                    rate_limit_account,
                     conversation_id or "-",
                     cooldown_seconds,
                     bool(self.enable_async_harvest),
                 )
                 if self.enable_async_harvest:
+                    if reconcile_lease is None:
+                        return self._defer_session_create_reconciliation(
+                            row, receipt or initial_receipt,
+                            next_probe_at=_cooldown_until,
+                            conversation_id=conversation_id,
+                        )
                     return {
                         "_harvest_pending": True,
                         "conversation_id": conversation_id,
-                        "account": account,
+                        "account": rate_limit_account,
                     }
             logger.warning(
                 "chatgpt_create_reconcile_failed job_id=%s account=%s conv_id=%s status=%s exc_type=%s detail=%s",
@@ -4987,6 +5087,9 @@ class ChatGPTDirectClient:
                 "SUM(CASE WHEN r.state='leased' "
                 "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS leased, "
                 "SUM(CASE WHEN r.state='outcome_unknown' THEN 1 ELSE 0 END) AS outcome_unknown, "
+                "SUM(CASE WHEN r.state IN ('pending','leased') AND "
+                "(j.job_id IS NULL OR j.status!='running' OR j.phase!='RECONCILE_PENDING') "
+                "THEN 1 ELSE 0 END) AS orphaned, "
                 "SUM(CASE WHEN r.state IN ('pending','leased') "
                 "AND j.status='running' AND j.phase='RECONCILE_PENDING' THEN 1 ELSE 0 END) AS outstanding, "
                 "SUM(CASE WHEN r.state IN ('pending','leased') "
@@ -5015,6 +5118,7 @@ class ChatGPTDirectClient:
             "pending_not_due": int(counts["pending_not_due"] or 0),
             "leased": int(counts["leased"] or 0),
             "outcome_unknown": int(counts["outcome_unknown"] or 0),
+            "orphaned": int(counts["orphaned"] or 0),
             "outstanding": int(counts["outstanding"] or 0),
             "probe_attempts_total": int(counts["probe_attempts_total"] or 0),
             "oldest_active_age_seconds": round(oldest_age, 3),
@@ -5143,6 +5247,7 @@ class ChatGPTDirectClient:
             metrics["leased"],
             metrics["outstanding"],
             metrics["outcome_unknown"],
+            metrics["orphaned"],
         )
         now_mono = time.monotonic()
         with lock:
@@ -5157,13 +5262,14 @@ class ChatGPTDirectClient:
 
             logger.info(
                 "chatgpt_reconciliation_metrics pending_due=%d pending_not_due=%d leased=%d "
-                "outstanding=%d outcome_unknown=%d probe_attempts_total=%d "
+                "outstanding=%d outcome_unknown=%d orphaned=%d probe_attempts_total=%d "
                 "oldest_active_age_seconds=%.3f expired_account_leases=%d",
                 metrics["pending_due"],
                 metrics["pending_not_due"],
                 metrics["leased"],
                 metrics["outstanding"],
                 metrics["outcome_unknown"],
+                metrics["orphaned"],
                 metrics["probe_attempts_total"],
                 metrics["oldest_active_age_seconds"],
                 metrics["expired_account_leases"],
@@ -6438,6 +6544,9 @@ class ChatGPTDirectClient:
             result = self._reconcile_session_create(
                 row, conversation_id=conversation_id
             )
+            if isinstance(result, dict) and result.get("_reconcile_pending"):
+                self._harvest_wakeup.set()
+                return
             if isinstance(result, dict) and result.get("_harvest_pending"):
                 cooldown_until = self._get_harvest_cooldown_until(account)
                 if result.get("_transient_retry"):
