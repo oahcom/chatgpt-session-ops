@@ -66,6 +66,45 @@ class Round5FixTests(unittest.TestCase):
         future.result.assert_called_once_with(timeout=6.5)
         future.add_done_callback.assert_called_once()
 
+    def test_dispatch_preserves_outer_deadline_after_executor_queue_delay(self):
+        service = mcp_server.MCPToolService.__new__(
+            mcp_server.MCPToolService
+        )
+        service.store = SimpleNamespace(
+            create_work_item=Mock()
+        )
+        future = Mock()
+        future.cancel.return_value = False
+        future.done.return_value = False
+        future.result.side_effect = mcp_server.FutureTimeout()
+        slots = Mock()
+        slots.acquire.return_value = True
+        request_deadline = 100.0 + mcp_server.REQUEST_DEADLINE_SECONDS
+
+        with (
+            patch.object(mcp_server.time, "monotonic", return_value=104.0),
+            patch.object(mcp_server, "_DB_SLOTS", slots),
+            patch.object(
+                mcp_server._DB_EXECUTOR, "submit", return_value=future
+            ),
+        ):
+            envelope = service.dispatch(
+                "work_item.create",
+                {"kind": "operational", "idempotency_key": IDEMPOTENCY_KEY},
+                self._auth(),
+                request_id="queued-request",
+                request_deadline=request_deadline,
+            )
+
+        future.result.assert_called_once_with(timeout=7.5)
+        future.cancel.assert_called_once()
+        self.assertEqual(envelope["error"]["code"], "INDETERMINATE")
+        self.assertTrue(
+            envelope["error"]["details"]["retry_with_same_idempotency_key"]
+        )
+        self.assertEqual(envelope["meta"]["request_id"], "queued-request")
+        future.add_done_callback.assert_called_once()
+
     def test_run_db_rejects_exhausted_request_budget_before_submit(self):
         slots = Mock()
         slots.acquire.return_value = True

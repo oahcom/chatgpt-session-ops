@@ -1901,12 +1901,14 @@ class MCPToolService:
         *,
         request_id: Optional[str] = None,
         request_session_id: Optional[str] = None,
+        request_deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Execute one tool and always return the v0.1 envelope."""
         request_id = str(request_id) if request_id is not None else str(uuid.uuid4())
         started = time.monotonic()
+        effective_deadline = request_deadline if request_deadline is not None else started + REQUEST_DEADLINE_SECONDS
         request_deadline_token = _ACTIVE_REQUEST_DEADLINE.set(
-            started + REQUEST_DEADLINE_SECONDS
+            effective_deadline
         )
 
         try:
@@ -2638,9 +2640,7 @@ class MCPToolService:
                         from src.session_ops.memory_adapter_client import (
                             MemoryAdapterError,
                         )
-                        remaining = REQUEST_DEADLINE_SECONDS - (
-                            time.monotonic() - started
-                        )
+                        remaining = effective_deadline - time.monotonic()
                         adapter_timeout = min(
                             ADAPTER_DEADLINE_SECONDS,
                             remaining,
@@ -3250,12 +3250,21 @@ def build_mcp_server(
 
             request_session_id = _mcp_session_id(request)
 
+            if params.name == "chatgpt.session.read":
+                outer_timeout = CHATGPT_READ_REQUEST_DEADLINE_SECONDS
+            elif params.name == "chatgpt.job.wait":
+                outer_timeout = CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS
+            else:
+                outer_timeout = REQUEST_DEADLINE_SECONDS
+            request_deadline = time.monotonic() + outer_timeout
+
             dispatch = lambda: service.dispatch(
                 params.name,
                 arguments,
                 auth,
                 request_id=request_id,
                 request_session_id=request_session_id,
+                request_deadline=request_deadline,
             )
 
             try:
@@ -3265,18 +3274,18 @@ def build_mcp_server(
                     )
                     envelope = await _run_chatgpt_read(
                         dispatch,
-                        timeout=CHATGPT_READ_REQUEST_DEADLINE_SECONDS,
+                        timeout=max(0.0, request_deadline - time.monotonic()),
                         key=read_key,
                     )
                 elif params.name == "chatgpt.job.wait":
                     future = loop.run_in_executor(None, dispatch)
                     envelope = await asyncio.wait_for(
-                        future, timeout=CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS
+                        future, timeout=max(0.0, request_deadline - time.monotonic())
                     )
                 else:
                     future = loop.run_in_executor(None, dispatch)
                     envelope = await asyncio.wait_for(
-                        future, timeout=REQUEST_DEADLINE_SECONDS
+                        future, timeout=max(0.0, request_deadline - time.monotonic())
                     )
 
             except asyncio.CancelledError:

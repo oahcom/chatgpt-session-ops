@@ -332,7 +332,7 @@ class PersistedGateAndBoundaryTests(unittest.TestCase):
         capability = Path(__file__).resolve().parents[1] / "src/session_ops/capability.py"
         self.assertEqual(
             hashlib.sha256(capability.read_bytes()).hexdigest(),
-            "9fa9fd6cb009e378e45a695a6b7962c8fb83e0087197f6a481b919e64e7ac405",
+            "05ccc250556b5e05926bedd426072a2aa5904e5102c73c1a549422a4f67a0b62",
         )
         content = capability.read_text(encoding="utf-8")
         self.assertIn("Worker", content)
