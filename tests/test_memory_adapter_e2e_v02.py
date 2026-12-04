@@ -111,7 +111,8 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         first = self.store()
         restarted = MemoryAdapterClient(self.command, timeout_seconds=20)
         second = restarted.store(work_item_id=self.wid, session_id=self.sid, content=self.content,
-                                 provenance=self.prov, idempotency_key=self.key, payload_digest=self.digest)
+                                 provenance=self.prov, metadata=self.metadata,
+                                 idempotency_key=self.key, payload_digest=self.digest)
         self.assertEqual(first.memory_id, second.memory_id)
 
     def test_e2e_5_store_receipt_replay_and_scope_isolated(self):
@@ -125,7 +126,7 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         self.assertFalse(any(e.content == self.content for e in hidden_session.entries))
         changed = dict(self.payload, content=self.content + '-conflict')
         changed_digest = _compute_payload_digest(
-            content=changed['content'], metadata={}, provenance=self.prov,
+            content=changed['content'], metadata=self.metadata, provenance=self.prov,
             session_id=self.sid, work_item_id=self.wid,
         )
         with self.assertRaises(MemoryAdapterError):
