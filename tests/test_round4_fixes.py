@@ -250,109 +250,42 @@ class Round4FixTests(unittest.TestCase):
             self.assertEqual(status, "PERSISTED")
             self.assertEqual(memory_id, "mem-reconciled")
 
-
-def _sqlite_client(tmp_path):
-    db_path = Path(tmp_path) / "harvests.sqlite3"
-    conn = sqlite3.connect(db_path)
-    conn.execute("""
-        CREATE TABLE chatgpt_memory_harvests (
-            job_id TEXT PRIMARY KEY,
-            status TEXT NOT NULL,
-            updated_at TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            work_item_id TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            idempotency_key TEXT NOT NULL,
-            payload_digest TEXT NOT NULL,
-            memory_id TEXT,
-            request_id TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-    client = chatgpt_direct_client.ChatGPTDirectClient.__new__(
-        chatgpt_direct_client.ChatGPTDirectClient
-    )
-    client.memory_adapter_command = ["fake-adapter"]
-    client.memory_capability_enabled = False
-    client.memory_capability_key = None
-    client.memory_capability_signer = None
-    client._closed = False
-    client._db_lock = threading.RLock()
-
-    def connect():
-        conn = sqlite3.connect(db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
-
-    client._connect = connect
-    return client, db_path
-
-
-def test_reconcile_memory_harvests_breaks_when_remaining_budget_below_100ms(
-    tmp_path, monkeypatch
-):
-    client, db_path = _sqlite_client(tmp_path)
-    provenance = {
-        "source_type": "conversation",
-        "source_id": "source-1",
-        "captured_at": "2026-01-01T00:00:00Z",
-    }
-    with sqlite3.connect(db_path) as conn:
-        conn.execute(
-            """
-            INSERT INTO chatgpt_memory_harvests
-            (job_id, status, updated_at, payload_json, work_item_id,
-             session_id, idempotency_key, payload_digest, request_id)
-            VALUES (?, 'OUTCOME_UNKNOWN', ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "job-stale-budget",
-                "2000-01-01T00:00:00Z",
-                json.dumps({
-                    "content": "test memory",
-                    "provenance": provenance,
-                    "metadata": {},
-                }),
-                "work-item-budget",
-                "session-budget",
-                "key-budget",
-                "digest-budget",
-                "key-budget",
-            ),
-        )
-        conn.commit()
-
-    class FakeAdapter:
-        capability_enabled = False
-
-        def __init__(self):
-            self.timeout_seconds = 5.0
-            self.sent = []
-
-        def store(self, **kwargs):
-            self.sent.append(kwargs)
-            return StoredMemory(
-                memory_id="mem-should-not-run",
-                work_item_id=kwargs["work_item_id"],
-                session_id=kwargs["session_id"],
+    def test_reconcile_memory_harvests_breaks_when_remaining_budget_below_100ms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client, _db_path = self._make_client(
+                directory,
+                [("job-stale-budget", "2000-01-01T00:00:00Z")],
             )
 
-    adapter = FakeAdapter()
-    monkeypatch.setattr(
-        memory_adapter_client,
-        "build_memory_adapter_client",
-        lambda *args, **kwargs: adapter,
-    )
+            class FakeAdapter:
+                capability_enabled = False
 
-    changed = client.reconcile_memory_harvests(
-        min_age_seconds=25.0,
-        max_duration_seconds=0.05,
-        per_item_timeout_seconds=5.0,
-    )
-    assert changed == 0
-    assert adapter.sent == []
+                def __init__(self):
+                    self.timeout_seconds = 5.0
+                    self.sent = []
+
+                def store(self, **kwargs):
+                    self.sent.append(kwargs)
+                    return StoredMemory(
+                        memory_id="mem-should-not-run",
+                        work_item_id=kwargs["work_item_id"],
+                        session_id=kwargs["session_id"],
+                    )
+
+            adapter = FakeAdapter()
+
+            with patch(
+                "src.session_ops.memory_adapter_client.build_memory_adapter_client",
+                return_value=adapter,
+            ):
+                changed = client.reconcile_memory_harvests(
+                    min_age_seconds=25.0,
+                    max_duration_seconds=0.05,
+                    per_item_timeout_seconds=5.0,
+                )
+
+            self.assertEqual(changed, 0)
+            self.assertEqual(adapter.sent, [])
 
 
 if __name__ == "__main__":
