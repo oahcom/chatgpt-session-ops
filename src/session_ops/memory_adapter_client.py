@@ -772,8 +772,21 @@ class MemoryAdapterClient:
         self.capability_ttl_seconds = capability_ttl_seconds
 
     def _issue_request_capability(
-        self, operation: str, snapshot: Any, current_spawn_depth: int
+        self,
+        operation: str,
+        snapshot: Any,
+        current_spawn_depth: int,
+        *,
+        cross_session: bool = False,
     ) -> dict[str, Any] | None:
+        """Issue and validate the capability for one adapter request.
+
+        Custom signer contract: when cross_session=True, MA requires both
+        "memory.retrieve" and "memory.retrieve_cross_session" in
+        capability["operations"]. The custom capability_signer receives
+        operation="memory.retrieve_cross_session" and must return a
+        capability whose operations list contains both operations.
+        """
         if self.capability_key is None and self.capability_signer is None:
             return None
         if snapshot is None:
@@ -789,7 +802,11 @@ class MemoryAdapterClient:
         try:
             if self.capability_signer is not None:
                 capability = self.capability_signer(
-                    snapshot=snapshot, operation=operation,
+                    snapshot=snapshot,
+                    operation=(
+                        "memory.retrieve_cross_session"
+                        if cross_session else operation
+                    ),
                     current_spawn_depth=current_spawn_depth,
                     ttl_seconds=self.capability_ttl_seconds,
                 )
@@ -798,6 +815,7 @@ class MemoryAdapterClient:
                 capability = issue_capability(
                     snapshot, self.capability_key,
                     ttl_seconds=self.capability_ttl_seconds,
+                    allow_cross_session_retrieve=cross_session,
                 )
             from src.session_ops.capability import verify_capability
             key = self.capability_key
@@ -805,6 +823,14 @@ class MemoryAdapterClient:
                 verify_capability(capability, key)
             if operation not in capability.get("operations", []):
                 raise ValueError("issued capability does not authorize the requested operation")
+            if (
+                cross_session
+                and "memory.retrieve_cross_session"
+                not in capability.get("operations", [])
+            ):
+                raise ValueError(
+                    "issued capability does not authorize cross-session retrieval"
+                )
             if current_spawn_depth != capability.get("current_spawn_depth"):
                 raise ValueError("issued capability spawn depth does not match request")
             if (
@@ -858,6 +884,9 @@ class MemoryAdapterClient:
         }
         if self.capability_enabled:
             required_operation = "memory.store" if operation == "store" else "memory.retrieve"
+            is_cross_session_retrieve = (
+                operation == "retrieve" and payload.get("cross_session") is True
+            )
             if capability_snapshot is None and self.capability_snapshot_provider is not None:
                 try:
                     capability_snapshot = self.capability_snapshot_provider(
@@ -876,7 +905,10 @@ class MemoryAdapterClient:
                         "authority snapshot resolution failed closed",
                     ) from exc
             request["capability"] = self._issue_request_capability(
-                required_operation, capability_snapshot, current_spawn_depth
+                required_operation,
+                capability_snapshot,
+                current_spawn_depth,
+                cross_session=is_cross_session_retrieve,
             )
         try:
             request_bytes = _encode_json_bounded(request, MAX_REQUEST_BYTES, newline=True)
