@@ -1388,3 +1388,59 @@ class WindowsPlatformPolicyTestCase(MemoryAdapterClientTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_compile_context_is_allowed_only_in_v02(self):
+        from src.session_ops.memory_adapter_client import (
+            CLIENT_OPERATIONS_BY_VERSION,
+        )
+
+        self.assertIn(
+            "compile_context",
+            CLIENT_OPERATIONS_BY_VERSION["0.2"],
+        )
+        self.assertNotIn(
+            "compile_context",
+            CLIENT_OPERATIONS_BY_VERSION["0.1"],
+        )
+
+        client_v01 = MemoryAdapterClient(
+            [sys.executable, str(self.adapter)],
+            contract_version="0.1",
+        )
+        with self.assertRaises(MemoryAdapterError) as caught:
+            client_v01._invoke(
+                "compile_context",
+                {},
+                "compile-context-v01",
+            )
+        self.assertEqual(caught.exception.code, "UNSUPPORTED_VERSION")
+
+    def test_build_memory_adapter_client_propagates_signer_and_contract_version(self):
+        from unittest import mock
+        from src.session_ops.memory_adapter_client import (
+            build_memory_adapter_client,
+        )
+
+        signer = mock.Mock(return_value={})
+        key = b"k" * 32
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SO_MCP_MEMORY_CONTRACT_VERSION": "0.2",
+                "SO_MCP_MEMORY_CAPABILITY_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            client = build_memory_adapter_client(
+                [sys.executable, str(self.adapter)],
+                timeout_seconds=7,
+                capability_key=key,
+                capability_signer=signer,
+            )
+
+        self.assertEqual(client.contract_version, "0.2")
+        self.assertEqual(client.timeout_seconds, 7)
+        self.assertIs(client.capability_signer, signer)
+        self.assertEqual(client.capability_key, key)
+        self.assertTrue(client.capability_enabled)

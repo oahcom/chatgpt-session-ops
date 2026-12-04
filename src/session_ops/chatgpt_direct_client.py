@@ -6396,7 +6396,13 @@ class ChatGPTDirectClient:
             raise SessionOpsError("CONFLICT", "harvest memory identity changed for an existing Job")
         if saved["status"] in ("PERSISTED", "FAILED"):
             return
-        client = MemoryAdapterClient(self.memory_adapter_command, timeout_seconds=20)
+        client = build_memory_adapter_client(
+            self.memory_adapter_command,
+            timeout_seconds=20,
+            capability_key=getattr(self, "memory_capability_key", None),
+            capability_signer=getattr(self, "memory_capability_signer", None),
+            capability_enabled=getattr(self, "memory_capability_enabled", None),
+        )
         try:
             stored = client.store(work_item_id=work_item_id, session_id=row["conversation_id"],
                                   content=reply, provenance=provenance,
@@ -6416,11 +6422,17 @@ class ChatGPTDirectClient:
         """Reconcile durable ambiguous MA writes without changing Job status."""
         if not self.memory_adapter_command:
             return 0
-        from src.session_ops.memory_adapter_client import MemoryAdapterClient, MemoryProvenance
+        from src.session_ops.memory_adapter_client import MemoryProvenance, build_memory_adapter_client
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
                                 "ORDER BY updated_at,job_id LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
-        client = MemoryAdapterClient(self.memory_adapter_command, timeout_seconds=20)
+        client = build_memory_adapter_client(
+            self.memory_adapter_command,
+            timeout_seconds=20,
+            capability_key=getattr(self, "memory_capability_key", None),
+            capability_signer=getattr(self, "memory_capability_signer", None),
+            capability_enabled=getattr(self, "memory_capability_enabled", None),
+        )
         changed = 0
         for item in rows:
             try:

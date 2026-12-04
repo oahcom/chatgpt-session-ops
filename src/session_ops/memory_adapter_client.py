@@ -44,7 +44,7 @@ CONTRACT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
 # implementation does not yet support it.
 CLIENT_OPERATIONS_BY_VERSION: dict[str, frozenset[str]] = {
     "0.1": frozenset({"store", "retrieve"}),
-    "0.2": frozenset({"store", "retrieve", "get_store_status"}),
+    "0.2": frozenset({"store", "retrieve", "compile_context", "get_store_status"}),
 }
 
 # Unknown MA codes are never trusted as SO control-flow codes.
@@ -613,6 +613,71 @@ def _run_bounded_process_posix(
 
     return process.returncode, stdout, stderr, timed_out, overflow, io_error
 
+
+
+def build_memory_adapter_client(
+    command: Sequence[str],
+    *,
+    timeout_seconds: float = 10.0,
+    capability_key: bytes | None = None,
+    capability_signer: Any = None,
+    capability_enabled: bool | None = None,
+    capability_snapshot_provider: Any = None,
+) -> "MemoryAdapterClient":
+    """Build an MA client using the process-wide SO capability and contract config."""
+    raw_version = os.environ.get("SO_MCP_MEMORY_CONTRACT_VERSION", "0.1").strip()
+    contract_version = raw_version or "0.1"
+
+    if capability_key is None:
+        raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY", "").strip()
+        key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE", "").strip()
+
+        if raw_key:
+            try:
+                capability_key = bytes.fromhex(raw_key)
+            except ValueError as exc:
+                raise ValueError(
+                    "SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded"
+                ) from exc
+        elif key_file:
+            try:
+                key_text = open(key_file, "r", encoding="ascii").read().strip()
+                capability_key = bytes.fromhex(key_text)
+            except (OSError, UnicodeError, ValueError) as exc:
+                raise ValueError(
+                    "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain a readable hex-encoded key"
+                ) from exc
+
+    if capability_enabled is None:
+        raw_enabled = os.environ.get(
+            "SO_MCP_MEMORY_CAPABILITY_ENABLED", "false"
+        ).strip().lower()
+        if raw_enabled in ("1", "true", "yes", "on"):
+            capability_enabled = True
+        elif raw_enabled in ("0", "false", "no", "off", ""):
+            capability_enabled = False
+        else:
+            raise ValueError(
+                "SO_MCP_MEMORY_CAPABILITY_ENABLED must be a boolean"
+            )
+
+    kwargs: dict[str, Any] = {}
+    if contract_version != CONTRACT_VERSION:
+        kwargs["contract_version"] = contract_version
+    if capability_key is not None:
+        kwargs["capability_key"] = capability_key
+    if capability_signer is not None:
+        kwargs["capability_signer"] = capability_signer
+    if capability_enabled:
+        kwargs["capability_enabled"] = capability_enabled
+    if capability_snapshot_provider is not None:
+        kwargs["capability_snapshot_provider"] = capability_snapshot_provider
+
+    return MemoryAdapterClient(
+        command,
+        timeout_seconds=timeout_seconds,
+        **kwargs,
+    )
 
 
 class MemoryAdapterClient:
