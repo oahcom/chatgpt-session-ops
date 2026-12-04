@@ -4,6 +4,8 @@ scripts/run_mcp_server.py
 # In-process ChatGPT execution dependencies
 scripts/chatgpt_send.py
 scripts/pow_solver.py
+scripts/baseline_prefix.py
+scripts/sync_aimba_baseline.py
 
 
 # Application package

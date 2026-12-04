@@ -296,6 +296,20 @@ _DEFAULT_ACCOUNT_HEALTH = (
 )
 
 
+MAX_PROMPT_CHARS = 32768
+
+
+def _prepend_turn1_baseline(prompt: str) -> str:
+    try:
+        from scripts.baseline_prefix import prepend_baseline_digest
+    except ImportError:
+        try:
+            from baseline_prefix import prepend_baseline_digest
+        except ImportError:
+            return prompt
+    return prepend_baseline_digest(prompt, max_total_chars=MAX_PROMPT_CHARS)
+
+
 class ChatGPTDirectClient:
     def __init__(
         self,
@@ -2279,7 +2293,7 @@ class ChatGPTDirectClient:
             return False
         created = _now()
         if prompt_path is None:
-            prompt_path = self._write_prompt(prompt)
+            prompt_path = self._write_prompt(_prepend_turn1_baseline(prompt))
             if created_prompt_paths is not None:
                 created_prompt_paths.append(prompt_path)
         attempt_id = "sca_" + uuid.uuid4().hex
@@ -2403,6 +2417,8 @@ class ChatGPTDirectClient:
                 "RESOURCE_EXHAUSTED",
                 f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
             )
+        if operation == "session.create" and prompt is not None:
+            prompt = _prepend_turn1_baseline(prompt)
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
         if prompt_path:
             created_prompt_paths.append(prompt_path)

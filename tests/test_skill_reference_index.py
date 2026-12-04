@@ -150,6 +150,7 @@ class TestSkillReferenceIndex(unittest.TestCase):
             "ten": 10,
             "eleven": 11,
             "twelve": 12,
+            "thirteen": 13,
         }
 
         matches = list(re.finditer(

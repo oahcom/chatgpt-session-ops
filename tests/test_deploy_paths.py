@@ -95,6 +95,8 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
         "scripts/run_mcp_server.py",
         "scripts/chatgpt_send.py",
         "scripts/pow_solver.py",
+        "scripts/baseline_prefix.py",
+        "scripts/sync_aimba_baseline.py",
         "src",
         "requirements-mcp.txt",
         "tools/verify_deploy.py",
@@ -111,3 +113,15 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
         "deploy/paths.txt must exactly match the release git-archive selection; "
         f"missing={sorted(archived - managed)}, extra={sorted(managed - archived)}"
     )
+
+
+def test_deploy_doc_documents_baseline_sync_systemd_units():
+    doc_text = Path("docs/DEPLOY-so-mcp.md").read_text(encoding="utf-8")
+    for required_token in (
+        "deploy/aimba-baseline-sync.service",
+        "deploy/aimba-baseline-sync.timer",
+        "systemctl daemon-reload",
+        "systemctl enable --now aimba-baseline-sync.timer",
+        "/var/lib/aimba/baseline_digest.md",
+    ):
+        assert required_token in doc_text, f"missing {required_token} in docs/DEPLOY-so-mcp.md"

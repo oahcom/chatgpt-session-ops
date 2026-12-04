@@ -36,7 +36,7 @@ incorporated into B, tested, and committed.
 
 ## 2. Explicit B → A publication allowlist
 
-The following eleven files are the complete allowlist for the current release
+The following thirteen files are the complete allowlist for the current release
 baseline:
 
 | B-relative path | A-relative path | Purpose |
@@ -46,6 +46,8 @@ baseline:
 | `references/evidence-matrix.md` | `references/evidence-matrix.md` | Evidence reference |
 | `scripts/chatgpt_send.py` | `scripts/chatgpt_send.py` | Reviewed conversation-send utility |
 | `scripts/pow_solver.py` | `scripts/pow_solver.py` | Proof-of-work solver that `scripts/chatgpt_send.py` imports at module level |
+| `scripts/baseline_prefix.py` | `scripts/baseline_prefix.py` | Stateless fail-open Turn-1 AIMBA baseline digest prefix helper |
+| `scripts/sync_aimba_baseline.py` | `scripts/sync_aimba_baseline.py` | Read-only atomic sync script for host AIMBA baseline digest timer |
 | `scripts/mcp_connector.py` | `scripts/mcp_connector.py` | Reviewed MCP connector eligibility utility |
 | `scripts/continue_full.py` | `scripts/continue_full.py` | CDP continuation channel that `tests/test_hardening.py` loads by path |
 | `scripts/extract_auth.py` | `scripts/extract_auth.py` | Cookie extractor whose domain predicate `tests/test_hardening.py` cross-checks against the sender |
@@ -77,7 +79,7 @@ is on disk. Those failures are indistinguishable at a glance
 from a real regression, so an operator who follows the `SKILL.md` instruction to
 run the suite before touching locks, persistence, ids, device identity or proxy
 sees a red suite on a healthy install. The closure was computed, not guessed:
-the eleven files are exactly the shipped files plus every local module they
+the thirteen files are exactly the shipped files plus every local module they
 load, and a tree built from them runs the suite green at the same counts as B.
 
 `scripts/extract_auth.py` is the module that reads browser cookies, so listing
