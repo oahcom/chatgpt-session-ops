@@ -36,7 +36,7 @@ incorporated into B, tested, and committed.
 
 ## 2. Explicit B → A publication allowlist
 
-The following eleven files are the complete allowlist for the current release
+The following thirteen files are the complete allowlist for the current release
 baseline:
 
 | B-relative path | A-relative path | Purpose |
@@ -79,7 +79,7 @@ is on disk. Those failures are indistinguishable at a glance
 from a real regression, so an operator who follows the `SKILL.md` instruction to
 run the suite before touching locks, persistence, ids, device identity or proxy
 sees a red suite on a healthy install. The closure was computed, not guessed:
-the eleven files are exactly the shipped files plus every local module they
+the thirteen files are exactly the shipped files plus every local module they
 load, and a tree built from them runs the suite green at the same counts as B.
 
 `scripts/extract_auth.py` is the module that reads browser cookies, so listing
