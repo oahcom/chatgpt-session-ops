@@ -257,5 +257,38 @@ class HarvestCapabilitySnapshotTests(unittest.TestCase):
         self.assertIsNone(memory_id)
 
 
+    @patch("src.session_ops.memory_adapter_client.build_memory_adapter_client")
+    def test_reconcile_memory_harvests_fails_closed_when_multiple_active_links_exist(
+        self, build_client
+    ):
+        fake = self._make_fake_memory_client()
+        build_client.return_value = fake
+
+        self._insert_unknown_harvest()
+
+        with self.client._connect() as conn:
+            conn.execute(
+                "INSERT INTO work_item_owners VALUES (?, ?, ?)",
+                ("wi-test-002", "tenant-other", "principal-other"),
+            )
+            conn.execute(
+                "INSERT INTO session_links VALUES (?, ?, ?, ?, NULL)",
+                (
+                    "link-test-002",
+                    "wi-test-002",
+                    self.session_id,
+                    "2026-12-03T00:01:00Z",
+                ),
+            )
+
+        changed = self.client.reconcile_memory_harvests()
+
+        self.assertEqual(changed, 0)
+        fake.store.assert_not_called()
+
+        status, memory_id = self._harvest_status()
+        self.assertEqual(status, "OUTCOME_UNKNOWN")
+        self.assertIsNone(memory_id)
+
 if __name__ == "__main__":
     unittest.main()

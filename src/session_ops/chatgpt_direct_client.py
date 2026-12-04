@@ -6340,10 +6340,9 @@ class ChatGPTDirectClient:
                 FROM session_links s
                 JOIN work_item_owners o ON o.work_item_id = s.work_item_id
                 WHERE s.session_id = ?
-                  AND s.work_item_id = ?
                   AND s.unlinked_at IS NULL
                 """,
-                (session_id, work_item_id),
+                (session_id,),
             ).fetchall()
             session_owner = conn.execute(
                 """
