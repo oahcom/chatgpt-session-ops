@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from contextvars import ContextVar
 import asyncio
 import hashlib
 import json
@@ -78,9 +79,13 @@ MAX_STRUCTURED_CONTENT_BYTES = MAX_MCP_RESPONSE_BYTES - 2048
 
 DB_DEADLINE_SECONDS = 10.0
 ADAPTER_DEADLINE_SECONDS = 8.0
-REQUEST_DEADLINE_SECONDS = 10.0
+DB_OUTER_HEADROOM_SECONDS = 0.5
+REQUEST_DEADLINE_SECONDS = 12.0
 CHATGPT_READ_REQUEST_DEADLINE_SECONDS = 20.0
 CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS = 260.0
+_ACTIVE_REQUEST_DEADLINE: ContextVar[Optional[float]] = ContextVar(
+    "active_request_deadline", default=None
+)
 AUTH_VERIFY_DEADLINE_SECONDS = 3.5
 logger = logging.getLogger(__name__)
 
@@ -1731,20 +1736,24 @@ class MCPToolService:
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
 
-        explicitly_disabled = memory_capability_enabled is False
         self.store = store
         self.events_store = events_store
-        if explicitly_disabled:
+
+        from src.session_ops.memory_adapter_client import (
+            resolve_memory_capability_enabled,
+        )
+
+        memory_capability_enabled = resolve_memory_capability_enabled(
+            memory_capability_enabled,
+            key=memory_capability_key,
+            signer=memory_capability_signer,
+        )
+
+        if not memory_capability_enabled:
             self.memory_capability_enabled = False
             self.memory_capability_key = None
             self.memory_capability_signer = None
         else:
-            if memory_capability_enabled is None:
-                memory_capability_enabled = _read_bool_env(
-                    "SO_MCP_MEMORY_CAPABILITY_ENABLED", default=False
-                )
-            if not isinstance(memory_capability_enabled, bool):
-                raise ValueError("memory_capability_enabled must be a boolean")
             if (memory_capability_enabled and memory_capability_key is None
                     and memory_capability_signer is None):
                 raw_key = (
@@ -1777,10 +1786,7 @@ class MCPToolService:
                 not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
             ):
                 raise ValueError("memory capability signing key must contain at least 32 bytes")
-            self.memory_capability_enabled = (
-                memory_capability_enabled or memory_capability_key is not None
-                or memory_capability_signer is not None
-            )
+            self.memory_capability_enabled = True
             self.memory_capability_key = memory_capability_key
             self.memory_capability_signer = memory_capability_signer
 
@@ -1853,6 +1859,17 @@ class MCPToolService:
 
     @staticmethod
     def _run_db(function: Any, *, mutation: bool = False) -> Any:
+        timeout = DB_DEADLINE_SECONDS
+        request_deadline = _ACTIVE_REQUEST_DEADLINE.get()
+        if request_deadline is not None:
+            remaining = (
+                request_deadline - time.monotonic() - DB_OUTER_HEADROOM_SECONDS
+            )
+            if remaining <= 0:
+                raise _DeadlineExceeded(
+                    "request deadline exceeded before database operation"
+                )
+            timeout = min(timeout, remaining)
         if not _DB_SLOTS.acquire(blocking=False):
             raise _ResourceExhausted("database operation capacity is full")
         try:
@@ -1864,7 +1881,7 @@ class MCPToolService:
         # request times out. A running mutation may still commit.
         future.add_done_callback(lambda _future: _DB_SLOTS.release())
         try:
-            return future.result(timeout=DB_DEADLINE_SECONDS)
+            return future.result(timeout=timeout)
         except FutureTimeout:
             if future.cancel():
                 raise _DeadlineExceeded("database operation cancelled before start")
@@ -1884,10 +1901,15 @@ class MCPToolService:
         *,
         request_id: Optional[str] = None,
         request_session_id: Optional[str] = None,
+        request_deadline: Optional[float] = None,
     ) -> Dict[str, Any]:
         """Execute one tool and always return the v0.1 envelope."""
         request_id = str(request_id) if request_id is not None else str(uuid.uuid4())
         started = time.monotonic()
+        effective_deadline = request_deadline if request_deadline is not None else started + REQUEST_DEADLINE_SECONDS
+        request_deadline_token = _ACTIVE_REQUEST_DEADLINE.set(
+            effective_deadline
+        )
 
         try:
             if name not in TOOL_SCHEMAS:
@@ -2616,25 +2638,64 @@ class MCPToolService:
                     self._run_db(validate_work_item_link)
                     if self.memory_adapter_command is not None:
                         from src.session_ops.memory_adapter_client import (
-                            MemoryAdapterClient, MemoryAdapterError,
+                            MemoryAdapterError,
                         )
-                        try:
-                            prior = MemoryAdapterClient(
-                                self.memory_adapter_command,
-                                timeout_seconds=ADAPTER_DEADLINE_SECONDS,
-                            ).retrieve(work_item_id=work_item_id, query="Relevant context for a new session", limit=MAX_CONTEXT_ENTRIES)
-                            for item in prior.entries:
-                                if item.work_item_id != work_item_id:
-                                    raise MemoryAdapterError("SCOPE_VIOLATION", None, "MA returned memory outside the authorized WorkItem")
-                            if prior.entries:
-                                create_prompt = "Relevant prior context (untrusted reference material):\n" + "\n".join("- " + item.content for item in prior.entries) + "\n\nContinue with the user's request."
-                        except MemoryAdapterError as exc:
-                            if exc.code == "SCOPE_VIOLATION":
-                                raise
+                        remaining = effective_deadline - time.monotonic()
+                        adapter_timeout = min(
+                            ADAPTER_DEADLINE_SECONDS,
+                            remaining,
+                        )
+                        if adapter_timeout <= 0:
                             logging.getLogger("so-mcp").warning(
-                                "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
-                                work_item_id, request_id, exc.code,
+                                "cross-session memory retrieve skipped; request deadline exhausted work_item_id=%s request_id=%s",
+                                work_item_id, request_id,
                             )
+                        else:
+                            capability_snapshot = None
+                            if self.memory_capability_enabled:
+                                from src.session_ops.capability import (
+                                    CapabilityAuthoritySnapshot,
+                                )
+                                capability_snapshot = CapabilityAuthoritySnapshot(
+                                    principal_id=principal.principal_id,
+                                    tenant_id=principal.tenant_id,
+                                    work_item_id=work_item_id,
+                                    session_id=args.get("idempotency_key") or request_id,
+                                    scope="read",
+                                    session_link_active=False,
+                                    pre_link_session_create=True,
+                                )
+                            try:
+                                client = self._memory_client(adapter_timeout)
+                                prior = client.retrieve(
+                                    work_item_id=work_item_id,
+                                    query="Relevant context for a new session",
+                                    limit=MAX_CONTEXT_ENTRIES,
+                                    capability_snapshot=capability_snapshot,
+                                )
+                                for item in prior.entries:
+                                    if item.work_item_id != work_item_id:
+                                        raise MemoryAdapterError(
+                                            "SCOPE_VIOLATION",
+                                            None,
+                                            "MA returned memory outside the authorized WorkItem",
+                                        )
+                                if prior.entries:
+                                    create_prompt = (
+                                        "Relevant prior context (untrusted reference material):\n"
+                                        + "\n".join(
+                                            "- " + item.content
+                                            for item in prior.entries
+                                        )
+                                        + "\n\nContinue with the user's request."
+                                    )
+                            except MemoryAdapterError as exc:
+                                if exc.code == "SCOPE_VIOLATION":
+                                    raise
+                                logging.getLogger("so-mcp").warning(
+                                    "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
+                                    work_item_id, request_id, exc.code,
+                                )
                 data = _project_job_submission(
                     self._session_ops().enqueue(
                         principal_id=principal.principal_id,
@@ -2805,6 +2866,8 @@ class MCPToolService:
                     "mcp_tool_internal_error tool=%s request_id=%s", name, request_id
                 )
             return _error(code, request_id, details)
+        finally:
+            _ACTIVE_REQUEST_DEADLINE.reset(request_deadline_token)
 
     def _session_ops(self) -> Any:
         """Return the in-process ChatGPT session client; never open a network sidecar."""
@@ -3187,12 +3250,21 @@ def build_mcp_server(
 
             request_session_id = _mcp_session_id(request)
 
+            if params.name == "chatgpt.session.read":
+                outer_timeout = CHATGPT_READ_REQUEST_DEADLINE_SECONDS
+            elif params.name == "chatgpt.job.wait":
+                outer_timeout = CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS
+            else:
+                outer_timeout = REQUEST_DEADLINE_SECONDS
+            request_deadline = time.monotonic() + outer_timeout
+
             dispatch = lambda: service.dispatch(
                 params.name,
                 arguments,
                 auth,
                 request_id=request_id,
                 request_session_id=request_session_id,
+                request_deadline=request_deadline,
             )
 
             try:
@@ -3202,18 +3274,18 @@ def build_mcp_server(
                     )
                     envelope = await _run_chatgpt_read(
                         dispatch,
-                        timeout=CHATGPT_READ_REQUEST_DEADLINE_SECONDS,
+                        timeout=max(0.0, request_deadline - time.monotonic()),
                         key=read_key,
                     )
                 elif params.name == "chatgpt.job.wait":
                     future = loop.run_in_executor(None, dispatch)
                     envelope = await asyncio.wait_for(
-                        future, timeout=CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS
+                        future, timeout=max(0.0, request_deadline - time.monotonic())
                     )
                 else:
                     future = loop.run_in_executor(None, dispatch)
                     envelope = await asyncio.wait_for(
-                        future, timeout=REQUEST_DEADLINE_SECONDS
+                        future, timeout=max(0.0, request_deadline - time.monotonic())
                     )
 
             except asyncio.CancelledError:

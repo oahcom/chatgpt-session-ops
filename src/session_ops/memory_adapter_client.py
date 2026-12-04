@@ -614,6 +614,32 @@ def _run_bounded_process_posix(
     return process.returncode, stdout, stderr, timed_out, overflow, io_error
 
 
+def resolve_memory_capability_enabled(
+    capability_enabled: bool | None,
+    *,
+    key: bytes | None = None,
+    signer: Any = None,
+) -> bool:
+    """Resolve capability enablement with identical Gateway/Worker precedence."""
+    if capability_enabled is not None:
+        if not isinstance(capability_enabled, bool):
+            raise ValueError("capability_enabled must be a boolean")
+        return capability_enabled
+
+    raw = os.environ.get("SO_MCP_MEMORY_CAPABILITY_ENABLED")
+    if raw is not None and raw.strip():
+        value = raw.strip().lower()
+        if value in ("1", "true", "yes", "on"):
+            return True
+        if value in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(
+            "SO_MCP_MEMORY_CAPABILITY_ENABLED must be a boolean"
+        )
+
+    return key is not None or signer is not None
+
+
 
 def build_memory_adapter_client(
     command: Sequence[str],
@@ -628,18 +654,15 @@ def build_memory_adapter_client(
     raw_version = os.environ.get("SO_MCP_MEMORY_CONTRACT_VERSION", "0.1").strip()
     contract_version = raw_version or "0.1"
 
-    if capability_enabled is None:
-        raw_enabled = os.environ.get(
-            "SO_MCP_MEMORY_CAPABILITY_ENABLED", "false"
-        ).strip().lower()
-        if raw_enabled in ("1", "true", "yes", "on"):
-            capability_enabled = True
-        elif raw_enabled in ("0", "false", "no", "off", ""):
-            capability_enabled = False
-        else:
-            raise ValueError(
-                "SO_MCP_MEMORY_CAPABILITY_ENABLED must be a boolean"
-            )
+    capability_enabled = resolve_memory_capability_enabled(
+        capability_enabled,
+        key=capability_key,
+        signer=capability_signer,
+    )
+
+    if not capability_enabled:
+        capability_key = None
+        capability_signer = None
 
     if capability_enabled and capability_key is None and capability_signer is None:
         raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY", "").strip()
