@@ -628,7 +628,7 @@ def build_memory_adapter_client(
     raw_version = os.environ.get("SO_MCP_MEMORY_CONTRACT_VERSION", "0.1").strip()
     contract_version = raw_version or "0.1"
 
-    if capability_key is None:
+    if capability_key is None and capability_signer is None:
         raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY", "").strip()
         key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE", "").strip()
 
@@ -641,7 +641,8 @@ def build_memory_adapter_client(
                 ) from exc
         elif key_file:
             try:
-                key_text = open(key_file, "r", encoding="ascii").read().strip()
+                with open(key_file, "r", encoding="ascii") as fh:
+                    key_text = fh.read().strip()
                 capability_key = bytes.fromhex(key_text)
             except (OSError, UnicodeError, ValueError) as exc:
                 raise ValueError(

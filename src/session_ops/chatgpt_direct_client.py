@@ -6332,7 +6332,7 @@ class ChatGPTDirectClient:
         if not self.memory_adapter_command or not isinstance(reply, str) or not reply.strip():
             return
         from src.session_ops.memory_adapter_client import (
-            MemoryAdapterClient, MemoryAdapterError, MemoryProvenance,
+            build_memory_adapter_client, MemoryAdapterError, MemoryProvenance,
             _compute_payload_digest,
         )
         args = json.loads(row["arguments_json"] or "{}")

@@ -1370,25 +1370,6 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             time.sleep(0.01)
         self.assertIn(state, (None, "Z", "X"), "descendant survived completed adapter invocation")
 
-
-
-
-class WindowsPlatformPolicyTestCase(MemoryAdapterClientTestCase):
-    def test_windows_adapter_execution_fails_closed_before_spawn(self) -> None:
-        with mock.patch("src.session_ops.memory_adapter_client.os.name", "nt"), \
-                mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen") as popen:
-            with self.assertRaises(MemoryAdapterError) as caught:
-                self.client("store_ok")._invoke(
-                    "store", {}, "request-windows-unsupported"
-                )
-        self.assertEqual(caught.exception.code, "ADAPTER_UNAVAILABLE")
-        popen.assert_not_called()
-
-
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_compile_context_is_allowed_only_in_v02(self):
         from src.session_ops.memory_adapter_client import (
             CLIENT_OPERATIONS_BY_VERSION,
@@ -1422,6 +1403,32 @@ if __name__ == "__main__":
         )
 
         signer = mock.Mock(return_value={})
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SO_MCP_MEMORY_CONTRACT_VERSION": "0.2",
+                "SO_MCP_MEMORY_CAPABILITY_ENABLED": "true",
+            },
+            clear=False,
+        ):
+            client = build_memory_adapter_client(
+                [sys.executable, str(self.adapter)],
+                timeout_seconds=7,
+                capability_signer=signer,
+            )
+
+        self.assertEqual(client.contract_version, "0.2")
+        self.assertEqual(client.timeout_seconds, 7)
+        self.assertIs(client.capability_signer, signer)
+        self.assertTrue(client.capability_enabled)
+
+    def test_build_memory_adapter_client_propagates_key_and_contract_version(self):
+        from unittest import mock
+        from src.session_ops.memory_adapter_client import (
+            build_memory_adapter_client,
+        )
+
         key = b"k" * 32
 
         with mock.patch.dict(
@@ -1436,11 +1443,29 @@ if __name__ == "__main__":
                 [sys.executable, str(self.adapter)],
                 timeout_seconds=7,
                 capability_key=key,
-                capability_signer=signer,
             )
 
         self.assertEqual(client.contract_version, "0.2")
         self.assertEqual(client.timeout_seconds, 7)
-        self.assertIs(client.capability_signer, signer)
         self.assertEqual(client.capability_key, key)
         self.assertTrue(client.capability_enabled)
+
+
+
+
+
+class WindowsPlatformPolicyTestCase(MemoryAdapterClientTestCase):
+    def test_windows_adapter_execution_fails_closed_before_spawn(self) -> None:
+        with mock.patch("src.session_ops.memory_adapter_client.os.name", "nt"), \
+                mock.patch("src.session_ops.memory_adapter_client.subprocess.Popen") as popen:
+            with self.assertRaises(MemoryAdapterError) as caught:
+                self.client("store_ok")._invoke(
+                    "store", {}, "request-windows-unsupported"
+                )
+        self.assertEqual(caught.exception.code, "ADAPTER_UNAVAILABLE")
+        popen.assert_not_called()
+
+
+
+if __name__ == "__main__":
+    unittest.main()
