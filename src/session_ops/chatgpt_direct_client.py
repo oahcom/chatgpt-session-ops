@@ -24,7 +24,7 @@ import time
 import uuid
 from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -6347,6 +6347,7 @@ class ChatGPTDirectClient:
                         self.reconcile_memory_harvests(
                             limit=5, max_duration_seconds=5.0,
                             per_item_timeout_seconds=5.0,
+                            min_age_seconds=25.0,
                         )
                     except Exception:
                         logger.exception("chatgpt_harvest_memory_reconcile_error")
@@ -6506,12 +6507,13 @@ class ChatGPTDirectClient:
             else:
                 state, memory_id = "OUTCOME_UNKNOWN", None
         with self._db_lock, self._connect() as conn:
-            conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=?",
+            conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=? AND status='OUTCOME_UNKNOWN'",
                          (state, memory_id, _now(), row["job_id"]))
 
     def reconcile_memory_harvests(
         self, *, limit: int = 50, max_duration_seconds: float | None = None,
         per_item_timeout_seconds: float = 20.0,
+        min_age_seconds: float = 0.0,
     ) -> int:
         """Reconcile durable ambiguous MA writes without changing Job status."""
         if not self.memory_adapter_command:
@@ -6519,9 +6521,23 @@ class ChatGPTDirectClient:
         from src.session_ops.memory_adapter_client import (
             MemoryAdapterError, MemoryProvenance, build_memory_adapter_client,
         )
+        clamped_limit = max(1, min(int(limit), 500))
         with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
-                                "ORDER BY updated_at,job_id LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+            if min_age_seconds > 0:
+                cutoff = (
+                    datetime.now(timezone.utc) - timedelta(seconds=min_age_seconds)
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                rows = conn.execute(
+                    "SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
+                    "AND updated_at <= ? ORDER BY updated_at,job_id LIMIT ?",
+                    (cutoff, clamped_limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
+                    "ORDER BY updated_at,job_id LIMIT ?",
+                    (clamped_limit,),
+                ).fetchall()
         if not rows:
             return 0
         client = build_memory_adapter_client(
@@ -6537,10 +6553,15 @@ class ChatGPTDirectClient:
         )
         changed = 0
         for item in rows:
-            if getattr(self, "_closed", False) or (
-                deadline is not None and time.monotonic() >= deadline
-            ):
+            if getattr(self, "_closed", False):
                 break
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                client.timeout_seconds = max(
+                    0.1, min(float(per_item_timeout_seconds), remaining)
+                )
             try:
                 payload = json.loads(item["payload_json"])
                 store_kwargs = dict(
