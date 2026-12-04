@@ -629,6 +629,55 @@ class MCPContractTests(unittest.TestCase):
         self.assertEqual(result["data"]["memory_receipt"], {"stored": True, "memory_id": "memory-1"})
         self.assertEqual(service._store_memory.call_args.kwargs["session_id"], SESSION_ID)
 
+    def test_stateless_work_item_finish_resolves_only_one_active_link(self):
+        from dataclasses import dataclass
+        from unittest.mock import Mock
+        from src.session_ops.authority import Page
+
+        @dataclass
+        class FinishResult:
+            work_item_id: str
+            status: str
+            updated_at: str
+
+        scenarios = (
+            ("unique", [SimpleNamespace(link_id=LINK_ID, session_id=SESSION_ID, work_item_id=WORK_ITEM_ID)], None),
+            ("none", [], "SCOPE_VIOLATION"),
+            ("multiple", [
+                SimpleNamespace(link_id=LINK_ID, session_id=SESSION_ID, work_item_id=WORK_ITEM_ID),
+                SimpleNamespace(link_id=LINK_ID + "2", session_id="22345678-1234-4234-8234-123456789abc", work_item_id=WORK_ITEM_ID),
+            ], "SCOPE_VIOLATION"),
+        )
+        for label, links, expected_degradation in scenarios:
+            with self.subTest(links=label):
+                store = FakeStore()
+                store.list_sessions = lambda principal, work_item_id, **kwargs: Page(links)
+                store.finish_work_item = lambda *args, **kwargs: FinishResult(
+                    work_item_id=WORK_ITEM_ID,
+                    status="completed",
+                    updated_at="2026-01-01T00:00:00Z",
+                )
+                service = MCPToolService(store, memory_adapter=("memory-adapter",))
+                service._store_memory = Mock(return_value=SimpleNamespace(memory_id="memory-1"))
+                result = service.dispatch(
+                    "work_item.finish",
+                    {
+                        "work_item_id": WORK_ITEM_ID,
+                        "status": "completed",
+                        "idempotency_key": IDEMPOTENCY_KEY,
+                    },
+                    make_auth(),
+                )
+                self.assertTrue(result["ok"], result)
+                receipt = result["data"]["memory_receipt"]
+                if expected_degradation is None:
+                    self.assertEqual(receipt, {"stored": True, "memory_id": "memory-1"})
+                    self.assertEqual(service._store_memory.call_args.kwargs["session_id"], SESSION_ID)
+                else:
+                    self.assertEqual(receipt["code"], expected_degradation)
+                    self.assertTrue(receipt["degraded"])
+                    service._store_memory.assert_not_called()
+
     def test_work_item_finish_accepts_optional_explicit_session_id(self):
         schema = TOOL_SCHEMAS["work_item.finish"]
         self.assertIn("session_id", schema["properties"])
@@ -636,9 +685,10 @@ class MCPContractTests(unittest.TestCase):
 
     def test_stateless_finish_description_preserves_memory_adapter_evidence(self):
         description = TOOL_DESCRIPTIONS["work_item.finish"]
-        self.assertIn("optional session_id", description)
-        self.assertIn("Memory Adapter evidence", description)
-        self.assertIn("without degradation", description)
+        self.assertIn("omit session_id", description)
+        self.assertIn("sole active session link", description)
+        self.assertIn("multiple active links", description)
+        self.assertIn("SCOPE_VIOLATION", description)
 
     def test_job_wait_instructions_never_allow_retry_count_early_stop(self):
         instructions = build_mcp_server_instructions(

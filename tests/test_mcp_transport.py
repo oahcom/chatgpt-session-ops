@@ -623,6 +623,24 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
                 self.assertEqual(dict(response["headers"])[b"allow"], b"POST")
         self.assertEqual(inner_calls, [])
 
+    def test_invalid_http_method_is_sanitized_as_other_in_auth_log(self):
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        with self.assertLogs("src.session_ops.mcp_server", level="WARNING") as captured:
+            self.asgi_request(app, "/mcp", method="G@T")
+        self.assertIn("method=OTHER", "\n".join(captured.output))
+
+    def test_auth_log_reports_suppressed_count_when_window_flips(self):
+        import src.session_ops.mcp_server as mcp_server_module
+
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        ticks = iter([0.0] * 15 + [61.0])
+        with patch.object(mcp_server_module, "_AUTH_LOG_CLOCK", side_effect=lambda: next(ticks)):
+            with self.assertLogs("src.session_ops.mcp_server", level="WARNING") as captured:
+                for _ in range(15):
+                    self.asgi_request(app, "/mcp")
+                self.asgi_request(app, "/mcp")
+        self.assertIn("suppressed=5", "\n".join(captured.output))
+
     def test_auth_rejection_log_sanitizes_endpoint_and_never_logs_token(self):
         app, _inner_calls = self.build_app_without_installed_mcp_sdk()
         token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature"
@@ -676,7 +694,10 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
         self.assertEqual(response["status"], 503)
         self.assertIn("slots_exhausted", "\n".join(captured.output))
 
-        app, _ = self.build_app_without_installed_mcp_sdk()
+        # Let the executor worker finish successfully before simulating the
+        # async deadline. Cancelling a future whose worker raises an assertion
+        # would otherwise leave an unobserved background-thread traceback.
+        app, _ = self.build_app_without_installed_mcp_sdk(verify_result=object())
         with patch("src.session_ops.mcp_server.asyncio.wait_for", side_effect=asyncio.TimeoutError):
             with self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
                 messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
