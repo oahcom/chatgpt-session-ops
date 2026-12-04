@@ -1577,6 +1577,50 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         projected["latest_reply"] = latest_reply
         projected["reply_truncated"] = reply_truncated
         projected["latest_reply_truncated"] = reply_truncated
+    if "phase" in payload:
+        projected["phase"] = _optional_text(payload, "phase", max_chars=32)
+    if "elapsed_seconds" in payload:
+        elapsed_seconds = _optional_int(payload, "elapsed_seconds")
+        if elapsed_seconds is not None and elapsed_seconds < 0:
+            raise _ProtocolError("dependency job elapsed_seconds is malformed")
+        projected["elapsed_seconds"] = elapsed_seconds
+    if "harvest_attempts" in payload:
+        harvest_attempts = _optional_int(payload, "harvest_attempts")
+        if harvest_attempts is not None and harvest_attempts < 0:
+            raise _ProtocolError("dependency job harvest_attempts is malformed")
+        projected["harvest_attempts"] = harvest_attempts
+    if "next_harvest_at" in payload:
+        projected["next_harvest_at"] = _optional_text(
+            payload, "next_harvest_at", max_chars=64
+        )
+    if "worker_heartbeat_stale" in payload:
+        stale = payload["worker_heartbeat_stale"]
+        if stale is not None and not isinstance(stale, bool):
+            raise _ProtocolError("dependency job worker_heartbeat_stale is malformed")
+        projected["worker_heartbeat_stale"] = stale
+    if "account_cooldown_remaining_seconds" in payload:
+        cooldown_rem = payload["account_cooldown_remaining_seconds"]
+        if cooldown_rem is not None:
+            if (
+                isinstance(cooldown_rem, bool)
+                or not isinstance(cooldown_rem, (int, float))
+                or not math.isfinite(cooldown_rem)
+                or cooldown_rem < 0
+            ):
+                raise _ProtocolError(
+                    "dependency job account_cooldown_remaining_seconds is malformed"
+                )
+            cooldown_rem = round(float(cooldown_rem), 1)
+        projected["account_cooldown_remaining_seconds"] = cooldown_rem
+    if "stall_warning" in payload:
+        stall_warning = payload["stall_warning"]
+        if not isinstance(stall_warning, bool):
+            raise _ProtocolError("dependency job stall_warning is malformed")
+        projected["stall_warning"] = stall_warning
+    if "stall_reason" in payload:
+        projected["stall_reason"] = _optional_text(
+            payload, "stall_reason", max_chars=64
+        )
     return projected
 
 
