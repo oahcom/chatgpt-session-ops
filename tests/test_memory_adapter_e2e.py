@@ -90,6 +90,7 @@ class MemoryAdapterEndToEndTestCase(unittest.TestCase):
             session_id="session-e2e-1",
             content="%s migration completed" % self.marker,
             provenance=self.provenance("session-e2e-1"),
+            metadata={"confidentiality_level": "public"},
         )
         self.assertTrue(stored.memory_id)
         self.assertEqual(stored.work_item_id, self.work_item_id)
@@ -117,12 +118,14 @@ class MemoryAdapterEndToEndTestCase(unittest.TestCase):
             session_id="session-e2e-a",
             content="%s written in session A" % self.marker,
             provenance=self.provenance("session-e2e-a"),
+            metadata={"confidentiality_level": "public"},
         )
         self.client.store(
             work_item_id=self.work_item_id,
             session_id="session-e2e-b",
             content="%s written in session B" % self.marker,
             provenance=self.provenance("session-e2e-b"),
+            metadata={"confidentiality_level": "public"},
         )
         cross = self.client.retrieve(
             work_item_id=self.work_item_id, query=self.marker
@@ -148,6 +151,7 @@ class MemoryAdapterEndToEndTestCase(unittest.TestCase):
             session_id="session-e2e-other",
             content="%s belongs elsewhere" % self.marker,
             provenance=self.provenance("session-e2e-other"),
+            metadata={"confidentiality_level": "public"},
         )
         result = self.client.retrieve(
             work_item_id=self.work_item_id, query=self.marker
@@ -160,6 +164,23 @@ class MemoryAdapterEndToEndTestCase(unittest.TestCase):
             query="a query that matches nothing at all",
         )
         self.assertEqual(result.entries, ())
+
+    def test_unlabeled_legacy_memory_is_not_exposed(self) -> None:
+        self.client.store(
+            work_item_id=self.work_item_id,
+            session_id="session-e2e-unlabeled",
+            content="%s intentionally unlabeled" % self.marker,
+            provenance=self.provenance("session-e2e-unlabeled"),
+        )
+        result = self.client.retrieve(
+            work_item_id=self.work_item_id,
+            query=self.marker,
+        )
+        self.assertEqual(
+            result.entries,
+            (),
+            "legacy memory without explicit public classification must not be exposed",
+        )
 
 
 if __name__ == "__main__":
