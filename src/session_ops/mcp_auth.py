@@ -320,7 +320,7 @@ def select_jwk(
 
     if len(matches) != 1:
         if not matches:
-            raise AuthenticationError("no matching RS256 signing key")
+            raise AuthenticationError("no matching RS256 signing key", category="jwks_key_missing")
         raise AuthenticationError("JWKS contains duplicate matching key IDs")
 
     return dict(matches[0])
@@ -395,10 +395,10 @@ def validate_registered_claims(
 ) -> None:
     """Validate issuer, audience, and JWT NumericDate claims."""
     if claims.get("iss") != issuer:
-        raise AuthenticationError("issuer mismatch")
+        raise AuthenticationError("issuer mismatch", category="issuer_mismatch")
 
     if not _audience_matches(claims.get("aud"), audience):
-        raise AuthenticationError("audience mismatch")
+        raise AuthenticationError("audience mismatch", category="audience_mismatch")
 
     current_time = time.time() if now is None else float(now)
     skew = float(clock_skew_seconds)
@@ -410,13 +410,13 @@ def validate_registered_claims(
     issued_at = _numeric_date(claims, "iat", required=False)
 
     if current_time >= expiration + skew:
-        raise AuthenticationError("token has expired")
+        raise AuthenticationError("token has expired", category="token_expired")
 
     if not_before is not None and current_time + skew < not_before:
-        raise AuthenticationError("token is not active yet")
+        raise AuthenticationError("token is not active yet", category="token_not_active")
 
     if issued_at is not None and issued_at > current_time + skew:
-        raise AuthenticationError("token was issued in the future")
+        raise AuthenticationError("token was issued in the future", category="token_not_active")
 
 
 def principal_from_claims(
@@ -434,10 +434,10 @@ def principal_from_claims(
     ``sub`` values from different realms colliding in the authority database.
     """
     if claims.get("iss") != expected_issuer:
-        raise AuthenticationError("issuer mismatch")
+        raise AuthenticationError("issuer mismatch", category="issuer_mismatch")
 
     if not _audience_matches(claims.get("aud"), expected_audience):
-        raise AuthenticationError("audience mismatch")
+        raise AuthenticationError("audience mismatch", category="audience_mismatch")
 
     if not isinstance(realm_namespace, str):
         raise AuthenticationError("realm namespace is not configured")
@@ -1161,7 +1161,7 @@ class JWKSProvider:
         I/O is deliberately performed after releasing it.
         """
         if not isinstance(kid, str) or not kid:
-            raise AuthenticationError("JWT kid header is required")
+            raise AuthenticationError("JWT kid header is required", category="jwks_key_missing")
 
         with self._lock:
             now = time.monotonic()
@@ -1254,9 +1254,9 @@ def verify_rs256_signature(
             hashes.SHA256(),
         )
     except InvalidSignature as exc:
-        raise AuthenticationError("JWT signature verification failed") from exc
+        raise AuthenticationError("JWT signature verification failed", category="signature_invalid") from exc
     except Exception as exc:
-        raise AuthenticationError("JWT signature verification failed") from exc
+        raise AuthenticationError("JWT signature verification failed", category="signature_invalid") from exc
 
 
 class JWTVerifier:
@@ -1318,19 +1318,22 @@ class JWTVerifier:
 
     def verify(self, token: str, now: Optional[float] = None) -> AuthContext:
         """Authenticate one compact JWT and return its principal and scopes."""
-        header, claims, signature, signing_input = parse_jwt(token)
+        try:
+            header, claims, signature, signing_input = parse_jwt(token)
+        except AuthenticationError as exc:
+            raise AuthenticationError("malformed JWT", category="malformed_jwt") from exc
 
         # Algorithm confusion is rejected before any key lookup.
         if header.get("alg") != "RS256":
-            raise AuthenticationError("only RS256 JWTs are accepted")
+            raise AuthenticationError("only RS256 JWTs are accepted", category="malformed_jwt")
         if header.get("typ") not in (None, "JWT"):
-            raise AuthenticationError("unexpected JWT typ header")
+            raise AuthenticationError("unexpected JWT typ header", category="malformed_jwt")
         if "crit" in header:
-            raise AuthenticationError("critical JWT headers are unsupported")
+            raise AuthenticationError("critical JWT headers are unsupported", category="malformed_jwt")
 
         kid = header.get("kid")
         if not isinstance(kid, str) or not kid:
-            raise AuthenticationError("JWT kid header is required")
+            raise AuthenticationError("JWT kid header is required", category="jwks_key_missing")
 
         validate_registered_claims(
             claims,
