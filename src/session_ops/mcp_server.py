@@ -1618,6 +1618,11 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         if elapsed_seconds is not None and elapsed_seconds < 0:
             raise _ProtocolError("dependency job elapsed_seconds is malformed")
         projected["elapsed_seconds"] = elapsed_seconds
+    if "age_seconds" in payload:
+        age_seconds = _optional_int(payload, "age_seconds")
+        if age_seconds is not None and age_seconds < 0:
+            raise _ProtocolError("dependency job age_seconds is malformed")
+        projected["age_seconds"] = age_seconds
     if "harvest_attempts" in payload:
         harvest_attempts = _optional_int(payload, "harvest_attempts")
         if harvest_attempts is not None and harvest_attempts < 0:
