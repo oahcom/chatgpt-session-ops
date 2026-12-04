@@ -2674,6 +2674,9 @@ class MCPToolService:
                             try:
                                 pre_link_session_id = args.get("idempotency_key") or request_id
                                 client = self._memory_client(adapter_timeout)
+                                retrieve_kwargs = {}
+                                if self.memory_capability_enabled:
+                                    retrieve_kwargs["cross_session"] = True
                                 prior = client.retrieve(
                                     work_item_id=work_item_id,
                                     session_id=(
@@ -2684,6 +2687,7 @@ class MCPToolService:
                                     query="Relevant context for a new session",
                                     limit=MAX_CONTEXT_ENTRIES,
                                     capability_snapshot=capability_snapshot,
+                                    **retrieve_kwargs,
                                 )
                                 for item in prior.entries:
                                     if item.work_item_id != work_item_id:
@@ -3119,6 +3123,7 @@ class MCPToolService:
         }
         if self.memory_capability_enabled:
             retrieve_kwargs["capability_snapshot"] = capability_snapshot
+            retrieve_kwargs["cross_session"] = True
         retrieved = client.retrieve(**retrieve_kwargs)
 
         if len(retrieved.entries) > MAX_CONTEXT_ENTRIES:
