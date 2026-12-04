@@ -1891,5 +1891,5 @@ sudo systemctl status so-mcp.service
 Verify and record:
 - `aimba-baseline-sync.timer` is `active (waiting)` and scheduled on its 10-minute cadence;
 - `aimba-baseline-sync.service` completed its latest sync run cleanly;
-- `/var/lib/aimba/baseline_digest.md` exists with expected owner, group, and readable permissions (`0644`) so `so-mcp.service` (configured with `ReadOnlyPaths=-/var/lib/aimba`) can read it;
+- `/var/lib/aimba/baseline_digest.md` exists with expected owner, group, and readable permissions (`0640`) so `so-mcp.service` (configured with `ReadOnlyPaths=-/var/lib/aimba`) can read it;
 - Sync failures preserve the existing digest atomically (`os.replace`) and never disrupt `so-mcp.service` (Fail-Open).

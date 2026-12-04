@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch baseline-digest branch BASELINE-DIGEST.md and atomically replace local cache."""
+"""Fetch baseline-digest branch baseline-digest.md and atomically replace local cache."""
 from __future__ import annotations
 
 import os
@@ -12,7 +12,7 @@ try:
 except ImportError:
     from baseline_prefix import DEFAULT_MAX_DIGEST_BYTES, _is_safe_text
 
-DEFAULT_URL = "https://raw.githubusercontent.com/oahcom/AiMemoryBrainArchitecture/baseline-digest/BASELINE-DIGEST.md"
+DEFAULT_URL = "https://raw.githubusercontent.com/oahcom/AiMemoryBrainArchitecture/baseline-digest/baseline-digest.md"
 DEFAULT_DEST = "/var/lib/aimba/baseline_digest.md"
 
 
