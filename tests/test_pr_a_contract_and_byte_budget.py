@@ -127,7 +127,7 @@ class TestPRABudgets(ClientTestCase):
 
     def test_read_session_content_offset_reassembles_long_chinese_message(self):
         client = self.make_client(
-            execution_mode="gateway", enable_async_harvest=False
+            execution_mode="all", enable_async_harvest=False
         )
         source = "漢" * 25000
 
@@ -211,7 +211,7 @@ class TestPRABudgets(ClientTestCase):
                 },
             )
 
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
         with self.assertRaises(SessionOpsError) as raised:
             client.read_session(
                 principal_id="p1",
@@ -227,7 +227,7 @@ class TestPRABudgets(ClientTestCase):
         )
     def test_latest_multi_message_page_budget_prioritizes_newest_without_empty_shells(self):
         client = self.make_client(
-            execution_mode="gateway", enable_async_harvest=False
+            execution_mode="all", enable_async_harvest=False
         )
         source = [
             ("old", "assistant", "舊" * 12000),
@@ -260,7 +260,7 @@ class TestPRABudgets(ClientTestCase):
 
     def test_message_id_locks_content_pagination_to_selected_message(self):
         client = self.make_client(
-            execution_mode="gateway", enable_async_harvest=False
+            execution_mode="all", enable_async_harvest=False
         )
         original = "原" * 25000
         rows = [
@@ -299,7 +299,7 @@ class TestPRABudgets(ClientTestCase):
 
     def test_dense_escaped_content_stays_within_structured_response_limit(self):
         client = self.make_client(
-            execution_mode="gateway", enable_async_harvest=False
+            execution_mode="all", enable_async_harvest=False
         )
         source = ('"\\\n\x00' * 12000)
 
@@ -360,7 +360,7 @@ class TestPRABudgets(ClientTestCase):
         self.assertIn("work_item.submit", enabled_text)
 
     def test_read_session_forward_last_page_budget_trim_sets_next_after(self):
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
         ids = ["anchor", "one", "two", "three"]
 
         class FakeAPI:
@@ -392,7 +392,7 @@ class TestPRABudgets(ClientTestCase):
         self.assertEqual([m["message_id"] for m in second["messages"]], ["three"])
 
     def test_read_session_message_id_past_eof_offset_returns_empty_not_not_found(self):
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
 
         class FakeAPI:
             def live_tail_once(self, conversation_id, timeout):
@@ -418,7 +418,7 @@ class TestPRABudgets(ClientTestCase):
                 self.assertFalse(page.get("content_truncated", False))
 
     def test_read_session_50_messages_respects_envelope_budget(self):
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
 
         class FakeAPI:
             def live_tail_once(self, conversation_id, timeout):
@@ -442,7 +442,7 @@ class TestPRABudgets(ClientTestCase):
         self.assertLessEqual(len(encoded), 63488)
 
     def test_read_session_duplicate_message_ids_stay_within_budget(self):
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
 
         class FakeAPI:
             def live_tail_once(self, conversation_id, timeout):
@@ -497,7 +497,7 @@ class TestPRABudgets(ClientTestCase):
             def live_tail_once(self, conversation_id, timeout):
                 return None, "mapping", 200, None
 
-        client = self.make_client(execution_mode="gateway", enable_async_harvest=False)
+        client = self.make_client(execution_mode="all", enable_async_harvest=False)
         rows = [
             (f'{i:02d}-' + ('"\\\n\x00' * 50), "assistant", "ok")
             for i in range(50)

@@ -52,6 +52,13 @@ CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS = 0.5
 CHATGPT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS = 60.0
 CHATGPT_WORKER_HEARTBEAT_MAX_FUTURE_SKEW_SECONDS = 5.0
+CHATGPT_SNAPSHOT_SCHEMA_VERSION = 1
+CHATGPT_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
+CHATGPT_SNAPSHOT_REFRESH_LEASE_SECONDS = 60.0
+CHATGPT_SNAPSHOT_REFRESH_DEFAULT_TIMEOUT_SECONDS = 35.0
+CHATGPT_SNAPSHOT_REFRESH_POLL_INTERVAL_SECONDS = 0.15
+CHATGPT_STALL_QUEUED_THRESHOLD_SECONDS = 300
+CHATGPT_STALL_RUNNING_THRESHOLD_SECONDS = 900
 
 SESSION_READ_CONTENT_BUDGET_BYTES = 40000
 PER_MESSAGE_METADATA_OVERHEAD_BYTES = 256
@@ -997,6 +1004,44 @@ class ChatGPTDirectClient:
                     reason TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chatgpt_account_cooldowns (
+                    account TEXT PRIMARY KEY,
+                    cooldown_until TEXT,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chatgpt_conversation_snapshots (
+                    conversation_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    schema_version INTEGER NOT NULL DEFAULT 1,
+                    snapshot_epoch INTEGER NOT NULL DEFAULT 1,
+                    snapshot_seq INTEGER NOT NULL DEFAULT 1,
+                    messages_json TEXT NOT NULL,
+                    complete INTEGER NOT NULL DEFAULT 0,
+                    source TEXT NOT NULL,
+                    source_job_id TEXT,
+                    captured_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS chatgpt_snapshot_refresh_requests (
+                    conversation_id TEXT PRIMARY KEY,
+                    tenant_id TEXT NOT NULL,
+                    principal_id TEXT NOT NULL,
+                    account TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK(status IN ('pending','running','succeeded','failed')),
+                    request_gen INTEGER NOT NULL DEFAULT 1,
+                    completed_gen INTEGER NOT NULL DEFAULT 0,
+                    failed_gen INTEGER NOT NULL DEFAULT 0,
+                    claim_token TEXT,
+                    lease_expires_at TEXT,
+                    rerun_requested INTEGER NOT NULL DEFAULT 0,
+                    error_code TEXT,
+                    error_detail TEXT,
+                    retryable INTEGER NOT NULL DEFAULT 0,
+                    requested_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    completed_at TEXT
+                );
                 CREATE TABLE IF NOT EXISTS chatgpt_worker_heartbeat (
                     worker_role TEXT PRIMARY KEY,
                     pid INTEGER NOT NULL,
@@ -1315,6 +1360,18 @@ class ChatGPTDirectClient:
                 conn.execute(
                     "ALTER TABLE chatgpt_jobs "
                     "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+                )
+            refresh_columns = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(chatgpt_snapshot_refresh_requests)")
+            }
+            if "completed_gen" not in refresh_columns:
+                conn.execute(
+                    "ALTER TABLE chatgpt_snapshot_refresh_requests ADD COLUMN completed_gen INTEGER NOT NULL DEFAULT 0"
+                )
+            if "failed_gen" not in refresh_columns:
+                conn.execute(
+                    "ALTER TABLE chatgpt_snapshot_refresh_requests ADD COLUMN failed_gen INTEGER NOT NULL DEFAULT 0"
                 )
             conn.execute("""CREATE TABLE IF NOT EXISTS chatgpt_memory_harvests (
                 job_id TEXT PRIMARY KEY REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
@@ -1970,7 +2027,66 @@ class ChatGPTDirectClient:
                 "manual account recovery required",
                 cooldown_seconds=requested_cooldown,
             )
+        self._persist_account_cooldown(account, time.time() + requested_cooldown)
         return cooldown_persisted
+
+    def _persist_account_cooldown(
+        self, account: str, cooldown_until_epoch: float | None
+    ) -> None:
+        if not account:
+            return
+        cooldown_ts = (
+            self._format_harvest_after(cooldown_until_epoch)
+            if cooldown_until_epoch is not None and cooldown_until_epoch > 0
+            else None
+        )
+        now_ts = _now()
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_cooldowns(
+                           account, cooldown_until, updated_at
+                       ) VALUES(?, ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           cooldown_until = excluded.cooldown_until,
+                           updated_at = excluded.updated_at""",
+                    (account, cooldown_ts, now_ts),
+                )
+        except Exception:
+            logger.warning(
+                "chatgpt_account_cooldown_persist_failed account=%s",
+                account,
+                exc_info=True,
+            )
+
+    def _read_account_cooldown_remaining_seconds(
+        self, account: str | None, *, worker_stale: bool
+    ) -> float | None:
+        if not account:
+            return None
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT cooldown_until FROM chatgpt_account_cooldowns WHERE account=?",
+                    (account,),
+                ).fetchone()
+        except Exception:
+            return None
+        if row is None:
+            return None if worker_stale else 0.0
+        raw_ts = row["cooldown_until"]
+        if not raw_ts:
+            return None if worker_stale else 0.0
+        try:
+            dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            remaining = dt.timestamp() - time.time()
+            if remaining > 0:
+                return round(remaining, 1)
+            return None if worker_stale else 0.0
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     def _pre_submit_retry_delay(self, retry_number: int) -> float:
         ceiling = min(
@@ -5098,6 +5214,7 @@ class ChatGPTDirectClient:
                         )
         except Exception:
             logger.exception("chatgpt_harvest_429_schedule_clamp_failed account=%s", account)
+        self._persist_account_cooldown(account, cooldown_until)
         return cooldown_until, cooldown_seconds
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
@@ -5175,7 +5292,8 @@ class ChatGPTDirectClient:
             if self._harvest_account_429_generations.get(account, 0) != expected_generation:
                 return False
             self._harvest_account_429_strikes.pop(account, None)
-            return True
+        self._persist_account_cooldown(account, None)
+        return True
 
     @staticmethod
     def _format_harvest_after(target_epoch: float) -> str:
@@ -6274,6 +6392,7 @@ class ChatGPTDirectClient:
                 self._dispatch_queued_jobs()
                 self._sweep_stuck_submitting_jobs()
                 self._dispatch_due_reconciliations()
+                self._process_snapshot_refresh_requests()
                 self._probe_and_recover_auth_unavailable_accounts()
                 self._record_worker_heartbeat()
                 now_ts = _now()
@@ -6921,6 +7040,7 @@ class ChatGPTDirectClient:
                             pass
                 if complete and timed_msgs and (count_matched or time_matched):
                     reply = timed_msgs[-1][1]
+                    snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
                     result = {
                         "conversation_id": conversation_id,
                         "account": account,
@@ -6940,6 +7060,19 @@ class ChatGPTDirectClient:
                             conn.execute(
                                 "UPDATE chatgpt_session_send_attempts SET state='FINALIZED',updated_at=? WHERE job_id=? AND state='SUBMITTED'",
                                 (term_at, job_id),
+                            )
+                        if cur.rowcount == 1 and conversation_id:
+                            self._upsert_conversation_snapshot_in_conn(
+                                conn,
+                                conversation_id=conversation_id,
+                                tenant_id=row["tenant_id"],
+                                principal_id=row["principal_id"],
+                                account=account,
+                                messages=snapshot_messages,
+                                complete=snapshot_complete,
+                                source="harvest",
+                                source_job_id=job_id,
+                                captured_at=term_at,
                             )
                     if cur.rowcount == 1:
                         self._notify_events_dispatcher()
@@ -7703,7 +7836,7 @@ class ChatGPTDirectClient:
             row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "job not found")
-        return self._job_payload(row)
+        return self._job_payload_with_diagnostics(row)
 
     def list_activity_jobs(
         self,
@@ -7753,9 +7886,10 @@ class ChatGPTDirectClient:
             )
             age = max(0, int((generated - created).total_seconds()))
             status = row["status"]
+            queued_threshold, running_threshold = self._stall_thresholds()
             stale = (
-                (status == "queued" and age > 300)
-                or (status == "running" and age > 900)
+                (status == "queued" and age > queued_threshold)
+                or (status == "running" and age > running_threshold)
             )
             return {
                 "job_id": row["job_id"],
@@ -8003,11 +8137,15 @@ class ChatGPTDirectClient:
                     job["latest_reply_truncated"] = True
                     continue
                 try:
+                    remaining_reply_budget = max(
+                        1.0, min(10.0, 245.0 - (time.monotonic() - started))
+                    )
                     conversation = self.read_session(
                         principal_id=principal_id,
                         tenant_id=tenant_id,
                         conversation_id=job["conversation_id"],
                         limit=50,
+                        _refresh_timeout_seconds=remaining_reply_budget,
                     )
                     messages = conversation.get("messages", [])
                     if not isinstance(messages, list):
@@ -8087,84 +8225,534 @@ class ChatGPTDirectClient:
             "outcome_unknown": bool(result["outcome_unknown"]),
         }
 
-    def list_sessions(self, *, principal_id, tenant_id, page_size=25, cursor=None):
-        offset = int(cursor or 0)
-        if offset < 0 or offset > 1000000:
-            raise SessionOpsError("INVALID_ARGUMENT", "invalid cursor")
-        with self._connect() as conn:
-            rows = conn.execute("SELECT * FROM chatgpt_session_owners WHERE tenant_id=? AND principal_id=? ORDER BY created_at DESC,conversation_id LIMIT ? OFFSET ?", (tenant_id, principal_id, page_size + 1, offset)).fetchall()
-        has_more = len(rows) > page_size
-        rows = rows[:page_size]
-        return {"items": [{"conversation_id": r["conversation_id"], "account": r["account"], "created_at": r["created_at"], "last_message_at": None, "message_count": None} for r in rows], "next_cursor": str(offset + page_size) if has_more else None}
+    @staticmethod
+    def _stall_thresholds() -> tuple[int, int]:
+        try:
+            queued = int(
+                os.getenv(
+                    "SO_MCP_STALL_QUEUED_SECONDS",
+                    str(CHATGPT_STALL_QUEUED_THRESHOLD_SECONDS),
+                )
+            )
+        except (TypeError, ValueError):
+            queued = CHATGPT_STALL_QUEUED_THRESHOLD_SECONDS
+        try:
+            running = int(
+                os.getenv(
+                    "SO_MCP_STALL_RUNNING_SECONDS",
+                    str(CHATGPT_STALL_RUNNING_THRESHOLD_SECONDS),
+                )
+            )
+        except (TypeError, ValueError):
+            running = CHATGPT_STALL_RUNNING_THRESHOLD_SECONDS
+        return max(1, queued), max(1, running)
 
-    def read_session(
-        self, *, principal_id, tenant_id, conversation_id,
-        after_message_id=None, limit=20, content_offset=0, message_id=None,
-    ):
-        if (
-            isinstance(content_offset, bool)
-            or not isinstance(content_offset, int)
-            or content_offset < 0
-        ):
-            raise SessionOpsError(
-                "INVALID_ARGUMENT", "content_offset must be a non-negative integer"
-            )
-        if content_offset > 0 and limit != 1:
-            raise SessionOpsError(
-                "INVALID_ARGUMENT", "content_offset > 0 requires limit=1"
-            )
-        if content_offset > 0 and message_id is None:
-            raise SessionOpsError(
-                "INVALID_ARGUMENT", "content_offset > 0 requires message_id"
-            )
-        if message_id is not None and (
-            not isinstance(message_id, str) or not 1 <= len(message_id) <= 256
-        ):
-            raise SessionOpsError(
-                "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
-            )
-        owner = self._owner(conversation_id, tenant_id, principal_id)
-        if owner["account"] not in self._active_accounts():
-            raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
-        api = self._cli.ChatGPTAPI(account=owner["account"])
-        _tail, raw, status, upstream_error = api.live_tail_once(
-            conversation_id,
-            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+    @staticmethod
+    def _parse_iso_utc(raw_ts: str | None) -> datetime | None:
+        if not raw_ts or not isinstance(raw_ts, str):
+            return None
+        try:
+            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def _job_payload_with_diagnostics(self, row) -> dict[str, Any]:
+        payload = self._job_payload(row)
+        row_dict = dict(row)
+        status = payload["status"]
+        now_dt = datetime.now(timezone.utc)
+        created_dt = self._parse_iso_utc(payload.get("created_at"))
+        started_dt = self._parse_iso_utc(payload.get("started_at"))
+        completed_dt = self._parse_iso_utc(payload.get("completed_at"))
+        if status in ("succeeded", "failed"):
+            ref_start = created_dt
+            ref_end = completed_dt or now_dt
+        elif status == "running":
+            ref_start = started_dt or created_dt
+            ref_end = now_dt
+        else:
+            ref_start = created_dt
+            ref_end = now_dt
+        elapsed_seconds = (
+            max(0, int((ref_end - ref_start).total_seconds()))
+            if ref_start is not None
+            else None
         )
-        if status != 200:
-            detail = f"upstream conversation read returned HTTP {status}"
-            if status == 401:
-                self._mark_account_auth_unavailable(
-                    owner["account"],
-                    "ChatGPT conversation read upstream HTTP 401; credentials rejected",
-                )
-                raise SessionOpsError("UNAUTHENTICATED", detail)
-            if status == 429:
-                cooldown_seconds = self._retry_after_seconds(api, upstream_error)
-                cooldown_persisted = self._cooldown_bound_account_after_429(
-                    owner["account"], cooldown_seconds=cooldown_seconds
-                )
-                raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
-                    detail + ("; pinned account cooldown recorded" if cooldown_persisted
-                              else "; pinned account quarantined because cooldown persistence failed"),
-                    retryable=cooldown_persisted,
-                )
-            if status == 404:
-                raise SessionOpsError("NOT_FOUND", detail)
-            if status in (408, 504) or (
-                status == 0
-                and any(token in str(upstream_error).lower() for token in ("timeout", "timed out"))
+        phase = row_dict.get("phase")
+        harvest_attempts = int(row_dict.get("harvest_attempts") or 0)
+        next_harvest_at = row_dict.get("harvest_after")
+        account = row_dict.get("resolved_account") or row_dict.get("requested_account")
+        if account == "auto":
+            account = None
+
+        worker_heartbeat_stale: bool | None = None
+        account_cooldown_remaining: float | None = None
+        stall_warning = False
+        stall_reason: str | None = None
+
+        if status in ("queued", "running"):
+            hb = self.worker_heartbeat_snapshot()
+            if self.execution_mode == "gateway":
+                worker_heartbeat_stale = bool(not hb.get("present") or hb.get("stale"))
+            elif hb.get("present"):
+                worker_heartbeat_stale = bool(hb.get("stale"))
+            else:
+                worker_heartbeat_stale = False
+            account_cooldown_remaining = self._read_account_cooldown_remaining_seconds(
+                account, worker_stale=bool(worker_heartbeat_stale)
+            )
+            if (
+                self.execution_mode != "gateway"
+                and account
+                and (account_cooldown_remaining is None or account_cooldown_remaining <= 0.0)
             ):
-                raise SessionOpsError("TIMEOUT", "upstream conversation read timed out")
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", detail)
-        if not raw:
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "conversation read returned no mapping")
+                mem_until = self._get_harvest_cooldown_until(account)
+                if mem_until > time.time():
+                    account_cooldown_remaining = round(mem_until - time.time(), 1)
+            queued_threshold, running_threshold = self._stall_thresholds()
+            if worker_heartbeat_stale:
+                stall_warning = True
+                stall_reason = "worker_heartbeat_stale"
+            elif account_cooldown_remaining is not None and account_cooldown_remaining > 0.0:
+                stall_warning = True
+                stall_reason = "account_cooldown"
+            elif status == "queued" and elapsed_seconds is not None and elapsed_seconds > queued_threshold:
+                stall_warning = True
+                stall_reason = "queued_exceeded_threshold"
+            elif status == "running" and elapsed_seconds is not None and elapsed_seconds > running_threshold:
+                stall_warning = True
+                stall_reason = "running_exceeded_threshold"
+
+        payload["phase"] = phase if isinstance(phase, str) else None
+        payload["elapsed_seconds"] = elapsed_seconds
+        payload["harvest_attempts"] = harvest_attempts
+        payload["next_harvest_at"] = next_harvest_at if isinstance(next_harvest_at, str) else None
+        payload["worker_heartbeat_stale"] = worker_heartbeat_stale
+        payload["account_cooldown_remaining_seconds"] = account_cooldown_remaining
+        payload["stall_warning"] = stall_warning
+        payload["stall_reason"] = stall_reason
+        return payload
+
+    def _normalize_raw_conversation(self, raw: str) -> tuple[list[dict[str, Any]], bool]:
         rows, complete = self._cli._scan_mapping(raw)
-        messages = []
-        found_anchor = after_message_id is None
+        messages: list[dict[str, Any]] = []
         for row_message_id, role, content in rows:
             row_message_id = str(row_message_id) if row_message_id is not None else ""
+            if role not in ("user", "assistant", "system", "tool") or not row_message_id:
+                continue
+            if not isinstance(content, str):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE", "conversation message content is malformed"
+                )
+            messages.append({
+                "message_id": row_message_id,
+                "role": role,
+                "content": content,
+                "created_at": None,
+            })
+        return messages, bool(complete)
+
+    def _upsert_conversation_snapshot_in_conn(
+        self,
+        conn,
+        *,
+        conversation_id: str,
+        tenant_id: str,
+        principal_id: str,
+        account: str,
+        messages: list[dict[str, Any]],
+        complete: bool,
+        source: str,
+        source_job_id: str | None = None,
+        captured_at: str | None = None,
+    ) -> bool:
+        serialized = json.dumps(messages, ensure_ascii=False, separators=(",", ":"))
+        if len(serialized.encode("utf-8")) > CHATGPT_SNAPSHOT_MAX_BYTES:
+            logger.warning(
+                "chatgpt_snapshot_too_large conv_id=%s bytes=%d limit=%d",
+                conversation_id,
+                len(serialized.encode("utf-8")),
+                CHATGPT_SNAPSHOT_MAX_BYTES,
+            )
+            return False
+        ts = captured_at or _now()
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_conversation_snapshots'"
+        ).fetchone()
+        if has_table is None:
+            return False
+        existing = conn.execute(
+            "SELECT tenant_id, principal_id, account, snapshot_epoch, snapshot_seq "
+            "FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchone()
+        if existing is None:
+            epoch = 1
+            seq = 1
+        elif (
+            existing["tenant_id"] != tenant_id
+            or existing["principal_id"] != principal_id
+            or existing["account"] != account
+        ):
+            epoch = int(existing["snapshot_epoch"] or 1) + 1
+            seq = 1
+        else:
+            epoch = int(existing["snapshot_epoch"] or 1)
+            seq = int(existing["snapshot_seq"] or 0) + 1
+        conn.execute(
+            """INSERT INTO chatgpt_conversation_snapshots(
+                   conversation_id, tenant_id, principal_id, account,
+                   schema_version, snapshot_epoch, snapshot_seq,
+                   messages_json, complete, source, source_job_id, captured_at
+               ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(conversation_id) DO UPDATE SET
+                   tenant_id = excluded.tenant_id,
+                   principal_id = excluded.principal_id,
+                   account = excluded.account,
+                   schema_version = excluded.schema_version,
+                   snapshot_epoch = excluded.snapshot_epoch,
+                   snapshot_seq = excluded.snapshot_seq,
+                   messages_json = excluded.messages_json,
+                   complete = excluded.complete,
+                   source = excluded.source,
+                   source_job_id = excluded.source_job_id,
+                   captured_at = excluded.captured_at""",
+            (
+                conversation_id,
+                tenant_id,
+                principal_id,
+                account,
+                CHATGPT_SNAPSHOT_SCHEMA_VERSION,
+                epoch,
+                seq,
+                serialized,
+                1 if complete else 0,
+                source,
+                source_job_id,
+                ts,
+            ),
+        )
+        return True
+
+    def _is_snapshot_fresh(
+        self, conn, snap_row, *, conversation_id: str, tenant_id: str, principal_id: str
+    ) -> bool:
+        if snap_row is None:
+            return False
+        if (
+            snap_row["tenant_id"] != tenant_id
+            or snap_row["principal_id"] != principal_id
+            or int(snap_row["schema_version"] or 0) != CHATGPT_SNAPSHOT_SCHEMA_VERSION
+        ):
+            return False
+        in_flight = conn.execute(
+            "SELECT 1 FROM chatgpt_jobs "
+            "WHERE conversation_id=? AND status IN ('queued','running') LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if in_flight is not None:
+            return False
+        latest_job = conn.execute(
+            "SELECT job_id, completed_at FROM chatgpt_jobs "
+            "WHERE conversation_id=? AND status='succeeded' "
+            "ORDER BY completed_at DESC, job_id DESC LIMIT 1",
+            (conversation_id,),
+        ).fetchone()
+        if latest_job is not None:
+            if snap_row["source_job_id"] == latest_job["job_id"]:
+                return True
+            snap_dt = self._parse_iso_utc(snap_row["captured_at"])
+            job_dt = self._parse_iso_utc(latest_job["completed_at"])
+            if snap_dt is None or job_dt is None:
+                return False
+            return snap_dt >= job_dt
+        return snap_row["source"] in ("harvest", "refresh", "direct_read")
+
+    def _enqueue_snapshot_refresh(
+        self, *, conversation_id: str, tenant_id: str, principal_id: str, account: str
+    ) -> int:
+        now_ts = _now()
+        with self._db_lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT status, request_gen, lease_expires_at "
+                "FROM chatgpt_snapshot_refresh_requests WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """INSERT INTO chatgpt_snapshot_refresh_requests(
+                           conversation_id, tenant_id, principal_id, account,
+                           status, request_gen, completed_gen, failed_gen,
+                           claim_token, lease_expires_at, rerun_requested,
+                           error_code, error_detail, retryable,
+                           requested_at, updated_at, completed_at
+                       ) VALUES(?, ?, ?, ?, 'pending', 1, 0, 0, NULL, NULL, 0, NULL, NULL, 0, ?, ?, NULL)""",
+                    (conversation_id, tenant_id, principal_id, account, now_ts, now_ts),
+                )
+                target_gen = 1
+            elif existing["status"] == "pending":
+                target_gen = int(existing["request_gen"] or 1)
+                conn.execute(
+                    "UPDATE chatgpt_snapshot_refresh_requests "
+                    "SET tenant_id=?, principal_id=?, account=?, updated_at=? "
+                    "WHERE conversation_id=?",
+                    (tenant_id, principal_id, account, now_ts, conversation_id),
+                )
+            elif existing["status"] == "running":
+                lease_dt = self._parse_iso_utc(existing["lease_expires_at"])
+                lease_expired = lease_dt is None or lease_dt.timestamp() <= time.time()
+                target_gen = int(existing["request_gen"] or 1) + 1
+                if lease_expired:
+                    conn.execute(
+                        """UPDATE chatgpt_snapshot_refresh_requests
+                           SET tenant_id=?, principal_id=?, account=?,
+                               status='pending', request_gen=?, claim_token=NULL,
+                               lease_expires_at=NULL, rerun_requested=0,
+                               error_code=NULL, error_detail=NULL, retryable=0,
+                               requested_at=?, updated_at=?, completed_at=NULL
+                           WHERE conversation_id=?""",
+                        (tenant_id, principal_id, account, target_gen, now_ts, now_ts, conversation_id),
+                    )
+                else:
+                    conn.execute(
+                        """UPDATE chatgpt_snapshot_refresh_requests
+                           SET tenant_id=?, principal_id=?, account=?,
+                               request_gen=?, rerun_requested=1, updated_at=?
+                           WHERE conversation_id=?""",
+                        (tenant_id, principal_id, account, target_gen, now_ts, conversation_id),
+                    )
+            else:
+                target_gen = int(existing["request_gen"] or 1) + 1
+                conn.execute(
+                    """UPDATE chatgpt_snapshot_refresh_requests
+                       SET tenant_id=?, principal_id=?, account=?,
+                           status='pending', request_gen=?, claim_token=NULL,
+                           lease_expires_at=NULL, rerun_requested=0,
+                           error_code=NULL, error_detail=NULL, retryable=0,
+                           requested_at=?, updated_at=?, completed_at=NULL
+                       WHERE conversation_id=?""",
+                    (tenant_id, principal_id, account, target_gen, now_ts, now_ts, conversation_id),
+                )
+        if self.execution_mode != "gateway":
+            self._harvest_wakeup.set()
+        return target_gen
+
+    def _process_snapshot_refresh_requests(self) -> int:
+        if self.execution_mode == "gateway" or self._closed:
+            return 0
+        now_ts = _now()
+        with self._db_lock, self._connect() as conn:
+            due_rows = conn.execute(
+                """SELECT * FROM chatgpt_snapshot_refresh_requests
+                   WHERE status='pending'
+                      OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
+                   ORDER BY requested_at ASC
+                   LIMIT 10""",
+                (now_ts,),
+            ).fetchall()
+        processed = 0
+        for row in due_rows:
+            if self._closed:
+                break
+            conv_id = row["conversation_id"]
+            account = row["account"]
+            if self._get_harvest_pacing_until(account) > time.time():
+                continue
+            claim_token = str(uuid.uuid4())
+            lease_until = self._format_harvest_after(
+                time.time() + CHATGPT_SNAPSHOT_REFRESH_LEASE_SECONDS
+            )
+            claim_ts = _now()
+            with self._db_lock, self._connect() as conn:
+                cur = conn.execute(
+                    """UPDATE chatgpt_snapshot_refresh_requests
+                       SET status='running', claim_token=?, lease_expires_at=?, updated_at=?
+                       WHERE conversation_id=?
+                         AND (status='pending'
+                              OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))""",
+                    (claim_token, lease_until, claim_ts, conv_id, claim_ts),
+                )
+                claimed_row = (
+                    conn.execute(
+                        "SELECT * FROM chatgpt_snapshot_refresh_requests WHERE conversation_id=? AND claim_token=?",
+                        (conv_id, claim_token),
+                    ).fetchone()
+                    if cur.rowcount == 1
+                    else None
+                )
+            if claimed_row is None:
+                continue
+            processed += 1
+            claimed_gen = int(claimed_row["request_gen"] or 1)
+            err_code: str | None = None
+            err_detail: str | None = None
+            err_retryable = False
+            snapshot_messages: list[dict[str, Any]] | None = None
+            snapshot_complete = False
+            try:
+                if account not in self._active_accounts():
+                    err_code = "RESOURCE_EXHAUSTED"
+                    err_detail = "recorded session account is currently unavailable"
+                    err_retryable = True
+                else:
+                    api = self._cli.ChatGPTAPI(account=account)
+                    with self._get_harvest_get_lock(account):
+                        if self._get_harvest_cooldown_until(account) > time.time():
+                            err_code = "RESOURCE_EXHAUSTED"
+                            err_detail = "recorded session account is cooling down"
+                            err_retryable = True
+                        else:
+                            rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                            try:
+                                _tail, raw, status, upstream_error = api.live_tail_once(
+                                    conv_id,
+                                    timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                                )
+                            finally:
+                                self._record_harvest_account_get(account)
+                            if status == 429:
+                                self._record_harvest_rate_limit(
+                                    account, getattr(api, "last_failure_retry_after", None)
+                                )
+                                err_code = "RESOURCE_EXHAUSTED"
+                                err_detail = "upstream conversation read returned HTTP 429; account cooldown recorded"
+                                err_retryable = True
+                            elif status == 401:
+                                self._mark_account_auth_unavailable(
+                                    account,
+                                    "ChatGPT snapshot refresh upstream HTTP 401; credentials rejected",
+                                )
+                                err_code = "UNAUTHENTICATED"
+                                err_detail = "upstream conversation read returned HTTP 401"
+                                err_retryable = False
+                            elif status == 404:
+                                err_code = "NOT_FOUND"
+                                err_detail = "upstream conversation read returned HTTP 404"
+                                err_retryable = False
+                            elif status != 200:
+                                if status in (408, 504) or (
+                                    status == 0
+                                    and any(
+                                        tok in str(upstream_error).lower()
+                                        for tok in ("timeout", "timed out")
+                                    )
+                                ):
+                                    err_code = "TIMEOUT"
+                                    err_detail = "upstream conversation read timed out"
+                                else:
+                                    err_code = "DEPENDENCY_UNAVAILABLE"
+                                    err_detail = f"upstream conversation read returned HTTP {status}"
+                                err_retryable = True
+                            elif not raw:
+                                err_code = "DEPENDENCY_UNAVAILABLE"
+                                err_detail = "conversation read returned no mapping"
+                                err_retryable = True
+                            else:
+                                self._clear_harvest_rate_limit_strikes(account, rate_limit_gen)
+                                snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
+            except SessionOpsError as exc:
+                err_code = exc.code
+                err_detail = str(exc)
+                err_retryable = exc.retryable
+            except Exception as exc:
+                err_code = "DEPENDENCY_UNAVAILABLE"
+                err_detail = f"snapshot refresh failed: {type(exc).__name__}"
+                err_retryable = True
+
+            done_ts = _now()
+            with self._db_lock, self._connect() as conn:
+                current = conn.execute(
+                    "SELECT rerun_requested, request_gen, completed_gen, failed_gen "
+                    "FROM chatgpt_snapshot_refresh_requests "
+                    "WHERE conversation_id=? AND status='running' AND claim_token=?",
+                    (conv_id, claim_token),
+                ).fetchone()
+                if current is None:
+                    continue
+                rerun = bool(current["rerun_requested"])
+                if err_code is None and snapshot_messages is not None:
+                    persisted = self._upsert_conversation_snapshot_in_conn(
+                        conn,
+                        conversation_id=conv_id,
+                        tenant_id=claimed_row["tenant_id"],
+                        principal_id=claimed_row["principal_id"],
+                        account=account,
+                        messages=snapshot_messages,
+                        complete=snapshot_complete,
+                        source="refresh",
+                        source_job_id=None,
+                        captured_at=done_ts,
+                    )
+                    if not persisted:
+                        err_code = "RESOURCE_EXHAUSTED"
+                        err_detail = "conversation snapshot exceeded local storage size limit"
+                        err_retryable = False
+                if err_code is None:
+                    next_completed = max(int(current["completed_gen"] or 0), claimed_gen)
+                    if rerun:
+                        conn.execute(
+                            """UPDATE chatgpt_snapshot_refresh_requests
+                               SET status='pending', completed_gen=?, rerun_requested=0,
+                                   claim_token=NULL, lease_expires_at=NULL,
+                                   error_code=NULL, error_detail=NULL, retryable=0,
+                                   updated_at=?, completed_at=?
+                               WHERE conversation_id=? AND status='running' AND claim_token=?""",
+                            (next_completed, done_ts, done_ts, conv_id, claim_token),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE chatgpt_snapshot_refresh_requests
+                               SET status='succeeded', completed_gen=?, rerun_requested=0,
+                                   claim_token=NULL, lease_expires_at=NULL,
+                                   error_code=NULL, error_detail=NULL, retryable=0,
+                                   updated_at=?, completed_at=?
+                               WHERE conversation_id=? AND status='running' AND claim_token=?""",
+                            (next_completed, done_ts, done_ts, conv_id, claim_token),
+                        )
+                else:
+                    next_failed = max(int(current["failed_gen"] or 0), claimed_gen)
+                    if rerun:
+                        conn.execute(
+                            """UPDATE chatgpt_snapshot_refresh_requests
+                               SET status='pending', failed_gen=?, rerun_requested=0,
+                                   claim_token=NULL, lease_expires_at=NULL,
+                                   error_code=?, error_detail=?, retryable=?,
+                                   updated_at=?, completed_at=?
+                               WHERE conversation_id=? AND status='running' AND claim_token=?""",
+                            (next_failed, err_code, err_detail, 1 if err_retryable else 0, done_ts, done_ts, conv_id, claim_token),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE chatgpt_snapshot_refresh_requests
+                               SET status='failed', failed_gen=?, rerun_requested=0,
+                                   claim_token=NULL, lease_expires_at=NULL,
+                                   error_code=?, error_detail=?, retryable=?,
+                                   updated_at=?, completed_at=?
+                               WHERE conversation_id=? AND status='running' AND claim_token=?""",
+                            (next_failed, err_code, err_detail, 1 if err_retryable else 0, done_ts, done_ts, conv_id, claim_token),
+                        )
+        return processed
+
+    @staticmethod
+    def _paginate_normalized_messages(
+        *,
+        conversation_id: str,
+        raw_messages: list[dict[str, Any]],
+        complete: bool,
+        after_message_id: str | None = None,
+        limit: int = 20,
+        content_offset: int = 0,
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        messages = []
+        found_anchor = after_message_id is None
+        for item in raw_messages:
+            row_message_id = str(item.get("message_id")) if item.get("message_id") is not None else ""
+            role = item.get("role")
+            content = item.get("content")
             if after_message_id is not None and not found_anchor:
                 if row_message_id == after_message_id:
                     found_anchor = True
@@ -8173,7 +8761,12 @@ class ChatGPTDirectClient:
                 continue
             if role not in ("user", "assistant", "system", "tool") or not row_message_id:
                 continue
-            messages.append({"message_id": row_message_id, "role": role, "content": content, "created_at": None})
+            messages.append({
+                "message_id": row_message_id,
+                "role": role,
+                "content": content,
+                "created_at": item.get("created_at"),
+            })
         if after_message_id is not None and not found_anchor:
             raise SessionOpsError("INVALID_ARGUMENT", "after_message_id was not found in the conversation")
         if message_id is not None:
@@ -8256,6 +8849,202 @@ class ChatGPTDirectClient:
         if message_id is not None and not page:
             raise SessionOpsError("INVALID_ARGUMENT", "message_id was not found in the conversation")
         return result
+
+    def list_sessions(self, *, principal_id, tenant_id, page_size=25, cursor=None):
+        offset = int(cursor or 0)
+        if offset < 0 or offset > 1000000:
+            raise SessionOpsError("INVALID_ARGUMENT", "invalid cursor")
+        with self._connect() as conn:
+            rows = conn.execute("SELECT * FROM chatgpt_session_owners WHERE tenant_id=? AND principal_id=? ORDER BY created_at DESC,conversation_id LIMIT ? OFFSET ?", (tenant_id, principal_id, page_size + 1, offset)).fetchall()
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
+        return {"items": [{"conversation_id": r["conversation_id"], "account": r["account"], "created_at": r["created_at"], "last_message_at": None, "message_count": None} for r in rows], "next_cursor": str(offset + page_size) if has_more else None}
+
+    def read_session(
+        self, *, principal_id, tenant_id, conversation_id,
+        after_message_id=None, limit=20, content_offset=0, message_id=None,
+        _refresh_timeout_seconds=None,
+    ):
+        if (
+            isinstance(content_offset, bool)
+            or not isinstance(content_offset, int)
+            or content_offset < 0
+        ):
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset must be a non-negative integer"
+            )
+        if content_offset > 0 and limit != 1:
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset > 0 requires limit=1"
+            )
+        if content_offset > 0 and message_id is None:
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset > 0 requires message_id"
+            )
+        if message_id is not None and (
+            not isinstance(message_id, str) or not 1 <= len(message_id) <= 256
+        ):
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
+            )
+        owner = self._owner(conversation_id, tenant_id, principal_id)
+        if self.execution_mode == "gateway":
+            with self._connect() as conn:
+                snap_row = conn.execute(
+                    "SELECT * FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
+                    (conversation_id,),
+                ).fetchone()
+                if self._is_snapshot_fresh(
+                    conn,
+                    snap_row,
+                    conversation_id=conversation_id,
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                ):
+                    try:
+                        cached_messages = json.loads(snap_row["messages_json"])
+                    except Exception:
+                        cached_messages = None
+                    if isinstance(cached_messages, list):
+                        return self._paginate_normalized_messages(
+                            conversation_id=conversation_id,
+                            raw_messages=cached_messages,
+                            complete=bool(snap_row["complete"]),
+                            after_message_id=after_message_id,
+                            limit=limit,
+                            content_offset=content_offset,
+                            message_id=message_id,
+                        )
+            hb = self.worker_heartbeat_snapshot()
+            if not hb.get("present") or hb.get("stale"):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "worker heartbeat is stale; snapshot refresh unavailable",
+                    retryable=True,
+                )
+            target_gen = self._enqueue_snapshot_refresh(
+                conversation_id=conversation_id,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                account=owner["account"],
+            )
+            timeout_s = (
+                float(_refresh_timeout_seconds)
+                if _refresh_timeout_seconds is not None
+                else float(CHATGPT_SNAPSHOT_REFRESH_DEFAULT_TIMEOUT_SECONDS)
+            )
+            deadline = time.monotonic() + max(0.05, timeout_s)
+            while True:
+                with self._connect() as conn:
+                    req_row = conn.execute(
+                        "SELECT status, completed_gen, failed_gen, error_code, error_detail, retryable "
+                        "FROM chatgpt_snapshot_refresh_requests WHERE conversation_id=?",
+                        (conversation_id,),
+                    ).fetchone()
+                    if req_row is not None and int(req_row["completed_gen"] or 0) >= target_gen:
+                        snap_row = conn.execute(
+                            "SELECT * FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
+                            (conversation_id,),
+                        ).fetchone()
+                        if (
+                            snap_row is not None
+                            and snap_row["tenant_id"] == tenant_id
+                            and snap_row["principal_id"] == principal_id
+                        ):
+                            cached_messages = json.loads(snap_row["messages_json"])
+                            return self._paginate_normalized_messages(
+                                conversation_id=conversation_id,
+                                raw_messages=cached_messages,
+                                complete=bool(snap_row["complete"]),
+                                after_message_id=after_message_id,
+                                limit=limit,
+                                content_offset=content_offset,
+                                message_id=message_id,
+                            )
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "refreshed conversation snapshot is unavailable",
+                            retryable=True,
+                        )
+                    if req_row is not None and int(req_row["failed_gen"] or 0) >= target_gen:
+                        raise SessionOpsError(
+                            req_row["error_code"] or "DEPENDENCY_UNAVAILABLE",
+                            req_row["error_detail"] or "conversation snapshot refresh failed",
+                            retryable=bool(req_row["retryable"]),
+                        )
+                if self._closed or time.monotonic() >= deadline:
+                    raise SessionOpsError(
+                        "TIMEOUT",
+                        "conversation snapshot refresh timed out waiting for worker",
+                        retryable=True,
+                    )
+                time.sleep(min(CHATGPT_SNAPSHOT_REFRESH_POLL_INTERVAL_SECONDS, max(0.01, deadline - time.monotonic())))
+
+        if owner["account"] not in self._active_accounts():
+            raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+        api = self._cli.ChatGPTAPI(account=owner["account"])
+        _tail, raw, status, upstream_error = api.live_tail_once(
+            conversation_id,
+            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+        )
+        if status != 200:
+            detail = f"upstream conversation read returned HTTP {status}"
+            if status == 401:
+                self._mark_account_auth_unavailable(
+                    owner["account"],
+                    "ChatGPT conversation read upstream HTTP 401; credentials rejected",
+                )
+                raise SessionOpsError("UNAUTHENTICATED", detail)
+            if status == 429:
+                cooldown_seconds = self._retry_after_seconds(api, upstream_error)
+                cooldown_persisted = self._cooldown_bound_account_after_429(
+                    owner["account"], cooldown_seconds=cooldown_seconds
+                )
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    detail + ("; pinned account cooldown recorded" if cooldown_persisted
+                              else "; pinned account quarantined because cooldown persistence failed"),
+                    retryable=cooldown_persisted,
+                )
+            if status == 404:
+                raise SessionOpsError("NOT_FOUND", detail)
+            if status in (408, 504) or (
+                status == 0
+                and any(token in str(upstream_error).lower() for token in ("timeout", "timed out"))
+            ):
+                raise SessionOpsError("TIMEOUT", "upstream conversation read timed out")
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", detail)
+        if not raw:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "conversation read returned no mapping")
+        normalized_messages, complete = self._normalize_raw_conversation(raw)
+        try:
+            with self._db_lock, self._connect() as conn:
+                self._upsert_conversation_snapshot_in_conn(
+                    conn,
+                    conversation_id=conversation_id,
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    account=owner["account"],
+                    messages=normalized_messages,
+                    complete=complete,
+                    source="direct_read",
+                    source_job_id=None,
+                )
+        except Exception:
+            logger.warning(
+                "chatgpt_direct_read_snapshot_backfill_failed conv_id=%s",
+                conversation_id,
+                exc_info=True,
+            )
+        return self._paginate_normalized_messages(
+            conversation_id=conversation_id,
+            raw_messages=normalized_messages,
+            complete=complete,
+            after_message_id=after_message_id,
+            limit=limit,
+            content_offset=content_offset,
+            message_id=message_id,
+        )
 
     def _reconcile_work_item_submit_get(self, api, context, row, *, account_lock_held=False, lease_guard=None):
         """Run accepted WorkItem reconciliation under the pinned account lock."""
