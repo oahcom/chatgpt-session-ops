@@ -44,7 +44,7 @@ from src.session_ops.memory_adapter_client import (  # noqa: E402
 )
 
 
-MA_PIN = "9a98aba9a654f410fe5ac505f71b680204c20561"
+MA_PIN = "17d52108c3f190008ffbd9e7801f9287fd9fb2f9"
 KEY = b"0123456789abcdef0123456789abcdef"
 WI_A = "wi_aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 WI_B = "wi_bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"

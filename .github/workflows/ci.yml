@@ -19,7 +19,7 @@ env:
   # and UTC timestamp implementation reviewed in ai-memory-adapter PR #45.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
   # SHA in the same PR that depends on it.
-  MA_PINNED_SHA: 17d52108c3f190008ffbd9e7801f9287fd9fb2f9
+  MA_PINNED_SHA: 21571d64d6abfab29a28835ef9f5d1dd1134bb9d
 
 jobs:
   unit:
@@ -702,10 +702,10 @@ jobs:
           set -euo pipefail
           git clone --no-checkout \
             "https://x-access-token:${MA_TOKEN}@github.com/oahcom/ai-memory-adapter.git" ma
-          git -C ma checkout --detach 9a98aba9a654f410fe5ac505f71b680204c20561
+          git -C ma checkout --detach 17d52108c3f190008ffbd9e7801f9287fd9fb2f9
 
           ACTUAL="$(git -C ma rev-parse HEAD)"
-          EXPECTED="9a98aba9a654f410fe5ac505f71b680204c20561"
+          EXPECTED="17d52108c3f190008ffbd9e7801f9287fd9fb2f9"
 
           if [ "${ACTUAL}" != "${EXPECTED}" ]; then
             echo "::error::MA pin mismatch: expected ${EXPECTED}, got ${ACTUAL}"

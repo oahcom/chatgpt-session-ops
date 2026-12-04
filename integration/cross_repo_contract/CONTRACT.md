@@ -3,7 +3,7 @@ Version: 1.0
 Status: IMPLEMENTATION CONTRACT
 SO tested baseline: oahcom/chatgpt-session-ops@e3fce89c28af36c73be3621d52fd7c7f4270bbe4
 SO merge target: oahcom/chatgpt-session-ops@21eab66
-MA pin: oahcom/ai-memory-adapter@9a98aba9a654f410fe5ac505f71b680204c20561
+MA pin: oahcom/ai-memory-adapter@17d52108c3f190008ffbd9e7801f9287fd9fb2f9
 
 ## 1. Scope and ownership
 
