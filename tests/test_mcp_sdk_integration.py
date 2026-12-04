@@ -20,6 +20,7 @@ from src.session_ops.mcp_server import (
     MCPToolService,
     TOOL_SCHEMAS,
     build_mcp_server,
+    build_mcp_server_instructions,
 )
 from src.session_ops.mcp_auth import JWTVerifier
 from src.session_ops.scopes import EVENTS_READ_SCOPE, EVENTS_WRITE_SCOPE
@@ -170,7 +171,8 @@ class MCPSDKIntegrationTests(unittest.TestCase):
         actual_names = {tool.name for tool in result.tools}
         expected_names = (
             set(TOOL_SCHEMAS)
-            - {"work_item.submit", "chatgpt.events.list", "chatgpt.events.ack"}
+            - {"work_item.submit", "work_item.pr.bind",
+               "chatgpt.events.list", "chatgpt.events.ack"}
         )
         self.assertEqual(actual_names, expected_names)
         self.assertNotIn("chatgpt.events.list", actual_names)
@@ -627,13 +629,10 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 self.assertEqual(status, 200)
                 self.assertNotIn("mcp-session-id", headers)
                 self.assertIn("result", initialized)
-                from src.session_ops.mcp_server import (
-                    MCP_SERVER_INSTRUCTIONS,
-                    TOOL_DESCRIPTIONS,
-                )
+                from src.session_ops.mcp_server import TOOL_DESCRIPTIONS
 
                 instructions = initialized["result"].get("instructions")
-                self.assertEqual(instructions, MCP_SERVER_INSTRUCTIONS)
+                self.assertIsInstance(instructions, str)
                 for semantic in (
                     "GitHub",
                     "Server MCP (Rmc)",
@@ -642,12 +641,16 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                     "chatgpt.job.wait",
                     "wait_cursor",
                     "chatgpt.session.read",
-                    "63 KB",
+                    "62 KiB (63,488 bytes)",
+                    "content_offset",
+                    "message_id",
+                    "total_chars",
                     "work_item.spec.create",
                     "work_item.accept",
-                    "chatgpt.events.list/ack",
                 ):
                     self.assertIn(semantic, instructions)
+                self.assertNotIn("work_item.pr.bind", instructions)
+                self.assertNotIn("chatgpt.events.", instructions)
 
                 # Subsequent request succeeds with no mcp-session-id header.
                 status, headers, listed = await send_rpc({
@@ -666,7 +669,6 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                     "work_item.list",
                     "work_item.activity.list",
                     "work_item.update",
-                    "work_item.pr.bind",
                     "work_item.finish",
                     "work_item.spec.create",
                     "work_item.spec.get",
@@ -700,6 +702,64 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                 )
 
         asyncio.run(run_stateless())
+
+    def test_stateful_http_initialize_uses_dynamic_instructions(self):
+        import json
+        from starlette.testclient import TestClient
+        from src.session_ops.authority import Principal
+        from src.session_ops.mcp_auth import AuthContext
+
+        auth_context = AuthContext(
+            Principal("tenant-stateful", "session_ops:user-stateful"),
+            ["session_ops.work_item.read"],
+            "https://issuer.example.test/realm",
+            "user-stateful",
+            "session_ops",
+        )
+
+        class TokenProvider:
+            audience = "https://mcp.example.test/mcp"
+
+            def verify(self, _token):
+                return auth_context
+
+        app = build_mcp_server(self.service, TokenProvider())
+        with TestClient(app, base_url="https://mcp.example.test") as client:
+            response = client.post(
+                "/mcp",
+                headers={
+                    "Authorization": "Bearer stateful-token",
+                    "Accept": "application/json, text/event-stream",
+                },
+                json={
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": {},
+                        "clientInfo": {"name": "stateful-test", "version": "1"},
+                    },
+                },
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        if "text/event-stream" in response.headers.get("content-type", ""):
+            data = next(
+                line[5:].strip()
+                for line in response.text.splitlines()
+                if line.startswith("data:")
+            )
+            initialized = json.loads(data)
+        else:
+            initialized = response.json()
+        self.assertTrue(response.headers.get("mcp-session-id"))
+        instructions = initialized["result"]["instructions"]
+        self.assertIsInstance(instructions, str)
+        self.assertIn("chatgpt.session.read", instructions)
+        self.assertIn("content_offset > 0 requires limit=1", instructions)
+        self.assertIn("total_chars", instructions)
+        self.assertNotIn("work_item.pr.bind", instructions)
+        self.assertNotIn("chatgpt.events.", instructions)
 
 
 if __name__ == "__main__":

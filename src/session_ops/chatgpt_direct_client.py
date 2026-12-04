@@ -53,6 +53,48 @@ CHATGPT_WORKER_HEARTBEAT_INTERVAL_SECONDS = 10.0
 CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS = 60.0
 CHATGPT_WORKER_HEARTBEAT_MAX_FUTURE_SKEW_SECONDS = 5.0
 
+SESSION_READ_CONTENT_BUDGET_BYTES = 40000
+PER_MESSAGE_METADATA_OVERHEAD_BYTES = 256
+
+
+def _message_metadata_budget_bytes(message: dict) -> int:
+    shell = {
+        "message_id": message.get("message_id"),
+        "role": message.get("role"),
+        "created_at": message.get("created_at"),
+        "content": "",
+        "content_truncated": True,
+        "next_content_offset": 99999999,
+        "total_chars": 99999999,
+    }
+    measured = len(
+        json.dumps(
+            json.dumps(shell, ensure_ascii=False, separators=(",", ":")),
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    return max(PER_MESSAGE_METADATA_OVERHEAD_BYTES, measured)
+
+
+def _utf8_prefix_by_budget(value: str, max_bytes: int):
+    """Return a complete-character prefix within conservative UTF-8 budgets."""
+    raw_used = 0
+    json_used = 0
+    for index, character in enumerate(value):
+        raw_size = len(character.encode("utf-8"))
+        codepoint = ord(character)
+        if 0x20 <= codepoint <= 0x7E:
+            json_size = 4 if character in ('"', "\\") else 1
+        elif codepoint < 0x20:
+            json_size = 4 if character in "\b\f\n\r\t" else 7
+        else:
+            json_size = raw_size
+        if raw_used + raw_size > max_bytes or json_used + json_size > max_bytes:
+            return value[:index], index, True, raw_used, json_used
+        raw_used += raw_size
+        json_used += json_size
+    return value, len(value), False, raw_used, json_used
+
 
 class SessionOpsError(RuntimeError):
     def __init__(self, code: str, detail: str = "", *, retryable: bool = False, status=None):
@@ -7942,11 +7984,24 @@ class ChatGPTDirectClient:
                 self._job_waiters.wait(timeout=min(remaining, 1.0))
 
         if include_reply and not timed_out:
-            for job in snapshots:
-                if job["status"] != "succeeded" or not job.get("conversation_id"):
-                    continue
+            reply_jobs = [
+                job for job in snapshots
+                if job["status"] == "succeeded" and job.get("conversation_id")
+            ]
+            total_budget = (
+                24576 if len(reply_jobs) == 1 else 32768
+            )
+            reply_budget = (
+                total_budget // len(reply_jobs) if reply_jobs else 0
+            )
+            for job in reply_jobs:
                 if time.monotonic() - started >= 245.0:
                     break
+                if reply_budget < 256:
+                    job["latest_reply"] = ""
+                    job["reply_truncated"] = True
+                    job["latest_reply_truncated"] = True
+                    continue
                 try:
                     conversation = self.read_session(
                         principal_id=principal_id,
@@ -7958,6 +8013,7 @@ class ChatGPTDirectClient:
                     if not isinstance(messages, list):
                         continue
                     latest_reply = None
+                    upstream_truncated = False
                     for message in reversed(messages):
                         if (
                             isinstance(message, dict)
@@ -7965,12 +8021,17 @@ class ChatGPTDirectClient:
                             and isinstance(message.get("content"), str)
                         ):
                             latest_reply = message["content"]
+                            upstream_truncated = bool(message.get("content_truncated", False))
                             break
                     if latest_reply is None:
                         continue
-                    truncated = len(latest_reply) > 32768
-                    job["latest_reply"] = latest_reply[:32768] if truncated else latest_reply
-                    job["reply_truncated"] = truncated
+                    reply, _chars, truncated, _raw_bytes, _json_bytes = (
+                        _utf8_prefix_by_budget(latest_reply, reply_budget)
+                    )
+                    final_truncated = upstream_truncated or truncated
+                    job["latest_reply"] = reply
+                    job["reply_truncated"] = final_truncated
+                    job["latest_reply_truncated"] = final_truncated
                 except Exception:
                     continue
 
@@ -8036,7 +8097,32 @@ class ChatGPTDirectClient:
         rows = rows[:page_size]
         return {"items": [{"conversation_id": r["conversation_id"], "account": r["account"], "created_at": r["created_at"], "last_message_at": None, "message_count": None} for r in rows], "next_cursor": str(offset + page_size) if has_more else None}
 
-    def read_session(self, *, principal_id, tenant_id, conversation_id, after_message_id=None, limit=20):
+    def read_session(
+        self, *, principal_id, tenant_id, conversation_id,
+        after_message_id=None, limit=20, content_offset=0, message_id=None,
+    ):
+        if (
+            isinstance(content_offset, bool)
+            or not isinstance(content_offset, int)
+            or content_offset < 0
+        ):
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset must be a non-negative integer"
+            )
+        if content_offset > 0 and limit != 1:
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset > 0 requires limit=1"
+            )
+        if content_offset > 0 and message_id is None:
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "content_offset > 0 requires message_id"
+            )
+        if message_id is not None and (
+            not isinstance(message_id, str) or not 1 <= len(message_id) <= 256
+        ):
+            raise SessionOpsError(
+                "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
+            )
         owner = self._owner(conversation_id, tenant_id, principal_id)
         if owner["account"] not in self._active_accounts():
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
@@ -8077,22 +8163,99 @@ class ChatGPTDirectClient:
         rows, complete = self._cli._scan_mapping(raw)
         messages = []
         found_anchor = after_message_id is None
-        for message_id, role, content in rows:
-            message_id = str(message_id) if message_id is not None else ""
+        for row_message_id, role, content in rows:
+            row_message_id = str(row_message_id) if row_message_id is not None else ""
             if after_message_id is not None and not found_anchor:
-                if message_id == after_message_id:
+                if row_message_id == after_message_id:
                     found_anchor = True
                 continue
-            if after_message_id is not None and message_id == after_message_id:
+            if after_message_id is not None and row_message_id == after_message_id:
                 continue
-            if role not in ("user", "assistant", "system", "tool") or not message_id:
+            if role not in ("user", "assistant", "system", "tool") or not row_message_id:
                 continue
-            messages.append({"message_id": str(message_id), "role": role, "content": content, "created_at": None})
+            messages.append({"message_id": row_message_id, "role": role, "content": content, "created_at": None})
         if after_message_id is not None and not found_anchor:
             raise SessionOpsError("INVALID_ARGUMENT", "after_message_id was not found in the conversation")
-        page = messages[-limit:] if after_message_id is None else messages[:limit]
-        next_after = page[-1]["message_id"] if after_message_id is not None and len(messages) > limit and page else None
-        return {"conversation_id": conversation_id, "messages": page, "complete": bool(complete), "next_after_message_id": next_after}
+        if message_id is not None:
+            messages = [message for message in messages if message["message_id"] == message_id]
+            if not messages:
+                raise SessionOpsError("INVALID_ARGUMENT", "message_id was not found in the conversation")
+        page = (
+            messages[-1:] if message_id is not None
+            else messages[-limit:] if after_message_id is None
+            else messages[:limit]
+        )
+        candidates = (
+            messages[:-1] if message_id is not None
+            else messages[:-len(page)] if after_message_id is None and page
+            else messages[len(page):]
+        )
+        next_after = (
+            page[-1]["message_id"]
+            if after_message_id is not None and candidates and page else None
+        )
+        remaining = SESSION_READ_CONTENT_BUDGET_BYTES
+        content_was_truncated = False
+        original_page_len = len(page)
+        indexed_page = list(enumerate(page))
+        allocation_order = (
+            list(reversed(indexed_page))
+            if after_message_id is None and message_id is None and limit > 1
+            else indexed_page
+        )
+        included_indices = set()
+        for idx, message in allocation_order:
+            metadata_overhead = _message_metadata_budget_bytes(message)
+            if included_indices and remaining < metadata_overhead:
+                content_was_truncated = True
+                break
+            content = message["content"]
+            if not isinstance(content, str):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE", "conversation message content is malformed"
+                )
+            start = min(content_offset, len(content))
+            if not included_indices and remaining < metadata_overhead and not content[start:]:
+                content_was_truncated = True
+                break
+            overhead = metadata_overhead
+            content_budget = max(0, remaining - overhead)
+            prefix, consumed, truncated, raw_used, json_used = (
+                _utf8_prefix_by_budget(content[start:], content_budget)
+            )
+            if content[start:] and consumed == 0:
+                content_was_truncated = True
+                break
+            message["content"] = prefix
+            included_indices.add(idx)
+            remaining -= overhead + max(raw_used, json_used)
+            if truncated:
+                content_was_truncated = True
+                message["content_truncated"] = True
+                message["next_content_offset"] = start + consumed
+                message["total_chars"] = len(content)
+        page = [message for idx, message in indexed_page if idx in included_indices]
+        if len(page) < original_page_len:
+            content_was_truncated = True
+            if after_message_id is not None and page:
+                next_after = page[-1]["message_id"]
+
+        result = {
+            "conversation_id": conversation_id,
+            "messages": page,
+            "complete": bool(complete),
+            "next_after_message_id": next_after,
+        }
+        if len(page) == 1 and page[0].get("content_truncated"):
+            result["content_truncated"] = True
+            result["next_content_offset"] = page[0]["next_content_offset"]
+            result["total_chars"] = page[0]["total_chars"]
+            result["content_message_id"] = page[0]["message_id"]
+        elif content_was_truncated:
+            result["content_truncated"] = True
+        if message_id is not None and not page:
+            raise SessionOpsError("INVALID_ARGUMENT", "message_id was not found in the conversation")
+        return result
 
     def _reconcile_work_item_submit_get(self, api, context, row, *, account_lock_held=False, lease_guard=None):
         """Run accepted WorkItem reconciliation under the pinned account lock."""

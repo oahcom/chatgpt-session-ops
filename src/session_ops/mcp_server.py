@@ -25,7 +25,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import asdict, is_dataclass
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Mapping, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 from src.session_ops.authority import (
@@ -94,34 +94,90 @@ logger = logging.getLogger(__name__)
 MCP_SERVER_NAME = "chatgpt-session-ops"
 MCP_SERVER_VERSION = "0.1.0"
 
-MCP_SERVER_INSTRUCTIONS = (
-    "Remote ChatGPT sessions have three built-in tools: the GitHub tool for "
-    "repositories, Issues, PRs and CI (including code changes); Server MCP "
-    "(Rmc) for authorized server runtime, files and logs; and so-mcp for "
-    "ChatGPT WorkItems, session collaboration and context retrieval. Do not "
-    "paste an entire repository when GitHub access suffices. For unpushed "
-    "pre-push diffs, inline the diff and explicitly forbid checking an older "
-    "remote branch.\n\n"
-    "Prefer reusing a healthy same-task session: call "
-    "chatgpt.session.list, then chatgpt.session.send. Create a session only "
-    "for context isolation or a distinct role; an independent final reviewer "
-    "must use a different session/account from the author. Every send/create "
-    "requires a fresh UUIDv4 idempotency_key; reuse that key only for retries.\n\n"
-    "Standard async flow: session.send/create returns a job_id. Wait with "
-    "chatgpt.job.wait (usually timeout_seconds=30..60, include_reply=false); "
-    "continue timed-out waits with the returned wait_cursor. Do not busy-poll "
-    "job.get: use it for a single status/error diagnostic. After completion, "
-    "read the full answer with chatgpt.session.read(conversation_id, limit=1), "
-    "or use after_message_id for incremental reads. For long answers, request "
-    "concise or chunked output to stay below the MCP 63 KB response limit.\n\n"
-    "Use work_item.create -> work_item.spec.create -> session.link -> "
-    "work_item.pr.bind -> work_item.accept -> work_item.finish for formal "
-    "multi-step engineering delivery requiring spec provenance, separate "
-    "worker/reviewer roles, PR binding, acceptance evidence and cross-session "
-    "session.context memory. For lightweight delegation, one-off reviews or "
-    "quick questions, use chatgpt.session.list/send, job.wait and session.read "
-    "directly. Use chatgpt.events.list/ack for event-driven outbox consumption "
-    "and delivery acknowledgement, not as a substitute for job.wait."
+def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
+    tools = frozenset(available_tools)
+    sections = [
+        "Use the three built-in tools according to actual authorization and "
+        "availability: GitHub first for repository, code, PR and CI inspection; "
+        "Server MCP (Rmc) only when server runtime, files or logs are required "
+        "because an Rmc operation may block for a long time; and so-mcp for "
+        "ChatGPT sessions, WorkItems and cross-session context. Do not assume "
+        "a tool is authorized merely because it exists.",
+        "For unpushed pre-push changes, inline the diff instead of asking "
+        "GitHub to inspect an older remote branch. Redact credentials, tokens, "
+        "personal data and other secrets before sharing; keep the inline diff "
+        "at or below 32,768 characters.",
+        "chatgpt.session.list is only an ownership index; it does not prove "
+        "that the recorded account is healthy. If listing or lookup fails, "
+        "fall back to creating a new session. Reuse a same-task session only "
+        "after confirming it is suitable. An independent final reviewer must "
+        "be explicitly assigned an account different from the author's "
+        "account; do not rely on account='auto', which can select the same "
+        "account. chatgpt.session.send is pinned to the existing session's "
+        "account and cannot migrate that conversation to another account.",
+        "Every new chatgpt.session.create or chatgpt.session.send intent from "
+        "a new client must carry a persisted UUIDv4 idempotency_key. Reuse "
+        "that key only when retrying the same operation with identical "
+        "parameters. The compatibility fallback protects only a repeated "
+        "request ID within one connection; it does not deduplicate after a "
+        "disconnect and reconnect. On CONFLICT, retry unchanged parameters "
+        "with the original key; changed parameters require a new key.",
+        "For formal WorkItem delivery use work_item.create -> "
+        "work_item.spec.create -> session.link -> ",
+    ]
+    if "work_item.pr.bind" in tools:
+        sections[-1] += "work_item.pr.bind -> "
+    sections[-1] += "work_item.accept -> work_item.finish. session.link "
+    sections[-1] += (
+        "requires a verified attempt_id. Keep worker and independent reviewer "
+        "roles separate and retain acceptance evidence and session.context "
+        "provenance."
+    )
+    if "work_item.submit" in tools:
+        sections.append(
+            "For an existing linked WorkItem conversation, work_item.submit "
+            "is available for its Attempt-aware submission path."
+        )
+    sections.append(
+        "For lightweight or general delegation, one-off reviews and quick "
+        "questions, use the independent chatgpt.session.create/list/send "
+        "tools, followed by chatgpt.job.wait and chatgpt.session.read."
+    )
+    sections.append(
+        "For asynchronous ChatGPT work, create/send returns a job_id. Use "
+        "chatgpt.job.wait (usually timeout_seconds=30..60 and "
+        "include_reply=false); continue timed-out waits with wait_cursor. "
+        "Do not busy-poll chatgpt.job.get: use it for one status/error "
+        "diagnostic. Read the latest full message with "
+        "chatgpt.session.read(conversation_id, limit=1); use "
+        "after_message_id for incremental messages. For a long single "
+        "message, continue lossless content pagination with content_offset "
+        "and next_content_offset. content_offset > 0 requires limit=1 and message_id; "
+        "message_id locks pagination to the same message while "
+        "new messages may arrive. total_chars reports the full message length."
+    )
+    sections.append(
+        "The structured MCP response envelope is limited to 62 KiB "
+        "(63,488 bytes). Keep replies concise; use content_offset to continue "
+        "reading a message that was content-truncated."
+    )
+    if {"chatgpt.events.list", "chatgpt.events.ack"}.issubset(tools):
+        sections.append(
+            "Use chatgpt.events.list/ack for event outbox consumption and "
+            "delivery acknowledgement, not as a substitute for chatgpt.job.wait."
+        )
+    return "\n\n".join(sections)
+
+
+# Backwards-compatible full-capability baseline. HTTP servers use the
+# capability-specific instructions built from their actual tool surface.
+MCP_SERVER_INSTRUCTIONS = build_mcp_server_instructions(
+    available_tools={
+        "work_item.submit",
+        "work_item.pr.bind",
+        "chatgpt.events.list",
+        "chatgpt.events.ack",
+    }
 )
 
 _DB_EXECUTOR = ThreadPoolExecutor(
@@ -666,7 +722,13 @@ TOOL_SCHEMAS = {
         {
             "conversation_id": _SESSION_ID,
             "after_message_id": _MESSAGE_ID,
+            "message_id": _MESSAGE_ID,
             "limit": _READ_LIMIT,
+            "content_offset": {
+                "type": "integer",
+                "minimum": 0,
+                "default": 0,
+            },
         },
         ("conversation_id",),
     ),
@@ -767,15 +829,19 @@ TOOL_DESCRIPTIONS = {
         "wait_mode='all' waits for all jobs; wait_mode='any' returns when any job finishes. "
         "Recommended after session.send/create: use timeout_seconds=30..60 and include_reply=false; "
         "timeout_seconds defaults to 180 (max 240). When include_reply is true, succeeded jobs "
-        "include latest_reply (up to 32768 chars, best-effort). "
+        "include latest_reply (up to 24576 UTF-8 bytes for one job; multi-job replies share "
+        "a 32768-byte budget). "
         "To continue after a timeout, pass the returned wait_cursor; "
         "a timeout does not change Job state or resubmit the remote POST."
     ),
     "chatgpt.session.read": (
         "Read harvested messages from a remote ChatGPT session owned by the "
         "authenticated principal. After job.wait reports completion, use limit=1 "
-        "for the latest full reply or after_message_id for incremental retrieval; "
-        "request concise or chunked replies when approaching the 63 KB MCP response limit."
+        "for the latest reply or after_message_id for incremental retrieval. "
+        "content_offset is a zero-based Unicode character offset within each message; "
+        "content_offset > 0 requires limit=1 and message_id; message_id locks "
+        "pagination to one message across concurrent writes. total_chars reports the full "
+        "message length; when content_truncated is true, resume at next_content_offset."
     ),
     "chatgpt.events.list": (
         "Read the authenticated principal's event outbox and per-subscription delivery "
@@ -1269,6 +1335,12 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
         supplied["account"] = "auto"
     if name == "chatgpt.session.read" and "limit" not in supplied:
         supplied["limit"] = 20
+    if name == "chatgpt.session.read":
+        supplied.setdefault("content_offset", 0)
+        if supplied["content_offset"] > 0 and supplied["limit"] != 1:
+            raise ValueError("content_offset > 0 requires limit=1")
+        if supplied["content_offset"] > 0 and not supplied.get("message_id"):
+            raise ValueError("content_offset > 0 requires message_id")
     if name == "chatgpt.job.wait":
         supplied.setdefault("timeout_seconds", 180)
         supplied.setdefault("wait_mode", "all")
@@ -1495,13 +1567,16 @@ def _project_job(payload: Any) -> Dict[str, Any]:
     }
     if "latest_reply" in payload:
         latest_reply = payload["latest_reply"]
-        reply_truncated = payload.get("reply_truncated", False)
+        reply_truncated = payload.get(
+            "latest_reply_truncated", payload.get("reply_truncated", False)
+        )
         if not isinstance(latest_reply, str) or len(latest_reply) > 32768:
             raise _ProtocolError("dependency job latest_reply is malformed")
         if not isinstance(reply_truncated, bool):
             raise _ProtocolError("dependency job reply_truncated is malformed")
         projected["latest_reply"] = latest_reply
         projected["reply_truncated"] = reply_truncated
+        projected["latest_reply_truncated"] = reply_truncated
     return projected
 
 
@@ -1558,7 +1633,7 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
         if not isinstance(content, str):
             raise _ProtocolError("dependency message content is invalid")
 
-        projected.append({
+        projected_message = {
             "message_id": _require_text(
                 message, "message_id", max_chars=256
             ),
@@ -1567,7 +1642,27 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
             "created_at": _optional_text(
                 message, "created_at", max_chars=64
             ),
-        })
+        }
+        if "content_truncated" in message:
+            truncated = message["content_truncated"]
+            if not isinstance(truncated, bool):
+                raise _ProtocolError("dependency message content_truncated is malformed")
+            projected_message["content_truncated"] = truncated
+        if "next_content_offset" in message:
+            next_offset = _optional_int(message, "next_content_offset")
+            if next_offset is None or next_offset <= 0:
+                raise _ProtocolError("dependency message next_content_offset is malformed")
+            projected_message["next_content_offset"] = next_offset
+        if projected_message.get("content_truncated") and "next_content_offset" not in projected_message:
+            raise _ProtocolError("truncated dependency message has no next_content_offset")
+        if "total_chars" in message:
+            total_chars = _optional_int(message, "total_chars")
+            if total_chars is None or total_chars < 0:
+                raise _ProtocolError("dependency message total_chars is malformed")
+            projected_message["total_chars"] = total_chars
+        if projected_message.get("content_truncated") and "total_chars" not in projected_message:
+            raise _ProtocolError("truncated dependency message has no total_chars")
+        projected.append(projected_message)
 
     complete = payload.get("complete")
 
@@ -1576,7 +1671,7 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
             "dependency did not report harvest completeness"
         )
 
-    return {
+    result = {
         "conversation_id": _require_text(
             payload, "conversation_id", max_chars=64
         ),
@@ -1586,6 +1681,29 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
         ),
         "complete": complete,
     }
+    if "content_truncated" in payload:
+        if not isinstance(payload["content_truncated"], bool):
+            raise _ProtocolError("dependency content_truncated is malformed")
+        result["content_truncated"] = payload["content_truncated"]
+    if "total_chars" in payload:
+        total_chars = _optional_int(payload, "total_chars")
+        if total_chars is None or total_chars < 0:
+            raise _ProtocolError("dependency total_chars is malformed")
+        result["total_chars"] = total_chars
+    if "content_message_id" in payload:
+        result["content_message_id"] = _require_text(
+            payload, "content_message_id", max_chars=256
+        )
+    if "next_content_offset" in payload:
+        next_offset = _optional_int(payload, "next_content_offset")
+        if next_offset is None or next_offset <= 0:
+            raise _ProtocolError("dependency next_content_offset is malformed")
+        result["next_content_offset"] = next_offset
+    if "next_content_offset" in result and (
+        "content_message_id" not in result or "total_chars" not in result
+    ):
+        raise _ProtocolError("content pagination metadata is incomplete")
+    return result
 
 
 def _detail(detail: str) -> Dict[str, Any]:
@@ -1836,6 +1954,7 @@ class MCPToolService:
             name
             for name in TOOL_SCHEMAS
             if (name != "work_item.submit" or self.work_item_submit_enabled)
+            and (name != "work_item.pr.bind" or self.events_store is not None)
             and (
                 name not in ("chatgpt.events.list", "chatgpt.events.ack")
                 or self.events_store is not None
@@ -2848,6 +2967,8 @@ class MCPToolService:
                         conversation_id=args["conversation_id"],
                         after_message_id=args.get("after_message_id"),
                         limit=args["limit"],
+                        content_offset=args["content_offset"],
+                        message_id=args.get("message_id"),
                     )
                 )
 
@@ -3400,7 +3521,9 @@ def build_mcp_server(
     server = Server(
         MCP_SERVER_NAME,
         version=MCP_SERVER_VERSION,
-        instructions=MCP_SERVER_INSTRUCTIONS,
+        instructions=build_mcp_server_instructions(
+            available_tools=service.list_tool_names()
+        ),
         on_list_tools=on_list_tools,
         on_call_tool=on_call_tool,
     )
