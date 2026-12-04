@@ -147,6 +147,12 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         "For asynchronous ChatGPT work, create/send returns a job_id. Use "
         "chatgpt.job.wait (usually timeout_seconds=30..60 and "
         "include_reply=false); continue timed-out waits with wait_cursor. "
+        "No push wakeup: the server never notifies or wakes you after your turn ends. Never stop "
+        "early saying a job is running or that you will follow up later; "
+        "when chatgpt.job.wait returns timed_out=true, keep looping "
+        "chatgpt.job.wait with wait_cursor in the same turn until terminal. "
+        "Only report job_id and conversation_id to the user if multiple "
+        "waits still time out. "
         "Do not busy-poll chatgpt.job.get: use it for one status/error "
         "diagnostic. Read the latest full message with "
         "chatgpt.session.read(conversation_id, limit=1); use "
@@ -156,6 +162,22 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         "message_id locks pagination to the same message while "
         "new messages may arrive. total_chars reports the full message length."
     )
+    recovery_tools = []
+    if "work_item.activity.list" in tools:
+        recovery_tools.append("work_item.activity.list")
+    if "chatgpt.session.list" in tools:
+        recovery_tools.append("chatgpt.session.list")
+    if recovery_tools:
+        sections.append(
+            "Reconnect and auth reload recovery: submitted jobs remain "
+            "durable server-side across MCP reconnects or OAuth "
+            "re-authentication. After tools reload, resume waiting on the "
+            "existing job_id (or recover it via "
+            + " / ".join(recovery_tools)
+            + ") and never resend with a new idempotency_key. "
+            "A timeout, MCP reconnect, or auth reload does not change Job "
+            "state or resubmit the remote POST."
+        )
     sections.append(
         "The structured MCP response envelope is limited to 62 KiB "
         "(63,488 bytes). Keep replies concise; use content_offset to continue "
@@ -164,7 +186,8 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
     if {"chatgpt.events.list", "chatgpt.events.ack"}.issubset(tools):
         sections.append(
             "Use chatgpt.events.list/ack for event outbox consumption and "
-            "delivery acknowledgement, not as a substitute for chatgpt.job.wait."
+            "delivery acknowledgement; it does not push or wake an idle AI "
+            "turn and is not a substitute for chatgpt.job.wait."
         )
     return "\n\n".join(sections)
 
@@ -818,7 +841,10 @@ TOOL_DESCRIPTIONS = {
     "chatgpt.session.send": (
         "Queue a prompt for a remote ChatGPT session and return a job id. "
         "Success means the job was persisted, not that the remote answered. "
-        "Use job.wait on the returned job_id, then session.read for the reply. "
+        "The server does not push completion notifications after your turn ends; "
+        "use job.wait on the returned job_id, then session.read for the reply. "
+        "On MCP reconnect or auth reload, resume waiting on the existing job_id "
+        "instead of resending with a new key. "
         "Every call needs a fresh UUIDv4 idempotency_key, reused across retries "
         "and reconnects; a new key represents a new send."
     ),
@@ -831,8 +857,9 @@ TOOL_DESCRIPTIONS = {
         "timeout_seconds defaults to 180 (max 240). When include_reply is true, succeeded jobs "
         "include latest_reply (up to 24576 UTF-8 bytes for one job; multi-job replies share "
         "a 32768-byte budget). "
-        "To continue after a timeout, pass the returned wait_cursor; "
-        "a timeout does not change Job state or resubmit the remote POST."
+        "The server cannot wake you after your turn ends: when timed_out is true, "
+        "pass the returned wait_cursor and keep waiting in the same turn instead of stopping early. "
+        "A timeout, MCP reconnect, or auth reload does not change Job state or resubmit the remote POST."
     ),
     "chatgpt.session.read": (
         "Read harvested messages from a remote ChatGPT session owned by the "
@@ -850,6 +877,7 @@ TOOL_DESCRIPTIONS = {
         "The cursor is valid only with the same caller and filters. is_dead_letter is "
         "true exactly when delivery_status is failed. Events without subscriptions are "
         "returned with subscription_id and delivery_status null. This tool is read-only. "
+        "Does not push or wake an idle AI turn. "
         "Use for event-driven outbox consumption, not as a substitute for chatgpt.job.wait."
     ),
     "chatgpt.events.ack": (
@@ -3750,6 +3778,8 @@ def build_mcp_server(
                     value.decode("latin-1")
                 )
 
+            method = str(scope.get("method", ""))
+            has_session_header = bool(headers.get("mcp-session-id"))
             authorization = headers.get("authorization")
 
             challenge = (
@@ -3761,6 +3791,12 @@ def build_mcp_server(
             )
 
             if authorization is None:
+                logger.warning(
+                    "mcp_auth_rejected method=%s path=%s reason=missing_authorization has_session_header=%s",
+                    method,
+                    path,
+                    has_session_header,
+                )
                 await self._respond(
                     send,
                     401,
@@ -3780,6 +3816,12 @@ def build_mcp_server(
                 or not parts[1].strip()
                 or any(ch.isspace() for ch in parts[1].strip())
             ):
+                logger.warning(
+                    "mcp_auth_rejected method=%s path=%s reason=malformed_authorization has_session_header=%s",
+                    method,
+                    path,
+                    has_session_header,
+                )
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
@@ -3874,6 +3916,13 @@ def build_mcp_server(
                     )
                     return
 
+                logger.warning(
+                    "mcp_auth_rejected method=%s path=%s reason=%s has_session_header=%s",
+                    method,
+                    path,
+                    getattr(exc, "category", "invalid_token"),
+                    has_session_header,
+                )
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
@@ -3903,6 +3952,12 @@ def build_mcp_server(
                 return
 
             if not isinstance(auth, AuthContext):
+                logger.warning(
+                    "mcp_auth_rejected method=%s path=%s reason=invalid_auth_context has_session_header=%s",
+                    method,
+                    path,
+                    has_session_header,
+                )
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
