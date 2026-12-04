@@ -6340,10 +6340,16 @@ class ChatGPTDirectClient:
                         wait_seconds,
                         CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS,
                     )
-                try:
-                    self.reconcile_memory_harvests(limit=20)
-                except Exception:
-                    logger.exception("chatgpt_harvest_memory_reconcile_error")
+                now_mono = time.monotonic()
+                if now_mono - getattr(self, "_last_memory_reconcile_at", 0.0) >= 15.0:
+                    self._last_memory_reconcile_at = now_mono
+                    try:
+                        self.reconcile_memory_harvests(
+                            limit=5, max_duration_seconds=5.0,
+                            per_item_timeout_seconds=5.0,
+                        )
+                    except Exception:
+                        logger.exception("chatgpt_harvest_memory_reconcile_error")
                 self._harvest_wakeup.wait(timeout=wait_seconds)
             except Exception:
                 logger.exception("chatgpt_harvest_loop_error")
@@ -6503,23 +6509,38 @@ class ChatGPTDirectClient:
             conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? WHERE job_id=?",
                          (state, memory_id, _now(), row["job_id"]))
 
-    def reconcile_memory_harvests(self, *, limit: int = 50) -> int:
+    def reconcile_memory_harvests(
+        self, *, limit: int = 50, max_duration_seconds: float | None = None,
+        per_item_timeout_seconds: float = 20.0,
+    ) -> int:
         """Reconcile durable ambiguous MA writes without changing Job status."""
         if not self.memory_adapter_command:
             return 0
-        from src.session_ops.memory_adapter_client import MemoryProvenance, build_memory_adapter_client
+        from src.session_ops.memory_adapter_client import (
+            MemoryAdapterError, MemoryProvenance, build_memory_adapter_client,
+        )
         with self._connect() as conn:
             rows = conn.execute("SELECT * FROM chatgpt_memory_harvests WHERE status='OUTCOME_UNKNOWN' "
                                 "ORDER BY updated_at,job_id LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
+        if not rows:
+            return 0
         client = build_memory_adapter_client(
             self.memory_adapter_command,
-            timeout_seconds=20,
+            timeout_seconds=per_item_timeout_seconds,
             capability_key=getattr(self, "memory_capability_key", None),
             capability_signer=getattr(self, "memory_capability_signer", None),
             capability_enabled=getattr(self, "memory_capability_enabled", None),
         )
+        deadline = (
+            time.monotonic() + max_duration_seconds
+            if max_duration_seconds is not None else None
+        )
         changed = 0
         for item in rows:
+            if getattr(self, "_closed", False) or (
+                deadline is not None and time.monotonic() >= deadline
+            ):
+                break
             try:
                 payload = json.loads(item["payload_json"])
                 store_kwargs = dict(
@@ -6547,7 +6568,27 @@ class ChatGPTDirectClient:
                     store_kwargs["capability_snapshot"] = snapshot
                 stored = client.store(**store_kwargs)
                 state, memory_id = "PERSISTED", stored.memory_id
+            except MemoryAdapterError as exc:
+                if exc.code not in {
+                    "ADAPTER_TIMEOUT", "ADAPTER_UNAVAILABLE",
+                    "ADAPTER_CRASHED", "SERIALIZATION_ERROR",
+                }:
+                    state, memory_id = "FAILED", None
+                else:
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_memory_harvests SET updated_at=? "
+                            "WHERE job_id=? AND status='OUTCOME_UNKNOWN'",
+                            (_now(), item["job_id"]),
+                        )
+                    continue
             except Exception:
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_memory_harvests SET updated_at=? "
+                        "WHERE job_id=? AND status='OUTCOME_UNKNOWN'",
+                        (_now(), item["job_id"]),
+                    )
                 continue
             with self._db_lock, self._connect() as conn:
                 changed += conn.execute("UPDATE chatgpt_memory_harvests SET status=?,memory_id=?,updated_at=? "

@@ -1731,32 +1731,46 @@ class MCPToolService:
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
 
+        explicitly_disabled = memory_capability_enabled is False
         self.store = store
         self.events_store = events_store
-        if memory_capability_enabled is None:
-            memory_capability_enabled = _read_bool_env(
-                "SO_MCP_MEMORY_CAPABILITY_ENABLED", default=False
+        if explicitly_disabled:
+            self.memory_capability_enabled = False
+            self.memory_capability_key = None
+            self.memory_capability_signer = None
+        else:
+            if memory_capability_enabled is None:
+                memory_capability_enabled = _read_bool_env(
+                    "SO_MCP_MEMORY_CAPABILITY_ENABLED", default=False
+                )
+            if not isinstance(memory_capability_enabled, bool):
+                raise ValueError("memory_capability_enabled must be a boolean")
+            if memory_capability_key is None:
+                raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY")
+                if not raw_key:
+                    key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE")
+                    if key_file:
+                        from pathlib import Path
+                        raw_key = Path(key_file).read_text(encoding="utf-8").strip()
+                if raw_key:
+                    try:
+                        memory_capability_key = bytes.fromhex(raw_key)
+                    except ValueError as exc:
+                        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded") from exc
+            if memory_capability_signer is not None and not callable(memory_capability_signer):
+                raise ValueError("memory_capability_signer must be callable")
+            if memory_capability_enabled and memory_capability_key is None and memory_capability_signer is None:
+                raise ValueError("capability mode requires SO_MCP_MEMORY_CAPABILITY_KEY or a signer")
+            if memory_capability_key is not None and (
+                not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
+            ):
+                raise ValueError("memory capability signing key must contain at least 32 bytes")
+            self.memory_capability_enabled = (
+                memory_capability_enabled or memory_capability_key is not None
+                or memory_capability_signer is not None
             )
-        if not isinstance(memory_capability_enabled, bool):
-            raise ValueError("memory_capability_enabled must be a boolean")
-        if memory_capability_key is None:
-            raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY")
-            if raw_key:
-                try:
-                    memory_capability_key = bytes.fromhex(raw_key)
-                except ValueError as exc:
-                    raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded") from exc
-        if memory_capability_signer is not None and not callable(memory_capability_signer):
-            raise ValueError("memory_capability_signer must be callable")
-        if memory_capability_enabled and memory_capability_key is None and memory_capability_signer is None:
-            raise ValueError("capability mode requires SO_MCP_MEMORY_CAPABILITY_KEY or a signer")
-        if memory_capability_key is not None and (
-            not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
-        ):
-            raise ValueError("memory capability signing key must contain at least 32 bytes")
-        self.memory_capability_enabled = memory_capability_enabled or memory_capability_key is not None or memory_capability_signer is not None
-        self.memory_capability_key = memory_capability_key
-        self.memory_capability_signer = memory_capability_signer
+            self.memory_capability_key = memory_capability_key
+            self.memory_capability_signer = memory_capability_signer
 
         if memory_adapter is None:
             self.memory_adapter_command = None

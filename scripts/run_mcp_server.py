@@ -1325,7 +1325,7 @@ def run_worker(
                 else:
                     task.stop()
             except Exception:
-                logger.exception(
+                logging.getLogger("so-mcp").exception(
                     "worker_task_stop_failed task=%s", type(task).__name__
                 )
                 stop_failed = True
