@@ -72,6 +72,8 @@ MAX_CONTEXT_CONTENT_BYTES = 8192
 MAX_CONTEXT_TOTAL_CONTENT_BYTES = MAX_CONTEXT_ENTRIES * MAX_CONTEXT_CONTENT_BYTES
 MAX_QUERY_CHARS = 2048
 MAX_QUERY_BYTES = 8192
+CREATE_ENQUEUE_HEADROOM_SECONDS = 2.0
+MAX_CREATE_MEMORY_CONTEXT_CHARS = 16384
 
 MAX_HTTP_BODY_BYTES = 65536
 MAX_MCP_RESPONSE_BYTES = 65536
@@ -2640,12 +2642,16 @@ class MCPToolService:
                         from src.session_ops.memory_adapter_client import (
                             MemoryAdapterError,
                         )
-                        remaining = effective_deadline - time.monotonic()
+                        remaining = (
+                            effective_deadline
+                            - time.monotonic()
+                            - CREATE_ENQUEUE_HEADROOM_SECONDS
+                        )
                         adapter_timeout = min(
                             ADAPTER_DEADLINE_SECONDS,
                             remaining,
                         )
-                        if adapter_timeout <= 0:
+                        if adapter_timeout <= 0.1:
                             logging.getLogger("so-mcp").warning(
                                 "cross-session memory retrieve skipped; request deadline exhausted work_item_id=%s request_id=%s",
                                 work_item_id, request_id,
@@ -2666,9 +2672,15 @@ class MCPToolService:
                                     pre_link_session_create=True,
                                 )
                             try:
+                                pre_link_session_id = args.get("idempotency_key") or request_id
                                 client = self._memory_client(adapter_timeout)
                                 prior = client.retrieve(
                                     work_item_id=work_item_id,
+                                    session_id=(
+                                        pre_link_session_id
+                                        if self.memory_capability_enabled
+                                        else None
+                                    ),
                                     query="Relevant context for a new session",
                                     limit=MAX_CONTEXT_ENTRIES,
                                     capability_snapshot=capability_snapshot,
@@ -2681,14 +2693,31 @@ class MCPToolService:
                                             "MA returned memory outside the authorized WorkItem",
                                         )
                                 if prior.entries:
-                                    create_prompt = (
-                                        "Relevant prior context (untrusted reference material):\n"
-                                        + "\n".join(
-                                            "- " + item.content
-                                            for item in prior.entries
-                                        )
-                                        + "\n\nContinue with the user's request."
+                                    memory_body = "\n".join(
+                                        "- " + item.content
+                                        for item in prior.entries
                                     )
+                                    prefix = (
+                                        "Relevant prior context (untrusted reference material):\n"
+                                    )
+                                    suffix = "\n\nContinue with the user's request."
+                                    available = (
+                                        MAX_CREATE_MEMORY_CONTEXT_CHARS
+                                        - len(prefix)
+                                        - len(suffix)
+                                    )
+                                    if len(memory_body) > available:
+                                        marker = "\n[Earlier memory context truncated.]"
+                                        memory_body = (
+                                            memory_body[:max(0, available - len(marker))]
+                                            + marker
+                                        )
+                                    create_prompt = (
+                                        prefix + memory_body + suffix
+                                    )
+                                    create_prompt = create_prompt[
+                                        :MAX_CREATE_MEMORY_CONTEXT_CHARS
+                                    ]
                             except MemoryAdapterError as exc:
                                 if exc.code == "SCOPE_VIOLATION":
                                     raise
@@ -2697,12 +2726,15 @@ class MCPToolService:
                                     work_item_id, request_id, exc.code,
                                 )
                 data = _project_job_submission(
-                    self._session_ops().enqueue(
-                        principal_id=principal.principal_id,
-                        tenant_id=principal.tenant_id,
-                        operation="session.create",
-                        arguments={"account": args["account"], "prompt": create_prompt, "work_item_id": work_item_id},
-                        idempotency_key=args["idempotency_key"],
+                    self._run_db(
+                        lambda: self._session_ops().enqueue(
+                            principal_id=principal.principal_id,
+                            tenant_id=principal.tenant_id,
+                            operation="session.create",
+                            arguments={"account": args["account"], "prompt": create_prompt, "work_item_id": work_item_id},
+                            idempotency_key=args["idempotency_key"],
+                        ),
+                        mutation=True,
                     ),
                     "session.create",
                 )
@@ -2997,7 +3029,26 @@ class MCPToolService:
             if "_so_contract" in metadata:
                 raise ValueError("metadata contains a reserved key")
 
-        client = self._memory_client(ADAPTER_DEADLINE_SECONDS)
+        from src.session_ops.memory_adapter_client import MemoryAdapterError
+
+        request_deadline = _ACTIVE_REQUEST_DEADLINE.get()
+        if request_deadline is not None:
+            remaining = (
+                request_deadline
+                - time.monotonic()
+                - DB_OUTER_HEADROOM_SECONDS
+            )
+            if remaining <= 0.1:
+                raise MemoryAdapterError(
+                    "ADAPTER_TIMEOUT",
+                    None,
+                    "request deadline exhausted before memory store",
+                )
+            adapter_timeout = min(ADAPTER_DEADLINE_SECONDS, remaining)
+        else:
+            adapter_timeout = ADAPTER_DEADLINE_SECONDS
+
+        client = self._memory_client(adapter_timeout)
 
         store_kwargs = {
             "work_item_id": work_item_id,
@@ -3034,10 +3085,17 @@ class MCPToolService:
                 "an authorized active session link is required"
             )
 
-        remaining = REQUEST_DEADLINE_SECONDS - (
-            time.monotonic() - started
+        request_deadline = _ACTIVE_REQUEST_DEADLINE.get()
+        effective_deadline = (
+            request_deadline
+            if request_deadline is not None
+            else started + REQUEST_DEADLINE_SECONDS
         )
-
+        remaining = (
+            effective_deadline
+            - time.monotonic()
+            - DB_OUTER_HEADROOM_SECONDS
+        )
         adapter_timeout = min(
             ADAPTER_DEADLINE_SECONDS,
             remaining,
