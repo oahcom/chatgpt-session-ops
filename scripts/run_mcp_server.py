@@ -1218,6 +1218,7 @@ def run_worker(
             store.database_path,
             events_store=events_store,
             execution_mode="worker",
+            memory_adapter_command=config.get("memory_adapter_command"),
         )
 
     reconcile_sweeper = ExecutionReconcileSweeper(
@@ -1312,17 +1313,24 @@ def run_worker(
             started_tasks.append(task)
         stop_event.wait()
     finally:
+        stop_failed = False
         for task in reversed(started_tasks):
             try:
-                stop_parameters = inspect.signature(task.stop).parameters
-            except (TypeError, ValueError):
-                stop_parameters = {}
-            if "wait_timeout" in stop_parameters:
-                task.stop(wait_timeout=worker_shutdown_timeout)
-            else:
-                task.stop()
+                try:
+                    stop_parameters = inspect.signature(task.stop).parameters
+                except (TypeError, ValueError):
+                    stop_parameters = {}
+                if "wait_timeout" in stop_parameters:
+                    task.stop(wait_timeout=worker_shutdown_timeout)
+                else:
+                    task.stop()
+            except Exception:
+                logger.exception(
+                    "worker_task_stop_failed task=%s", type(task).__name__
+                )
+                stop_failed = True
 
-    return any(
+    return stop_failed or any(
         getattr(task, "_shutdown_timed_out", False)
         for task in started_tasks
     )
