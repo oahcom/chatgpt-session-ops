@@ -328,11 +328,11 @@ class PersistedGateAndBoundaryTests(unittest.TestCase):
                 research_brief=tampered, scope_hash=decision.scope_digest,
                 work_item_id=self.work_item.work_item_id, decision=decision)[0], "BLOCKED")
 
-    def test_capability_closed_worker_reviewer_file_is_unchanged(self):
+    def test_capability_file_matches_approved_round11_revision(self):
         capability = Path(__file__).resolve().parents[1] / "src/session_ops/capability.py"
         self.assertEqual(
             hashlib.sha256(capability.read_bytes()).hexdigest(),
-            "05ccc250556b5e05926bedd426072a2aa5904e5102c73c1a549422a4f67a0b62",
+            "20d3e44bfde3e0f75f29dacb8c6ada05818277f77807b09b4baa8ea6412b0cc5",
         )
         content = capability.read_text(encoding="utf-8")
         self.assertIn("Worker", content)

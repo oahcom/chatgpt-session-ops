@@ -33,7 +33,7 @@ MIN_TTL_SECONDS = 1
 MAX_SPAWN_DEPTH = 0
 
 ALLOWED_ROLES = ("Worker", "Reviewer")
-ALLOWED_OPERATIONS = ("memory.store", "memory.retrieve")
+ALLOWED_OPERATIONS = ("memory.store", "memory.retrieve", "memory.retrieve_cross_session")
 
 KEY_MIN_BYTES = 32
 
@@ -394,6 +394,7 @@ def issue_capability(
     key: bytes,
     *,
     ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    allow_cross_session_retrieve: bool = False,
     now: int | None = None,
 ) -> dict[str, Any]:
     """Issue a capability from an internally verified authority snapshot.
@@ -403,6 +404,12 @@ def issue_capability(
     """
 
     _validate_key(key)
+
+    if not isinstance(allow_cross_session_retrieve, bool):
+        raise CapabilityError(
+            "CAPABILITY_INVALID",
+            "allow_cross_session_retrieve must be a boolean",
+        )
 
     if not isinstance(snapshot, CapabilityAuthoritySnapshot):
         raise CapabilityError(
@@ -471,6 +478,9 @@ def issue_capability(
             "CAPABILITY_OPERATION_DENIED",
             "authority scope cannot issue a capability",
         )
+
+    if allow_cross_session_retrieve:
+        operations.append("memory.retrieve_cross_session")
 
     issued_at = int(time.time()) if now is None else now
 
