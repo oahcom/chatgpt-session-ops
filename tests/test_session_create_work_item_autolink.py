@@ -335,7 +335,7 @@ class SessionCreateDispatchGuardTests(unittest.TestCase):
         )
         result = service.dispatch(
             "chatgpt.session.create",
-            {"work_item_id": WORK_ITEM_ID},
+            {"work_item_id": WORK_ITEM_ID, "idempotency_key": "00000000-0000-4000-8000-000000000003"},
             auth,
         )
         return result, enqueue_calls

@@ -726,3 +726,32 @@ class TestPrincipalFromClaims(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestAuthenticationFailureCategories(unittest.TestCase):
+    def test_registered_claim_failure_categories(self):
+        valid = {"iss": "https://issuer.example", "aud": "api", "exp": 2000, "nbf": 900}
+        cases = (
+            ({**valid, "exp": 900}, "token_expired"),
+            ({**valid, "nbf": 1200}, "token_not_active"),
+            ({**valid, "iss": "https://wrong.example"}, "issuer_mismatch"),
+            ({**valid, "aud": "other"}, "audience_mismatch"),
+        )
+        for claims, category in cases:
+            with self.subTest(category=category):
+                with self.assertRaises(AuthenticationError) as raised:
+                    validate_registered_claims(claims, issuer="https://issuer.example", audience="api", now=1000, clock_skew_seconds=0)
+                self.assertEqual(raised.exception.category, category)
+
+    def test_missing_jwks_key_has_safe_category(self):
+        with self.assertRaises(AuthenticationError) as raised:
+            select_jwk({"keys": []}, "absent")
+        self.assertEqual(raised.exception.category, "jwks_key_missing")
+
+    def test_malformed_jwt_has_safe_category(self):
+        from src.session_ops.mcp_auth import JWTVerifier
+        class Provider:
+            issuer = "https://issuer.example"
+        verifier = JWTVerifier(issuer="https://issuer.example", audience="api", realm_namespace="realm", jwks_provider=Provider())
+        with self.assertRaises(AuthenticationError) as raised:
+            verifier.verify("not-a-jwt")
+        self.assertEqual(raised.exception.category, "malformed_jwt")
