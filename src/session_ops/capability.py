@@ -57,6 +57,7 @@ class CapabilityAuthoritySnapshot:
     session_id: str
     scope: str
     session_link_active: bool
+    pre_link_session_create: bool = False
 
 
 def _put_bytes(output: bytearray, value: bytes) -> None:
@@ -410,15 +411,38 @@ def issue_capability(
         )
 
     if (
-        not snapshot.principal_id
-        or not snapshot.tenant_id
-        or not snapshot.work_item_id
-        or not snapshot.session_id
-        or not snapshot.session_link_active
+        not isinstance(snapshot.principal_id, str)
+        or not snapshot.principal_id.strip()
+        or not isinstance(snapshot.tenant_id, str)
+        or not snapshot.tenant_id.strip()
+        or not isinstance(snapshot.work_item_id, str)
+        or not snapshot.work_item_id.strip()
+        or not isinstance(snapshot.session_id, str)
+        or not snapshot.session_id.strip()
+        or not isinstance(snapshot.session_link_active, bool)
+        or not isinstance(snapshot.pre_link_session_create, bool)
     ):
         raise CapabilityError(
             "CAPABILITY_SCOPE_DENIED",
             "authority snapshot is invalid",
+        )
+
+    if snapshot.session_link_active and snapshot.pre_link_session_create:
+        raise CapabilityError(
+            "CAPABILITY_SCOPE_DENIED",
+            "authority snapshot cannot assert both an active link and pre-link creation",
+        )
+
+    if not snapshot.session_link_active and not snapshot.pre_link_session_create:
+        raise CapabilityError(
+            "CAPABILITY_SCOPE_DENIED",
+            "an active session link or pre-link session-create authorization is required",
+        )
+
+    if snapshot.pre_link_session_create and snapshot.scope != "read":
+        raise CapabilityError(
+            "CAPABILITY_OPERATION_DENIED",
+            "pre-link session-create authorization is read-only",
         )
 
     if (

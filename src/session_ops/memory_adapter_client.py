@@ -688,11 +688,12 @@ def build_memory_adapter_client(
     kwargs: dict[str, Any] = {}
     if contract_version != CONTRACT_VERSION:
         kwargs["contract_version"] = contract_version
-    if capability_key is not None:
-        kwargs["capability_key"] = capability_key
-    if capability_signer is not None:
-        kwargs["capability_signer"] = capability_signer
-    kwargs["capability_enabled"] = capability_enabled
+    if capability_enabled:
+        if capability_key is not None:
+            kwargs["capability_key"] = capability_key
+        if capability_signer is not None:
+            kwargs["capability_signer"] = capability_signer
+        kwargs["capability_enabled"] = capability_enabled
     if capability_snapshot_provider is not None:
         kwargs["capability_snapshot_provider"] = capability_snapshot_provider
 

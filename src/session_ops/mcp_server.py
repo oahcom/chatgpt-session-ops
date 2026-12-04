@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from contextvars import ContextVar
 import asyncio
 import hashlib
 import json
@@ -78,9 +79,13 @@ MAX_STRUCTURED_CONTENT_BYTES = MAX_MCP_RESPONSE_BYTES - 2048
 
 DB_DEADLINE_SECONDS = 10.0
 ADAPTER_DEADLINE_SECONDS = 8.0
+DB_OUTER_HEADROOM_SECONDS = 0.5
 REQUEST_DEADLINE_SECONDS = 12.0
 CHATGPT_READ_REQUEST_DEADLINE_SECONDS = 20.0
 CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS = 260.0
+_ACTIVE_REQUEST_DEADLINE: ContextVar[Optional[float]] = ContextVar(
+    "active_request_deadline", default=None
+)
 AUTH_VERIFY_DEADLINE_SECONDS = 3.5
 logger = logging.getLogger(__name__)
 
@@ -1854,6 +1859,17 @@ class MCPToolService:
 
     @staticmethod
     def _run_db(function: Any, *, mutation: bool = False) -> Any:
+        timeout = DB_DEADLINE_SECONDS
+        request_deadline = _ACTIVE_REQUEST_DEADLINE.get()
+        if request_deadline is not None:
+            remaining = (
+                request_deadline - time.monotonic() - DB_OUTER_HEADROOM_SECONDS
+            )
+            if remaining <= 0:
+                raise _DeadlineExceeded(
+                    "request deadline exceeded before database operation"
+                )
+            timeout = min(timeout, remaining)
         if not _DB_SLOTS.acquire(blocking=False):
             raise _ResourceExhausted("database operation capacity is full")
         try:
@@ -1865,7 +1881,7 @@ class MCPToolService:
         # request times out. A running mutation may still commit.
         future.add_done_callback(lambda _future: _DB_SLOTS.release())
         try:
-            return future.result(timeout=DB_DEADLINE_SECONDS)
+            return future.result(timeout=timeout)
         except FutureTimeout:
             if future.cancel():
                 raise _DeadlineExceeded("database operation cancelled before start")
@@ -1889,6 +1905,9 @@ class MCPToolService:
         """Execute one tool and always return the v0.1 envelope."""
         request_id = str(request_id) if request_id is not None else str(uuid.uuid4())
         started = time.monotonic()
+        request_deadline_token = _ACTIVE_REQUEST_DEADLINE.set(
+            started + REQUEST_DEADLINE_SECONDS
+        )
 
         try:
             if name not in TOOL_SCHEMAS:
@@ -2641,9 +2660,10 @@ class MCPToolService:
                                     principal_id=principal.principal_id,
                                     tenant_id=principal.tenant_id,
                                     work_item_id=work_item_id,
-                                    session_id=args["idempotency_key"],
+                                    session_id=args.get("idempotency_key") or request_id,
                                     scope="read",
-                                    session_link_active=True,
+                                    session_link_active=False,
+                                    pre_link_session_create=True,
                                 )
                             try:
                                 client = self._memory_client(adapter_timeout)
@@ -2846,6 +2866,8 @@ class MCPToolService:
                     "mcp_tool_internal_error tool=%s request_id=%s", name, request_id
                 )
             return _error(code, request_id, details)
+        finally:
+            _ACTIVE_REQUEST_DEADLINE.reset(request_deadline_token)
 
     def _session_ops(self) -> Any:
         """Return the in-process ChatGPT session client; never open a network sidecar."""
