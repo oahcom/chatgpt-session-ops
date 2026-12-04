@@ -1275,8 +1275,8 @@ class MemoryAdapterClient:
                     "session_id",
                 )
             if (
-                session_id is not None
-                and entry_session_id != session_id
+                effective_session_id is not None
+                and entry_session_id != effective_session_id
                 and not cross_session
             ):
                 raise MemoryAdapterError(
