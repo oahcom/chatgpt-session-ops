@@ -57,20 +57,39 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         self.content = 'v02-e2e-' + str(uuid.uuid4())
         self.prov = MemoryProvenance('execution_result', 'e2e-test', '2026-11-30T12:00:00Z')
         self.key = 'e2e-key-' + str(uuid.uuid4())
-        self.payload = {'work_item_id': self.wid, 'session_id': self.sid, 'content': self.content,
-                        'provenance': {'source_type': self.prov.source_type, 'source_id': self.prov.source_id,
-                                       'captured_at': self.prov.captured_at}, 'metadata': {}}
+        self.metadata = {"confidentiality_level": "public"}
+        self.payload = {
+            "work_item_id": self.wid,
+            "session_id": self.sid,
+            "content": self.content,
+            "provenance": {
+                "source_type": self.prov.source_type,
+                "source_id": self.prov.source_id,
+                "captured_at": self.prov.captured_at,
+            },
+            "metadata": self.metadata,
+        }
         self.digest = _compute_payload_digest(
-            content=self.content, metadata={}, provenance=self.prov,
-            session_id=self.sid, work_item_id=self.wid,
+            content=self.content,
+            metadata=self.metadata,
+            provenance=self.prov,
+            session_id=self.sid,
+            work_item_id=self.wid,
         )
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def store(self, **kw):
-        args = dict(work_item_id=self.wid, session_id=self.sid, content=self.content,
-                    provenance=self.prov, idempotency_key=self.key, payload_digest=self.digest)
+        args = dict(
+            work_item_id=self.wid,
+            session_id=self.sid,
+            content=self.content,
+            provenance=self.prov,
+            metadata=self.metadata,
+            idempotency_key=self.key,
+            payload_digest=self.digest,
+        )
         args.update(kw)
         return self.client.store(**args)
 

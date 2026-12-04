@@ -6613,7 +6613,11 @@ class ChatGPTDirectClient:
         key = "so-harvest-" + hashlib.sha256(row["job_id"].encode()).hexdigest()[:48]
         request_id = key
         provenance = MemoryProvenance("execution_result", row["job_id"], captured_at)
-        metadata = {"job_id": row["job_id"], "reply_source": "assistant_harvest"}
+        metadata = {
+            "job_id": row["job_id"],
+            "reply_source": "assistant_harvest",
+            "confidentiality_level": "private",
+        }
         digest = _compute_payload_digest(
             content=reply, metadata=metadata, provenance=provenance,
             session_id=row["conversation_id"], work_item_id=work_item_id,
