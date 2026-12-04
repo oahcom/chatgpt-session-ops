@@ -2,6 +2,7 @@ import concurrent.futures
 import inspect
 import os
 import stat
+import threading
 import time
 from pathlib import Path
 
@@ -103,6 +104,10 @@ def test_multithreaded_concurrent_temp_files_are_isolated_and_cleaned(tmp_path, 
     src = tmp_path / "shared.txt"
     src.write_text("prompt body\n", encoding="utf-8")
 
+    barrier = threading.Barrier(16)
+    active_lock = threading.Lock()
+    peak_active = set()
+
     def worker(_i):
         with baseline_prefix.maybe_prefixed_prompt_file(str(src), validator=chatgpt_send.validate_prompt_text) as p:
             assert p != str(src)
@@ -110,12 +115,18 @@ def test_multithreaded_concurrent_temp_files_are_isolated_and_cleaned(tmp_path, 
             txt = Path(p).read_text(encoding="utf-8")
             assert txt.startswith(baseline_prefix.DIGEST_MARKER)
             assert txt.endswith("prompt body\n")
+            with active_lock:
+                peak_active.add(p)
+            # Synchronize all 16 threads so all 16 temp files exist concurrently on disk
+            barrier.wait(timeout=10)
+            assert os.path.exists(p)
             return p
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
-        paths = list(pool.map(worker, range(32)))
+        paths = list(pool.map(worker, range(16)))
 
-    assert len(set(paths)) == 32
+    assert len(set(paths)) == 16
+    assert len(peak_active) == 16
     assert all(not os.path.exists(p) for p in paths)
 
 

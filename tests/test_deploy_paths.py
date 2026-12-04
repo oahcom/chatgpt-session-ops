@@ -95,6 +95,8 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
         "scripts/run_mcp_server.py",
         "scripts/chatgpt_send.py",
         "scripts/pow_solver.py",
+        "scripts/baseline_prefix.py",
+        "scripts/sync_aimba_baseline.py",
         "src",
         "requirements-mcp.txt",
         "tools/verify_deploy.py",

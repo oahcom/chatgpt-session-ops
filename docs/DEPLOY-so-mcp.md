@@ -148,6 +148,8 @@ git archive --format=tar "$COMMIT" \
   scripts/run_mcp_server.py \
   scripts/chatgpt_send.py \
   scripts/pow_solver.py \
+  scripts/baseline_prefix.py \
+  scripts/sync_aimba_baseline.py \
   src \
   requirements-mcp.txt \
   tools/verify_deploy.py \
@@ -179,6 +181,8 @@ test ! -e "$TMP/references"
 test ! -e "$TMP/.github"
 test -f "$TMP/scripts/chatgpt_send.py"
 test -f "$TMP/scripts/pow_solver.py"
+test -f "$TMP/scripts/baseline_prefix.py"
+test -f "$TMP/scripts/sync_aimba_baseline.py"
 test ! -e "$TMP/scripts/continue_full.py"
 test ! -e "$TMP/scripts/extract_auth.py"
 test ! -e "$TMP/scripts/mcp_connector.py"

@@ -46,6 +46,8 @@ baseline:
 | `references/evidence-matrix.md` | `references/evidence-matrix.md` | Evidence reference |
 | `scripts/chatgpt_send.py` | `scripts/chatgpt_send.py` | Reviewed conversation-send utility |
 | `scripts/pow_solver.py` | `scripts/pow_solver.py` | Proof-of-work solver that `scripts/chatgpt_send.py` imports at module level |
+| `scripts/baseline_prefix.py` | `scripts/baseline_prefix.py` | Stateless fail-open Turn-1 AIMBA baseline digest prefix helper |
+| `scripts/sync_aimba_baseline.py` | `scripts/sync_aimba_baseline.py` | Read-only atomic sync script for host AIMBA baseline digest timer |
 | `scripts/mcp_connector.py` | `scripts/mcp_connector.py` | Reviewed MCP connector eligibility utility |
 | `scripts/continue_full.py` | `scripts/continue_full.py` | CDP continuation channel that `tests/test_hardening.py` loads by path |
 | `scripts/extract_auth.py` | `scripts/extract_auth.py` | Cookie extractor whose domain predicate `tests/test_hardening.py` cross-checks against the sender |
