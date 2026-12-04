@@ -647,6 +647,10 @@ class MCPSDKIntegrationTests(unittest.TestCase):
                     "total_chars",
                     "work_item.spec.create",
                     "work_item.accept",
+                    "No push wakeup",
+                    "timed_out=true",
+                    "Reconnect and auth reload recovery",
+                    "work_item.activity.list",
                 ):
                     self.assertIn(semantic, instructions)
                 self.assertNotIn("work_item.pr.bind", instructions)
