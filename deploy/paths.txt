@@ -48,3 +48,15 @@ requirements-mcp.txt
 
 # Deployment integrity verifier
 tools/verify_deploy.py
+src/session_ops/mcp_auth_claims.py
+src/session_ops/mcp_auth_fetch.py
+src/session_ops/mcp_auth_jwks.py
+src/session_ops/server_config.py
+src/session_ops/deployment_asgi.py
+src/session_ops/events_store/__init__.py
+src/session_ops/events_store/transport_types.py
+src/session_ops/events_store/schema_init.py
+src/session_ops/events_store/subscriptions_outbox.py
+src/session_ops/events_store/github_bindings.py
+src/session_ops/events_store/delivery_reconcile.py
+src/session_ops/events_store/delivery_wakeup.py
