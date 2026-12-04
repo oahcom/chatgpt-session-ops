@@ -494,6 +494,7 @@ class ChatGPTDirectClient:
         *,
         events_store: Any = None,
         execution_mode: str | None = None,
+        memory_adapter_command: Any | None = None,
     ):
         root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
         raw_workers = os.environ.get("SO_MCP_CHATGPT_WORKERS", "6").strip()
@@ -519,6 +520,7 @@ class ChatGPTDirectClient:
             allow_multi_worker=True,
             enable_async_harvest=True,
             events_store=events_store,
+            memory_adapter_command=memory_adapter_command,
             execution_mode=(
                 execution_mode
                 if execution_mode is not None
@@ -6338,6 +6340,10 @@ class ChatGPTDirectClient:
                         wait_seconds,
                         CHATGPT_WORKER_QUEUED_POLL_INTERVAL_SECONDS,
                     )
+                try:
+                    self.reconcile_memory_harvests(limit=20)
+                except Exception:
+                    logger.exception("chatgpt_harvest_memory_reconcile_error")
                 self._harvest_wakeup.wait(timeout=wait_seconds)
             except Exception:
                 logger.exception("chatgpt_harvest_loop_error")
@@ -6532,6 +6538,11 @@ class ChatGPTDirectClient:
                         session_id=item["session_id"],
                     )
                     if snapshot is None:
+                        with self._db_lock, self._connect() as conn:
+                            conn.execute(
+                                "UPDATE chatgpt_memory_harvests SET updated_at=? WHERE job_id=? AND status='OUTCOME_UNKNOWN'",
+                                (_now(), item["job_id"]),
+                            )
                         continue
                     store_kwargs["capability_snapshot"] = snapshot
                 stored = client.store(**store_kwargs)

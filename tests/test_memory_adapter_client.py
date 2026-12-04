@@ -1370,12 +1370,12 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
             time.sleep(0.01)
         self.assertIn(state, (None, "Z", "X"), "descendant survived completed adapter invocation")
 
-    def test_compile_context_is_allowed_only_in_v02(self):
+    def test_compile_context_is_not_allowed_by_client(self):
         from src.session_ops.memory_adapter_client import (
             CLIENT_OPERATIONS_BY_VERSION,
         )
 
-        self.assertIn(
+        self.assertNotIn(
             "compile_context",
             CLIENT_OPERATIONS_BY_VERSION["0.2"],
         )
@@ -1395,6 +1395,30 @@ class ResourceBoundsTestCase(MemoryAdapterClientTestCase):
                 "compile-context-v01",
             )
         self.assertEqual(caught.exception.code, "UNSUPPORTED_VERSION")
+
+    def test_build_memory_adapter_client_explicit_false_ignores_env_key(self):
+        from unittest import mock
+        from src.session_ops.memory_adapter_client import (
+            build_memory_adapter_client,
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SO_MCP_MEMORY_CAPABILITY_ENABLED": "true",
+                "SO_MCP_MEMORY_CAPABILITY_KEY": "invalid-hex",
+                "SO_MCP_MEMORY_CAPABILITY_KEY_FILE": "/nonexistent/key",
+            },
+            clear=False,
+        ):
+            client = build_memory_adapter_client(
+                [sys.executable, str(self.adapter)],
+                capability_enabled=False,
+            )
+
+        self.assertFalse(client.capability_enabled)
+        self.assertIsNone(client.capability_key)
+        self.assertIsNone(client.capability_signer)
 
     def test_build_memory_adapter_client_propagates_signer_and_contract_version(self):
         from unittest import mock

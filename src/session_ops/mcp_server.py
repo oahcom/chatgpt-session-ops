@@ -2543,8 +2543,9 @@ class MCPToolService:
                         )
 
                     def validate_work_item_link():
-                        connection = sqlite3.connect(str(store_database))
+                        connection = sqlite3.connect(str(store_database), timeout=10.0)
                         connection.row_factory = sqlite3.Row
+                        connection.execute("PRAGMA busy_timeout = 10000")
                         try:
                             work_item = connection.execute(
                                 "SELECT o.tenant_id, o.owner_principal_id, w.status "
@@ -3110,12 +3111,16 @@ def build_mcp_server(
                         readOnlyHint=True,
                         destructiveHint=False,
                         idempotentHint=True,
-                        openWorldHint=False,
+                        openWorldHint=(name == "chatgpt.session.read"),
                     )
                 else:
                     tool_kwargs["annotations"] = tool_annotations_type(
                         readOnlyHint=False,
-                        destructiveHint=False,
+                        destructiveHint=name in (
+                            "work_item.revoke",
+                            "session.unlink",
+                            "work_item.finish",
+                        ),
                         openWorldHint=(
                             name in (
                                 "chatgpt.session.create",
