@@ -1150,6 +1150,15 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
         if session_id is not None and not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
             raise MemoryAdapterError("INVALID_ID", None, "session_id must be a non-empty string when supplied")
+        effective_session_id = (
+            session_id
+            if session_id is not None
+            else getattr(capability_snapshot, "session_id", None)
+        )
+        if effective_session_id is not None and not _valid_nonempty_text(
+            effective_session_id, MAX_REQUEST_BYTES
+        ):
+            raise MemoryAdapterError("INVALID_ID", None, "capability session_id must be a non-empty string")
         if not isinstance(query, str):
             raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
         try:
@@ -1171,13 +1180,13 @@ class MemoryAdapterClient:
             "limit": limit,
             "threshold": threshold,
         }
-        if session_id is not None and not self.capability_enabled:
-            payload["session_id"] = session_id
+        if effective_session_id is not None:
+            payload["session_id"] = effective_session_id
         result = self._invoke(
             "retrieve", payload, request_id,
             capability_snapshot=capability_snapshot,
             current_spawn_depth=current_spawn_depth,
-            capability_session_id=session_id,
+            capability_session_id=effective_session_id,
         )
         raw_entries = result.get("entries")
         if not isinstance(raw_entries, list):

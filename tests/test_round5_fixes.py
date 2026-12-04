@@ -366,7 +366,7 @@ class Round5FixTests(unittest.TestCase):
         ):
             self._dispatch_create(service)
 
-        self.assertEqual(make_client.call_args.args[0], 6.0)
+        self.assertEqual(make_client.call_args.args[0], 4.0)
         self.assertIsNone(
             client.retrieve.call_args.kwargs["capability_snapshot"]
         )
