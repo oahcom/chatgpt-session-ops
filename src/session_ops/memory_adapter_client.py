@@ -779,6 +779,14 @@ class MemoryAdapterClient:
         *,
         cross_session: bool = False,
     ) -> dict[str, Any] | None:
+        """Issue and validate the capability for one adapter request.
+
+        Custom signer contract: when cross_session=True, MA requires both
+        "memory.retrieve" and "memory.retrieve_cross_session" in
+        capability["operations"]. The custom capability_signer receives
+        operation="memory.retrieve_cross_session" and must return a
+        capability whose operations list contains both operations.
+        """
         if self.capability_key is None and self.capability_signer is None:
             return None
         if snapshot is None:

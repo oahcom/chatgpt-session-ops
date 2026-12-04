@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
 import sqlite3
 import tempfile
 import threading
@@ -36,6 +37,69 @@ def make_snapshot(scope="read"):
         scope=scope,
         session_link_active=True,
     )
+
+
+def _run_snapshot_refresh_race_process(db_path, role, barrier, errors):
+    """Run one side of the enqueue/completion race in a separate process."""
+    try:
+        client = object.__new__(ChatGPTDirectClient)
+        client.database_path = Path(db_path)
+        client._db_lock = threading.RLock()
+        client._harvest_in_flight_lock = threading.Lock()
+        client._snapshot_refresh_in_flight_conversations = set()
+        client.execution_mode = "gateway" if role == "enqueue" else "worker"
+        client._closed = False
+        client._harvest_wakeup = threading.Event()
+
+        def connect():
+            conn = sqlite3.connect(str(db_path), timeout=10)
+            conn.row_factory = sqlite3.Row
+            return conn
+
+        client._connect = connect
+
+        claimed_row = None
+        if role == "complete":
+            with connect() as conn:
+                claimed_row = conn.execute(
+                    "SELECT * FROM chatgpt_snapshot_refresh_requests "
+                    "WHERE conversation_id=?",
+                    ("conv-round11-multiprocess",),
+                ).fetchone()
+            if claimed_row is None:
+                raise AssertionError("missing running snapshot-refresh row")
+
+            api = SimpleNamespace(
+                live_tail_once=lambda *args, **kwargs: (
+                    None, None, 503, "transient upstream failure"
+                ),
+                last_failure_retry_after=None,
+            )
+            client._active_accounts = lambda: {"acct1"}
+            client._cli = SimpleNamespace(
+                ChatGPTAPI=lambda account: api
+            )
+            client._get_harvest_get_lock = lambda account: threading.Lock()
+            client._get_harvest_cooldown_until = lambda account: 0.0
+            client._get_harvest_rate_limit_generation = lambda account: 0
+            client._record_harvest_account_get = lambda account: None
+
+        barrier.wait(timeout=10)
+
+        if role == "enqueue":
+            client._enqueue_snapshot_refresh(
+                conversation_id="conv-round11-multiprocess",
+                tenant_id="tenant-2",
+                principal_id="principal-2",
+                account="acct1",
+            )
+        else:
+            client._run_claimed_snapshot_refresh(
+                claimed_row,
+                "worker-token",
+            )
+    except BaseException as exc:
+        errors.put(f"{role}: {type(exc).__name__}: {exc}")
 
 
 class SnapshotRefreshTestCase(unittest.TestCase):
@@ -456,6 +520,83 @@ class SnapshotRefreshTestCase(unittest.TestCase):
         self.assertEqual(row["failed_gen"], 2)
         self.assertEqual(row["rerun_requested"], 0)
 
+    def test_failed_submit_cleans_up_in_flight_even_if_release_raises(self):
+        """A failed claim release must not leak the local in-flight marker."""
+        self.insert_request()
+
+        class RejectingExecutor:
+            def submit(self, *args, **kwargs):
+                raise RuntimeError("executor is shutting down")
+
+        self.client._get_harvest_executor = lambda: RejectingExecutor()
+        self.client._get_harvest_pacing_until = lambda account: 0.0
+        self.client._release_snapshot_refresh_claim = mock.Mock(
+            side_effect=RuntimeError("simulated SQLite release failure")
+        )
+
+        with self.assertRaisesRegex(
+            RuntimeError, "simulated SQLite release failure"
+        ):
+            self.client._process_snapshot_refresh_requests()
+
+        self.client._release_snapshot_refresh_claim.assert_called_once()
+        with self.client._harvest_in_flight_lock:
+            self.assertNotIn(
+                "conv-round11",
+                self.client._snapshot_refresh_in_flight_conversations,
+            )
+
+    def test_multiprocess_enqueue_vs_worker_completion_preserves_rerun(self):
+        """Enqueue and completion in separate processes cannot strand a generation."""
+        conversation_id = "conv-round11-multiprocess"
+        self.insert_request(
+            conversation_id=conversation_id,
+            status="running",
+            request_gen=1,
+            completed_gen=0,
+            failed_gen=0,
+            claim_token="worker-token",
+            lease_expires_at="2099-01-01T00:00:00Z",
+        )
+
+        ctx = multiprocessing.get_context("spawn")
+        barrier = ctx.Barrier(2)
+        errors = ctx.Queue()
+        processes = [
+            ctx.Process(
+                target=_run_snapshot_refresh_race_process,
+                args=(str(self.db_path), role, barrier, errors),
+            )
+            for role in ("enqueue", "complete")
+        ]
+
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join(timeout=15)
+
+        for process in processes:
+            self.assertFalse(process.is_alive(), "race process timed out")
+            self.assertEqual(process.exitcode, 0)
+
+        process_errors = []
+        while not errors.empty():
+            process_errors.append(errors.get())
+        self.assertEqual(process_errors, [])
+
+        row = self.fetch_request(conversation_id)
+        self.assertEqual(row["request_gen"], 2)
+        self.assertEqual(
+            row["status"],
+            "pending",
+            "the newly enqueued generation must remain eligible for processing",
+        )
+        self.assertFalse(
+            row["status"] in ("succeeded", "failed")
+            and row["completed_gen"] < row["request_gen"],
+            "a newer generation must never be stranded in a terminal state",
+        )
+
 
 class CrossSessionCapabilityTestCase(unittest.TestCase):
     def test_issue_capability_cross_session_opt_in(self):
@@ -600,6 +741,70 @@ class CrossSessionCapabilityTestCase(unittest.TestCase):
                 0,
                 cross_session=True,
             )
+
+    def test_retrieve_cross_session_succeeds_with_compliant_custom_signer(self):
+        signer_calls = []
+
+        def compliant_signer(
+            *, snapshot, operation, current_spawn_depth, ttl_seconds
+        ):
+            signer_calls.append(operation)
+            return issue_capability(
+                snapshot,
+                KEY,
+                ttl_seconds=ttl_seconds,
+                allow_cross_session_retrieve=True,
+            )
+
+        client = MemoryAdapterClient(
+            command=("unused-memory-adapter",),
+            capability_signer=compliant_signer,
+            capability_snapshot_provider=lambda **kwargs: make_snapshot("read"),
+        )
+        captured = {}
+
+        def fake_process(command, request_bytes, timeout):
+            request = json.loads(request_bytes)
+            captured.update(request)
+            response = {
+                "contract_version": "0.1",
+                "request_id": request["request_id"],
+                "ok": True,
+                "result": {
+                    "entries": [],
+                    "entries_included": 0,
+                    "entries_omitted": 0,
+                },
+            }
+            return (
+                0,
+                json.dumps(response).encode("utf-8") + b"\n",
+                b"",
+                False,
+                False,
+                None,
+            )
+
+        with mock.patch(
+            "src.session_ops.memory_adapter_client._run_bounded_process",
+            side_effect=fake_process,
+        ):
+            client.retrieve(
+                work_item_id=WORK_ITEM,
+                query="round eleven custom signer",
+                session_id="session-round11",
+                cross_session=True,
+            )
+
+        self.assertEqual(
+            signer_calls, ["memory.retrieve_cross_session"]
+        )
+        capability = captured["capability"]
+        self.assertEqual(
+            capability["operations"],
+            ["memory.retrieve", "memory.retrieve_cross_session"],
+        )
+        verify_capability(capability, KEY)
 
 
 if __name__ == "__main__":

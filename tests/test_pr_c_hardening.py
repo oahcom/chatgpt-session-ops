@@ -217,8 +217,25 @@ class TestPRCHardening(ClientTestCase):
             patch.object(worker, "_get_harvest_pacing_until", return_value=0.0),
             patch.object(worker._cli, "ChatGPTAPI", return_value=fake_api),
         ):
+            def wait_for_refresh_idle(timeout=5.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    with worker._harvest_in_flight_lock:
+                        in_flight = (
+                            conv_id
+                            in worker._snapshot_refresh_in_flight_conversations
+                        )
+                    if not in_flight:
+                        return
+                    time.sleep(0.01)
+                self.fail(
+                    f"snapshot refresh for {conv_id} did not finish "
+                    f"within {timeout:.1f}s"
+                )
+
             # Run 1: gen=1 fails -> failed_gen=1, status resets to pending for gen=2
             worker._process_snapshot_refresh_requests()
+            wait_for_refresh_idle()
             with worker._connect() as conn:
                 r1 = conn.execute(
                     "SELECT status, failed_gen, completed_gen, error_code, rerun_requested "
@@ -233,6 +250,7 @@ class TestPRCHardening(ClientTestCase):
 
             # Run 2: gen=2 succeeds -> completed_gen=2, status=succeeded
             worker._process_snapshot_refresh_requests()
+            wait_for_refresh_idle()
             with worker._connect() as conn:
                 r2 = conn.execute(
                     "SELECT status, completed_gen FROM chatgpt_snapshot_refresh_requests WHERE conversation_id=?",

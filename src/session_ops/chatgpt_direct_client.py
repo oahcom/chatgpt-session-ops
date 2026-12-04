@@ -8818,9 +8818,11 @@ class ChatGPTDirectClient:
 
             executor = self._get_harvest_executor()
             if executor is None:
-                self._release_snapshot_refresh_claim(conv_id, claim_token)
-                with self._harvest_in_flight_lock:
-                    self._snapshot_refresh_in_flight_conversations.discard(conv_id)
+                try:
+                    self._release_snapshot_refresh_claim(conv_id, claim_token)
+                finally:
+                    with self._harvest_in_flight_lock:
+                        self._snapshot_refresh_in_flight_conversations.discard(conv_id)
                 continue
 
             try:
@@ -8830,9 +8832,11 @@ class ChatGPTDirectClient:
                     claim_token,
                 )
             except Exception:
-                self._release_snapshot_refresh_claim(conv_id, claim_token)
-                with self._harvest_in_flight_lock:
-                    self._snapshot_refresh_in_flight_conversations.discard(conv_id)
+                try:
+                    self._release_snapshot_refresh_claim(conv_id, claim_token)
+                finally:
+                    with self._harvest_in_flight_lock:
+                        self._snapshot_refresh_in_flight_conversations.discard(conv_id)
                 continue
             processed += 1
 
