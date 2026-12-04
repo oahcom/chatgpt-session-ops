@@ -662,6 +662,28 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
                 self.asgi_request(app, "/mcp")
         self.assertEqual(len(captured.output), 10)
 
+    def test_auth_slot_exhaustion_and_verify_timeout_are_structured(self):
+        import src.session_ops.mcp_server as mcp_server_module
+
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        class NoSlots:
+            def acquire(self, blocking=False):
+                return False
+        with patch.object(mcp_server_module, "_AUTH_VERIFY_SLOTS", NoSlots()):
+            with self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
+                messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
+        response = next(m for m in messages if m["type"] == "http.response.start")
+        self.assertEqual(response["status"], 503)
+        self.assertIn("slots_exhausted", "\n".join(captured.output))
+
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        with patch("src.session_ops.mcp_server.asyncio.wait_for", side_effect=asyncio.TimeoutError):
+            with self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
+                messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
+        response = next(m for m in messages if m["type"] == "http.response.start")
+        self.assertEqual(response["status"], 503)
+        self.assertIn("verify_timeout", "\n".join(captured.output))
+
     def test_auth_dependency_failure_and_internal_failure_are_structured(self):
         for error, expected_status, reason in (
             (JWKSFetchError("unavailable"), 503, "dependency_unavailable"),
