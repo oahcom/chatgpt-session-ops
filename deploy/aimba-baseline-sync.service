@@ -1,0 +1,11 @@
+[Unit]
+Description=Sync read-only AIMBA baseline digest atomically
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=chatgpt-sender
+UMask=0027
+ExecStart=/usr/bin/python3 /srv/chatgpt-session-ops/scripts/sync_aimba_baseline.py

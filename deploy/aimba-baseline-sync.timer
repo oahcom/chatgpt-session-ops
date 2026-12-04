@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic sync of AIMBA baseline digest (every 10 minutes)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

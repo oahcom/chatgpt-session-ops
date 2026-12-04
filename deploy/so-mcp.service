@@ -18,6 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=CHATGPT_SESSION_OPS_ACCOUNTS_DIR=/var/lib/chatgpt-session-ops/accounts
 Environment=CHATGPT_SESSION_OPS_RUNTIME_DIR=/var/lib/so-mcp/chatgpt-session-ops
+Environment=AIMBA_BASELINE_DIGEST_PATH=/var/lib/aimba/baseline_digest.md
 
 ExecStart=/srv/chatgpt-session-ops/.venv/bin/python -m scripts.run_mcp_server
 
@@ -43,6 +44,7 @@ ProtectHome=true
 # under /var/lib/so-mcp; the service group only grants vault traversal/read.
 ReadWritePaths=/var/lib/so-mcp
 ReadOnlyPaths=/var/lib/chatgpt-session-ops/accounts
+ReadOnlyPaths=-/var/lib/aimba
 
 [Install]
 WantedBy=multi-user.target

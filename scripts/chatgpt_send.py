@@ -10338,7 +10338,14 @@ LAST_CREATE_FAILURE = None
 
 
 def create_chat_rotating(
-    prompt_file, thinking=None, result_out=None, *, work_item_context=None, account=None, primary_pool=None
+    prompt_file,
+    thinking=None,
+    result_out=None,
+    *,
+    work_item_context=None,
+    account=None,
+    primary_pool=None,
+    record_prompt_file=None,
 ):
     """登录态优先建会话：动态发现的 acctN 均分轮转；
     仅当全部都 429 才用匿名兜底。
@@ -10508,7 +10515,7 @@ def create_chat_rotating(
             return finish(1, "HTTP_413", account=name)
 
         if conv:
-            _mark_success(st, name, conv, prompt_file, attempts)
+            _mark_success(st, name, conv, record_prompt_file or prompt_file, attempts)
             return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
 
         if status == 200 and work_item_context and work_item_context.get("return_after_submitted"):
@@ -10598,7 +10605,7 @@ def create_chat_rotating(
             )
 
         if conv:
-            _mark_success(st, "nologin", conv, prompt_file, attempts)
+            _mark_success(st, "nologin", conv, record_prompt_file or prompt_file, attempts)
             print(
                 "WARN: 该会话为匿名会话，不出现在任何账号的会话列表，"
                 "勿用于需留存的长任务",
@@ -12202,8 +12209,13 @@ def _main_impl():
                     return send_work_item(
                         api, None, args[1], new_chat=True
                     )
-                status, _path, conv = send_prompt(api, None, args[1], new_chat=True,
-                                                  thinking=True if thinking_flag else None)
+                try:
+                    from scripts.baseline_prefix import maybe_prefixed_prompt_file
+                except ImportError:
+                    from baseline_prefix import maybe_prefixed_prompt_file
+                with maybe_prefixed_prompt_file(args[1], validator=validate_prompt_text) as eff_prompt_file:
+                    status, _path, conv = send_prompt(api, None, eff_prompt_file, new_chat=True,
+                                                      thinking=True if thinking_flag else None)
 
             except ThinkingModelUnavailable as e:
                 # 显式指定账号意味着用户明确选择身份。
@@ -12239,7 +12251,20 @@ def _main_impl():
                 return 1
             return _send_exit_code(status, conv)
         # 默认：动态发现有效 acctN 均分轮转；WorkItem 调用禁用匿名兜底
-        return create_chat_rotating(args[1], thinking=True if thinking_flag else None)
+        try:
+            from scripts.baseline_prefix import maybe_prefixed_prompt_file
+        except ImportError:
+            from baseline_prefix import maybe_prefixed_prompt_file
+        try:
+            with maybe_prefixed_prompt_file(args[1], validator=validate_prompt_text) as eff_prompt_file:
+                return create_chat_rotating(
+                    eff_prompt_file,
+                    thinking=True if thinking_flag else None,
+                    record_prompt_file=args[1],
+                )
+        except Exception as e:
+            print(json.dumps({"result": "error", "detail": str(e)}, ensure_ascii=False))
+            return 1
 
     # ---- 既有会话：未显式指定身份时按登记归属路由 ----
     # 先做参数校验，别在缺参数时索引越界（曾导致 `--tail` 空参数直接 IndexError）
@@ -12455,6 +12480,7 @@ def _install_submit_lock_wrappers():
         work_item_context=None,
         account=None,
         primary_pool=None,
+        record_prompt_file=None,
     ):
         # 不得将全局轮转锁覆盖到账号尝试及网络 I/O。
         # _attempt_create 按实际账号加锁；_mark_success 和
@@ -12466,6 +12492,7 @@ def _install_submit_lock_wrappers():
             work_item_context=work_item_context,
             account=account,
             primary_pool=primary_pool,
+            record_prompt_file=record_prompt_file,
         )
 
     globals()["_attempt_create"] = locked_attempt_create
