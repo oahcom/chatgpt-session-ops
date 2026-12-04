@@ -151,3 +151,40 @@ def test_create_chat_rotating_signature_accepts_record_prompt_file():
     sig = inspect.signature(chatgpt_send.create_chat_rotating)
     assert "record_prompt_file" in sig.parameters
     assert sig.parameters["record_prompt_file"].default is None
+
+
+def test_digest_size_limit_4096_bytes_boundary(tmp_path):
+    """Exact 4096-byte digest succeeds; 4097-byte digest Fail-Opens untouched."""
+    exact_file = tmp_path / "exact.md"
+    exact_payload = "a" * baseline_prefix.DEFAULT_MAX_DIGEST_BYTES
+    exact_file.write_text(exact_payload, encoding="utf-8")
+    assert len(exact_file.read_bytes()) == 4096
+
+    res_ok = baseline_prefix.prepend_baseline_digest("hello", digest_path=exact_file)
+    assert res_ok.startswith("<!-- AIMBA_BASELINE_DIGEST:")
+    assert res_ok.endswith("hello")
+
+    over_file = tmp_path / "over.md"
+    over_file.write_text("a" * (baseline_prefix.DEFAULT_MAX_DIGEST_BYTES + 1), encoding="utf-8")
+    assert len(over_file.read_bytes()) == 4097
+
+    res_fail_open = baseline_prefix.prepend_baseline_digest("hello", digest_path=over_file)
+    assert res_fail_open == "hello"
+
+
+def test_utf8_byte_limit_131072_isolated_from_char_limit(tmp_path):
+    """Isolate the 131072 UTF-8 byte cap by raising max_total_chars above prompt length."""
+    digest_file = tmp_path / "digest.md"
+    digest_file.write_text("baseline-v1", encoding="utf-8")
+
+    # 45,000 CJK chars = 45,000 chars (< 60,000 max_total_chars) but 135,000 UTF-8 bytes (> 131,072 bytes).
+    cjk_prompt = "测" * 45000
+    assert len(cjk_prompt) < 60000
+    assert len(cjk_prompt.encode("utf-8")) > baseline_prefix.DEFAULT_MAX_TOTAL_UTF8_BYTES
+
+    res = baseline_prefix.prepend_baseline_digest(
+        cjk_prompt,
+        digest_path=digest_file,
+        max_total_chars=60000,
+    )
+    assert res == cjk_prompt
