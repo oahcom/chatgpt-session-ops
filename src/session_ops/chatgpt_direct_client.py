@@ -8379,6 +8379,11 @@ class ChatGPTDirectClient:
             )
             return False
         ts = captured_at or _now()
+        has_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_conversation_snapshots'"
+        ).fetchone()
+        if has_table is None:
+            return False
         existing = conn.execute(
             "SELECT tenant_id, principal_id, account, snapshot_epoch, snapshot_seq "
             "FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
