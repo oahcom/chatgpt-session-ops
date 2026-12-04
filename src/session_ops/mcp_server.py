@@ -76,7 +76,7 @@ MAX_HTTP_BODY_BYTES = 65536
 MAX_MCP_RESPONSE_BYTES = 65536
 MAX_STRUCTURED_CONTENT_BYTES = MAX_MCP_RESPONSE_BYTES - 2048
 
-DB_DEADLINE_SECONDS = 3.0
+DB_DEADLINE_SECONDS = 10.0
 ADAPTER_DEADLINE_SECONDS = 8.0
 REQUEST_DEADLINE_SECONDS = 10.0
 CHATGPT_READ_REQUEST_DEADLINE_SECONDS = 20.0
@@ -1745,13 +1745,25 @@ class MCPToolService:
                 )
             if not isinstance(memory_capability_enabled, bool):
                 raise ValueError("memory_capability_enabled must be a boolean")
-            if memory_capability_key is None:
-                raw_key = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY")
+            if (memory_capability_enabled and memory_capability_key is None
+                    and memory_capability_signer is None):
+                raw_key = (
+                    os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY") or ""
+                ).strip()
                 if not raw_key:
-                    key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE")
+                    key_file = (
+                        os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE") or ""
+                    ).strip()
                     if key_file:
                         from pathlib import Path
-                        raw_key = Path(key_file).read_text(encoding="utf-8").strip()
+                        try:
+                            raw_key = Path(key_file).read_text(
+                                encoding="utf-8"
+                            ).strip()
+                        except (OSError, UnicodeError) as exc:
+                            raise ValueError(
+                                f"failed to read SO_MCP_MEMORY_CAPABILITY_KEY_FILE: {exc}"
+                            ) from exc
                 if raw_key:
                     try:
                         memory_capability_key = bytes.fromhex(raw_key)

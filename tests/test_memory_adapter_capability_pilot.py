@@ -207,9 +207,23 @@ class CapabilityPilotTests(unittest.TestCase):
             MCPToolService(object(), memory_capability_enabled=True)
 
     def test_mcp_environment_key_enables_capabilities(self):
-        from unittest.mock import patch
-        with patch.dict(os.environ, {"SO_MCP_MEMORY_CAPABILITY_KEY": KEY.hex(), "SO_MCP_MEMORY_CAPABILITY_ENABLED": "0"}):
+        with patch.dict(os.environ, {
+            "SO_MCP_MEMORY_CAPABILITY_ENABLED": "0",
+            "SO_MCP_MEMORY_CAPABILITY_KEY": KEY.hex(),
+            "SO_MCP_MEMORY_CAPABILITY_KEY_FILE": "",
+        }):
             service = MCPToolService(object())
+
+        self.assertFalse(service.memory_capability_enabled)
+        self.assertIsNone(service.memory_capability_key)
+
+        with patch.dict(os.environ, {
+            "SO_MCP_MEMORY_CAPABILITY_ENABLED": "1",
+            "SO_MCP_MEMORY_CAPABILITY_KEY": KEY.hex(),
+            "SO_MCP_MEMORY_CAPABILITY_KEY_FILE": "",
+        }):
+            service = MCPToolService(object())
+
         self.assertTrue(service.memory_capability_enabled)
         self.assertEqual(service.memory_capability_key, KEY)
 
