@@ -1185,6 +1185,12 @@ class MemoryAdapterClient:
                     "CAPABILITY_SCOPE_DENIED", None,
                     "authority snapshot has an invalid work-item or session scope",
                 )
+            if session_id is not None and provider_session_id != session_id:
+                raise MemoryAdapterError(
+                    "CAPABILITY_SCOPE_DENIED",
+                    None,
+                    "authority snapshot session scope does not match requested session",
+                )
             session_id = provider_session_id
         effective_session_id = (
             session_id

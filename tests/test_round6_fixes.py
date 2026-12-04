@@ -125,6 +125,37 @@ class Round6FixTests(unittest.TestCase):
         verify_capability(request["capability"], KEY)
         self.assertEqual(result.entries, ())
 
+    def test_retrieve_rejects_provider_snapshot_session_mismatch(self):
+        requested_session_id = "requested-session-A"
+        snapshot = self._snapshot(session_id="authorized-session-B")
+        provider = Mock(return_value=snapshot)
+        client = MemoryAdapterClient(
+            ["fake-adapter"],
+            capability_key=KEY,
+            capability_enabled=True,
+            capability_snapshot_provider=provider,
+        )
+        with patch.object(
+            memory_adapter_client, "_run_bounded_process"
+        ) as run_adapter:
+            with self.assertRaises(MemoryAdapterError) as caught:
+                client.retrieve(
+                    work_item_id=WORK_ITEM_ID,
+                    session_id=requested_session_id,
+                    query="context",
+                )
+
+        self.assertEqual(
+            caught.exception.code, "CAPABILITY_SCOPE_DENIED"
+        )
+        run_adapter.assert_not_called()
+        provider.assert_called_once_with(
+            work_item_id=WORK_ITEM_ID,
+            session_id=requested_session_id,
+            operation="memory.retrieve",
+            current_spawn_depth=0,
+        )
+
     def _auth(self):
         return AuthContext(
             principal=SimpleNamespace(
