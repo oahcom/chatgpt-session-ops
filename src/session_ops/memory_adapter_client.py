@@ -1145,7 +1145,12 @@ class MemoryAdapterClient:
         threshold: float = 0.34,
         capability_snapshot: Any = None,
         current_spawn_depth: int = 0,
+        cross_session: bool = False,
     ) -> RetrieveResult:
+        if not isinstance(cross_session, bool):
+            raise MemoryAdapterError(
+                "INVALID_REQUEST", None, "cross_session must be a boolean"
+            )
         if not _valid_work_item_id(work_item_id):
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
         if session_id is not None and not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
@@ -1224,6 +1229,8 @@ class MemoryAdapterClient:
         }
         if effective_session_id is not None:
             payload["session_id"] = effective_session_id
+        if cross_session:
+            payload["cross_session"] = True
         result = self._invoke(
             "retrieve", payload, request_id,
             capability_snapshot=capability_snapshot,
