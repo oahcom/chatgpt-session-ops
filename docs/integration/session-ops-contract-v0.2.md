@@ -2,14 +2,14 @@
 status: synchronized
 upstream_repository: oahcom/ai-memory-adapter
 upstream_branch: main
-upstream_reviewed_head_sha: 21571d64d6abfab29a28835ef9f5d1dd1134bb9d
+upstream_reviewed_head_sha: 2eb0f21a0c647de86455248bd2f7f7dcb5cef138
 upstream_contract_path: docs/integration/session-ops-contract-v0.2.md
 upstream_contract_blob_sha: 9988824e1897d629f9ef8dbb6af2fde4ebead565
 upstream_contract_bytes: 144377
 vendored_body_sha256: 8a6e8774eb056c3567cc079b232052815828725433cc75e2dfa689b3fc703f03
 vendored_body_bytes: 144377
 vendored_body_lines: 3070
-source_revision: 21571d64d6abfab29a28835ef9f5d1dd1134bb9d
+source_revision: 2eb0f21a0c647de86455248bd2f7f7dcb5cef138
 divergence: 
 -->
 
