@@ -88,6 +88,43 @@ class Round6FixTests(unittest.TestCase):
                 request["capability"]["session_ids"], [IDEMPOTENCY_KEY]
             )
 
+    def test_retrieve_resolves_provider_snapshot_before_building_payload(self):
+        requests = []
+        snapshot = self._snapshot(session_id="provider-session")
+        provider = Mock(return_value=snapshot)
+        client = MemoryAdapterClient(
+            ["fake-adapter"],
+            capability_key=KEY,
+            capability_enabled=True,
+            capability_snapshot_provider=provider,
+        )
+        with patch.object(
+            memory_adapter_client,
+            "_run_bounded_process",
+            side_effect=self._capture_adapter_request(requests),
+        ):
+            result = client.retrieve(
+                work_item_id=WORK_ITEM_ID,
+                query="context",
+            )
+
+        provider.assert_called_once_with(
+            work_item_id=WORK_ITEM_ID,
+            session_id=None,
+            operation="memory.retrieve",
+            current_spawn_depth=0,
+        )
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertEqual(
+            request["payload"]["session_id"], snapshot.session_id
+        )
+        self.assertEqual(
+            request["capability"]["session_ids"], [snapshot.session_id]
+        )
+        verify_capability(request["capability"], KEY)
+        self.assertEqual(result.entries, ())
+
     def _auth(self):
         return AuthContext(
             principal=SimpleNamespace(

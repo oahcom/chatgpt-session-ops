@@ -1150,6 +1150,42 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
         if session_id is not None and not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
             raise MemoryAdapterError("INVALID_ID", None, "session_id must be a non-empty string when supplied")
+        if (
+            self.capability_enabled
+            and capability_snapshot is None
+            and self.capability_snapshot_provider is not None
+        ):
+            try:
+                capability_snapshot = self.capability_snapshot_provider(
+                    work_item_id=work_item_id,
+                    session_id=session_id,
+                    operation="memory.retrieve",
+                    current_spawn_depth=current_spawn_depth,
+                )
+            except Exception as exc:
+                raise MemoryAdapterError(
+                    "CAPABILITY_SCOPE_DENIED", None,
+                    "authority snapshot resolution failed closed",
+                ) from exc
+            if capability_snapshot is None:
+                raise MemoryAdapterError(
+                    "CAPABILITY_SCOPE_DENIED", None,
+                    "verified authority snapshot is required when capability signing is enabled",
+                )
+            provider_session_id = getattr(
+                capability_snapshot, "session_id", None
+            )
+            if (
+                getattr(capability_snapshot, "work_item_id", None) != work_item_id
+                or not _valid_nonempty_text(
+                    provider_session_id, MAX_REQUEST_BYTES
+                )
+            ):
+                raise MemoryAdapterError(
+                    "CAPABILITY_SCOPE_DENIED", None,
+                    "authority snapshot has an invalid work-item or session scope",
+                )
+            session_id = provider_session_id
         effective_session_id = (
             session_id
             if session_id is not None
