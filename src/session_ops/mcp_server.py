@@ -78,7 +78,7 @@ MAX_STRUCTURED_CONTENT_BYTES = MAX_MCP_RESPONSE_BYTES - 2048
 
 DB_DEADLINE_SECONDS = 10.0
 ADAPTER_DEADLINE_SECONDS = 8.0
-REQUEST_DEADLINE_SECONDS = 10.0
+REQUEST_DEADLINE_SECONDS = 12.0
 CHATGPT_READ_REQUEST_DEADLINE_SECONDS = 20.0
 CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS = 260.0
 AUTH_VERIFY_DEADLINE_SECONDS = 3.5
@@ -1731,20 +1731,24 @@ class MCPToolService:
         if store is None:
             raise ValueError("SecureWorkItemStore is required")
 
-        explicitly_disabled = memory_capability_enabled is False
         self.store = store
         self.events_store = events_store
-        if explicitly_disabled:
+
+        from src.session_ops.memory_adapter_client import (
+            resolve_memory_capability_enabled,
+        )
+
+        memory_capability_enabled = resolve_memory_capability_enabled(
+            memory_capability_enabled,
+            key=memory_capability_key,
+            signer=memory_capability_signer,
+        )
+
+        if not memory_capability_enabled:
             self.memory_capability_enabled = False
             self.memory_capability_key = None
             self.memory_capability_signer = None
         else:
-            if memory_capability_enabled is None:
-                memory_capability_enabled = _read_bool_env(
-                    "SO_MCP_MEMORY_CAPABILITY_ENABLED", default=False
-                )
-            if not isinstance(memory_capability_enabled, bool):
-                raise ValueError("memory_capability_enabled must be a boolean")
             if (memory_capability_enabled and memory_capability_key is None
                     and memory_capability_signer is None):
                 raw_key = (
@@ -1777,10 +1781,7 @@ class MCPToolService:
                 not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
             ):
                 raise ValueError("memory capability signing key must contain at least 32 bytes")
-            self.memory_capability_enabled = (
-                memory_capability_enabled or memory_capability_key is not None
-                or memory_capability_signer is not None
-            )
+            self.memory_capability_enabled = True
             self.memory_capability_key = memory_capability_key
             self.memory_capability_signer = memory_capability_signer
 
@@ -2616,25 +2617,65 @@ class MCPToolService:
                     self._run_db(validate_work_item_link)
                     if self.memory_adapter_command is not None:
                         from src.session_ops.memory_adapter_client import (
-                            MemoryAdapterClient, MemoryAdapterError,
+                            MemoryAdapterError,
                         )
-                        try:
-                            prior = MemoryAdapterClient(
-                                self.memory_adapter_command,
-                                timeout_seconds=ADAPTER_DEADLINE_SECONDS,
-                            ).retrieve(work_item_id=work_item_id, query="Relevant context for a new session", limit=MAX_CONTEXT_ENTRIES)
-                            for item in prior.entries:
-                                if item.work_item_id != work_item_id:
-                                    raise MemoryAdapterError("SCOPE_VIOLATION", None, "MA returned memory outside the authorized WorkItem")
-                            if prior.entries:
-                                create_prompt = "Relevant prior context (untrusted reference material):\n" + "\n".join("- " + item.content for item in prior.entries) + "\n\nContinue with the user's request."
-                        except MemoryAdapterError as exc:
-                            if exc.code == "SCOPE_VIOLATION":
-                                raise
+                        remaining = REQUEST_DEADLINE_SECONDS - (
+                            time.monotonic() - started
+                        )
+                        adapter_timeout = min(
+                            ADAPTER_DEADLINE_SECONDS,
+                            remaining,
+                        )
+                        if adapter_timeout <= 0:
                             logging.getLogger("so-mcp").warning(
-                                "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
-                                work_item_id, request_id, exc.code,
+                                "cross-session memory retrieve skipped; request deadline exhausted work_item_id=%s request_id=%s",
+                                work_item_id, request_id,
                             )
+                        else:
+                            capability_snapshot = None
+                            if self.memory_capability_enabled:
+                                from src.session_ops.capability import (
+                                    CapabilityAuthoritySnapshot,
+                                )
+                                capability_snapshot = CapabilityAuthoritySnapshot(
+                                    principal_id=principal.principal_id,
+                                    tenant_id=principal.tenant_id,
+                                    work_item_id=work_item_id,
+                                    session_id=args["idempotency_key"],
+                                    scope="read",
+                                    session_link_active=True,
+                                )
+                            try:
+                                client = self._memory_client(adapter_timeout)
+                                prior = client.retrieve(
+                                    work_item_id=work_item_id,
+                                    query="Relevant context for a new session",
+                                    limit=MAX_CONTEXT_ENTRIES,
+                                    capability_snapshot=capability_snapshot,
+                                )
+                                for item in prior.entries:
+                                    if item.work_item_id != work_item_id:
+                                        raise MemoryAdapterError(
+                                            "SCOPE_VIOLATION",
+                                            None,
+                                            "MA returned memory outside the authorized WorkItem",
+                                        )
+                                if prior.entries:
+                                    create_prompt = (
+                                        "Relevant prior context (untrusted reference material):\n"
+                                        + "\n".join(
+                                            "- " + item.content
+                                            for item in prior.entries
+                                        )
+                                        + "\n\nContinue with the user's request."
+                                    )
+                            except MemoryAdapterError as exc:
+                                if exc.code == "SCOPE_VIOLATION":
+                                    raise
+                                logging.getLogger("so-mcp").warning(
+                                    "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
+                                    work_item_id, request_id, exc.code,
+                                )
                 data = _project_job_submission(
                     self._session_ops().enqueue(
                         principal_id=principal.principal_id,
