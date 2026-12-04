@@ -702,10 +702,10 @@ jobs:
           set -euo pipefail
           git clone --no-checkout \
             "https://x-access-token:${MA_TOKEN}@github.com/oahcom/ai-memory-adapter.git" ma
-          git -C ma checkout --detach 17d52108c3f190008ffbd9e7801f9287fd9fb2f9
+          git -C ma checkout --detach 9a98aba9a654f410fe5ac505f71b680204c20561
 
           ACTUAL="$(git -C ma rev-parse HEAD)"
-          EXPECTED="17d52108c3f190008ffbd9e7801f9287fd9fb2f9"
+          EXPECTED="9a98aba9a654f410fe5ac505f71b680204c20561"
 
           if [ "${ACTUAL}" != "${EXPECTED}" ]; then
             echo "::error::MA pin mismatch: expected ${EXPECTED}, got ${ACTUAL}"
