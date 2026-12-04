@@ -6327,6 +6327,53 @@ class ChatGPTDirectClient:
                 logger.exception("chatgpt_harvest_loop_error")
                 self._harvest_wakeup.wait(timeout=1.0)
 
+    def _verified_harvest_capability_snapshot(
+        self, *, work_item_id: str, session_id: str
+    ):
+        """Build a write capability only from the current durable ownership state."""
+        from src.session_ops.capability import CapabilityAuthoritySnapshot
+
+        with self._connect() as conn:
+            links = conn.execute(
+                """
+                SELECT s.work_item_id, o.tenant_id, o.owner_principal_id
+                FROM session_links s
+                JOIN work_item_owners o ON o.work_item_id = s.work_item_id
+                WHERE s.session_id = ?
+                  AND s.work_item_id = ?
+                  AND s.unlinked_at IS NULL
+                """,
+                (session_id, work_item_id),
+            ).fetchall()
+            session_owner = conn.execute(
+                """
+                SELECT tenant_id, principal_id
+                FROM chatgpt_session_owners
+                WHERE conversation_id = ?
+                """,
+                (session_id,),
+            ).fetchone()
+
+        if len(links) != 1 or not session_owner:
+            return None
+
+        owner = links[0]
+        if (
+            owner["work_item_id"] != work_item_id
+            or owner["tenant_id"] != session_owner["tenant_id"]
+            or owner["owner_principal_id"] != session_owner["principal_id"]
+        ):
+            return None
+
+        return CapabilityAuthoritySnapshot(
+            principal_id=owner["owner_principal_id"],
+            tenant_id=owner["tenant_id"],
+            work_item_id=work_item_id,
+            session_id=session_id,
+            scope="write",
+            session_link_active=True,
+        )
+
     def _persist_harvest_memory(self, row: Any, reply: str, *, captured_at: str | None = None) -> None:
         """Persist a successful harvest independently of the Job terminal state."""
         if not self.memory_adapter_command or not isinstance(reply, str) or not reply.strip():
@@ -6335,6 +6382,7 @@ class ChatGPTDirectClient:
             build_memory_adapter_client, MemoryAdapterError, MemoryProvenance,
             _compute_payload_digest,
         )
+        from src.session_ops.capability import CapabilityAuthoritySnapshot
         args = json.loads(row["arguments_json"] or "{}")
         work_item_id = args.get("work_item_id") if isinstance(args, dict) else None
         if not work_item_id and row["operation"] == "work_item.submit.v1":
@@ -6404,10 +6452,26 @@ class ChatGPTDirectClient:
             capability_enabled=getattr(self, "memory_capability_enabled", None),
         )
         try:
-            stored = client.store(work_item_id=work_item_id, session_id=row["conversation_id"],
-                                  content=reply, provenance=provenance,
-                                  metadata=payload["metadata"], idempotency_key=key,
-                                  payload_digest=digest, request_id=request_id)
+            store_kwargs = dict(
+                work_item_id=work_item_id,
+                session_id=row["conversation_id"],
+                content=reply,
+                provenance=provenance,
+                metadata=payload["metadata"],
+                idempotency_key=key,
+                payload_digest=digest,
+                request_id=request_id,
+            )
+            if client.capability_enabled:
+                store_kwargs["capability_snapshot"] = CapabilityAuthoritySnapshot(
+                    principal_id=owner["owner_principal_id"],
+                    tenant_id=owner["tenant_id"],
+                    work_item_id=work_item_id,
+                    session_id=row["conversation_id"],
+                    scope="write",
+                    session_link_active=True,
+                )
+            stored = client.store(**store_kwargs)
             state, memory_id = "PERSISTED", stored.memory_id
         except MemoryAdapterError as exc:
             if exc.code not in {"ADAPTER_TIMEOUT", "ADAPTER_UNAVAILABLE", "ADAPTER_CRASHED", "SERIALIZATION_ERROR"}:
@@ -6437,12 +6501,25 @@ class ChatGPTDirectClient:
         for item in rows:
             try:
                 payload = json.loads(item["payload_json"])
-                stored = client.store(work_item_id=item["work_item_id"],
-                    session_id=item["session_id"], content=payload["content"],
+                store_kwargs = dict(
+                    work_item_id=item["work_item_id"],
+                    session_id=item["session_id"],
+                    content=payload["content"],
                     provenance=MemoryProvenance(**payload["provenance"]),
-                    metadata=payload["metadata"], idempotency_key=item["idempotency_key"],
+                    metadata=payload["metadata"],
+                    idempotency_key=item["idempotency_key"],
                     payload_digest=item["payload_digest"],
-                    request_id=item["idempotency_key"])
+                    request_id=item["idempotency_key"],
+                )
+                if client.capability_enabled:
+                    snapshot = self._verified_harvest_capability_snapshot(
+                        work_item_id=item["work_item_id"],
+                        session_id=item["session_id"],
+                    )
+                    if snapshot is None:
+                        continue
+                    store_kwargs["capability_snapshot"] = snapshot
+                stored = client.store(**store_kwargs)
                 state, memory_id = "PERSISTED", stored.memory_id
             except Exception:
                 continue
