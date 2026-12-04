@@ -1792,6 +1792,9 @@ class MCPToolService:
             # Share the already validated stdio adapter configuration with the
             # durable worker; never open a second DB or bypass the store lock.
             self.session_ops.memory_adapter_command = self.memory_adapter_command
+            self.session_ops.memory_capability_key = self.memory_capability_key
+            self.session_ops.memory_capability_signer = self.memory_capability_signer
+            self.session_ops.memory_capability_enabled = self.memory_capability_enabled
 
     def list_tool_names(self) -> Tuple[str, ...]:
         """Return only tools whose optional backing dependencies are configured."""
@@ -2800,17 +2803,16 @@ class MCPToolService:
         )
 
     def _memory_client(self, timeout_seconds: float) -> Any:
-        from src.session_ops.memory_adapter_client import MemoryAdapterClient
-        if not self.memory_capability_enabled:
-            return MemoryAdapterClient(
-                self.memory_adapter_command,
-                timeout_seconds=timeout_seconds,
-            )
-        return MemoryAdapterClient(
+        from src.session_ops.memory_adapter_client import (
+            build_memory_adapter_client,
+        )
+
+        return build_memory_adapter_client(
             self.memory_adapter_command,
             timeout_seconds=timeout_seconds,
             capability_key=self.memory_capability_key,
             capability_signer=self.memory_capability_signer,
+            capability_enabled=self.memory_capability_enabled,
         )
 
     def _store_memory(

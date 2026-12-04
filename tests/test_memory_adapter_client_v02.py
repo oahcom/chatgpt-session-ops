@@ -43,7 +43,7 @@ class MemoryAdapterClientV02Tests(unittest.TestCase):
         self.assertEqual(client_module.CONTRACT_VERSION_V02, "0.2")
         self.assertEqual(
             client_module.CLIENT_OPERATIONS_BY_VERSION["0.2"],
-            frozenset({"store", "retrieve", "get_store_status"}),
+            frozenset({"store", "retrieve", "compile_context", "get_store_status"}),
         )
         self.assertEqual(
             client_module.CONTRACT_OPERATIONS_BY_VERSION["0.2"],
@@ -165,7 +165,7 @@ class MemoryAdapterClientV02Tests(unittest.TestCase):
 
     def test_invoke_rejects_operation_not_in_client_allowlist(self):
         with self.assertRaises(client_module.MemoryAdapterError) as caught:
-            self.client._invoke("compile_context", {}, "req-001")
+            self.client._invoke("unsupported_op", {}, "req-001")
         self.assertEqual(caught.exception.code, "UNSUPPORTED_VERSION")
 
     def test_get_store_status_persisted(self):
