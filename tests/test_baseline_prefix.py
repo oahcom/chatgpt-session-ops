@@ -1,3 +1,4 @@
+import concurrent.futures
 import inspect
 import os
 import stat
@@ -17,10 +18,37 @@ def test_prepend_success_and_idempotent(tmp_path, monkeypatch):
     digest.write_text("# Main Baseline\n- 6 gates\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
     out = baseline_prefix.prepend_baseline_digest("task body")
-    assert baseline_prefix.DIGEST_MARKER in out
+    assert out.startswith(baseline_prefix.DIGEST_MARKER)
     assert "# Main Baseline" in out
     assert out.endswith("task body")
     assert baseline_prefix.prepend_baseline_digest(out) == out
+
+
+def test_h1_spoofed_marker_in_body_or_incomplete_still_injects(tmp_path, monkeypatch):
+    digest = tmp_path / "baseline_digest.md"
+    digest.write_text("# Real Baseline\n", encoding="utf-8")
+    monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
+
+    mid = "user text\n<!-- AIMBA_BASELINE_DIGEST: fake -->\nmore text"
+    out_mid = baseline_prefix.prepend_baseline_digest(mid)
+    assert out_mid.startswith(baseline_prefix.DIGEST_MARKER)
+    assert "# Real Baseline" in out_mid
+    assert out_mid.endswith(mid)
+
+    incomplete = "<!-- AIMBA_BASELINE_DIGEST: no-close-tag\nbody"
+    out_inc = baseline_prefix.prepend_baseline_digest(incomplete)
+    assert out_inc.startswith(baseline_prefix.DIGEST_MARKER)
+    assert "# Real Baseline" in out_inc
+    assert out_inc.endswith(incomplete)
+
+
+def test_h2_future_mtime_fails_open(tmp_path, monkeypatch):
+    future = tmp_path / "future.md"
+    future.write_text("# Future Baseline\n", encoding="utf-8")
+    fut_ts = time.time() + 3600 * 24 * 30
+    os.utime(future, (fut_ts, fut_ts))
+    monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(future))
+    assert baseline_prefix.prepend_baseline_digest("hello") == "hello"
 
 
 def test_prepend_fail_open_on_missing_stale_corrupt_or_oversized(tmp_path, monkeypatch):
@@ -45,7 +73,7 @@ def test_prepend_fail_open_on_missing_stale_corrupt_or_oversized(tmp_path, monke
     assert baseline_prefix.prepend_baseline_digest("B" * 300, max_total_chars=350) == "B" * 300
 
 
-def test_maybe_prefixed_prompt_file_preserves_comment_only_rejection_and_cleans_up(tmp_path, monkeypatch):
+def test_maybe_prefixed_prompt_file_preserves_comment_only_and_missing_file(tmp_path, monkeypatch):
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Baseline\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -55,31 +83,6 @@ def test_maybe_prefixed_prompt_file_preserves_comment_only_rejection_and_cleans_
     with baseline_prefix.maybe_prefixed_prompt_file(str(comment_only), validator=chatgpt_send.validate_prompt_text) as p:
         assert p == str(comment_only)
 
-    real_prompt = tmp_path / "task.txt"
-    real_prompt.write_text("real prompt body\n", encoding="utf-8")
-    created_tmp = None
-    with baseline_prefix.maybe_prefixed_prompt_file(str(real_prompt), validator=chatgpt_send.validate_prompt_text) as p:
-        created_tmp = p
-        assert p != str(real_prompt)
-        assert "task.txt" in os.path.basename(p)
-        mode = stat.S_IMODE(os.stat(p).st_mode)
-        assert mode == 0o600
-        content = Path(p).read_text(encoding="utf-8")
-        assert baseline_prefix.DIGEST_MARKER in content
-        assert "real prompt body" in content
-    assert not os.path.exists(created_tmp)
-
-
-def test_create_chat_rotating_signature_accepts_record_prompt_file():
-    sig = inspect.signature(chatgpt_send.create_chat_rotating)
-    assert "record_prompt_file" in sig.parameters
-    assert sig.parameters["record_prompt_file"].default is None
-
-
-def test_missing_prompt_file_yields_original_path_for_native_error(tmp_path, monkeypatch):
-    digest = tmp_path / "baseline_digest.md"
-    digest.write_text("# Baseline\n", encoding="utf-8")
-    monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
     missing = str(tmp_path / "does_not_exist.txt")
     with baseline_prefix.maybe_prefixed_prompt_file(missing, validator=chatgpt_send.validate_prompt_text) as p:
         assert p == missing
@@ -89,23 +92,31 @@ def test_multibyte_utf8_byte_limit_fails_open(tmp_path, monkeypatch):
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# 基线摘要\n" + "中" * 500, encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
-    # 32700 4-byte emoji chars -> < 32768 chars but > 131072 UTF-8 bytes when prefixed
     body = "😀" * 32600
     assert baseline_prefix.prepend_baseline_digest(body, max_total_chars=32768) == body
 
 
-def test_concurrent_temp_files_are_isolated(tmp_path, monkeypatch):
+def test_multithreaded_concurrent_temp_files_are_isolated_and_cleaned(tmp_path, monkeypatch):
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Baseline\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
     src = tmp_path / "shared.txt"
     src.write_text("prompt body\n", encoding="utf-8")
-    with baseline_prefix.maybe_prefixed_prompt_file(str(src)) as p1:
-        with baseline_prefix.maybe_prefixed_prompt_file(str(src)) as p2:
-            assert p1 != p2
-            assert os.path.exists(p1) and os.path.exists(p2)
-        assert os.path.exists(p1) and not os.path.exists(p2)
-    assert not os.path.exists(p1)
+
+    def worker(_i):
+        with baseline_prefix.maybe_prefixed_prompt_file(str(src), validator=chatgpt_send.validate_prompt_text) as p:
+            assert p != str(src)
+            assert stat.S_IMODE(os.stat(p).st_mode) == 0o600
+            txt = Path(p).read_text(encoding="utf-8")
+            assert txt.startswith(baseline_prefix.DIGEST_MARKER)
+            assert txt.endswith("prompt body\n")
+            return p
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        paths = list(pool.map(worker, range(32)))
+
+    assert len(set(paths)) == 32
+    assert all(not os.path.exists(p) for p in paths)
 
 
 def test_sync_preserves_existing_digest_on_error(tmp_path, monkeypatch):
@@ -123,3 +134,9 @@ def test_sync_preserves_existing_digest_on_error(tmp_path, monkeypatch):
     except OSError:
         pass
     assert dest.read_text(encoding="utf-8") == "OLD VALID DIGEST\n"
+
+
+def test_create_chat_rotating_signature_accepts_record_prompt_file():
+    sig = inspect.signature(chatgpt_send.create_chat_rotating)
+    assert "record_prompt_file" in sig.parameters
+    assert sig.parameters["record_prompt_file"].default is None

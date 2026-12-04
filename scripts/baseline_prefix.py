@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
 import tempfile
 import time
@@ -11,10 +12,12 @@ import unicodedata
 from typing import Callable, Iterator, Optional
 
 DIGEST_MARKER = "<!-- AIMBA_BASELINE_DIGEST:"
+_ANCHORED_PREFIX_RE = re.compile(r"\A<!-- AIMBA_BASELINE_DIGEST: [^\r\n>]+ -->\r?\n")
 ENV_DIGEST_PATH = "AIMBA_BASELINE_DIGEST_PATH"
 DEFAULT_MAX_DIGEST_BYTES = 4096
 DEFAULT_MAX_TOTAL_UTF8_BYTES = 131072
 DEFAULT_TTL_SECONDS = 6 * 3600
+MAX_FUTURE_SKEW_SECONDS = 300
 
 _BIDI_CODEPOINTS = frozenset({
     0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E,
@@ -52,6 +55,9 @@ def _load_valid_digest(
         _warn(f"digest size out of bounds ({st.st_size} bytes > {max_bytes})")
         return None
     age = time.time() - st.st_mtime
+    if age < -MAX_FUTURE_SKEW_SECONDS:
+        _warn(f"digest mtime is in the future ({int(-age)}s ahead > {MAX_FUTURE_SKEW_SECONDS}s skew); fail-open")
+        return None
     if age > ttl_seconds:
         _warn(f"digest stale ({int(age)}s > {ttl_seconds}s TTL); fail-open")
         return None
@@ -67,7 +73,7 @@ def _load_valid_digest(
     if not _is_safe_text(digest):
         _warn("digest contains unsafe control/bidi/NUL characters; fail-open")
         return None
-    if DIGEST_MARKER not in digest:
+    if not _ANCHORED_PREFIX_RE.match(digest + "\n"):
         digest = f"{DIGEST_MARKER} mtime={int(st.st_mtime)} -->\n{digest}"
     return digest
 
@@ -82,7 +88,7 @@ def prepend_baseline_digest(
     """Prepend cached AIMBA baseline digest to a Turn-1 prompt (strictly fail-open)."""
     if not isinstance(text, str) or not text:
         return text
-    if DIGEST_MARKER in text:
+    if _ANCHORED_PREFIX_RE.match(text):
         return text
     path = digest_path if digest_path is not None else os.environ.get(ENV_DIGEST_PATH, "").strip()
     if not path:
@@ -112,12 +118,10 @@ def maybe_prefixed_prompt_file(
     if not path:
         yield prompt_file
         return
-    # Validate original prompt BEFORE prefixing so comment-only/corrupt files are still rejected.
     try:
         with open(prompt_file, encoding="utf-8") as f:
             raw_text = f.read()
     except OSError:
-        # Preserve original load_prompt_text() error message and exit code for missing/unreadable files.
         yield prompt_file
         return
     if validator is not None:

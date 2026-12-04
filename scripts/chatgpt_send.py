@@ -12257,11 +12257,13 @@ def _main_impl():
             from baseline_prefix import maybe_prefixed_prompt_file
         try:
             with maybe_prefixed_prompt_file(args[1], validator=validate_prompt_text) as eff_prompt_file:
-                return create_chat_rotating(
-                    eff_prompt_file,
-                    thinking=True if thinking_flag else None,
-                    record_prompt_file=args[1],
-                )
+                if eff_prompt_file != args[1]:
+                    return create_chat_rotating(
+                        eff_prompt_file,
+                        thinking=True if thinking_flag else None,
+                        record_prompt_file=args[1],
+                    )
+                return create_chat_rotating(args[1], thinking=True if thinking_flag else None)
         except Exception as e:
             print(json.dumps({"result": "error", "detail": str(e)}, ensure_ascii=False))
             return 1
