@@ -1858,3 +1858,38 @@ python -m unittest discover -s tests -v
 ```
 
 The release tests use temporary repositories, runtime trees, SQLite databases, and local ephemeral HTTP servers. They do not require production deployment directories or external network access.
+
+
+## Baseline Digest Sync Systemd Units (Optional Fail-Open Cache)
+
+To keep `/var/lib/aimba/baseline_digest.md` refreshed from the read-only `baseline-digest` branch of `oahcom/AiMemoryBrainArchitecture` (without bundling systemd unit files into the runtime archive), install and enable the host systemd units on `vm-43-ubuntu` after deploying the runtime scripts:
+
+```bash
+sudo install -o root -g root -m 0644 \
+  deploy/aimba-baseline-sync.service \
+  /etc/systemd/system/aimba-baseline-sync.service
+
+sudo install -o root -g root -m 0644 \
+  deploy/aimba-baseline-sync.timer \
+  /etc/systemd/system/aimba-baseline-sync.timer
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now aimba-baseline-sync.timer
+sudo systemctl start aimba-baseline-sync.service
+```
+
+Post-install verification checklist:
+
+```bash
+sudo systemctl status aimba-baseline-sync.timer
+sudo systemctl status aimba-baseline-sync.service
+sudo stat /var/lib/aimba/baseline_digest.md
+sudo systemctl restart so-mcp.service
+sudo systemctl status so-mcp.service
+```
+
+Verify and record:
+- `aimba-baseline-sync.timer` is `active (waiting)` and scheduled on its 10-minute cadence;
+- `aimba-baseline-sync.service` completed its latest sync run cleanly;
+- `/var/lib/aimba/baseline_digest.md` exists with expected owner, group, and readable permissions (`0644`) so `so-mcp.service` (configured with `ReadOnlyPaths=-/var/lib/aimba`) can read it;
+- Sync failures preserve the existing digest atomically (`os.replace`) and never disrupt `so-mcp.service` (Fail-Open).
