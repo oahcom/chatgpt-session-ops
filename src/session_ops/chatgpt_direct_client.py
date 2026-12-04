@@ -6557,10 +6557,10 @@ class ChatGPTDirectClient:
                 break
             if deadline is not None:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                if remaining < 0.1:
                     break
-                client.timeout_seconds = max(
-                    0.1, min(float(per_item_timeout_seconds), remaining)
+                client.timeout_seconds = min(
+                    float(per_item_timeout_seconds), remaining
                 )
             try:
                 payload = json.loads(item["payload_json"])
