@@ -149,9 +149,13 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         "include_reply=false); continue timed-out waits with wait_cursor. "
         "No push wakeup: the server never notifies or wakes you after your turn ends. Never stop "
         "early saying a job is running or that you will follow up later. Use "
-        "timeout_seconds=60 and when timed_out=true continue with wait_cursor "
-        "for up to 5 consecutive waits in the same turn. If still pending, "
-        "report job_id and conversation_id and include one chatgpt.job.get "
+        "timeout_seconds=60 and whenever timed_out=true immediately continue "
+        "chatgpt.job.wait in the same turn with the returned wait_cursor, "
+        "without a retry-count limit, until the job reaches a terminal state. "
+        "Do not voluntarily abandon a running job or end the turn while it "
+        "remains pending. Only if the host/session forcibly interrupts the "
+        "turn or an unrecoverable error prevents further waiting, report "
+        "job_id and conversation_id and include exactly one chatgpt.job.get "
         "diagnostic. "
         "Do not busy-poll chatgpt.job.get: use it for one status/error "
         "diagnostic. Read the latest full message with "
@@ -198,6 +202,8 @@ MCP_SERVER_INSTRUCTIONS = build_mcp_server_instructions(
     available_tools={
         "work_item.submit",
         "work_item.pr.bind",
+        "work_item.activity.list",
+        "chatgpt.session.list",
         "chatgpt.events.list",
         "chatgpt.events.ack",
     }
@@ -817,7 +823,7 @@ TOOL_DESCRIPTIONS = {
     ),
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency; use for workflow progress and prefer work_item.accept for recording formal acceptance. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem after the PR exists; a pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
-    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Stateless HTTP clients may pass an optional session_id to ensure Memory Adapter evidence is written back without degradation. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.spec.create": "Create the immutable, versioned specification for a formal WorkItem before assigning sessions; include objective, scope, non-goals, acceptance criteria, dependencies and required knowledge provenance. Pass a stable UUIDv4 idempotency_key.",
     "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
     "work_item.accept": "Record immutable acceptance after independent review, using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references and expected updated_at. Pass a stable UUIDv4 idempotency_key; follow with work_item.finish.",

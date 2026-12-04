@@ -35,6 +35,7 @@ from src.session_ops.mcp_server import (
     MAX_PAGE_SIZE,
     MAX_QUERY_CHARS,
     MAX_STRUCTURED_CONTENT_BYTES,
+    MCP_SERVER_INSTRUCTIONS,
     MCPToolService,
     _error,
     _exception_code,
@@ -42,6 +43,7 @@ from src.session_ops.mcp_server import (
     _validate_arguments,
     TOOL_SCHEMAS,
     TOOL_DESCRIPTIONS,
+    build_mcp_server_instructions,
 )
 from src.session_ops.chatgpt_direct_client import SessionOpsError
 
@@ -631,6 +633,26 @@ class MCPContractTests(unittest.TestCase):
         schema = TOOL_SCHEMAS["work_item.finish"]
         self.assertIn("session_id", schema["properties"])
         self.assertNotIn("session_id", schema["required"])
+
+    def test_stateless_finish_description_preserves_memory_adapter_evidence(self):
+        description = TOOL_DESCRIPTIONS["work_item.finish"]
+        self.assertIn("optional session_id", description)
+        self.assertIn("Memory Adapter evidence", description)
+        self.assertIn("without degradation", description)
+
+    def test_job_wait_instructions_never_allow_retry_count_early_stop(self):
+        instructions = build_mcp_server_instructions(
+            available_tools={"work_item.activity.list", "chatgpt.session.list"}
+        )
+        self.assertIn("without a retry-count limit", instructions)
+        self.assertIn("until the job reaches a terminal state", instructions)
+        self.assertIn("forcibly interrupts", instructions)
+        self.assertNotIn("5 consecutive waits", instructions)
+
+    def test_static_mcp_instructions_include_reconnect_auth_recovery(self):
+        self.assertIn("Reconnect and auth reload recovery", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("work_item.activity.list", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("chatgpt.session.list", MCP_SERVER_INSTRUCTIONS)
 
     def test_stateless_create_and_send_require_explicit_idempotency_key(self):
         for name, arguments in (
