@@ -100,7 +100,7 @@ class CapabilityPilotTests(unittest.TestCase):
     def test_session_a_store_session_b_retrieve_same_work_item(self):
         self.call(self.client, self.client.store, work_item_id=self.wi, session_id="session-A", content="typed memory from A", provenance=MemoryProvenance("execution_result", "A", "2026-12-02T00:00:00Z"), capability_snapshot=self.snapshot("session-A"))
         reader = MemoryAdapterClient([sys.executable, str(self.script)], contract_version="0.2", capability_key=KEY)
-        result = self.call(reader, reader.retrieve, work_item_id=self.wi, session_id="session-B", query="typed memory", capability_snapshot=self.snapshot("session-B", "read"))
+        result = self.call(reader, reader.retrieve, work_item_id=self.wi, session_id="session-B", query="typed memory", capability_snapshot=self.snapshot("session-B", "read"), cross_session=True)
         self.assertEqual(len(result.entries), 1)
         self.assertEqual(result.entries[0].session_id, "session-A")
 

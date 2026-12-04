@@ -1277,7 +1277,7 @@ class MemoryAdapterClient:
             if (
                 session_id is not None
                 and entry_session_id != session_id
-                and not self.capability_enabled
+                and not cross_session
             ):
                 raise MemoryAdapterError(
                     "SCOPE_VIOLATION",
