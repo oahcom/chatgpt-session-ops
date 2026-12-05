@@ -286,6 +286,16 @@ def _send_prompt_impl(
                 status=st,
             )
         if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
+            pending_drain = getattr(api, "_pending_sse_drain", None)
+            if pending_drain is not None:
+                api._pending_sse_drain = None
+                import types
+                return st, None, types.SimpleNamespace(
+                    id=None,
+                    sse_deferred=True,
+                    sse_drain=pending_drain,
+                    send_truncated=False,
+                )
             peek_conv = _extract_conversation_id_from_sse(resp)
             sse_reply, sse_complete, _sse_detail = ChatGPTAPI.extract_reply_sse_checked(resp)
             if peek_conv and sse_complete and isinstance(sse_reply, str) and sse_reply.strip():

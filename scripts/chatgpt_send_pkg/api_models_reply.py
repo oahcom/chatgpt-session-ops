@@ -105,6 +105,8 @@ class ChatGPTAPIModelsReplyMixin:
         if callable(on_submitted):
             request_kwargs["on_response_headers"] = accepted_at_headers
             request_kwargs["return_after_headers"] = bool(return_after_submitted)
+            if return_after_submitted and getattr(self, "_defer_sse_drain", False):
+                request_kwargs["defer_sse_drain"] = True
         status, response = self.req(
             "POST", API_BASE + "/backend-api/conversation", body, {
                 "OpenAI-Sentinel-Chat-Requirements-Token": req_token,
