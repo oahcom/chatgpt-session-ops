@@ -192,7 +192,7 @@ class LifecycleRuntimeMixin:
         execution_mode: str | None = None,
         memory_adapter_command: Any | None = None,
     ):
-        root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[2]))
+        root = Path(os.environ.get("CHATGPT_SESSION_OPS_ROOT", Path(__file__).resolve().parents[3]))
         raw_workers = os.environ.get("SO_MCP_CHATGPT_WORKERS", "6").strip()
         try:
             workers = max(1, min(32, int(raw_workers)))
