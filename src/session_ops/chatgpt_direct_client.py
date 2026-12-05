@@ -353,7 +353,7 @@ _DEFAULT_ACCOUNT_HEALTH = (
 MAX_PROMPT_CHARS = 32768
 
 
-def _prepend_turn1_baseline(prompt: str) -> str:
+def _prepend_turn1_baseline(prompt: str, *, repository: str | None = None) -> str:
     try:
         from scripts.baseline_prefix import prepend_baseline_digest
     except ImportError:
@@ -361,7 +361,11 @@ def _prepend_turn1_baseline(prompt: str) -> str:
             from baseline_prefix import prepend_baseline_digest
         except ImportError:
             return prompt
-    return prepend_baseline_digest(prompt, max_total_chars=MAX_PROMPT_CHARS)
+    return prepend_baseline_digest(
+        prompt,
+        max_total_chars=MAX_PROMPT_CHARS,
+        repository=repository,
+    )
 
 
 class ChatGPTDirectClient:
@@ -2436,6 +2440,7 @@ class ChatGPTDirectClient:
     def _retry_not_submitted_create(
         self, conn, existing, prompt, prompt_path=None, *,
         created_prompt_paths=None,
+        repository=None,
     ):
         """Append a fresh Attempt inside the caller-owned admission transaction."""
         if not conn.in_transaction:
@@ -2457,9 +2462,18 @@ class ChatGPTDirectClient:
         ).fetchone()
         if not prior or prior["state"] != "NOT_SUBMITTED":
             return False
+        if repository is None:
+            try:
+                stored_args = json.loads(existing["arguments_json"] or "{}")
+                if isinstance(stored_args, dict):
+                    repository = stored_args.get("repository")
+            except (KeyError, IndexError, TypeError, ValueError):
+                repository = None
         created = _now()
         if prompt_path is None:
-            prompt_path = self._write_prompt(_prepend_turn1_baseline(prompt))
+            prompt_path = self._write_prompt(
+                _prepend_turn1_baseline(prompt, repository=repository)
+            )
             if created_prompt_paths is not None:
                 created_prompt_paths.append(prompt_path)
         attempt_id = "sca_" + uuid.uuid4().hex
@@ -2500,6 +2514,8 @@ class ChatGPTDirectClient:
         effective_args.setdefault("account", "auto")
         if operation == "session.create":
             effective_args.setdefault("prompt", "ping")
+            if effective_args.get("repository") is None:
+                effective_args.pop("repository", None)
         payload_hash = hashlib.sha256(json.dumps(
             {"operation": operation, "arguments": effective_args},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -2557,6 +2573,7 @@ class ChatGPTDirectClient:
             if self._retry_not_submitted_create(
                 conn, existing, args.get("prompt", "ping"),
                 created_prompt_paths=created_prompt_paths,
+                repository=args.get("repository"),
             ):
                 existing = conn.execute(
                     "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
@@ -2584,7 +2601,7 @@ class ChatGPTDirectClient:
                 f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
             )
         if operation == "session.create" and prompt is not None:
-            prompt = _prepend_turn1_baseline(prompt)
+            prompt = _prepend_turn1_baseline(prompt, repository=args.get("repository"))
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
         if prompt_path:
             created_prompt_paths.append(prompt_path)

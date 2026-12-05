@@ -6,7 +6,10 @@ scripts/chatgpt_send.py
 scripts/pow_solver.py
 scripts/baseline_prefix.py
 scripts/sync_aimba_baseline.py
+scripts/sync_repo_baselines.py
 
+# Static global baseline prompt
+config/global-baseline-prompt.md
 
 # Application package
 src/session_ops/event_consumer_receipts.py
