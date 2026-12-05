@@ -161,6 +161,43 @@ class TestSendPromptFastSubmit(unittest.TestCase):
         self.assertEqual(api.req.call_args.args[0], "GET")
         self.assertIn(CONV_ID, api.req.call_args.args[1])
 
+    def test_return_after_headers_peeks_sse_and_extracts_conversation_id(self):
+        import io
+        conv_id = "77777777-7777-4777-8777-777777777777"
+        sse_payload = (
+            f'data: {{"conversation_id": "{conv_id}", "message": {{"id": "m1"}}}}\n\n'
+            'data: [DONE]\n\n'
+        ).encode("utf-8")
+
+        class _FakeResp:
+            status = 200
+            headers = {"Content-Type": "text/event-stream"}
+            def __init__(self, raw):
+                self._buf = io.BytesIO(raw)
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        api = chatgpt_send.ChatGPTAPI.__new__(chatgpt_send.ChatGPTAPI)
+        api.is_anon = False
+        api.cookie = ""
+        api.token = "tok"
+        api.account = "acct1"
+        api._opener = Mock()
+        api._opener.open.return_value = _FakeResp(sse_payload)
+
+        status, body = api.req(
+            "POST",
+            "https://chatgpt.com/backend-api/conversation",
+            body={"action": "next"},
+            return_after_headers=True,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(chatgpt_send._extract_conversation_id_from_sse(body), conv_id)
+
 
 class TestSessionCreateReconciliation(unittest.TestCase):
     def make_api(self):
@@ -406,7 +443,12 @@ class TestHarvest429Hardening(ClientTestCase):
         )
 
     def test_successful_http_200_clears_account_rate_limit_strikes(self):
-        row = self.insert_harvest_job()
+        self.insert_harvest_job()
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_jobs SET base_asst_count=0 WHERE job_id='job-hardening'"
+            )
+        row = self.saved_job()
         self.client._harvest_account_429_strikes["acct1"] = 3
         self.client._cli.ChatGPTAPI = Mock()
         api = self.client._cli.ChatGPTAPI.return_value
@@ -1132,6 +1174,9 @@ class TestHarvestAccountPacing(ClientTestCase):
     def test_different_account_is_not_blocked_by_other_account_pacing(self):
         row_a = self.insert_job("job-acct1", "acct1")
         row_b = self.insert_job("job-acct2", "acct2")
+        with self.client._connect() as conn:
+            conn.execute("UPDATE chatgpt_jobs SET base_asst_count=0 WHERE job_id='job-acct2'")
+        row_b = self.saved_job("job-acct2")
         complete_raw = _mapping_body()
         apis = {
             "acct1": SimpleNamespace(

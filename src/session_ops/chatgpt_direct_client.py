@@ -7081,25 +7081,23 @@ class ChatGPTDirectClient:
                 base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
                 submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
                 if base_asst_count is not None:
-                    count_matched = len(timed_msgs) > int(base_asst_count)
-                elif is_session_create or not submitted_raw or (timed_msgs and timed_msgs[-1][0] <= 0.0):
-                    count_matched = True
+                    try:
+                        count_matched = len(timed_msgs) > int(base_asst_count)
+                    except (TypeError, ValueError):
+                        count_matched = False
+                elif is_session_create:
+                    count_matched = bool(timed_msgs)
                 else:
-                    # session.send with missing base_asst_count must not accept stale
-                    # pre-submission replies (e.g. session.create's 'Pong. Ready.');
-                    # require a completed reply strictly newer than submitted_at.
+                    # Fail-Closed: session.send without base_asst_count must prove
+                    # recency strictly via time_matched against submitted_at.
                     count_matched = False
                 time_matched = False
                 if not count_matched and timed_msgs:
                     if submitted_raw:
-                        try:
-                            sub_dt = datetime.fromisoformat(str(submitted_raw).replace("Z", "+00:00"))
-                            if sub_dt.tzinfo is None:
-                                sub_dt = sub_dt.replace(tzinfo=timezone.utc)
-                            if timed_msgs[-1][0] > sub_dt.timestamp():
-                                time_matched = True
-                        except (TypeError, ValueError, OverflowError):
-                            pass
+                        sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+                        reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
+                        if sub_ep is not None and reply_ep is not None and reply_ep > sub_ep:
+                            time_matched = True
                 if complete and timed_msgs and (count_matched or time_matched):
                     reply = timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
@@ -7585,7 +7583,31 @@ class ChatGPTDirectClient:
                                 "ChatGPT session.create upstream HTTP 401; credentials rejected",
                             )
                     if terminal_cause == "RECONCILE_PENDING":
-                        return {"_reconcile_pending": True, "user_message_id": None, "http_status": 200}
+                        peek_conv = (
+                            str(conversation_id).lower()
+                            if re.fullmatch(
+                                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                                str(conversation_id or ""),
+                                re.IGNORECASE,
+                            )
+                            else None
+                        )
+                        if peek_conv:
+                            with self._db_lock, self._connect() as conn:
+                                conn.execute(
+                                    "UPDATE chatgpt_jobs SET conversation_id=COALESCE(conversation_id,?) WHERE job_id=? AND status='running'",
+                                    (peek_conv, job_id),
+                                )
+                                conn.execute(
+                                    "UPDATE chatgpt_session_create_receipts SET conversation_id=COALESCE(conversation_id,?) WHERE job_id=? AND attempt_id=?",
+                                    (peek_conv, job_id, row["active_attempt_id"]),
+                                )
+                        return {
+                            "_reconcile_pending": True,
+                            "user_message_id": None,
+                            "http_status": 200,
+                            "conversation_id": peek_conv,
+                        }
                     if terminal_cause == "SUCCESS":
                         if (
                             not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))

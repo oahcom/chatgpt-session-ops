@@ -598,3 +598,68 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 self.assertEqual(res["response_chars"], len("Real Owner A reply"))
         finally:
             client.stop()
+
+    def test_async_harvest_fails_closed_on_zero_ctime_and_missing_submitted_at(self):
+        from unittest import mock
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=Path(__file__).resolve().parents[1],
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            max_workers=2,
+            allow_multi_worker=True,
+            enable_async_harvest=False,
+        )
+        client._harvest_account_min_interval_seconds = 0.0
+        conv_id = "00000000-0000-4000-8000-000000000098"
+        client._store_owner(conv_id, "t1", "p1", "acct3")
+        job_id = "cgj_00000000-0000-4000-8000-000000000098"
+        from datetime import datetime, timezone
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(
+                       job_id, tenant_id, principal_id, operation, idempotency_key,
+                       status, conversation_id, requested_account, resolved_account,
+                       created_at, started_at, phase, submitted_at, base_asst_count, harvest_attempts
+                   ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    job_id, "t1", "p1", "session.send", "66666666-6666-4666-8666-666666666666",
+                    "running", conv_id, "acct3", "acct3",
+                    now_iso, now_iso, "harvesting", None, None, 0,
+                ),
+            )
+
+        def _get_row():
+            with sqlite3.connect(self.db_path) as conn:
+                conn.row_factory = sqlite3.Row
+                return conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+        snap_zero_ctime = json.dumps({
+            "mapping": {
+                "n1": {
+                    "message": {
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "create_time": 0.0,
+                        "content": {"content_type": "text", "parts": ["Pong. Ready."]},
+                    }
+                }
+            }
+        })
+        try:
+            with mock.patch.object(client._cli, "ChatGPTAPI") as mock_api_cls:
+                mock_api = mock_api_cls.return_value
+                mock_api.live_tail_once.return_value = (None, snap_zero_ctime, 200, None)
+                # Missing submitted_at AND base_asst_count -> Fail-Closed (stays running)
+                client._harvest_one(_get_row())
+                self.assertEqual(_get_row()["status"], "running")
+                # Even with submitted_at present, ctime=0.0 -> Fail-Closed (stays running)
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute("UPDATE chatgpt_jobs SET submitted_at=? WHERE job_id=?", (now_iso, job_id))
+                client._harvest_one(_get_row())
+                self.assertEqual(_get_row()["status"], "running")
+        finally:
+            client.stop()
