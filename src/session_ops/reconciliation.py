@@ -43,18 +43,6 @@ def canonical_conversation_id(*candidates: object) -> str | None:
     return None
 
 
-def reconciliation_claim_order_by() -> str:
-    """Prioritize known conversation IDs, then jobs with fewer probes."""
-    return (
-        "CASE WHEN NULLIF(j.conversation_id, '') IS NOT NULL "
-        "THEN 0 ELSE 1 END ASC, "
-        "r.probe_attempts ASC, "
-        "r.next_probe_at ASC, "
-        "r.submitted_at ASC, "
-        "r.rowid ASC"
-    )
-
-
 def select_fair_reconciliation_rows(
     conn: sqlite3.Connection,
     account: str,
@@ -111,12 +99,6 @@ def select_fair_reconciliation_rows(
     if remaining:
         selected_known.extend(
             known_rows[len(selected_known):len(selected_known) + remaining]
-        )
-
-    remaining = limit - len(selected_known) - len(selected_unknown)
-    if remaining:
-        selected_unknown.extend(
-            unknown_rows[len(selected_unknown):len(selected_unknown) + remaining]
         )
 
     return selected_known + selected_unknown

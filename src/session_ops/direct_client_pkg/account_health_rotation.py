@@ -160,7 +160,7 @@ class AccountHealthRotationMixin:
                                  AND NULLIF(cooldown_until,'') IS ?""",
                             (now_ts, account, expected_ts),
                         )
-                    else:
+                    elif expected_generation is not None:
                         # Cross-process CAS: when this process holds no prior
                         # cooldown timestamp, only clear already-expired rows so
                         # we never wipe an active cooldown written by another worker.
@@ -171,6 +171,13 @@ class AccountHealthRotationMixin:
                                  AND NULLIF(cooldown_until,'') IS NOT NULL
                                  AND NULLIF(cooldown_until,'') <= ?""",
                             (now_ts, account, now_ts),
+                        )
+                    else:
+                        conn.execute(
+                            """UPDATE chatgpt_account_cooldowns
+                               SET cooldown_until=NULL, updated_at=?
+                               WHERE account=?""",
+                            (now_ts, account),
                         )
                     return
                 conn.execute(

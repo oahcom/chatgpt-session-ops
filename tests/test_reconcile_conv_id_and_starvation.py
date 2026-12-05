@@ -10,26 +10,12 @@ from src.session_ops.reconciliation import (
     AccountReconcileLease,
     canonical_conversation_id,
     reconciliation_candidate_pacing_seconds,
-    reconciliation_claim_order_by,
     reconciliation_retry_delay,
 )
 from tests.test_so_mcp_p2_speed import ClientTestCase
 
 
 class ReconciliationPolicyTests(unittest.TestCase):
-    def test_claim_order_prioritizes_known_ids_and_low_attempts(self):
-        order = reconciliation_claim_order_by()
-        self.assertIn("j.conversation_id", order)
-        self.assertIn("r.probe_attempts", order)
-        self.assertLess(
-            order.index("j.conversation_id"),
-            order.index("r.probe_attempts"),
-        )
-        self.assertLess(
-            order.index("r.probe_attempts"),
-            order.index("r.next_probe_at"),
-        )
-
     def test_normal_retry_preserves_full_jitter(self):
         self.assertEqual(
             reconciliation_retry_delay(1, jitter_fn=lambda low, high: low),

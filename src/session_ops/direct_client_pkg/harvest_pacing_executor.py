@@ -151,6 +151,10 @@ class HarvestPacingExecutorMixin:
                     dt = self._parse_iso_utc(row["cooldown_until"])
                     if dt is not None:
                         db_until = dt.timestamp()
+                        if db_until > mem_until and lock is not None and cooldowns is not None:
+                            with lock:
+                                if db_until > float(cooldowns.get(account, 0.0) or 0.0):
+                                    cooldowns[account] = db_until
             except Exception as exc:
                 if "no such table" in str(exc).lower():
                     db_until = 0.0
