@@ -499,7 +499,7 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
         self.assertIn("session_ops.chatgpt.session.read", metadata["scopes_supported"])
         self.assertIn("session_ops.chatgpt.session.write", metadata["scopes_supported"])
 
-    def build_app_without_installed_mcp_sdk(self):
+    def build_app_without_installed_mcp_sdk(self, *, stateless_http=False, verify_exception=None, verify_result=None):
         """Build the real middleware while stubbing only the optional SDK."""
         mcp_module = types.ModuleType("mcp")
         mcp_module.__path__ = []
@@ -545,6 +545,10 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
             audience = "https://resource.example.test/mcp"
 
             def verify(self, token):
+                if verify_exception is not None:
+                    raise verify_exception
+                if verify_result is not None:
+                    return verify_result
                 raise AssertionError("no token should be verified")
 
         modules = {
@@ -555,12 +559,12 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
         }
 
         with patch.dict(sys.modules, modules):
-            app = build_mcp_server(MCPToolService(object()), TokenProvider())
+            app = build_mcp_server(MCPToolService(object()), TokenProvider(), stateless_http=stateless_http)
 
         return app, inner_calls
 
     @staticmethod
-    def asgi_request(app, path):
+    def asgi_request(app, path, method="GET", headers=()):
         messages = []
 
         async def receive():
@@ -576,9 +580,9 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
         scope = {
             "type": "http",
             "asgi": {"version": "3.0"},
-            "method": "GET",
+            "method": method,
             "path": path,
-            "headers": [],
+            "headers": list(headers),
             "query_string": b"",
             "server": ("resource.example.test", 443),
             "scheme": "https",
@@ -607,6 +611,90 @@ class AuthMiddlewarePathRegressionTests(unittest.TestCase):
         self.assertIn("session_ops.chatgpt.session.read", challenge)
         self.assertIn("session_ops.chatgpt.session.write", challenge)
         self.assertEqual(inner_calls, [])
+
+
+    def test_stateless_get_and_delete_are_405_allow_post(self):
+        app, inner_calls = self.build_app_without_installed_mcp_sdk(stateless_http=True)
+        for method in ("GET", "DELETE"):
+            with self.subTest(method=method):
+                messages = self.asgi_request(app, "/mcp", method=method)
+                response = next(m for m in messages if m["type"] == "http.response.start")
+                self.assertEqual(response["status"], 405)
+                self.assertEqual(dict(response["headers"])[b"allow"], b"POST")
+        self.assertEqual(inner_calls, [])
+
+    def test_auth_rejection_log_sanitizes_endpoint_and_never_logs_token(self):
+        app, _inner_calls = self.build_app_without_installed_mcp_sdk()
+        token = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzZWNyZXQifQ.signature"
+        with self.assertLogs("src.session_ops.mcp_server", level="WARNING") as captured:
+            self.asgi_request(app, "/mcp/%0aInjected", method="GET", headers=((b"authorization", ("Bearer " + token).encode()),))
+        joined = "\n".join(captured.output)
+        self.assertNotIn(token, joined)
+        self.assertNotIn("Injected", joined)
+        self.assertIn("endpoint_path=/mcp/<subpath>", joined)
+
+
+    def test_all_401_rejection_log_reasons_are_safe_and_token_free(self):
+        from src.session_ops.mcp_auth import AuthContext
+        from src.session_ops.authority import Principal
+        auth = AuthContext(Principal("tenant", "principal"), [], "issuer", "subject", "realm")
+        cases = (
+            (None, (), "missing_authorization"),
+            (None, ((b"authorization", b"Basic nope"),), "malformed_authorization"),
+            (AuthenticationError("expired", category="token_expired"), ((b"authorization", b"Bearer secret.jwt.value"),), "token_expired"),
+            (None, ((b"authorization", b"Bearer fake-token"),), "invalid_auth_context"),
+        )
+        for error, headers, reason in cases:
+            app, _ = self.build_app_without_installed_mcp_sdk(
+                verify_exception=error,
+                verify_result=object() if reason == "invalid_auth_context" else None,
+            )
+            with self.subTest(reason=reason), self.assertLogs("src.session_ops.mcp_server", level="WARNING") as captured:
+                self.asgi_request(app, "/mcp", headers=headers)
+            joined = "\n".join(captured.output)
+            self.assertIn(reason, joined)
+            self.assertNotIn("secret.jwt.value", joined)
+
+    def test_auth_rejection_logs_are_rate_limited(self):
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        with self.assertLogs("src.session_ops.mcp_server", level="WARNING") as captured:
+            for _ in range(15):
+                self.asgi_request(app, "/mcp")
+        self.assertEqual(len(captured.output), 10)
+
+    def test_auth_slot_exhaustion_and_verify_timeout_are_structured(self):
+        import src.session_ops.mcp_server as mcp_server_module
+
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        class NoSlots:
+            def acquire(self, blocking=False):
+                return False
+        with patch.object(mcp_server_module, "_AUTH_VERIFY_SLOTS", NoSlots()):
+            with self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
+                messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
+        response = next(m for m in messages if m["type"] == "http.response.start")
+        self.assertEqual(response["status"], 503)
+        self.assertIn("slots_exhausted", "\n".join(captured.output))
+
+        app, _ = self.build_app_without_installed_mcp_sdk()
+        with patch("src.session_ops.mcp_server.asyncio.wait_for", side_effect=asyncio.TimeoutError):
+            with self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
+                messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
+        response = next(m for m in messages if m["type"] == "http.response.start")
+        self.assertEqual(response["status"], 503)
+        self.assertIn("verify_timeout", "\n".join(captured.output))
+
+    def test_auth_dependency_failure_and_internal_failure_are_structured(self):
+        for error, expected_status, reason in (
+            (JWKSFetchError("unavailable"), 503, "dependency_unavailable"),
+            (RuntimeError("internal"), 500, "internal"),
+        ):
+            app, _ = self.build_app_without_installed_mcp_sdk(verify_exception=error)
+            with self.subTest(reason=reason), self.assertLogs("src.session_ops.mcp_server", level="ERROR") as captured:
+                messages = self.asgi_request(app, "/mcp", headers=((b"authorization", b"Bearer opaque"),))
+            response = next(m for m in messages if m["type"] == "http.response.start")
+            self.assertEqual(response["status"], expected_status)
+            self.assertIn(reason, "\n".join(captured.output))
 
     def test_health_and_protected_resource_metadata_remain_public(self):
         app, inner_calls = self.build_app_without_installed_mcp_sdk()

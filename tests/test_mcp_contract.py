@@ -35,12 +35,15 @@ from src.session_ops.mcp_server import (
     MAX_PAGE_SIZE,
     MAX_QUERY_CHARS,
     MAX_STRUCTURED_CONTENT_BYTES,
+    MCP_SERVER_INSTRUCTIONS,
     MCPToolService,
     _error,
     _exception_code,
     _request_scoped_idempotency_key,
     _validate_arguments,
     TOOL_SCHEMAS,
+    TOOL_DESCRIPTIONS,
+    build_mcp_server_instructions,
 )
 from src.session_ops.chatgpt_direct_client import SessionOpsError
 
@@ -590,6 +593,87 @@ class MCPContractTests(unittest.TestCase):
         self.assertEqual(result["data"]["status"], "completed")
         self.assertEqual(store.calls[-1][0], "finish")
 
+    def test_stateless_work_item_finish_persists_memory_evidence_with_explicit_session(self):
+        from dataclasses import dataclass
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        @dataclass
+        class FinishResult:
+            work_item_id: str
+            status: str
+            updated_at: str
+
+        store = FakeStore()
+        store.get_active_link = lambda principal, session_id: SimpleNamespace(
+            link_id=LINK_ID, session_id=session_id, work_item_id=WORK_ITEM_ID
+        )
+        store.finish_work_item = lambda *args, **kwargs: FinishResult(
+            work_item_id=WORK_ITEM_ID,
+            status="completed",
+            updated_at="2026-01-01T00:00:00Z",
+        )
+        service = MCPToolService(store, memory_adapter=("memory-adapter",))
+        service._store_memory = Mock(return_value=SimpleNamespace(memory_id="memory-1"))
+        result = service.dispatch(
+            "work_item.finish",
+            {
+                "work_item_id": WORK_ITEM_ID,
+                "session_id": SESSION_ID,
+                "status": "completed",
+                "idempotency_key": IDEMPOTENCY_KEY,
+            },
+            make_auth(),
+        )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["data"]["memory_receipt"], {"stored": True, "memory_id": "memory-1"})
+        self.assertEqual(service._store_memory.call_args.kwargs["session_id"], SESSION_ID)
+
+    def test_work_item_finish_accepts_optional_explicit_session_id(self):
+        schema = TOOL_SCHEMAS["work_item.finish"]
+        self.assertIn("session_id", schema["properties"])
+        self.assertNotIn("session_id", schema["required"])
+
+    def test_stateless_finish_description_preserves_memory_adapter_evidence(self):
+        description = TOOL_DESCRIPTIONS["work_item.finish"]
+        self.assertIn("optional session_id", description)
+        self.assertIn("Memory Adapter evidence", description)
+        self.assertIn("without degradation", description)
+
+    def test_job_wait_instructions_never_allow_retry_count_early_stop(self):
+        instructions = build_mcp_server_instructions(
+            available_tools={"work_item.activity.list", "chatgpt.session.list"}
+        )
+        self.assertIn("without a retry-count limit", instructions)
+        self.assertIn("until the job reaches a terminal state", instructions)
+        self.assertIn("forcibly interrupts", instructions)
+        self.assertNotIn("5 consecutive waits", instructions)
+
+    def test_static_mcp_instructions_include_reconnect_auth_recovery(self):
+        self.assertIn("Reconnect and auth reload recovery", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("work_item.activity.list", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("chatgpt.session.list", MCP_SERVER_INSTRUCTIONS)
+
+    def test_stateless_create_and_send_require_explicit_idempotency_key(self):
+        for name, arguments in (
+            ("chatgpt.session.create", {}),
+            ("chatgpt.session.send", {"conversation_id": SESSION_ID, "prompt": "hello"}),
+        ):
+            with self.subTest(tool=name):
+                result = self.dispatch(name, arguments)
+                self.assert_error(result, "INVALID_ARGUMENT")
+                self.assertIn("explicit UUIDv4 idempotency_key", result["error"]["details"]["detail"])
+
+    def test_tool_descriptions_explain_no_push_recovery_and_event_store(self):
+        submit = TOOL_DESCRIPTIONS["work_item.submit"]
+        create = TOOL_DESCRIPTIONS["chatgpt.session.create"]
+        events = TOOL_DESCRIPTIONS["chatgpt.events.list"]
+        self.assertIn("no completion", submit)
+        self.assertIn("work_item.activity.list", submit)
+        self.assertIn("UUIDv4 idempotency_key", create)
+        self.assertNotIn("same-MCP-session", create)
+        self.assertIn("events_store", events)
+
     def test_work_item_update_rejects_terminal_status(self):
         result = self.dispatch(
             "work_item.update",
@@ -707,10 +791,11 @@ class MCPContractTests(unittest.TestCase):
 
     def test_chatgpt_tools_pass_scope_lookup_before_dependency_check(self):
         cases = (
-            ("chatgpt.session.create", {}),
+            ("chatgpt.session.create", {"idempotency_key": "00000000-0000-4000-8000-000000000001"}),
             ("chatgpt.session.send", {
                 "conversation_id": SESSION_ID,
                 "prompt": "scope regression probe",
+                "idempotency_key": "00000000-0000-4000-8000-000000000002",
             }),
             ("chatgpt.session.list", {}),
             ("chatgpt.session.read", {"conversation_id": SESSION_ID}),

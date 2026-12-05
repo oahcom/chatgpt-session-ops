@@ -168,8 +168,9 @@ class RS256VerificationTests(unittest.TestCase):
 
         with self.assertRaisesRegex(
             AuthenticationError, "signature verification failed"
-        ):
+        ) as raised:
             verifier.verify(token, now=NOW)
+        self.assertEqual(raised.exception.category, "signature_invalid")
 
     def test_signature_from_another_rsa_key_is_rejected(self):
         verifier, _ = self.make_verifier()

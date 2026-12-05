@@ -115,13 +115,13 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         "account; do not rely on account='auto', which can select the same "
         "account. chatgpt.session.send is pinned to the existing session's "
         "account and cannot migrate that conversation to another account.",
-        "Every new chatgpt.session.create or chatgpt.session.send intent from "
-        "a new client must carry a persisted UUIDv4 idempotency_key. Reuse "
-        "that key only when retrying the same operation with identical "
-        "parameters. The compatibility fallback protects only a repeated "
-        "request ID within one connection; it does not deduplicate after a "
-        "disconnect and reconnect. On CONFLICT, retry unchanged parameters "
-        "with the original key; changed parameters require a new key.",
+        "Every chatgpt.session.create and chatgpt.session.send requires a "
+        "persisted UUIDv4 idempotency_key. Stateless HTTP clients must pass "
+        "it explicitly; there is no request-ID-derived fallback in stateless "
+        "mode. Reuse the key only for retries with identical parameters. "
+        "Stateful connections retain their legacy same-connection fallback. "
+        "On CONFLICT, retry unchanged parameters with the original key; "
+        "changed parameters require a new key.",
         "For formal WorkItem delivery use work_item.create -> "
         "work_item.spec.create -> session.link -> ",
     ]
@@ -148,11 +148,15 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         "chatgpt.job.wait (usually timeout_seconds=30..60 and "
         "include_reply=false); continue timed-out waits with wait_cursor. "
         "No push wakeup: the server never notifies or wakes you after your turn ends. Never stop "
-        "early saying a job is running or that you will follow up later; "
-        "when chatgpt.job.wait returns timed_out=true, keep looping "
-        "chatgpt.job.wait with wait_cursor in the same turn until terminal. "
-        "Only report job_id and conversation_id to the user if multiple "
-        "waits still time out. "
+        "early saying a job is running or that you will follow up later. Use "
+        "timeout_seconds=60 and whenever timed_out=true immediately continue "
+        "chatgpt.job.wait in the same turn with the returned wait_cursor, "
+        "without a retry-count limit, until the job reaches a terminal state. "
+        "Do not voluntarily abandon a running job or end the turn while it "
+        "remains pending. Only if the host/session forcibly interrupts the "
+        "turn or an unrecoverable error prevents further waiting, report "
+        "job_id and conversation_id and include exactly one chatgpt.job.get "
+        "diagnostic. "
         "Do not busy-poll chatgpt.job.get: use it for one status/error "
         "diagnostic. Read the latest full message with "
         "chatgpt.session.read(conversation_id, limit=1); use "
@@ -171,12 +175,12 @@ def build_mcp_server_instructions(*, available_tools: Collection[str]) -> str:
         sections.append(
             "Reconnect and auth reload recovery: submitted jobs remain "
             "durable server-side across MCP reconnects or OAuth "
-            "re-authentication. After tools reload, resume waiting on the "
-            "existing job_id (or recover it via "
-            + " / ".join(recovery_tools)
-            + ") and never resend with a new idempotency_key. "
-            "A timeout, MCP reconnect, or auth reload does not change Job "
-            "state or resubmit the remote POST."
+            "re-authentication. Prefer work_item.activity.list to recover "
+            "job_id; then use chatgpt.session.list and chatgpt.session.read "
+            "to verify the reply. Resume waiting on the existing job_id "
+            "and never resend with a new idempotency_key. A timeout, MCP "
+            "reconnect, or auth reload does not change Job state or resubmit "
+            "the remote POST."
         )
     sections.append(
         "The structured MCP response envelope is limited to 62 KiB "
@@ -198,6 +202,8 @@ MCP_SERVER_INSTRUCTIONS = build_mcp_server_instructions(
     available_tools={
         "work_item.submit",
         "work_item.pr.bind",
+        "work_item.activity.list",
+        "chatgpt.session.list",
         "chatgpt.events.list",
         "chatgpt.events.ack",
     }
@@ -537,6 +543,7 @@ TOOL_SCHEMAS = {
     "work_item.finish": _object_schema(
         {
             "work_item_id": _WORK_ITEM_ID,
+            "session_id": _SESSION_ID,
             "status": {"type": "string", "enum": ["completed", "cancelled"]},
             "idempotency_key": _IDEMPOTENCY_KEY,
         },
@@ -801,8 +808,10 @@ TOOL_DESCRIPTIONS = {
         "Submit a prompt to the existing owner-bound conversation for a visible WorkItem. "
         "The authenticated principal and tenant are derived from the MCP token; "
         "caller-supplied identity fields and unlinked conversations are rejected. "
-        "This creates a durable Attempt and asynchronous Job; wait with chatgpt.job.wait, "
-        "then read the session reply. Reuse the same UUIDv4 idempotency_key across retries."
+        "This creates a durable Attempt and Job but sends no completion push. Wait on job_id; "
+        "after reconnect recover it with work_item.activity.list, then use chatgpt.job.wait "
+        "and chatgpt.session.list/read to verify the reply. Reuse the same UUIDv4 "
+        "idempotency_key only for retries."
     ),
     "work_item.create": "Create a WorkItem owned by the authenticated principal for formal multi-step delivery; follow with work_item.spec.create and session.link. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.get": "Get a WorkItem visible to the authenticated principal; inspect its specification, linked sessions and activity before continuing its workflow.",
@@ -814,7 +823,7 @@ TOOL_DESCRIPTIONS = {
     ),
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency; use for workflow progress and prefer work_item.accept for recording formal acceptance. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem after the PR exists; a pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
-    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Stateless HTTP clients may pass an optional session_id to ensure Memory Adapter evidence is written back without degradation. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.spec.create": "Create the immutable, versioned specification for a formal WorkItem before assigning sessions; include objective, scope, non-goals, acceptance criteria, dependencies and required knowledge provenance. Pass a stable UUIDv4 idempotency_key.",
     "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
     "work_item.accept": "Record immutable acceptance after independent review, using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references and expected updated_at. Pass a stable UUIDv4 idempotency_key; follow with work_item.finish.",
@@ -833,20 +842,17 @@ TOOL_DESCRIPTIONS = {
         "owns its WorkItem."
     ),
     "chatgpt.session.create": (
-        "Queue creation of a remote ChatGPT session only when context isolation or a distinct role is required; otherwise list and reuse a healthy session. Every call needs a fresh UUIDv4 idempotency_key, reused across retries and reconnects. Legacy calls without the key get only exact same-MCP-session + same-JSON-RPC-request-ID replay protection."
+        "Create a remote session only for context isolation or a distinct role; otherwise reuse a healthy session. Stateless HTTP requires an explicit UUIDv4 idempotency_key, reused only for retries of this create. Completion is not pushed: wait on job_id. After reconnect/auth reload, recover job_id with work_item.activity.list or chatgpt.session.list, resume the existing job, and verify with chatgpt.session.read."
     ),
     "chatgpt.session.list": (
         "List remote ChatGPT sessions owned by the authenticated principal; call before creating a session to find a healthy same-task session to reuse."
     ),
     "chatgpt.session.send": (
-        "Queue a prompt for a remote ChatGPT session and return a job id. "
-        "Success means the job was persisted, not that the remote answered. "
-        "The server does not push completion notifications after your turn ends; "
-        "use job.wait on the returned job_id, then session.read for the reply. "
-        "On MCP reconnect or auth reload, resume waiting on the existing job_id "
-        "instead of resending with a new key. "
-        "Every call needs a fresh UUIDv4 idempotency_key, reused across retries "
-        "and reconnects; a new key represents a new send."
+        "Queue a prompt and return a durable job_id; success is persistence, not a reply. "
+        "Stateless HTTP requires an explicit UUIDv4 idempotency_key, reused only for retries "
+        "of this send. No completion push occurs: wait on job_id, then use chatgpt.session.read. "
+        "After reconnect/auth reload, recover job_id via work_item.activity.list or "
+        "chatgpt.session.list and resume waiting; do not resend."
     ),
     "chatgpt.job.get": "Get one status or error diagnostic for a queued ChatGPT job; prefer chatgpt.job.wait for waiting rather than repeatedly polling this tool.",
     "chatgpt.job.wait": (
@@ -877,7 +883,7 @@ TOOL_DESCRIPTIONS = {
         "The cursor is valid only with the same caller and filters. is_dead_letter is "
         "true exactly when delivery_status is failed. Events without subscriptions are "
         "returned with subscription_id and delivery_status null. This tool is read-only. "
-        "Does not push or wake an idle AI turn. "
+        "Available only when events_store is configured. Does not push or wake an idle AI turn. "
         "Use for event-driven outbox consumption, not as a substitute for chatgpt.job.wait."
     ),
     "chatgpt.events.ack": (
@@ -1612,6 +1618,11 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         if elapsed_seconds is not None and elapsed_seconds < 0:
             raise _ProtocolError("dependency job elapsed_seconds is malformed")
         projected["elapsed_seconds"] = elapsed_seconds
+    if "age_seconds" in payload:
+        age_seconds = _optional_int(payload, "age_seconds")
+        if age_seconds is not None and age_seconds < 0:
+            raise _ProtocolError("dependency job age_seconds is malformed")
+        projected["age_seconds"] = age_seconds
     if "harvest_attempts" in payload:
         harvest_attempts = _optional_int(payload, "harvest_attempts")
         if harvest_attempts is not None and harvest_attempts < 0:
@@ -2126,12 +2137,17 @@ class MCPToolService:
                     normalized_arguments = {}
                 if isinstance(normalized_arguments, Mapping):
                     normalized_arguments = dict(normalized_arguments)
-                    normalized_arguments.setdefault(
-                        "idempotency_key",
-                        _request_scoped_idempotency_key(
-                            name, principal, request_id, request_session_id
-                        ),
-                    )
+                    if not normalized_arguments.get("idempotency_key"):
+                        if not request_session_id:
+                            raise SessionOpsError(
+                                "INVALID_ARGUMENT",
+                                "stateless HTTP requires an explicit UUIDv4 idempotency_key",
+                            )
+                        normalized_arguments["idempotency_key"] = (
+                            _request_scoped_idempotency_key(
+                                name, principal, request_id, request_session_id
+                            )
+                        )
             args = _validate_arguments(name, normalized_arguments)
 
             if name == "work_item.pr.bind" and self.events_store is None:
@@ -2484,23 +2500,20 @@ class MCPToolService:
                 memory_capability_snapshot = None
                 memory_degraded_code = None
 
-                # Resolve and authorize the transport Session before finish:
-                # finish_work_item atomically unlinks the active Session.
-                # request_session_id is the only available Session identifier
-                # because work_item.finish has no session_id argument.
+                # An explicit session_id supports stateless HTTP; otherwise
+                # use the stateful transport session. The store lookup remains
+                # principal-scoped and the WorkItem match is checked below.
+                finish_session_id = args.get("session_id") or request_session_id
                 if self.memory_adapter_command is None:
                     memory_degraded_code = "ADAPTER_UNAVAILABLE"
-                elif (
-                    not isinstance(request_session_id, str)
-                    or not request_session_id.strip()
-                ):
+                elif not isinstance(finish_session_id, str) or not finish_session_id.strip():
                     memory_degraded_code = "SCOPE_VIOLATION"
                 else:
                     try:
                         active_link = self._run_db(
                             lambda: self.store.get_active_link(
                                 principal,
-                                request_session_id,
+                                finish_session_id,
                             )
                         )
 
@@ -2509,7 +2522,7 @@ class MCPToolService:
                             and active_link.work_item_id
                             == finish_work_item_id
                         ):
-                            memory_session_id = request_session_id
+                            memory_session_id = finish_session_id
                             memory_capability_snapshot = self._memory_capability_snapshot(
                                 principal, active_link, scope="write"
                             )
@@ -3721,6 +3734,30 @@ def build_mcp_server(
         transport_security=transport_security,
     )
 
+    _auth_log_lock = threading.Lock()
+    _auth_log_windows: Dict[str, Tuple[float, int]] = {}
+
+    def _auth_log_event(level: str, reason: str, method: str, path: str, has_session_header: bool = False) -> None:
+        now = time.monotonic()
+        key = level + ":" + reason
+        with _auth_log_lock:
+            started, count = _auth_log_windows.get(key, (now, 0))
+            if now - started >= 60.0:
+                suppressed = max(0, count - 10)
+                _auth_log_windows[key] = (now, 1)
+                emit = True
+            elif count < 10:
+                suppressed = 0
+                _auth_log_windows[key] = (started, count + 1)
+                emit = True
+            else:
+                _auth_log_windows[key] = (started, count + 1)
+                emit = False
+                suppressed = 0
+        if emit:
+            log = logger.warning if level == "warning" else logger.error
+            log("mcp_auth_rejected method=%s endpoint_path=%s reason=%s has_session_header=%s suppressed=%s", method, path, reason, has_session_header, suppressed)
+
     class _BearerAuthASGIMiddleware:
         """Authenticate each HTTP exchange before MCP protocol dispatch."""
 
@@ -3771,6 +3808,10 @@ def build_mcp_server(
                 await self.inner(scope, receive, send)
                 return
 
+            if stateless_http and str(scope.get("method", "")).upper() in {"GET", "DELETE"} and path == endpoint_path:
+                await self._respond(send, 405, b"", ((b"allow", b"POST"),))
+                return
+
             headers = {}
 
             for key, value in scope.get("headers", ()):
@@ -3778,7 +3819,9 @@ def build_mcp_server(
                     value.decode("latin-1")
                 )
 
-            method = str(scope.get("method", ""))
+            raw_method = str(scope.get("method", ""))
+            method = raw_method.upper() if re.fullmatch(r"[A-Za-z]{1,16}", raw_method) else "OTHER"
+            safe_path = endpoint_path if path == endpoint_path else endpoint_path + "/<subpath>"
             has_session_header = bool(headers.get("mcp-session-id"))
             authorization = headers.get("authorization")
 
@@ -3791,12 +3834,7 @@ def build_mcp_server(
             )
 
             if authorization is None:
-                logger.warning(
-                    "mcp_auth_rejected method=%s path=%s reason=missing_authorization has_session_header=%s",
-                    method,
-                    path,
-                    has_session_header,
-                )
+                _auth_log_event("warning", "missing_authorization", method, safe_path, has_session_header)
                 await self._respond(
                     send,
                     401,
@@ -3816,12 +3854,7 @@ def build_mcp_server(
                 or not parts[1].strip()
                 or any(ch.isspace() for ch in parts[1].strip())
             ):
-                logger.warning(
-                    "mcp_auth_rejected method=%s path=%s reason=malformed_authorization has_session_header=%s",
-                    method,
-                    path,
-                    has_session_header,
-                )
+                _auth_log_event("warning", "malformed_authorization", method, safe_path, has_session_header)
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
@@ -3841,6 +3874,7 @@ def build_mcp_server(
             loop = asyncio.get_running_loop()
 
             if not _AUTH_VERIFY_SLOTS.acquire(blocking=False):
+                _auth_log_event("error", "slots_exhausted", method, safe_path, has_session_header)
                 envelope = _error(
                     "DEPENDENCY_UNAVAILABLE",
                     str(uuid.uuid4()),
@@ -3870,6 +3904,7 @@ def build_mcp_server(
 
             except Exception:
                 _AUTH_VERIFY_SLOTS.release()
+                _auth_log_event("error", "internal", method, safe_path, has_session_header)
 
                 envelope = _error(
                     "INTERNAL",
@@ -3890,6 +3925,7 @@ def build_mcp_server(
                 )
 
             except asyncio.TimeoutError:
+                _auth_log_event("error", "verify_timeout", method, safe_path, has_session_header)
                 envelope = _error(
                     "DEPENDENCY_UNAVAILABLE",
                     str(uuid.uuid4()),
@@ -3904,6 +3940,7 @@ def build_mcp_server(
 
             except AuthenticationError as exc:
                 if getattr(exc, "category", "") == "dependency_unavailable":
+                    _auth_log_event("error", "dependency_unavailable", method, safe_path, has_session_header)
                     envelope = _error(
                         "DEPENDENCY_UNAVAILABLE",
                         str(uuid.uuid4()),
@@ -3916,13 +3953,7 @@ def build_mcp_server(
                     )
                     return
 
-                logger.warning(
-                    "mcp_auth_rejected method=%s path=%s reason=%s has_session_header=%s",
-                    method,
-                    path,
-                    getattr(exc, "category", "invalid_token"),
-                    has_session_header,
-                )
+                _auth_log_event("warning", getattr(exc, "category", "invalid_token"), method, safe_path, has_session_header)
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
@@ -3939,6 +3970,7 @@ def build_mcp_server(
                 return
 
             except Exception:
+                _auth_log_event("error", "internal", method, safe_path, has_session_header)
                 envelope = _error(
                     "INTERNAL",
                     str(uuid.uuid4()),
@@ -3952,12 +3984,7 @@ def build_mcp_server(
                 return
 
             if not isinstance(auth, AuthContext):
-                logger.warning(
-                    "mcp_auth_rejected method=%s path=%s reason=invalid_auth_context has_session_header=%s",
-                    method,
-                    path,
-                    has_session_header,
-                )
+                _auth_log_event("warning", "invalid_auth_context", method, safe_path, has_session_header)
                 invalid_challenge = (
                     challenge + ', error="invalid_token"'
                 )
