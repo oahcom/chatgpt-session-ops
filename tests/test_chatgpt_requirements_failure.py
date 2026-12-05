@@ -662,3 +662,28 @@ def test_create_rotation_stops_with_dependency_exit_code_before_anonymous_fallba
 
     assert code == 4
     attempt.assert_called_once()
+
+
+def test_list_conversations_stops_pagination_at_min_updated_epoch():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    calls = []
+
+    def fake_req(method, url, **_kwargs):
+        calls.append(url)
+        if "offset=0" in url:
+            items = [
+                {"id": f"00000000-0000-4000-8000-{i:012d}", "title": f"c{i}", "update_time": 1700000000 - i * 100}
+                for i in range(100)
+            ]
+            return 200, json.dumps({"items": items})
+        raise AssertionError("Should not fetch page 2 when page 1 already reached min_updated_epoch")
+
+    api.req = fake_req
+    convs, status, detail = api.list_conversations(
+        page_size=100, max_pages=100, min_updated_epoch=1700000000 - 600
+    )
+    assert status == 200
+    assert detail == ""
+    assert len(convs) == 100
+    assert len(calls) == 1

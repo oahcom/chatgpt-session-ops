@@ -6234,7 +6234,7 @@ class ChatGPTAPI:
                     time.sleep(self._retry_after(20, body))
         return None, None
 
-    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None):
+    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None, min_updated_epoch=None):
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
@@ -6287,6 +6287,7 @@ class ChatGPTAPI:
             if not isinstance(items, list):
                 return conversations, status, "unrecognized conversation list response"
             fresh = 0
+            page_min_epoch = None
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -6294,14 +6295,29 @@ class ChatGPTAPI:
                 if not cid or cid in seen:
                     continue
                 seen.add(cid)
+                upd_raw = item.get("update_time") or item.get("updated_at") or item.get("create_time")
+                if min_updated_epoch is not None and upd_raw is not None:
+                    try:
+                        if isinstance(upd_raw, (int, float)):
+                            upd_ep = float(upd_raw)
+                        elif isinstance(upd_raw, str):
+                            upd_ep = datetime.fromisoformat(upd_raw.replace("Z", "+00:00")).timestamp()
+                        else:
+                            upd_ep = None
+                        if upd_ep is not None and (page_min_epoch is None or upd_ep < page_min_epoch):
+                            page_min_epoch = upd_ep
+                    except (TypeError, ValueError, OverflowError):
+                        pass
                 conversations.append({
                     "account": self.account,
                     "id": cid,
                     "title": item.get("title") or "",
-                    "updated": item.get("update_time") or item.get("updated_at") or item.get("create_time"),
+                    "updated": upd_raw,
                 })
                 fresh += 1
             if not items or fresh == 0 or len(items) < page_size:
+                return conversations, status, ""
+            if min_updated_epoch is not None and page_min_epoch is not None and page_min_epoch < float(min_updated_epoch):
                 return conversations, status, ""
         return conversations, 200, "page limit reached; result may be incomplete"
 
@@ -9272,6 +9288,21 @@ def reconcile_session_create(
     if conversation_id:
         candidates = [{"id": conversation_id}]
     else:
+        try:
+            submitted_epoch = datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
+            ) from exc
+        import inspect
+        try:
+            _list_params = inspect.signature(api.list_conversations).parameters
+        except (TypeError, ValueError):
+            _list_params = {}
+        _accepts_min_updated = (
+            "min_updated_epoch" in _list_params
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _list_params.values())
+        )
         for retry_index in range(4):
             _check_deadline()
             try:
@@ -9284,6 +9315,8 @@ def reconcile_session_create(
             }
             if deadline is not None:
                 list_kwargs["deadline_monotonic"] = deadline
+            if _accepts_min_updated:
+                list_kwargs["min_updated_epoch"] = submitted_epoch - 600
             conversations, list_status, detail = api.list_conversations(**list_kwargs)
             if (
                 list_status == 200
@@ -9302,12 +9335,6 @@ def reconcile_session_create(
             if list_status == 429:
                 err.retry_after = _extract_retry_after()
             raise err
-        try:
-            submitted_epoch = datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
-            ) from exc
         candidates = []
         for item in conversations:
             updated = item.get("updated")
