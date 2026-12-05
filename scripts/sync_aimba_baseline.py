@@ -425,17 +425,23 @@ def sync_once(
 
     expected_sha256 = hashlib.sha256(raw).hexdigest()
 
+    temporary_path: Optional[str] = None
     try:
         with tempfile.NamedTemporaryFile(
             prefix="aimba-baseline-verify-",
             suffix=".json",
             delete=False,
         ) as temporary:
+            temporary_path = temporary.name
             temporary.write(raw)
             temporary.flush()
             os.fsync(temporary.fileno())
-            temporary_path = temporary.name
     except OSError as exc:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
         _error(f"unable to create temporary attestation subject file: {exc}")
         return 1
 

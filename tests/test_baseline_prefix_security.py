@@ -732,6 +732,65 @@ def test_origin_main_verification_rejects_invalid_sha_before_running_gh(
     assert sync._verify_commit_is_on_origin_main("gh", head_sha) is False
 
 
+@pytest.mark.parametrize("failure_stage", ["write", "flush", "fsync"])
+def test_sync_once_unlinks_temporary_attestation_file_on_write_failure(
+    tmp_path, monkeypatch, failure_stage
+):
+    install_sync_mocks(monkeypatch)
+    real_named_temporary_file = sync.tempfile.NamedTemporaryFile
+    created = {}
+
+    class FailingTemporaryFile:
+        def __init__(self, temporary):
+            self.temporary = temporary
+            self.name = temporary.name
+            created["path"] = self.name
+
+        def __enter__(self):
+            self.temporary.__enter__()
+            return self
+
+        def __exit__(self, *args):
+            return self.temporary.__exit__(*args)
+
+        def write(self, data):
+            if failure_stage == "write":
+                raise OSError("simulated temporary file write failure")
+            return self.temporary.write(data)
+
+        def flush(self):
+            if failure_stage == "flush":
+                raise OSError("simulated temporary file flush failure")
+            return self.temporary.flush()
+
+        def fileno(self):
+            return self.temporary.fileno()
+
+    def tracked_named_temporary_file(*args, **kwargs):
+        return FailingTemporaryFile(
+            real_named_temporary_file(*args, **kwargs)
+        )
+
+    monkeypatch.setattr(
+        sync.tempfile,
+        "NamedTemporaryFile",
+        tracked_named_temporary_file,
+    )
+
+    if failure_stage == "fsync":
+        def failing_fsync(fd):
+            raise OSError("simulated temporary file fsync failure")
+
+        monkeypatch.setattr(sync.os, "fsync", failing_fsync)
+
+    assert sync.sync_once(
+        dest=str(tmp_path / "baseline.md"),
+        gh_bin=DEFAULT_GH_BIN,
+    ) == 1
+    assert "path" in created
+    assert not os.path.exists(created["path"])
+
+
 def test_baseline_sync_systemd_service_security_contract():
     service_path = (
         Path(__file__).resolve().parents[1]
@@ -747,6 +806,7 @@ def test_baseline_sync_systemd_service_security_contract():
         "EnvironmentFile=-/etc/default/aimba-baseline-sync",
         "ExecStart=/usr/bin/python3 /srv/chatgpt-session-ops/scripts/sync_aimba_baseline.py",
         "NoNewPrivileges=true",
+        "PrivateTmp=true",
         "ProtectSystem=strict",
         "ProtectHome=true",
         "ReadWritePaths=/var/lib/aimba",
