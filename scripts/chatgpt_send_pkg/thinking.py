@@ -115,12 +115,30 @@ def parse_utc_epoch(raw):
 def _extract_conversation_id_from_sse(text):
     if not isinstance(text, str) or '"conversation_id"' not in text:
         return None
-    m = re.search(
-        r'"conversation_id"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"',
-        text,
+    uuid_re = re.compile(
+        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
         re.IGNORECASE,
     )
-    return m.group(1).lower() if m else None
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        cid = obj.get("conversation_id")
+        if not isinstance(cid, str):
+            v = obj.get("v")
+            if isinstance(v, dict):
+                cid = v.get("conversation_id")
+        if isinstance(cid, str) and uuid_re.fullmatch(cid):
+            return cid.lower()
+    return None
 
 
 def _extract_assistant_message_id_from_sse(text):
