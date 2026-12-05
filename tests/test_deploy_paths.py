@@ -94,6 +94,7 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
     archive_roots = (
         "scripts/run_mcp_server.py",
         "scripts/chatgpt_send.py",
+        "scripts/chatgpt_send_pkg",
         "scripts/pow_solver.py",
         "scripts/baseline_prefix.py",
         "scripts/sync_aimba_baseline.py",

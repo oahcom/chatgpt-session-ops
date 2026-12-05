@@ -3,6 +3,33 @@ scripts/run_mcp_server.py
 
 # In-process ChatGPT execution dependencies
 scripts/chatgpt_send.py
+scripts/chatgpt_send_pkg/__init__.py
+scripts/chatgpt_send_pkg/account_identity.py
+scripts/chatgpt_send_pkg/anonymous.py
+scripts/chatgpt_send_pkg/api_core.py
+scripts/chatgpt_send_pkg/api_models_reply.py
+scripts/chatgpt_send_pkg/api_transport.py
+scripts/chatgpt_send_pkg/atomic_io.py
+scripts/chatgpt_send_pkg/chat_creation.py
+scripts/chatgpt_send_pkg/cli_local_cmds.py
+scripts/chatgpt_send_pkg/cli_main.py
+scripts/chatgpt_send_pkg/conversation_logs.py
+scripts/chatgpt_send_pkg/conversation_registry.py
+scripts/chatgpt_send_pkg/custody_schedule.py
+scripts/chatgpt_send_pkg/leases.py
+scripts/chatgpt_send_pkg/locks.py
+scripts/chatgpt_send_pkg/ownership.py
+scripts/chatgpt_send_pkg/proxy_core.py
+scripts/chatgpt_send_pkg/proxy_socks.py
+scripts/chatgpt_send_pkg/registry_audit.py
+scripts/chatgpt_send_pkg/reply_parsing.py
+scripts/chatgpt_send_pkg/rotation_state.py
+scripts/chatgpt_send_pkg/runtime.py
+scripts/chatgpt_send_pkg/send_log.py
+scripts/chatgpt_send_pkg/send_prompt.py
+scripts/chatgpt_send_pkg/thinking.py
+scripts/chatgpt_send_pkg/work_item_reconcile.py
+scripts/chatgpt_send_pkg/work_item_submit.py
 scripts/pow_solver.py
 scripts/baseline_prefix.py
 scripts/sync_aimba_baseline.py
