@@ -155,6 +155,9 @@ class HarvestPacingExecutorMixin:
                             with lock:
                                 if db_until > float(cooldowns.get(account, 0.0) or 0.0):
                                     cooldowns[account] = db_until
+                                    generations = getattr(self, "_harvest_account_429_generations", None)
+                                    if generations is not None:
+                                        generations[account] = generations.get(account, 0) + 1
             except Exception as exc:
                 if "no such table" in str(exc).lower():
                     db_until = 0.0

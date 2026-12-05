@@ -38,6 +38,7 @@ class SessionCreateReconciliationMixin:
     ):
         """Keep non-lease create recovery inside the bounded reconciliation queue."""
         job_id = row["job_id"]
+        conversation_id = canonical_conversation_id(conversation_id)
         now_ts = _now()
         next_probe_at = self._format_harvest_after(
             max(float(next_probe_at), time.time() + 5.0)

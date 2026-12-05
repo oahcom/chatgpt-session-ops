@@ -186,5 +186,32 @@ class ReconcileCooldownCasAndLeaseTests(unittest.TestCase):
         self.assertEqual(api.req_calls, 0)
 
 
+    def test_cross_process_backfill_bumps_generation_blocking_stale_clear(self):
+        client = self.client
+        gen_before_get = client._get_harvest_rate_limit_generation("acct1")
+        future_ts = time.time() + 180.0
+        future_iso = client._format_harvest_after(future_ts)
+        with client._connect() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO chatgpt_account_cooldowns(account,cooldown_until,updated_at) VALUES(?,?,?)",
+                ("acct1", future_iso, future_iso),
+            )
+            conn.commit()
+        loaded = client._get_harvest_cooldown_until("acct1")
+        self.assertGreaterEqual(loaded, future_ts - 1.0)
+        self.assertGreater(
+            client._get_harvest_rate_limit_generation("acct1"),
+            gen_before_get,
+        )
+        cleared = client._clear_harvest_rate_limit_strikes("acct1", gen_before_get)
+        self.assertFalse(cleared)
+        with client._connect() as conn:
+            row = conn.execute(
+                "SELECT cooldown_until FROM chatgpt_account_cooldowns WHERE account=?",
+                ("acct1",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["cooldown_until"], future_iso)
+
 if __name__ == "__main__":
     unittest.main()
