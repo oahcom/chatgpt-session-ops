@@ -147,6 +147,7 @@ install -d -o ubuntu -g ubuntu -m 0750 "$TMP"
 git archive --format=tar "$COMMIT" \
   scripts/run_mcp_server.py \
   scripts/chatgpt_send.py \
+  scripts/chatgpt_send_pkg \
   scripts/pow_solver.py \
   scripts/baseline_prefix.py \
   scripts/sync_aimba_baseline.py \
