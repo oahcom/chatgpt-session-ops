@@ -7082,7 +7082,7 @@ class ChatGPTDirectClient:
                 submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
                 if base_asst_count is not None:
                     count_matched = len(timed_msgs) > int(base_asst_count)
-                elif is_session_create or not submitted_raw:
+                elif is_session_create or not submitted_raw or (timed_msgs and timed_msgs[-1][0] <= 0.0):
                     count_matched = True
                 else:
                     # session.send with missing base_asst_count must not accept stale
