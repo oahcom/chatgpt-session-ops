@@ -6,6 +6,11 @@ import contextlib
 import errno
 import os
 import re
+try:
+    import pwd
+except ImportError:
+    pwd = None
+
 import stat
 import sys
 import tempfile
@@ -18,6 +23,7 @@ from typing import Callable, Iterator, Optional, Sequence
 DIGEST_MARKER = "<!-- AIMBA_BASELINE_DIGEST:"
 _ANCHORED_PREFIX_RE = re.compile(r"\A<!-- AIMBA_BASELINE_DIGEST: [^\r\n>]+ -->\r?\n")
 ENV_DIGEST_PATH = "AIMBA_BASELINE_DIGEST_PATH"
+ENV_ALLOWED_UIDS = "AIMBA_BASELINE_ALLOWED_UIDS"
 DEFAULT_MAX_DIGEST_BYTES = 4096
 DEFAULT_MAX_TOTAL_UTF8_BYTES = 131072
 DEFAULT_TTL_SECONDS = 6 * 3600
@@ -37,6 +43,42 @@ class PrefixResult:
     text: str
     status: InjectionStatus
     reason: str = ""
+
+
+def _resolve_permitted_uids(
+    allowed_uids: Optional[Sequence[int]],
+) -> tuple[Optional[set[int]], Optional[str]]:
+    """Resolve trusted digest owners using explicit, environment, then defaults."""
+    if allowed_uids is not None:
+        try:
+            return {int(uid) for uid in allowed_uids}, None
+        except (TypeError, ValueError):
+            return None, "allowed_uids contains an invalid UID"
+
+    configured_uids = os.environ.get(ENV_ALLOWED_UIDS)
+    if configured_uids:
+        permitted_uids: set[int] = set()
+        for token in configured_uids.split(","):
+            token = token.strip()
+            if not token or re.fullmatch(r"[0-9]+", token) is None:
+                return None, (
+                    f"{ENV_ALLOWED_UIDS} contains an invalid UID list"
+                )
+            try:
+                permitted_uids.add(int(token, 10))
+            except ValueError:
+                return None, (
+                    f"{ENV_ALLOWED_UIDS} contains an invalid UID list"
+                )
+        return permitted_uids, None
+
+    permitted_uids = {os.geteuid(), 0}
+    if pwd is not None:
+        try:
+            permitted_uids.add(pwd.getpwnam("so-mcp").pw_uid)
+        except KeyError:
+            pass
+    return permitted_uids, None
 
 
 _BIDI_CODEPOINTS = frozenset({
@@ -134,18 +176,14 @@ def _read_digest_result(
                 None,
             )
 
-        if allowed_uids is None:
-            permitted_uids = {os.geteuid(), 0}
-        else:
-            try:
-                permitted_uids = {int(uid) for uid in allowed_uids}
-            except (TypeError, ValueError):
-                return (
-                    None,
-                    InjectionStatus.SECURITY_REJECTED,
-                    "allowed_uids contains an invalid UID",
-                    None,
-                )
+        permitted_uids, uid_error = _resolve_permitted_uids(allowed_uids)
+        if permitted_uids is None:
+            return (
+                None,
+                InjectionStatus.SECURITY_REJECTED,
+                uid_error or "trusted UID configuration is invalid",
+                None,
+            )
 
         if st.st_uid not in permitted_uids:
             return (

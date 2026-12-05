@@ -4,6 +4,7 @@ import hashlib
 import importlib
 import json
 import os
+import stat
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -203,6 +204,186 @@ def test_fifo_is_security_rejected_without_blocking(tmp_path):
 def test_untrusted_uid_is_security_rejected(tmp_path):
     digest = write_digest(tmp_path / "digest.md")
     result = result_for(digest, allowed_uids=[999999])
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+
+
+@pytest.mark.parametrize(
+    ("configured_uids", "owner_uid", "expected_status"),
+    [
+        ("1000", 1000, prefix.InjectionStatus.INJECTED),
+        ("1000", 2000, prefix.InjectionStatus.SECURITY_REJECTED),
+        ("1000,2000", 1000, prefix.InjectionStatus.INJECTED),
+        ("1000,2000", 2000, prefix.InjectionStatus.INJECTED),
+        ("1000,2000", 3000, prefix.InjectionStatus.SECURITY_REJECTED),
+    ],
+)
+def test_allowed_uids_environment_variable(
+    tmp_path,
+    monkeypatch,
+    configured_uids,
+    owner_uid,
+    expected_status,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, configured_uids)
+    monkeypatch.setattr(os, "geteuid", lambda: 5000)
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=owner_uid,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+
+    result = result_for(digest)
+    assert_status(result, expected_status)
+
+
+@pytest.mark.parametrize(
+    "configured_uids",
+    [
+        " ",
+        "  ",
+        "abc",
+        "-1",
+        "1000,",
+        ",1000",
+        "1000,,2000",
+        "1000,abc",
+        "1000,-2000",
+    ],
+)
+def test_invalid_allowed_uids_environment_variable_fails_closed(
+    tmp_path,
+    monkeypatch,
+    configured_uids,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, configured_uids)
+
+    result = result_for(digest)
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+
+
+def test_explicit_allowed_uids_override_environment_variable(
+    tmp_path,
+    monkeypatch,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, "invalid")
+
+    result = result_for(digest, allowed_uids=[os.geteuid()])
+    assert_status(result, prefix.InjectionStatus.INJECTED)
+
+
+def test_empty_allowed_uids_environment_variable_uses_default(
+    tmp_path,
+    monkeypatch,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, "")
+    monkeypatch.setattr(
+        prefix,
+        "pwd",
+        SimpleNamespace(
+            getpwnam=lambda name: SimpleNamespace(pw_uid=os.geteuid())
+        ),
+    )
+
+    result = result_for(digest)
+    assert_status(result, prefix.InjectionStatus.INJECTED)
+
+
+def test_default_allowed_uids_trust_so_mcp_owner(
+    tmp_path,
+    monkeypatch,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    current_uid = os.geteuid()
+    so_mcp_uid = current_uid + 10000
+    monkeypatch.delenv(prefix.ENV_ALLOWED_UIDS, raising=False)
+    monkeypatch.setattr(
+        prefix,
+        "pwd",
+        SimpleNamespace(
+            getpwnam=lambda name: SimpleNamespace(pw_uid=so_mcp_uid)
+        ),
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: current_uid)
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=so_mcp_uid,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+
+    result = result_for(digest)
+    assert_status(result, prefix.InjectionStatus.INJECTED)
+
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=so_mcp_uid + 1,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+    result = result_for(digest)
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+
+
+def test_default_allowed_uids_without_so_mcp_user(
+    tmp_path,
+    monkeypatch,
+):
+    digest = write_digest(tmp_path / "digest.md")
+    current_uid = os.geteuid()
+    monkeypatch.delenv(prefix.ENV_ALLOWED_UIDS, raising=False)
+
+    def missing_user(name):
+        assert name == "so-mcp"
+        raise KeyError(name)
+
+    monkeypatch.setattr(
+        prefix,
+        "pwd",
+        SimpleNamespace(getpwnam=missing_user),
+    )
+    monkeypatch.setattr(os, "geteuid", lambda: current_uid)
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=current_uid,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+
+    result = result_for(digest)
+    assert_status(result, prefix.InjectionStatus.INJECTED)
+
+    monkeypatch.setattr(
+        os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=current_uid + 10000,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+    result = result_for(digest)
     assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
 
 
