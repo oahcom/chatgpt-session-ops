@@ -200,7 +200,7 @@ class MCPToolService(SessionMemoryMixin):
             raise ValueError('SecureWorkItemStore is required')
         self.store = store
         self.events_store = events_store
-        from src.session_ops.memory_adapter_client import resolve_memory_capability_enabled
+        from src.session_ops.memory_adapter_client import load_capability_key_file, parse_capability_key_hex, resolve_memory_capability_enabled
         memory_capability_enabled = resolve_memory_capability_enabled(memory_capability_enabled, key=memory_capability_key, signer=memory_capability_signer)
         if not memory_capability_enabled:
             self.memory_capability_enabled = False
@@ -209,19 +209,12 @@ class MCPToolService(SessionMemoryMixin):
         else:
             if memory_capability_enabled and memory_capability_key is None and (memory_capability_signer is None):
                 raw_key = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY') or '').strip()
-                if not raw_key:
+                if raw_key:
+                    memory_capability_key = parse_capability_key_hex(raw_key)
+                else:
                     key_file = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY_FILE') or '').strip()
                     if key_file:
-                        from pathlib import Path
-                        try:
-                            raw_key = Path(key_file).read_text(encoding='utf-8').strip()
-                        except (OSError, UnicodeError) as exc:
-                            raise ValueError(f'failed to read SO_MCP_MEMORY_CAPABILITY_KEY_FILE: {exc}') from exc
-                if raw_key:
-                    try:
-                        memory_capability_key = bytes.fromhex(raw_key)
-                    except ValueError as exc:
-                        raise ValueError('SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded') from exc
+                        memory_capability_key = load_capability_key_file(key_file)
             if memory_capability_signer is not None and (not callable(memory_capability_signer)):
                 raise ValueError('memory_capability_signer must be callable')
             if memory_capability_enabled and memory_capability_key is None and (memory_capability_signer is None):

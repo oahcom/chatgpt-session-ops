@@ -235,6 +235,8 @@ class Round3FixTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             key_file = Path(directory) / "capability.key"
             key_file.write_text(key.hex(), encoding="utf-8")
+            if os.name == "posix":
+                os.chmod(key_file, 0o600)
 
             with patch.dict(os.environ, {
                 "SO_MCP_MEMORY_CAPABILITY_ENABLED": "true",

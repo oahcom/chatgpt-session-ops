@@ -314,6 +314,120 @@ def _run_bounded_process_posix(
         selector.close()
 
     return process.returncode, stdout, stderr, timed_out, overflow, io_error
+MAX_CAPABILITY_KEY_FILE_BYTES = 4096
+MIN_CAPABILITY_KEY_BYTES = 32
+_HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
+_ASCII_WS_BYTES = b" \t\r\n"
+
+
+def load_capability_key_file(key_file: str) -> bytes:
+    """Safely load a capability HMAC key file using the symmetric SO/MA format.
+
+    Requires an absolute path. On POSIX, rejects symlinks (O_NOFOLLOW),
+    non-regular files (including FIFOs via O_NONBLOCK + fstat), foreign owners,
+    and group/world-accessible modes (must be 0400/0600 or stricter).
+    On non-POSIX platforms, symlink/file checks are best-effort only.
+
+    Decoding rules (identical to MA's read_capability_key_file):
+    1. File size must not exceed 4096 bytes.
+    2. If stripping ASCII whitespace (space, tab, CR, LF) yields an even-length
+       pure ASCII hex string of >= 64 chars, decode hex to >= 32 key bytes.
+    3. Otherwise, accept exactly 32 raw bytes, or > 32 raw bytes containing at
+       least one non-(hex/ASCII-whitespace) byte.
+    4. Reject empty/short (< 32 bytes) or malformed/truncated hex files.
+    """
+    if not isinstance(key_file, str) or not key_file.strip():
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be a non-empty path")
+    path_str = key_file.strip()
+    if not os.path.isabs(path_str):
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be an absolute path")
+
+    try:
+        if os.name == "posix":
+            import stat as _stat
+            if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+                raise ValueError(
+                    "POSIX O_NOFOLLOW and O_NONBLOCK are required to safely load SO_MCP_MEMORY_CAPABILITY_KEY_FILE"
+                )
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            fd = os.open(path_str, flags)
+            try:
+                st = os.fstat(fd)
+                if not _stat.S_ISREG(st.st_mode):
+                    raise ValueError(
+                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
+                    )
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    raise ValueError(
+                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be owned by the current service user"
+                    )
+                if (_stat.S_IMODE(st.st_mode) & 0o077) != 0:
+                    raise ValueError(
+                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must have mode 0600 or stricter"
+                    )
+                fh = os.fdopen(fd, "rb", closefd=True)
+                fd = -1
+                with fh:
+                    raw = fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+        else:
+            from pathlib import Path as _Path
+            kp = _Path(path_str)
+            if kp.is_symlink() or not kp.is_file():
+                raise ValueError(
+                    "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
+                )
+            with kp.open("rb") as fh:
+                raw = fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError(
+            "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be a readable key file"
+        ) from exc
+
+    if len(raw) > MAX_CAPABILITY_KEY_FILE_BYTES:
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY_FILE exceeds maximum size")
+
+    stripped = raw.strip(_ASCII_WS_BYTES)
+    if (
+        len(stripped) >= MIN_CAPABILITY_KEY_BYTES * 2
+        and len(stripped) % 2 == 0
+        and all(b in _HEX_BYTES for b in stripped)
+    ):
+        return bytes.fromhex(stripped.decode("ascii"))
+
+    if len(raw) == MIN_CAPABILITY_KEY_BYTES:
+        return raw
+
+    if len(raw) > MIN_CAPABILITY_KEY_BYTES and not all(
+        b in _HEX_BYTES or b in _ASCII_WS_BYTES for b in raw
+    ):
+        return raw
+
+    raise ValueError(
+        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain at least 32 raw bytes or a valid hex-encoded key"
+    )
+
+
+
+def parse_capability_key_hex(raw_key: str) -> bytes:
+    """Decode and validate an ASCII hex capability key with >= 32-byte minimum length."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded")
+    try:
+        decoded = bytes.fromhex(raw_key.strip())
+    except ValueError as exc:
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded") from exc
+    if len(decoded) < MIN_CAPABILITY_KEY_BYTES:
+        raise ValueError(
+            "SO_MCP_MEMORY_CAPABILITY_KEY must decode to at least 32 bytes"
+        )
+    return decoded
+
+
 def resolve_memory_capability_enabled(
     capability_enabled: bool | None,
     *,
@@ -385,21 +499,9 @@ def build_memory_adapter_client(
         key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE", "").strip()
 
         if raw_key:
-            try:
-                capability_key = bytes.fromhex(raw_key)
-            except ValueError as exc:
-                raise ValueError(
-                    "SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded"
-                ) from exc
+            capability_key = parse_capability_key_hex(raw_key)
         elif key_file:
-            try:
-                with open(key_file, "r", encoding="ascii") as fh:
-                    key_text = fh.read().strip()
-                capability_key = bytes.fromhex(key_text)
-            except (OSError, UnicodeError, ValueError) as exc:
-                raise ValueError(
-                    "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain a readable hex-encoded key"
-                ) from exc
+            capability_key = load_capability_key_file(key_file)
 
     kwargs: dict[str, Any] = {}
     if contract_version != CONTRACT_VERSION:
@@ -423,5 +525,7 @@ __all__ = [
     '_run_bounded_process',
     '_run_bounded_process_posix',
     'build_memory_adapter_client',
+    'load_capability_key_file',
+    'parse_capability_key_hex',
     'resolve_memory_capability_enabled',
 ]

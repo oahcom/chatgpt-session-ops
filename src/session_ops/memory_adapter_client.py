@@ -58,6 +58,8 @@ from src.session_ops.memory_adapter_process import (
     _run_bounded_process,
     _run_bounded_process_posix,
     build_memory_adapter_client,
+    load_capability_key_file,
+    parse_capability_key_hex,
     resolve_memory_capability_enabled,
 )
 from src.session_ops.memory_adapter_ops import (
@@ -116,6 +118,8 @@ __all__ = [
     'math',
     'os',
     're',
+    'load_capability_key_file',
+    'parse_capability_key_hex',
     'resolve_memory_capability_enabled',
     'selectors',
     'signal',
