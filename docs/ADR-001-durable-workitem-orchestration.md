@@ -18,6 +18,14 @@ A passing implementation test suite does not establish that every normative requ
 
 The current implementation baseline is PR #279, squash commit `c282af2`. Its merged WorkItem state, MCP tools, Events, and SessionLink behavior are authoritative for the existing v0 operational surface.
 
+### Implementation Calibration Note (2026-12-05)
+
+Subsequent merges on `main` (verified at `f49123b2`) have progressed beyond the historical `c282af2` snapshot described in sections below without altering the ADR's production release gates:
+
+- **Implemented on `main` (ADR-001 production status remains `BLOCKED` pending `vm-43-ubuntu` verification):** Tables `work_item_specs`, `work_item_spec_dependencies`, `session_assignments`, `work_item_acceptances`, and `work_item_research_gates` (`src/session_ops/authority.py`), along with MCP tools `work_item.spec.create`, `work_item.spec.get`, `work_item.accept`, `session.rotation.get`, and `work_item.pr.bind` (additionally gated on `SO_MCP_EVENTS_DB` / `events_store`).
+- **`Dark-Launched (Opt-in)`:** `work_item.submit` (gated off by default via `SO_MCP_WORK_ITEM_SUBMIT_ENABLED=False`) and SO-to-MA v0.2 flat + Capability injection (`vm-43-ubuntu` currently runs default `0.1` without capability enforcement).
+- **Production release gates:** Autonomous submit, public activation, and production schema/data transitions remain governed by the existing ADR gates below.
+
 ### Owner disposition (2026-11-29)
 
 The Owner disposition selects the architecture adopted by #183:
