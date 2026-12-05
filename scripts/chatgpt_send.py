@@ -5613,6 +5613,48 @@ def _filter_openai_cookies(cookies):
     return [c for c in cookies
             if isinstance(c, dict) and _cookie_domain_allowed(c.get("domain"))]
 
+def parse_utc_epoch(raw):
+    """Parse int/float/ISO/numeric-string timestamp into finite positive UTC seconds, else None."""
+    from datetime import timezone
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+        except OverflowError:
+            return None
+        if not math.isfinite(val) or val <= 0.0:
+            return None
+        return val / 1000.0 if val > 1e12 else val
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+        except ValueError:
+            try:
+                return parse_utc_epoch(float(s))
+            except ValueError:
+                return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        val = dt.timestamp()
+        return val if math.isfinite(val) and val > 0.0 else None
+    return None
+
+
+def _extract_conversation_id_from_sse(text):
+    if not isinstance(text, str) or '"conversation_id"' not in text:
+        return None
+    m = re.search(
+        r'"conversation_id"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"',
+        text,
+        re.IGNORECASE,
+    )
+    return m.group(1).lower() if m else None
+
+
 class ChatGPTAPI:
     def __init__(self, base_dir=None, account="default"):
         # Credentials may live in a read-only vault; runtime artifacts must
@@ -5899,7 +5941,17 @@ class ChatGPTAPI:
             return data
         try:
             if enc == "gzip":
-                return gzip.decompress(data)
+                try:
+                    return gzip.decompress(data)
+                except Exception:
+                    # Streaming fallback for truncated gzip SSE peeks (missing CRC/ISIZE trailer).
+                    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    out = dec.decompress(data)
+                    try:
+                        out += dec.flush()
+                    except Exception:
+                        pass
+                    return out if out else data
             if enc == "deflate":
                 try:
                     return zlib.decompress(data)
@@ -5969,6 +6021,23 @@ class ChatGPTAPI:
                 if callable(on_response_headers):
                     on_response_headers(resp.status, self.last_headers)
                 if return_after_headers and method == "POST" and 200 <= resp.status < 300:
+                    url_clean = url.split("?", 1)[0].rstrip("/")
+                    if url_clean.endswith("/backend-api/conversation") or url_clean.endswith("/backend-anon/conversation"):
+                        peek_deadline = time.monotonic() + 5.0
+                        if total_deadline is not None:
+                            peek_deadline = min(peek_deadline, total_deadline)
+                        try:
+                            self._read_stream_until_ack(resp, sink, deadline=peek_deadline)
+                        except Exception:
+                            pass
+                        if sink:
+                            try:
+                                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
+                                text = data.decode("utf-8", "replace")
+                                self.last_body = text
+                                return resp.status, text
+                            except Exception:
+                                pass
                     self.last_body = ""
                     return resp.status, ""
                 if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
@@ -6030,6 +6099,13 @@ class ChatGPTAPI:
     def _read_stream_until_ack(resp, sink, deadline=None):
         """Read SSE chunks until a valid conversation_id frame is confirmed, then return."""
         buf = b""
+        enc = (getattr(resp, "headers", None) or {}).get("Content-Encoding", "")
+        enc = enc.lower() if isinstance(enc, str) else ""
+        decompressor = None
+        if enc == "gzip":
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            decompressor = zlib.decompressobj()
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -6045,9 +6121,24 @@ class ChatGPTAPI:
             if not chunk:
                 return False
             sink.append(chunk)
-            buf += chunk
+            if decompressor is not None:
+                try:
+                    buf += decompressor.decompress(chunk)
+                except zlib.error:
+                    if enc == "deflate":
+                        try:
+                            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                            buf += decompressor.decompress(b"".join(sink))
+                        except zlib.error:
+                            decompressor = None
+                            buf += chunk
+                    else:
+                        decompressor = None
+                        buf += chunk
+            else:
+                buf += chunk
             if b'"conversation_id"' in buf:
-                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf):
+                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf, re.IGNORECASE):
                     return True
 
     @staticmethod
@@ -6238,6 +6329,7 @@ class ChatGPTAPI:
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
+        min_ep = parse_utc_epoch(min_updated_epoch) if min_updated_epoch is not None else None
 
         conversations, seen = [], set()
         for page in range(max_pages):
@@ -6287,7 +6379,7 @@ class ChatGPTAPI:
             if not isinstance(items, list):
                 return conversations, status, "unrecognized conversation list response"
             fresh = 0
-            page_min_epoch = None
+            page_max_epoch = None
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -6296,18 +6388,14 @@ class ChatGPTAPI:
                     continue
                 seen.add(cid)
                 upd_raw = item.get("update_time") or item.get("updated_at") or item.get("create_time")
-                if min_updated_epoch is not None and upd_raw is not None:
-                    try:
-                        if isinstance(upd_raw, (int, float)):
-                            upd_ep = float(upd_raw)
-                        elif isinstance(upd_raw, str):
-                            upd_ep = datetime.fromisoformat(upd_raw.replace("Z", "+00:00")).timestamp()
-                        else:
-                            upd_ep = None
-                        if upd_ep is not None and (page_min_epoch is None or upd_ep < page_min_epoch):
-                            page_min_epoch = upd_ep
-                    except (TypeError, ValueError, OverflowError):
-                        pass
+                if min_ep is not None:
+                    # Only trust update_time/updated_at for early-stop (never create_time),
+                    # and stop only when the page's MAX timestamp is older than min_ep
+                    # so pinned/out-of-order old items never truncate page 1.
+                    sort_raw = item.get("update_time") or item.get("updated_at")
+                    upd_ep = parse_utc_epoch(sort_raw)
+                    if upd_ep is not None and (page_max_epoch is None or upd_ep > page_max_epoch):
+                        page_max_epoch = upd_ep
                 conversations.append({
                     "account": self.account,
                     "id": cid,
@@ -6317,7 +6405,7 @@ class ChatGPTAPI:
                 fresh += 1
             if not items or fresh == 0 or len(items) < page_size:
                 return conversations, status, ""
-            if min_updated_epoch is not None and page_min_epoch is not None and page_min_epoch < float(min_updated_epoch):
+            if min_ep is not None and page_max_epoch is not None and page_max_epoch < min_ep:
                 return conversations, status, ""
         return conversations, 200, "page limit reached; result may be incomplete"
 
@@ -8692,7 +8780,7 @@ def _send_prompt_impl(
                 status=st,
             )
         if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
-            return st, None, None
+            return st, None, _extract_conversation_id_from_sse(resp)
         # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
         # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
         # 在日志、退出码、会话登记三个门禁上同时是绿的（DEF-ops-01）。
@@ -9288,21 +9376,11 @@ def reconcile_session_create(
     if conversation_id:
         candidates = [{"id": conversation_id}]
     else:
-        try:
-            submitted_epoch = datetime.fromisoformat(submitted_at.replace("Z", "+00:00")).timestamp()
-        except (TypeError, ValueError, OverflowError) as exc:
+        submitted_epoch = parse_utc_epoch(submitted_at)
+        if submitted_epoch is None:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
-            ) from exc
-        import inspect
-        try:
-            _list_params = inspect.signature(api.list_conversations).parameters
-        except (TypeError, ValueError):
-            _list_params = {}
-        _accepts_min_updated = (
-            "min_updated_epoch" in _list_params
-            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in _list_params.values())
-        )
+            )
         for retry_index in range(4):
             _check_deadline()
             try:
@@ -9310,13 +9388,12 @@ def reconcile_session_create(
             except Exception:
                 pass
             list_kwargs = {
-                "page_size": 100, "max_pages": 100, "timeout": 15,
+                "page_size": 100, "max_pages": 5, "timeout": 15,
                 "total_timeout": 25, "connect_timeout": 5, "read_timeout": 15,
+                "min_updated_epoch": submitted_epoch - 600,
             }
             if deadline is not None:
                 list_kwargs["deadline_monotonic"] = deadline
-            if _accepts_min_updated:
-                list_kwargs["min_updated_epoch"] = submitted_epoch - 600
             conversations, list_status, detail = api.list_conversations(**list_kwargs)
             if (
                 list_status == 200
@@ -9337,16 +9414,7 @@ def reconcile_session_create(
             raise err
         candidates = []
         for item in conversations:
-            updated = item.get("updated")
-            try:
-                if isinstance(updated, (int, float)):
-                    updated_epoch = float(updated)
-                elif isinstance(updated, str):
-                    updated_epoch = datetime.fromisoformat(updated.replace("Z", "+00:00")).timestamp()
-                else:
-                    updated_epoch = None
-            except (TypeError, ValueError, OverflowError):
-                updated_epoch = None
+            updated_epoch = parse_utc_epoch(item.get("updated"))
             # Unknown timestamps are retained as candidates, never silently
             # discarded; a failed GET therefore leaves the receipt unresolved.
             if updated_epoch is None or updated_epoch >= submitted_epoch - 600:
@@ -10565,7 +10633,7 @@ def create_chat_rotating(
                 s["unavailable"].pop(name, None)
 
             st.update(mutate_rotation(mark_submitted))
-            return finish(0, "RECONCILE_PENDING", None, name)
+            return finish(0, "RECONCILE_PENDING", conv, name)
 
         if status == 200:
             print(
