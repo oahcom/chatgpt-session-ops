@@ -7079,13 +7079,18 @@ class ChatGPTDirectClient:
                     raw, require_complete=True
                 )
                 base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
-                count_matched = (
-                    base_asst_count is None
-                    or len(timed_msgs) > int(base_asst_count)
-                )
+                submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
+                if base_asst_count is not None:
+                    count_matched = len(timed_msgs) > int(base_asst_count)
+                elif is_session_create or not submitted_raw or (timed_msgs and timed_msgs[-1][0] <= 0.0):
+                    count_matched = True
+                else:
+                    # session.send with missing base_asst_count must not accept stale
+                    # pre-submission replies (e.g. session.create's 'Pong. Ready.');
+                    # require a completed reply strictly newer than submitted_at.
+                    count_matched = False
                 time_matched = False
                 if not count_matched and timed_msgs:
-                    submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
                     if submitted_raw:
                         try:
                             sub_dt = datetime.fromisoformat(str(submitted_raw).replace("Z", "+00:00"))
