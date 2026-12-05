@@ -175,9 +175,19 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-harvest-e2e-')
         os.chmod(self.tmp.name, 0o700)
+        self.contract_version = patch.dict(
+            os.environ, {'SO_MCP_MEMORY_CONTRACT_VERSION': '0.2'}
+        )
+        self.contract_version.start()
+        self.addCleanup(self.contract_version.stop)
         root = Path(self.tmp.name)
         self.so_db, self.ma_db = root / 'so.sqlite3', root / 'ma.sqlite3'
-        self.command = [str(BINARY), '--db', str(self.ma_db)]
+        self.key_file = root / 'cap.key'
+        self.key_file.write_bytes(CAPABILITY_KEY)
+        self.command = [
+            str(BINARY), '--db', str(self.ma_db),
+            '--capability-key-file', str(self.key_file),
+        ]
         self.wid = 'wi_' + str(uuid.uuid4())
         self.sid, self.tenant, self.principal = str(uuid.uuid4()), 'tenant-a', 'principal-a'
         self.content = 'harvest-e2e-' + str(uuid.uuid4())
@@ -188,6 +198,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
           CREATE TABLE session_links(link_id TEXT,session_id TEXT,work_item_id TEXT,unlinked_at TEXT);
           CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT,principal_id TEXT,operation TEXT,status TEXT,phase TEXT,conversation_id TEXT,resolved_account TEXT,harvest_attempts INTEGER,base_asst_count INTEGER,result_json TEXT,completed_at TEXT,arguments_json TEXT,harvest_after TEXT);
           CREATE TABLE chatgpt_session_send_attempts(job_id TEXT PRIMARY KEY, state TEXT, updated_at TEXT);
+          CREATE TABLE chatgpt_account_cooldowns(account TEXT PRIMARY KEY, cooldown_until TEXT, updated_at TEXT NOT NULL);
           CREATE TABLE chatgpt_memory_harvests(job_id TEXT PRIMARY KEY,work_item_id TEXT,session_id TEXT,idempotency_key TEXT UNIQUE,payload_digest TEXT,payload_json TEXT,status TEXT,memory_id TEXT,request_id TEXT,updated_at TEXT);
         ''')
         conn.execute('INSERT INTO work_item_owners VALUES(?,?,?)', (self.wid,self.tenant,self.principal))
@@ -234,10 +245,12 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
             operation,
             current_spawn_depth,
         ):
-            if operation != "memory.retrieve_cross_session":
+            if operation not in (
+                "memory.retrieve",
+                "memory.retrieve_cross_session",
+            ):
                 raise AssertionError(
-                    "cross-session retrieval must request "
-                    "memory.retrieve_cross_session"
+                    "unexpected capability operation %r" % (operation,)
                 )
             if current_spawn_depth != 0:
                 raise AssertionError("unexpected capability spawn depth")
