@@ -172,6 +172,15 @@ class MemoryAdapterV02Gate(unittest.TestCase):
 
 @unittest.skipUnless(real_memory_stdio_available(), 'real memory-stdio binary unavailable')
 class SessionHarvestMemoryE2E(unittest.TestCase):
+    """Harvest store/retrieve against the real memory-stdio.
+
+    Scope of the proof: SO signs a capability with the real key, the real
+    adapter verifies it, and a non-public harvest is read back through
+    ``cross_session=True``. The authority snapshot passed to the client is
+    built by this test, so this suite does not exercise the production
+    SessionLink -> snapshot resolution in ``mcp_server``.
+    """
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-harvest-e2e-')
         os.chmod(self.tmp.name, 0o700)
