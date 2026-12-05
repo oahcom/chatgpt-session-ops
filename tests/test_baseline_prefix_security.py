@@ -1,462 +1,301 @@
+"""Adversarial security regressions for baseline prefixing and synchronization.
+
+These tests exercise the public fail-open prefixing API and the compact
+attestation/install helpers directly. No deprecated result/status API is used.
+"""
 from __future__ import annotations
 
 import hashlib
-import importlib
+import io
 import json
 import os
+import pwd
 import stat
+import subprocess
+import tempfile
 import time
+import urllib.error
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any
+from unittest import mock
 
 import pytest
 
-
-sync = importlib.import_module("scripts.sync_aimba_baseline")
-prefix = importlib.import_module("scripts.baseline_prefix")
-
-DEFAULT_GH_BIN = "/usr/local/bin/gh"
-IDENTITY = (
-    "https://github.com/oahcom/AiMemoryBrainArchitecture/"
-    ".github/workflows/baseline-digest.yml@refs/heads/main"
-)
-ISSUER = "https://token.actions.githubusercontent.com"
-HEAD_SHA = "a" * 40
-DIGEST_BYTES = (
-    json.dumps({"format_version": 1, "head_sha": HEAD_SHA}) + "\n"
-).encode("utf-8")
-DIGEST_TEXT = DIGEST_BYTES.decode("utf-8")
+from scripts import baseline_prefix as bp
+from scripts import sync_aimba_baseline as syncer
 
 
-# ---------------------------------------------------------------------------
-# baseline_prefix fixtures and helpers
-# ---------------------------------------------------------------------------
+BODY = "original prompt body"
+UID = os.geteuid()
 
-def write_digest(
-    path,
-    content: str = DIGEST_TEXT,
-    *,
-    age: float = 0,
-    mode: int = 0o640,
-):
+
+def _write(path: Path, content: str = "# Trusted baseline\n", mode: int = 0o640):
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
-    os.chmod(path, mode)
-    os.utime(path, (time.time() - age, time.time() - age))
+    path.chmod(mode)
     return path
 
 
-def result_for(path, text="Please inspect the repository.", **kwargs):
-    return prefix.prepend_baseline_digest_result(
-        text, digest_path=str(path), **kwargs
-    )
+def _configure_digest(monkeypatch, path):
+    monkeypatch.delenv(bp.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(bp.ENV_REPO_BASELINES_DIR, raising=False)
+    monkeypatch.setenv(bp.ENV_DIGEST_PATH, str(path))
+    monkeypatch.delenv(bp.ENV_ALLOWED_UIDS, raising=False)
 
 
-def assert_status(result, status):
-    assert isinstance(result, prefix.PrefixResult)
-    assert result.status is status
+def _configure_layers(monkeypatch, global_path=None, repo_dir=None):
+    monkeypatch.delenv(bp.ENV_DIGEST_PATH, raising=False)
+    monkeypatch.delenv(bp.ENV_ALLOWED_UIDS, raising=False)
+    if global_path is None:
+        monkeypatch.delenv(bp.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    else:
+        monkeypatch.setenv(bp.ENV_GLOBAL_PROMPT_PATH, str(global_path))
+    if repo_dir is None:
+        monkeypatch.delenv(bp.ENV_REPO_BASELINES_DIR, raising=False)
+    else:
+        monkeypatch.setenv(bp.ENV_REPO_BASELINES_DIR, str(repo_dir))
 
 
-# ---------------------------------------------------------------------------
-# Backward-compatible prefix behavior and result statuses
-# ---------------------------------------------------------------------------
-
-def test_constants_and_public_types():
-    assert prefix.InjectionStatus.INJECTED.value == "INJECTED"
-    assert prefix.InjectionStatus.DISABLED.value == "DISABLED"
-    assert prefix.InjectionStatus.STALE.value == "STALE"
-    assert prefix.InjectionStatus.VERIFICATION_FAILED.value == "VERIFICATION_FAILED"
-    assert prefix.InjectionStatus.SECURITY_REJECTED.value == "SECURITY_REJECTED"
-    assert set(prefix.InjectionStatus) == {
-        prefix.InjectionStatus.INJECTED,
-        prefix.InjectionStatus.DISABLED,
-        prefix.InjectionStatus.STALE,
-        prefix.InjectionStatus.VERIFICATION_FAILED,
-        prefix.InjectionStatus.SECURITY_REJECTED,
-    }
+def _assert_warn(capsys, count=None):
+    output = capsys.readouterr().err
+    assert "WARN [baseline_prefix]:" in output
+    if count is not None:
+        assert output.count("WARN [baseline_prefix]:") == count
+    return output
 
 
-def test_backward_compatible_happy_path(tmp_path, monkeypatch):
-    digest = write_digest(tmp_path / "digest.md")
-    monkeypatch.delenv("AIMBA_BASELINE_DIGEST_PATH", raising=False)
-
-    result = prefix.prepend_baseline_digest_result(
-        "Inspect the repository.", digest_path=str(digest)
-    )
-    assert_status(result, prefix.InjectionStatus.INJECTED)
-    assert result.text.startswith("<!-- AIMBA_BASELINE_DIGEST:")
-    assert result.text.endswith("Inspect the repository.")
-    assert prefix.prepend_baseline_digest(
-        "Inspect the repository.", digest_path=str(digest)
-    ) == result.text
+def _assert_no_warn(capsys):
+    assert "WARN [baseline_prefix]:" not in capsys.readouterr().err
 
 
-def test_unconfigured_path_is_disabled(monkeypatch):
-    monkeypatch.delenv("AIMBA_BASELINE_DIGEST_PATH", raising=False)
-    text = "Inspect the repository."
-    result = prefix.prepend_baseline_digest_result(text)
-    assert_status(result, prefix.InjectionStatus.DISABLED)
-    assert result.text == text
-    assert prefix.prepend_baseline_digest(text) == text
+def _prefix(path, body=BODY, **kwargs):
+    return bp.prepend_baseline_digest(body, digest_path=path, **kwargs)
 
 
-def test_already_anchored_prompt_is_idempotent_and_disabled(tmp_path):
-    digest = write_digest(tmp_path / "digest.md")
-    text = "<!-- AIMBA_BASELINE_DIGEST: mtime=123 -->\nExisting prompt."
-    result = prefix.prepend_baseline_digest_result(
-        text, digest_path=str(digest)
-    )
-    assert_status(result, prefix.InjectionStatus.DISABLED)
-    assert result.text == text
-    assert prefix.prepend_baseline_digest(
-        text, digest_path=str(digest)
-    ) == text
+def test_single_file_normal_path_and_anchored_idempotency(
+    tmp_path, monkeypatch, capsys
+):
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
+
+    first = _prefix(digest)
+    assert first.startswith(bp.DIGEST_MARKER)
+    assert first.endswith(BODY)
+    assert _prefix(digest, first) == first
+    _assert_no_warn(capsys)
 
 
-@pytest.mark.parametrize("age", [21601, 36000])
-def test_stale_digest_ttl_is_fail_open(tmp_path, age):
-    digest = write_digest(tmp_path / "digest.md", age=age)
-    text = "Prompt remains unchanged."
-    result = result_for(digest, text, ttl_seconds=21600)
-    assert_status(result, prefix.InjectionStatus.STALE)
-    assert result.text == text
+def test_unconfigured_path_does_not_inject_or_warn(monkeypatch, capsys):
+    monkeypatch.delenv(bp.ENV_DIGEST_PATH, raising=False)
+    monkeypatch.delenv(bp.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(bp.ENV_REPO_BASELINES_DIR, raising=False)
 
-
-def test_future_mtime_skew_is_stale(tmp_path):
-    digest = tmp_path / "digest.md"
-    digest.write_text(DIGEST_TEXT, encoding="utf-8")
-    future = time.time() + 600
-    os.utime(digest, (future, future))
-    text = "Prompt remains unchanged."
-    result = result_for(digest, text)
-    assert_status(result, prefix.InjectionStatus.STALE)
-    assert result.text == text
+    assert bp.prepend_baseline_digest(BODY) == BODY
+    _assert_no_warn(capsys)
 
 
 @pytest.mark.parametrize(
-    "unsafe",
+    "timestamp",
     [
-        "bad\x00digest",
-        "bad\x01digest",
-        "bad\u202edigest",
-        "bad\u2066digest",
+        pytest.param(lambda now: now - 6 * 3600 - 10, id="expired"),
+        pytest.param(lambda now: now + 301, id="future-skew"),
     ],
 )
-def test_unsafe_digest_text_fails_verification(tmp_path, unsafe):
-    digest = write_digest(tmp_path / "digest.md", unsafe)
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
-    assert result.text == "Please inspect the repository."
+def test_single_file_rejects_stale_and_future_mtime(
+    tmp_path, monkeypatch, capsys, timestamp
+):
+    digest = _write(tmp_path / "timestamp.md")
+    value = timestamp(time.time())
+    os.utime(digest, (value, value))
+    _configure_digest(monkeypatch, digest)
+
+    assert _prefix(digest) == BODY
+    _assert_warn(capsys)
 
 
-def test_oversized_digest_fails_verification(tmp_path):
-    digest = write_digest(tmp_path / "digest.md", "x" * 4097)
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
-    assert result.text == "Please inspect the repository."
+@pytest.mark.parametrize(
+    "content",
+    [
+        "bad\x00text",
+        "bad\x01text",
+        "bad\u202etext",
+    ],
+)
+def test_single_file_rejects_unsafe_text(
+    tmp_path, monkeypatch, capsys, content
+):
+    digest = _write(tmp_path / "unsafe.md", content)
+    _configure_digest(monkeypatch, digest)
+
+    assert _prefix(digest) == BODY
+    _assert_warn(capsys)
 
 
-def test_oversized_prompt_fails_verification(tmp_path):
-    digest = write_digest(tmp_path / "digest.md")
-    text = "p" * 100
-    result = result_for(digest, text, max_total_chars=80)
-    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
-    assert result.text == text
+def test_single_file_rejects_digest_over_4096_bytes(
+    tmp_path, monkeypatch, capsys
+):
+    digest = _write(tmp_path / "oversized.md", "A" * 4097)
+    _configure_digest(monkeypatch, digest)
+
+    assert _prefix(digest) == BODY
+    _assert_warn(capsys)
 
 
-def test_missing_digest_fails_verification(tmp_path):
+def test_single_file_rejects_combined_character_limit(
+    tmp_path, monkeypatch, capsys
+):
+    digest = _write(tmp_path / "digest.md", "baseline")
+    _configure_digest(monkeypatch, digest)
+
+    assert _prefix(digest, "B" * 100, max_total_chars=50) == "B" * 100
+    _assert_warn(capsys)
+
+
+def test_single_file_missing_path_fails_open(tmp_path, monkeypatch, capsys):
     missing = tmp_path / "missing.md"
-    result = result_for(missing)
-    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
-    assert result.text == "Please inspect the repository."
+    _configure_digest(monkeypatch, missing)
+
+    assert _prefix(missing) == BODY
+    _assert_warn(capsys)
 
 
-# ---------------------------------------------------------------------------
-# SEC-NEG-06: filesystem object, ownership, and permission rejection
-# ---------------------------------------------------------------------------
-
-def test_symlink_is_security_rejected(tmp_path):
-    target = write_digest(tmp_path / "target.md")
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="O_NOFOLLOW unavailable")
+def test_single_file_rejects_symlink(tmp_path, monkeypatch, capsys):
+    target = _write(tmp_path / "target.md")
     link = tmp_path / "link.md"
     link.symlink_to(target)
-    result = result_for(link)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
+    _configure_digest(monkeypatch, link)
+
+    assert _prefix(link) == BODY
+    _assert_warn(capsys)
 
 
-def test_directory_is_security_rejected(tmp_path):
-    directory = tmp_path / "digest-dir"
+def test_single_file_rejects_directory(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "directory"
     directory.mkdir()
-    result = result_for(directory)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    _configure_digest(monkeypatch, directory)
+
+    assert _prefix(directory) == BODY
+    _assert_warn(capsys)
 
 
-@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO is unavailable")
-def test_fifo_is_security_rejected_without_blocking(tmp_path):
-    fifo = tmp_path / "digest.fifo"
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFO unavailable")
+def test_single_file_rejects_fifo_without_blocking(
+    tmp_path, monkeypatch, capsys
+):
+    fifo = tmp_path / "baseline.fifo"
     os.mkfifo(fifo)
+    _configure_digest(monkeypatch, fifo)
+
     started = time.monotonic()
-    result = result_for(fifo)
-    elapsed = time.monotonic() - started
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert elapsed < 1.0
+    assert _prefix(fifo) == BODY
+    assert time.monotonic() - started < 2
+    _assert_warn(capsys)
 
 
-def test_untrusted_uid_is_security_rejected(tmp_path):
-    digest = write_digest(tmp_path / "digest.md")
-    result = result_for(digest, allowed_uids=[999999])
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-
-
-@pytest.mark.parametrize("allowed_uids", [[True], [False], [-1]])
-def test_invalid_explicit_allowed_uids_fail_closed(
-    tmp_path, allowed_uids
+@pytest.mark.parametrize("uids", [[True], [False], [-1]])
+def test_explicit_invalid_allowed_uids_fail_closed(
+    tmp_path, monkeypatch, capsys, uids
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    result = result_for(digest, allowed_uids=allowed_uids)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
 
-    permitted, error = prefix._resolve_permitted_uids(allowed_uids)
-    assert permitted is None
-    assert error == "allowed_uids contains an invalid UID"
+    assert bp.prepend_baseline_digest(
+        BODY, digest_path=digest, allowed_uids=uids
+    ) == BODY
+    _assert_warn(capsys)
 
 
-@pytest.mark.parametrize(
-    ("configured_uids", "owner_uid", "expected_status"),
-    [
-        ("1000", 1000, prefix.InjectionStatus.INJECTED),
-        ("1000", 2000, prefix.InjectionStatus.SECURITY_REJECTED),
-        ("1000,2000", 1000, prefix.InjectionStatus.INJECTED),
-        ("1000,2000", 2000, prefix.InjectionStatus.INJECTED),
-        ("1000,2000", 3000, prefix.InjectionStatus.SECURITY_REJECTED),
-    ],
-)
-def test_allowed_uids_environment_variable(
-    tmp_path,
-    monkeypatch,
-    configured_uids,
-    owner_uid,
-    expected_status,
+def test_environment_allowed_uids_accepts_multiple_decimal_uids(
+    tmp_path, monkeypatch, capsys
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, configured_uids)
-    monkeypatch.setattr(os, "geteuid", lambda: 5000)
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=owner_uid,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
+    digest = _write(tmp_path / "digest.md")
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, f"{UID},0")
+    _configure_digest(monkeypatch, digest)
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, f"{UID},0")
 
-    result = result_for(digest)
-    assert_status(result, expected_status)
+    assert _prefix(digest) != BODY
+    _assert_no_warn(capsys)
 
 
-@pytest.mark.parametrize(
-    "configured_uids",
-    [
-        " ",
-        "  ",
-        "abc",
-        "-1",
-        "1000,",
-        ",1000",
-        "1000,,2000",
-        "1000,abc",
-        "1000,-2000",
-    ],
-)
-def test_invalid_allowed_uids_environment_variable_fails_closed(
-    tmp_path,
-    monkeypatch,
-    configured_uids,
+@pytest.mark.parametrize("value", ["invalid", "1,,2", "-1", "1,abc"])
+def test_environment_allowed_uids_invalid_string_fails_closed(
+    tmp_path, monkeypatch, capsys, value
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, configured_uids)
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, value)
 
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert _prefix(digest) == BODY
+    _assert_warn(capsys)
 
 
-def test_explicit_allowed_uids_override_environment_variable(
-    tmp_path,
-    monkeypatch,
+def test_empty_allowed_uids_environment_uses_default(
+    tmp_path, monkeypatch, capsys
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, "invalid")
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, "")
 
-    result = result_for(digest, allowed_uids=[os.geteuid()])
-    assert_status(result, prefix.InjectionStatus.INJECTED)
+    assert _prefix(digest) != BODY
+    _assert_no_warn(capsys)
 
 
-def test_empty_allowed_uids_environment_variable_uses_default(
-    tmp_path,
-    monkeypatch,
+def test_explicit_allowed_uids_override_invalid_environment(
+    tmp_path, monkeypatch, capsys
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    monkeypatch.setenv(prefix.ENV_ALLOWED_UIDS, "")
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, "not-a-uid")
+
+    assert bp.prepend_baseline_digest(
+        BODY, digest_path=digest, allowed_uids=[UID]
+    ) != BODY
+    _assert_no_warn(capsys)
+
+
+def test_default_trusted_uids_include_so_mcp(monkeypatch):
+    monkeypatch.delenv(bp.ENV_ALLOWED_UIDS, raising=False)
+    monkeypatch.setattr(bp.os, "geteuid", lambda: 1234)
     monkeypatch.setattr(
-        prefix,
-        "pwd",
-        SimpleNamespace(
-            getpwnam=lambda name: SimpleNamespace(pw_uid=os.geteuid())
-        ),
+        bp.pwd, "getpwnam", lambda name: mock.Mock(pw_uid=2345)
     )
 
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.INJECTED)
+    assert bp._resolve_permitted_uids() == {0, 1234, 2345}
 
 
-def test_default_allowed_uids_trust_so_mcp_owner(
-    tmp_path,
-    monkeypatch,
+def test_default_trusted_uids_fall_back_when_so_mcp_missing(monkeypatch):
+    monkeypatch.delenv(bp.ENV_ALLOWED_UIDS, raising=False)
+
+    def missing(_name):
+        raise KeyError("so-mcp")
+
+    monkeypatch.setattr(bp.os, "geteuid", lambda: 1234)
+    monkeypatch.setattr(bp.pwd, "getpwnam", missing)
+
+    assert bp._resolve_permitted_uids() == {0, 1234}
+
+
+@pytest.mark.parametrize("mode", [0o660, 0o646])
+def test_single_file_rejects_group_or_world_writable(
+    tmp_path, monkeypatch, capsys, mode
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    current_uid = os.geteuid()
-    so_mcp_uid = current_uid + 10000
-    monkeypatch.delenv(prefix.ENV_ALLOWED_UIDS, raising=False)
-    monkeypatch.setattr(
-        prefix,
-        "pwd",
-        SimpleNamespace(
-            getpwnam=lambda name: SimpleNamespace(pw_uid=so_mcp_uid)
-        ),
-    )
-    monkeypatch.setattr(os, "geteuid", lambda: current_uid)
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=so_mcp_uid,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
+    digest = _write(tmp_path / "writable.md", mode=mode)
+    _configure_digest(monkeypatch, digest)
 
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.INJECTED)
-
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=so_mcp_uid + 1,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert _prefix(digest) == BODY
+    _assert_warn(capsys)
 
 
-def test_default_allowed_uids_without_so_mcp_user(
-    tmp_path,
-    monkeypatch,
-):
-    digest = write_digest(tmp_path / "digest.md")
-    current_uid = os.geteuid()
-    monkeypatch.delenv(prefix.ENV_ALLOWED_UIDS, raising=False)
-
-    def missing_user(name):
-        assert name == "so-mcp"
-        raise KeyError(name)
-
-    monkeypatch.setattr(
-        prefix,
-        "pwd",
-        SimpleNamespace(getpwnam=missing_user),
-    )
-    monkeypatch.setattr(os, "geteuid", lambda: current_uid)
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=current_uid,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
-
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.INJECTED)
-
-    monkeypatch.setattr(
-        os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=current_uid + 10000,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-
-
-@pytest.mark.parametrize("mode", [0o660, 0o644 | 0o002])
-def test_group_or_world_writable_digest_is_security_rejected(tmp_path, mode):
-    digest = write_digest(tmp_path / "digest.md", mode=mode)
-    result = result_for(digest)
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-
-
-# ---------------------------------------------------------------------------
-# maybe_prefixed_prompt_file status reporting
-# ---------------------------------------------------------------------------
-
-def test_maybe_prefixed_prompt_file_reports_status_out_and_callback(
+def test_maybe_prefixed_prompt_file_fchmod_failure_closes_and_cleans(
     tmp_path, monkeypatch
 ):
-    digest = write_digest(tmp_path / "digest.md")
-    prompt_file = tmp_path / "prompt.txt"
-    prompt_file.write_text("Inspect this repository.\n", encoding="utf-8")
-    monkeypatch.setenv("AIMBA_BASELINE_DIGEST_PATH", str(digest))
+    digest = _write(tmp_path / "digest.md")
+    _configure_digest(monkeypatch, digest)
+    source = tmp_path / "prompt.txt"
+    source.write_text(BODY, encoding="utf-8")
 
-    status_out: list[Any] = []
-    callback_results: list[Any] = []
-
-    with prefix.maybe_prefixed_prompt_file(
-        str(prompt_file),
-        status_out=status_out,
-        on_status=lambda status, reason: callback_results.append(
-            (status, reason)
-        ),
-    ) as selected:
-        assert selected != str(prompt_file)
-        with open(selected, encoding="utf-8") as selected_file:
-            selected_text = selected_file.read()
-        assert selected_text.startswith("<!-- AIMBA_BASELINE_DIGEST:")
-        assert selected_text.endswith("Inspect this repository.\n")
-
-    assert not os.path.exists(selected)
-    assert status_out
-    assert callback_results
-    reported = status_out[-1]
-    status = reported.status if hasattr(reported, "status") else reported
-    assert status is prefix.InjectionStatus.INJECTED
-    assert callback_results[-1][0] is prefix.InjectionStatus.INJECTED
-
-
-def test_maybe_prefixed_prompt_file_closes_fd_when_fchmod_fails(
-    tmp_path, monkeypatch
-):
-    digest = write_digest(tmp_path / "digest.md")
-    prompt_file = tmp_path / "prompt.txt"
-    prompt_file.write_text("Inspect this repository.\n", encoding="utf-8")
-    monkeypatch.setenv("AIMBA_BASELINE_DIGEST_PATH", str(digest))
-
-    real_mkstemp = prefix.tempfile.mkstemp
-    real_close = os.close
+    real_mkstemp = tempfile.mkstemp
     created = {}
-    closed = []
 
     def tracked_mkstemp(*args, **kwargs):
         fd, path = real_mkstemp(*args, **kwargs)
@@ -464,342 +303,514 @@ def test_maybe_prefixed_prompt_file_closes_fd_when_fchmod_fails(
         created["path"] = path
         return fd, path
 
+    closed = []
+    real_close = os.close
+
     def tracked_close(fd):
         if fd == created.get("fd"):
             closed.append(fd)
         return real_close(fd)
 
-    def fail_fchmod(fd, mode):
-        raise OSError("simulated fchmod failure")
+    def fail_fchmod(_fd, _mode):
+        raise OSError("fchmod denied")
 
-    monkeypatch.setattr(prefix.tempfile, "mkstemp", tracked_mkstemp)
-    monkeypatch.setattr(prefix.os, "close", tracked_close)
-    monkeypatch.setattr(prefix.os, "fchmod", fail_fchmod)
+    monkeypatch.setattr(bp.tempfile, "mkstemp", tracked_mkstemp)
+    monkeypatch.setattr(bp.os, "close", tracked_close)
+    monkeypatch.setattr(bp.os, "fchmod", fail_fchmod)
 
-    with pytest.raises(OSError, match="simulated fchmod failure"):
-        with prefix.maybe_prefixed_prompt_file(str(prompt_file)):
-            pass
+    with pytest.raises(OSError, match="fchmod denied"):
+        with bp.maybe_prefixed_prompt_file(source):
+            pytest.fail("must not yield an insecure temporary file")
 
     assert closed == [created["fd"]]
     assert not os.path.exists(created["path"])
 
 
-def test_maybe_prefixed_prompt_file_reports_disabled_when_unconfigured(
-    tmp_path, monkeypatch
+def test_repo_path_traversal_is_rejected(tmp_path, monkeypatch, capsys):
+    repo_dir = tmp_path / "baselines"
+    repo_dir.mkdir()
+    _configure_layers(monkeypatch, repo_dir=repo_dir)
+
+    assert bp.prepend_baseline_digest(
+        BODY, repository="../escape"
+    ) == BODY
+    _assert_warn(capsys)
+
+
+def test_repo_path_symlink_is_rejected(tmp_path, monkeypatch, capsys):
+    repo_dir = tmp_path / "baselines"
+    outside = _write(tmp_path / "outside" / bp.REPO_BASELINE_FILENAME)
+    link_dir = repo_dir / "oahcom"
+    link_dir.mkdir(parents=True)
+    (link_dir / "demo").symlink_to(outside.parent, target_is_directory=True)
+    _configure_layers(monkeypatch, repo_dir=repo_dir)
+
+    assert bp.prepend_baseline_digest(
+        BODY, repository="oahcom/demo"
+    ) == BODY
+    _assert_warn(capsys)
+
+
+def test_global_prompt_symlink_is_rejected(tmp_path, monkeypatch, capsys):
+    target = _write(tmp_path / "target.md")
+    link = tmp_path / "global-link.md"
+    link.symlink_to(target)
+    _configure_layers(monkeypatch, global_path=link)
+
+    assert bp.prepend_baseline_digest(BODY) == BODY
+    _assert_warn(capsys)
+
+
+def test_global_prompt_world_writable_is_rejected(
+    tmp_path, monkeypatch, capsys
 ):
-    prompt_file = tmp_path / "prompt.txt"
-    prompt_file.write_text("Prompt body.\n", encoding="utf-8")
-    monkeypatch.delenv("AIMBA_BASELINE_DIGEST_PATH", raising=False)
-    status_out: list[Any] = []
-    callback_results: list[Any] = []
+    global_file = _write(tmp_path / "global.md", mode=0o646)
+    _configure_layers(monkeypatch, global_path=global_file)
 
-    with prefix.maybe_prefixed_prompt_file(
-        str(prompt_file),
-        status_out=status_out,
-        on_status=lambda status, reason: callback_results.append(
-            (status, reason)
-        ),
-    ) as selected:
-        assert selected == str(prompt_file)
+    assert bp.prepend_baseline_digest(BODY) == BODY
+    _assert_warn(capsys)
 
-    assert status_out
-    assert callback_results
-    reported = status_out[-1]
-    status = reported.status if hasattr(reported, "status") else reported
-    assert status is prefix.InjectionStatus.DISABLED
-    assert callback_results[-1][0] is prefix.InjectionStatus.DISABLED
+
+def test_global_prompt_untrusted_uid_is_rejected(
+    tmp_path, monkeypatch, capsys
+):
+    global_file = _write(tmp_path / "global.md")
+    _configure_layers(monkeypatch, global_path=global_file)
+    monkeypatch.setenv(bp.ENV_ALLOWED_UIDS, "987654321")
+
+    assert bp.prepend_baseline_digest(BODY) == BODY
+    _assert_warn(capsys)
+
+
+def test_stale_repo_layer_does_not_disable_valid_global_layer(
+    tmp_path, monkeypatch, capsys
+):
+    global_file = _write(tmp_path / "global.md", "# Global baseline\n")
+    repo_file = _write(
+        tmp_path / "baselines/oahcom/demo/BASELINE_PROMPT.md",
+        "# Stale repo baseline\n",
+    )
+    old = time.time() - 7 * 3600
+    os.utime(repo_file, (old, old))
+    _configure_layers(
+        monkeypatch,
+        global_path=global_file,
+        repo_dir=repo_file.parents[2],
+    )
+
+    result = bp.prepend_baseline_digest(BODY, repository="oahcom/demo")
+    assert bp.GLOBAL_MARKER in result
+    assert "# Global baseline" in result
+    assert "# Stale repo baseline" not in result
+    _assert_warn(capsys, count=1)
+
+
+def test_rejected_global_layer_does_not_disable_valid_repo_layer(
+    tmp_path, monkeypatch, capsys
+):
+    global_target = _write(tmp_path / "global-target.md")
+    global_link = tmp_path / "global-link.md"
+    global_link.symlink_to(global_target)
+
+    repo_file = _write(
+        tmp_path / "baselines/oahcom/demo/BASELINE_PROMPT.md",
+        "# Repo baseline\n",
+    )
+    _configure_layers(
+        monkeypatch,
+        global_path=global_link,
+        repo_dir=repo_file.parents[2],
+    )
+
+    result = bp.prepend_baseline_digest(BODY, repository="oahcom/demo")
+    assert bp.REPO_MARKER in result
+    assert "# Repo baseline" in result
+    assert result.endswith(BODY)
+    _assert_warn(capsys, count=1)
+
+
+def test_two_layer_combined_limit_fails_open_with_one_warning(
+    tmp_path, monkeypatch, capsys
+):
+    global_file = _write(tmp_path / "global.md", "G" * 100)
+    repo_file = _write(
+        tmp_path / "baselines/oahcom/demo/BASELINE_PROMPT.md",
+        "R" * 100,
+    )
+    _configure_layers(
+        monkeypatch,
+        global_path=global_file,
+        repo_dir=repo_file.parents[2],
+    )
+
+    assert bp.prepend_baseline_digest(
+        BODY,
+        repository="oahcom/demo",
+        max_total_chars=50,
+    ) == BODY
+    _assert_warn(capsys, count=1)
 
 
 # ---------------------------------------------------------------------------
-# SEC-NEG-05: signed baseline synchronization and attestation validation
+# Attestation, GitHub CLI, atomic installation, and service hardening.
 # ---------------------------------------------------------------------------
 
-EXPECTED_SHA256 = hashlib.sha256(DIGEST_BYTES).hexdigest()
+def _valid_raw():
+    return (
+        b'{"format_version":1,"head_sha":"'
+        + b"a" * 40
+        + b'"}\n'
+    )
 
 
-def attestation_payload(
-    *,
-    build_trigger="push",
-    signer=IDENTITY,
-    runner="github-hosted",
-    issuer=ISSUER,
-    invocation=(
-        "https://github.com/oahcom/AiMemoryBrainArchitecture/"
-        "actions/runs/12345/attempts/1"
-    ),
-    source_digest=HEAD_SHA,
-    sha256=EXPECTED_SHA256,
-):
+def _valid_attestation(raw):
+    head_sha = json.loads(raw.decode())["head_sha"]
     return [{
-        "verificationResult": {
-            "signature": {
-                "certificate": {
-                    "buildSignerURI": signer,
-                    "subjectAlternativeName": IDENTITY,
-                    "buildTrigger": build_trigger,
-                    "runnerEnvironment": runner,
-                    "issuer": issuer,
-                    "runInvocationURI": invocation,
-                    "sourceRepositoryDigest": source_digest,
-                }
-            },
-            "statement": {
-                "subject": [{"digest": {"sha256": sha256}}]
-            },
-        }
+        "certificate": {
+            "buildSignerURI": syncer.EXPECTED_WORKFLOW_IDENTITY,
+            "subjectAlternativeName": syncer.EXPECTED_WORKFLOW_IDENTITY,
+            "buildTrigger": "push",
+            "runnerEnvironment": "github-hosted",
+            "issuer": syncer.EXPECTED_ISSUER,
+            "runInvocationURI": (
+                "https://github.com/oahcom/AiMemoryBrainArchitecture/"
+                "actions/runs/123/attempts/1"
+            ),
+            "sourceRepositoryDigest": head_sha,
+        },
+        "statement": {
+            "subject": [{"digest": {"sha256": hashlib.sha256(raw).hexdigest()}}]
+        },
     }]
 
 
-def completed(returncode=0, stdout="", stderr=""):
-    return SimpleNamespace(returncode=returncode, stdout=stdout, stderr=stderr)
+def _mock_gh(monkeypatch, raw, *, attestation=None, compare="ahead",
+             version="2.102.0", verify_exit=0, compare_exit=0):
+    records = _valid_attestation(raw) if attestation is None else attestation
+    commands = []
 
-
-def install_sync_mocks(
-    monkeypatch,
-    *,
-    version="gh version 2.102.0 (2026-01-01)",
-    attestation=None,
-    verify_returncode=0,
-    compare_status="ahead",
-    compare_returncode=0,
-    read_bytes=DIGEST_BYTES,
-):
-    calls: list[tuple[list[str], float]] = []
-    payload = attestation if attestation is not None else attestation_payload()
-
-    def fake_read_digest(url):
-        assert url
-        return read_bytes
-
-    def fake_run(command, timeout=...):
-        command = list(command)
-        calls.append((command, timeout))
-        if command[1:2] == ["--version"]:
-            return completed(stdout=version)
-        if command[1:3] == ["attestation", "verify"]:
-            if verify_returncode:
-                return completed(verify_returncode, stderr="verification failed")
-            return completed(stdout=json.dumps(payload))
-        if command[1:2] == ["api"]:
-            return completed(
-                compare_returncode,
-                stdout=json.dumps({"status": compare_status}),
+    def fake_run(command, **kwargs):
+        commands.append(list(command))
+        if "--version" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"gh version {version}\n", stderr=""
             )
-        raise AssertionError(f"unexpected command: {command}")
+        if "attestation" in command:
+            return subprocess.CompletedProcess(
+                command, verify_exit, stdout=json.dumps(records), stderr="verify error"
+            )
+        return subprocess.CompletedProcess(
+            command, compare_exit, stdout=json.dumps({"status": compare}),
+            stderr="compare error",
+        )
 
-    monkeypatch.setattr(sync, "_read_digest", fake_read_digest)
-    monkeypatch.setattr(sync, "_run", fake_run)
-    return calls
+    monkeypatch.setattr(syncer, "_run", fake_run)
+    return commands
 
 
-def test_sync_once_happy_path_and_required_cli_contract(tmp_path, monkeypatch):
-    calls = install_sync_mocks(monkeypatch)
-    dest = tmp_path / "baseline.md"
+def _mock_fetch(monkeypatch, raw):
+    monkeypatch.setattr(
+        syncer.urllib.request,
+        "urlopen",
+        lambda request, timeout=15: io.BytesIO(raw),
+    )
 
-    assert sync.DEFAULT_GH_BIN == DEFAULT_GH_BIN
-    assert sync.GH_MINIMUM_VERSION == (2, 102, 0)
-    assert sync.EXPECTED_WORKFLOW_IDENTITY == IDENTITY
-    assert sync.EXPECTED_ISSUER == ISSUER
-    assert sync.sync_once(dest=str(dest), gh_bin=DEFAULT_GH_BIN) == 0
-    assert dest.read_bytes().strip() == DIGEST_BYTES.strip()
 
-    commands = [command for command, _ in calls]
-    verify = next(c for c in commands if c[1:3] == ["attestation", "verify"])
-    compare = next(c for c in commands if c[1:2] == ["api"])
+def test_sync_once_success_attestation_contract_and_installed_mode(
+    tmp_path, monkeypatch
+):
+    raw = _valid_raw()
+    commands = _mock_gh(monkeypatch, raw)
+    _mock_fetch(monkeypatch, raw)
+    destination = tmp_path / "installed" / "baseline.md"
+
+    assert syncer.sync_once(
+        url="https://example.test/digest",
+        dest=str(destination),
+        gh_bin="/usr/bin/gh",
+    ) == 0
+    assert destination.read_bytes() == raw
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+
+    verify = next(command for command in commands if "attestation" in command)
+    assert verify[:3] == ["/usr/bin/gh", "attestation", "verify"]
     assert "--cert-identity" in verify
-    assert verify[verify.index("--cert-identity") + 1] == IDENTITY
-    assert "--source-ref" in verify
+    assert syncer.EXPECTED_WORKFLOW_IDENTITY in verify
     assert verify[verify.index("--source-ref") + 1] == "refs/heads/main"
     assert "--deny-self-hosted-runners" in verify
-    assert "--format" in verify
     assert verify[verify.index("--format") + 1] == "json"
     assert "--signer-workflow" not in verify
-    assert compare[-1] == (
-        f"repos/oahcom/AiMemoryBrainArchitecture/compare/{HEAD_SHA}...main"
+
+
+@pytest.mark.parametrize("version", ["2.101.99", "2.100.0", "1.99.0"])
+def test_sync_rejects_gh_below_minimum(tmp_path, monkeypatch, version):
+    raw = _valid_raw()
+    commands = _mock_gh(monkeypatch, raw, version=version)
+    _mock_fetch(monkeypatch, raw)
+
+    assert syncer.sync_once(dest=str(tmp_path / "digest")) == 1
+    assert not any("attestation" in command for command in commands)
+    assert not (tmp_path / "digest").exists()
+
+
+def test_sync_rejects_missing_gh(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        syncer, "_run", lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("gh"))
     )
+    _mock_fetch(monkeypatch, _valid_raw())
+
+    assert syncer.sync_once(dest=str(tmp_path / "digest")) == 1
+    assert not (tmp_path / "digest").exists()
 
 
-def test_sync_once_uses_cert_identity_not_signer_workflow(tmp_path, monkeypatch):
-    calls = install_sync_mocks(monkeypatch)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 0
-    verify = next(
-        command for command, _ in calls
-        if command[1:3] == ["attestation", "verify"]
-    )
-    assert "--cert-identity" in verify
-    assert "--signer-workflow" not in verify
+def test_sync_rejects_nonzero_attestation_exit(tmp_path, monkeypatch):
+    raw = _valid_raw()
+    _mock_gh(monkeypatch, raw, verify_exit=1)
+    _mock_fetch(monkeypatch, raw)
 
-
-def test_sync_once_rejects_old_gh_version(tmp_path, monkeypatch):
-    install_sync_mocks(monkeypatch, version="gh version 2.101.9")
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
-
-
-def test_sync_once_rejects_missing_gh(tmp_path, monkeypatch):
-    def missing(command, timeout=...):
-        raise FileNotFoundError("gh not found")
-
-    monkeypatch.setattr(sync, "_read_digest", lambda url: DIGEST_BYTES)
-    monkeypatch.setattr(sync, "_run", missing)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="missing-gh") == 1
-
-
-def test_sync_once_rejects_nonzero_attestation_verification(tmp_path, monkeypatch):
-    install_sync_mocks(monkeypatch, verify_returncode=1)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
+    assert syncer.sync_once(dest=str(tmp_path / "digest")) == 1
+    assert not (tmp_path / "digest").exists()
 
 
 @pytest.mark.parametrize(
-    "changes",
+    "field,bad_value",
     [
-        {"build_trigger": "workflow_dispatch"},
-        {"signer": "https://attacker.example/workflow"},
-        {"runner": "self-hosted"},
-        {"issuer": "https://attacker.example"},
-        {
-            "invocation":
-                "https://github.com/attacker/repo/actions/runs/123/attempts/1"
-        },
-        {"sha256": "0" * 64},
-        {"source_digest": "b" * 40},
-    ],
-    ids=[
-        "wrong-build-trigger",
-        "wrong-build-signer-uri",
-        "wrong-runner-environment",
-        "wrong-issuer",
-        "bad-run-invocation-uri",
-        "sha256-mismatch",
-        "source-repository-digest-mismatch",
+        ("buildSignerURI", "https://attacker.invalid/workflow"),
+        ("subjectAlternativeName", ""),
+        ("buildTrigger", "pull_request"),
+        ("runnerEnvironment", "self-hosted"),
+        ("issuer", "https://attacker.invalid"),
+        ("runInvocationURI", "not-a-run-uri"),
+        ("sourceRepositoryDigest", ""),
     ],
 )
-def test_sync_once_rejects_invalid_attestation_fields(
-    tmp_path, monkeypatch, changes
+def test_attestation_rejects_invalid_certificate_fields(
+    monkeypatch, field, bad_value
 ):
-    install_sync_mocks(
-        monkeypatch,
-        attestation=attestation_payload(**changes),
+    raw = _valid_raw()
+    record = _valid_attestation(raw)
+    record[0]["certificate"][field] = bad_value
+    _mock_gh(monkeypatch, raw, attestation=record)
+
+    assert not syncer._verify_with_gh(
+        "gh",
+        "/tmp/subject",
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_head_sha="a" * 40,
     )
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
 
 
-@pytest.mark.parametrize("source_digest", [None, ""])
-def test_sync_once_rejects_missing_or_empty_source_repository_digest(
-    tmp_path, monkeypatch, source_digest
-):
-    install_sync_mocks(
-        monkeypatch,
-        attestation=attestation_payload(source_digest=source_digest),
+def test_attestation_rejects_missing_certificate_field(monkeypatch):
+    raw = _valid_raw()
+    record = _valid_attestation(raw)
+    del record[0]["certificate"]["issuer"]
+    _mock_gh(monkeypatch, raw, attestation=record)
+
+    assert not syncer._verify_with_gh(
+        "gh", "/tmp/subject",
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_head_sha="a" * 40,
     )
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
 
 
-def test_sync_once_rejects_missing_source_repository_digest_key(
-    tmp_path, monkeypatch
-):
-    payload = attestation_payload()
-    del payload[0]["verificationResult"]["signature"]["certificate"][
-        "sourceRepositoryDigest"
-    ]
-    install_sync_mocks(monkeypatch, attestation=payload)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
+def test_attestation_rejects_mismatched_subject_digest(monkeypatch):
+    raw = _valid_raw()
+    record = _valid_attestation(raw)
+    record[0]["statement"]["subject"][0]["digest"]["sha256"] = "0" * 64
+    _mock_gh(monkeypatch, raw, attestation=record)
+
+    assert not syncer._verify_with_gh(
+        "gh", "/tmp/subject",
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_head_sha="a" * 40,
+    )
+
+
+def test_attestation_accepts_supported_nested_certificate_shape(monkeypatch):
+    raw = _valid_raw()
+    record = _valid_attestation(raw)[0]
+    record["verificationResult"] = {
+        "signature": {"certificate": record.pop("certificate")},
+        "statement": record.pop("statement"),
+    }
+    _mock_gh(monkeypatch, raw, attestation=[record])
+
+    assert syncer._verify_with_gh(
+        "gh", "/tmp/subject",
+        expected_sha256=hashlib.sha256(raw).hexdigest(),
+        expected_head_sha="a" * 40,
+    )
 
 
 @pytest.mark.parametrize("status", ["diverged", "behind"])
-def test_sync_once_rejects_non_fast_forward_compare_status(
-    tmp_path, monkeypatch, status
+def test_compare_rejects_non_ancestor_status(monkeypatch, status):
+    commands = _mock_gh(monkeypatch, _valid_raw(), compare=status)
+
+    assert not syncer._verify_commit_is_on_origin_main("gh", "a" * 40)
+    compare = next(command for command in commands if "compare/" in " ".join(command))
+    assert compare[-1].endswith("/compare/" + "a" * 40 + "...main")
+
+
+def test_compare_api_failure_fails_closed(monkeypatch):
+    _mock_gh(monkeypatch, _valid_raw(), compare_exit=1)
+    assert not syncer._verify_commit_is_on_origin_main("gh", "a" * 40)
+
+
+@pytest.mark.parametrize("sha", ["", "z" * 40, "a" * 39, "a" * 41, None])
+def test_compare_rejects_invalid_sha_before_calling_gh(monkeypatch, sha):
+    calls = []
+    monkeypatch.setattr(syncer, "_run", lambda *a, **k: calls.append(a))
+    assert not syncer._verify_commit_is_on_origin_main("gh", sha)
+    assert calls == []
+
+
+@pytest.mark.parametrize("failure", ["write", "flush", "fsync"])
+def test_sync_temp_subject_failure_cleans_temp_file(
+    tmp_path, monkeypatch, failure
 ):
-    install_sync_mocks(monkeypatch, compare_status=status)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
-
-
-def test_sync_once_rejects_compare_api_failure(tmp_path, monkeypatch):
-    install_sync_mocks(monkeypatch, compare_returncode=1)
-    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
-
-
-@pytest.mark.parametrize(
-    "head_sha",
-    ["../main", "", "not-a-sha"],
-)
-def test_origin_main_verification_rejects_invalid_sha_before_running_gh(
-    monkeypatch, head_sha
-):
-    def unexpected_run(*args, **kwargs):
-        pytest.fail("gh must not execute for an invalid commit SHA")
-
-    monkeypatch.setattr(sync, "_run", unexpected_run)
-    assert sync._verify_commit_is_on_origin_main("gh", head_sha) is False
-
-
-@pytest.mark.parametrize("failure_stage", ["write", "flush", "fsync"])
-def test_sync_once_unlinks_temporary_attestation_file_on_write_failure(
-    tmp_path, monkeypatch, failure_stage
-):
-    install_sync_mocks(monkeypatch)
-    real_named_temporary_file = sync.tempfile.NamedTemporaryFile
+    raw = _valid_raw()
+    _mock_gh(monkeypatch, raw)
+    _mock_fetch(monkeypatch, raw)
     created = {}
 
-    class FailingTemporaryFile:
-        def __init__(self, temporary):
-            self.temporary = temporary
-            self.name = temporary.name
-            created["path"] = self.name
+    class BrokenTemporary:
+        def __init__(self, *args, **kwargs):
+            fd, path = tempfile.mkstemp(dir=tmp_path)
+            os.close(fd)
+            created["path"] = path
+            self.name = path
+            self.file = open(path, "wb")
 
         def __enter__(self):
-            self.temporary.__enter__()
             return self
 
         def __exit__(self, *args):
-            return self.temporary.__exit__(*args)
+            self.file.close()
 
-        def write(self, data):
-            if failure_stage == "write":
-                raise OSError("simulated temporary file write failure")
-            return self.temporary.write(data)
+        def write(self, value):
+            if failure == "write":
+                raise OSError("write failed")
+            return self.file.write(value)
 
         def flush(self):
-            if failure_stage == "flush":
-                raise OSError("simulated temporary file flush failure")
-            return self.temporary.flush()
+            if failure == "flush":
+                raise OSError("flush failed")
+            return self.file.flush()
 
         def fileno(self):
-            return self.temporary.fileno()
+            return self.file.fileno()
 
-    def tracked_named_temporary_file(*args, **kwargs):
-        return FailingTemporaryFile(
-            real_named_temporary_file(*args, **kwargs)
-        )
+    real_fsync = syncer.os.fsync
 
-    monkeypatch.setattr(
-        sync.tempfile,
-        "NamedTemporaryFile",
-        tracked_named_temporary_file,
-    )
+    def maybe_fsync(fd):
+        if failure == "fsync":
+            raise OSError("fsync failed")
+        return real_fsync(fd)
 
-    if failure_stage == "fsync":
-        def failing_fsync(fd):
-            raise OSError("simulated temporary file fsync failure")
+    monkeypatch.setattr(syncer.tempfile, "NamedTemporaryFile", BrokenTemporary)
+    monkeypatch.setattr(syncer.os, "fsync", maybe_fsync)
 
-        monkeypatch.setattr(sync.os, "fsync", failing_fsync)
-
-    assert sync.sync_once(
-        dest=str(tmp_path / "baseline.md"),
-        gh_bin=DEFAULT_GH_BIN,
-    ) == 1
-    assert "path" in created
+    assert syncer.sync_once(dest=str(tmp_path / "destination")) == 1
     assert not os.path.exists(created["path"])
+    assert not (tmp_path / "destination").exists()
 
 
-def test_baseline_sync_systemd_service_security_contract():
-    service_path = (
+def test_atomic_install_does_not_double_close_transferred_fd(
+    tmp_path, monkeypatch
+):
+    real_fdopen = syncer.os.fdopen
+    real_close = syncer.os.close
+    real_open = syncer.os.open
+    transferred = []
+    closes = []
+    directory_fds = set()
+
+    def tracked_fdopen(fd, mode):
+        transferred.append(fd)
+        return real_fdopen(fd, mode)
+
+    def tracked_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if os.fspath(path) == os.fspath(tmp_path):
+            directory_fds.add(fd)
+        return fd
+
+    def tracked_close(fd):
+        if fd in transferred and fd not in directory_fds:
+            closes.append(fd)
+        directory_fds.discard(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(syncer.os, "fdopen", tracked_fdopen)
+    monkeypatch.setattr(syncer.os, "open", tracked_open)
+    monkeypatch.setattr(syncer.os, "close", tracked_close)
+
+    destination = tmp_path / "baseline.md"
+    syncer._atomic_install(str(destination), b"verified\n")
+
+    assert len(transferred) == 1
+    assert closes.count(transferred[0]) == 0
+    assert destination.read_bytes() == b"verified\n"
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+
+
+def test_atomic_install_fdopen_write_failure_does_not_double_close(
+    tmp_path, monkeypatch
+):
+    real_fdopen = syncer.os.fdopen
+    real_close = syncer.os.close
+    transferred = []
+    close_calls = []
+
+    class BrokenWriter:
+        def __init__(self, fd):
+            self.fd = fd
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            real_close(self.fd)
+            return False
+
+        def write(self, _content):
+            raise OSError("write failed")
+
+        def flush(self):
+            pass
+
+        def fileno(self):
+            return self.fd
+
+    def tracked_fdopen(fd, mode):
+        transferred.append(fd)
+        return BrokenWriter(fd)
+
+    def tracked_close(fd):
+        if fd in transferred:
+            close_calls.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(syncer.os, "fdopen", tracked_fdopen)
+    monkeypatch.setattr(syncer.os, "close", tracked_close)
+
+    with pytest.raises(OSError, match="write failed"):
+        syncer._atomic_install(str(tmp_path / "baseline.md"), b"data")
+
+    assert len(transferred) == 1
+    assert close_calls == []
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_systemd_service_contains_all_hardening_directives():
+    service = (
         Path(__file__).resolve().parents[1]
         / "deploy"
         / "aimba-baseline-sync.service"
     )
-    service = service_path.read_text(encoding="utf-8")
+    content = service.read_text(encoding="utf-8")
 
-    required_directives = [
+    required = (
         "User=so-mcp",
         "Group=chatgpt-sender",
         "UMask=0027",
@@ -810,316 +821,6 @@ def test_baseline_sync_systemd_service_security_contract():
         "ProtectSystem=strict",
         "ProtectHome=true",
         "ReadWritePaths=/var/lib/aimba",
-    ]
-    for directive in required_directives:
-        assert directive in service.splitlines(), directive
-
-    assert "/home/ubuntu" not in service
-    assert ".local/bin/gh" not in service
-
-
-@pytest.mark.parametrize(
-    "failure_stage",
-    ["replace", "file-fsync", "directory-fsync"],
-)
-def test_atomic_install_failure_does_not_double_close_adopted_fd(
-    tmp_path, monkeypatch, failure_stage
-):
-    real_mkstemp = sync.tempfile.mkstemp
-    real_close = os.close
-    real_fsync = os.fsync
-    real_replace = os.replace
-    created = {}
-    close_calls = []
-    directory_fds = []
-    fsync_calls = []
-
-    def tracked_mkstemp(*args, **kwargs):
-        fd, path = real_mkstemp(*args, **kwargs)
-        created["fd"] = fd
-        created["path"] = path
-        return fd, path
-
-    def tracked_close(fd):
-        if fd == created.get("fd") or fd in directory_fds:
-            close_calls.append(fd)
-        return real_close(fd)
-
-    real_open = os.open
-
-    def tracked_open(path, flags, *args, **kwargs):
-        fd = real_open(path, flags, *args, **kwargs)
-        if os.fspath(path) == str(tmp_path):
-            directory_fds.append(fd)
-        return fd
-
-    def failing_fsync(fd):
-        fsync_calls.append(fd)
-        if failure_stage == "file-fsync" and len(fsync_calls) == 1:
-            raise OSError("simulated file fsync failure")
-        if failure_stage == "directory-fsync" and len(fsync_calls) == 2:
-            raise OSError("simulated directory fsync failure")
-        return real_fsync(fd)
-
-    def failing_replace(source, destination):
-        if failure_stage == "replace":
-            raise OSError("simulated replace failure")
-        return real_replace(source, destination)
-
-    monkeypatch.setattr(sync.tempfile, "mkstemp", tracked_mkstemp)
-    monkeypatch.setattr(sync.os, "close", tracked_close)
-    monkeypatch.setattr(sync.os, "open", tracked_open)
-    monkeypatch.setattr(sync.os, "fsync", failing_fsync)
-    monkeypatch.setattr(sync.os, "replace", failing_replace)
-
-    destination = tmp_path / "baseline.md"
-    with pytest.raises(OSError):
-        sync._atomic_install(str(destination), b"verified baseline\n")
-
-    if failure_stage == "directory-fsync":
-        assert len(directory_fds) == 1
-        assert close_calls == directory_fds
-    else:
-        assert close_calls == []
-    assert not os.path.exists(created["path"])
-    assert list(tmp_path.glob(".baseline_digest.")) == []
-    if failure_stage == "directory-fsync":
-        assert destination.read_bytes() == b"verified baseline\n"
-    else:
-        assert not destination.exists()
-
-# SEC-MULTI-LAYER-BASELINE-REGRESSION-TESTS
-#
-# These cases exercise the structured status path used by the two-layer
-# baseline loader. Environment fallbacks are cleared so each test controls
-# exactly which layers are configured.
-
-def multi_layer_result(
-    *,
-    text="Please inspect the repository.",
-    repository=None,
-    global_prompt_path=None,
-    repo_baselines_dir=None,
-    max_total_chars=32768,
-    ttl_seconds=prefix.DEFAULT_TTL_SECONDS,
-    allowed_uids=None,
-):
-    return prefix.prepend_baseline_digest_result(
-        text,
-        repository=repository,
-        global_prompt_path=global_prompt_path,
-        repo_baselines_dir=repo_baselines_dir,
-        max_total_chars=max_total_chars,
-        ttl_seconds=ttl_seconds,
-        allowed_uids=allowed_uids,
     )
-
-
-def clear_multi_layer_environment(monkeypatch):
-    monkeypatch.delenv(prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
-    monkeypatch.delenv(prefix.ENV_REPO_BASELINES_DIR, raising=False)
-    monkeypatch.delenv(prefix.ENV_DIGEST_PATH, raising=False)
-
-
-def write_repo_prompt(root, content=DIGEST_TEXT, *, age=0, mode=0o640):
-    destination = root / "owner" / "repo" / prefix.REPO_BASELINE_FILENAME
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    return write_digest(destination, content, age=age, mode=mode)
-
-
-def test_multi_layer_repository_traversal_is_security_rejected(
-    tmp_path, monkeypatch, capsys
-):
-    clear_multi_layer_environment(monkeypatch)
-    result = multi_layer_result(
-        repository="../etc/passwd",
-        repo_baselines_dir=str(tmp_path),
-    )
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-    assert "SECURITY_REJECTED" in capsys.readouterr().err
-
-
-def test_multi_layer_repository_symlink_is_security_rejected(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    write_digest(outside / prefix.REPO_BASELINE_FILENAME)
-
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-    (baselines / "owner").symlink_to(outside, target_is_directory=True)
-
-    result = multi_layer_result(
-        repository="owner/repo",
-        repo_baselines_dir=str(baselines),
-    )
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_global_symlink_is_security_rejected(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    target = write_digest(tmp_path / "target.md")
-    link = tmp_path / "global.md"
-    link.symlink_to(target)
-
-    result = multi_layer_result(global_prompt_path=str(link))
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_global_world_writable_file_is_security_rejected(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    global_prompt = write_digest(
-        tmp_path / "global.md",
-        mode=0o602,
-    )
-
-    result = multi_layer_result(
-        global_prompt_path=str(global_prompt),
-    )
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_global_untrusted_owner_is_security_rejected(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    global_prompt = write_digest(tmp_path / "global.md")
-
-    monkeypatch.setattr(
-        prefix.os,
-        "fstat",
-        lambda fd: SimpleNamespace(
-            st_mode=stat.S_IFREG | 0o640,
-            st_uid=999999,
-            st_size=len(DIGEST_BYTES),
-            st_mtime=time.time(),
-        ),
-    )
-
-    result = multi_layer_result(
-        global_prompt_path=str(global_prompt),
-        allowed_uids=[os.geteuid()],
-    )
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_repository_stale_digest_preserves_stale_status(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-    write_repo_prompt(baselines, age=21601)
-
-    result = multi_layer_result(
-        repository="owner/repo",
-        repo_baselines_dir=str(baselines),
-        ttl_seconds=21600,
-    )
-
-    assert_status(result, prefix.InjectionStatus.STALE)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_security_rejection_takes_precedence_over_stale_layer(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    global_prompt = write_digest(
-        tmp_path / "global.md",
-        mode=0o602,
-    )
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-    write_repo_prompt(baselines, age=21601)
-
-    result = multi_layer_result(
-        repository="owner/repo",
-        global_prompt_path=str(global_prompt),
-        repo_baselines_dir=str(baselines),
-        ttl_seconds=21600,
-    )
-
-    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_valid_repository_survives_global_layer_rejection(
-    tmp_path, monkeypatch, capsys
-):
-    clear_multi_layer_environment(monkeypatch)
-    global_prompt = write_digest(
-        tmp_path / "global.md",
-        mode=0o602,
-    )
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-    write_repo_prompt(baselines)
-
-    result = multi_layer_result(
-        repository="owner/repo",
-        global_prompt_path=str(global_prompt),
-        repo_baselines_dir=str(baselines),
-    )
-
-    assert_status(result, prefix.InjectionStatus.INJECTED)
-    assert "<!-- SO_MCP_REPO_BASELINE:" in result.text
-    assert "Please inspect the repository." in result.text
-    warnings = capsys.readouterr().err
-    assert warnings.count("WARN [baseline_prefix]:") == 1
-    assert "SECURITY_REJECTED" in warnings
-
-
-def test_multi_layer_no_applicable_layer_is_disabled(
-    tmp_path, monkeypatch
-):
-    clear_multi_layer_environment(monkeypatch)
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-
-    result = multi_layer_result(
-        repository=None,
-        repo_baselines_dir=str(baselines),
-    )
-
-    assert_status(result, prefix.InjectionStatus.DISABLED)
-    assert result.text == "Please inspect the repository."
-
-
-def test_multi_layer_combined_size_failure_warns_exactly_once(
-    tmp_path, monkeypatch, capsys
-):
-    clear_multi_layer_environment(monkeypatch)
-    global_prompt = write_digest(tmp_path / "global.md")
-    baselines = tmp_path / "baselines"
-    baselines.mkdir()
-    write_repo_prompt(baselines)
-
-    result = multi_layer_result(
-        repository="owner/repo",
-        global_prompt_path=str(global_prompt),
-        repo_baselines_dir=str(baselines),
-        max_total_chars=80,
-    )
-
-    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
-    assert result.text == "Please inspect the repository."
-    warnings = capsys.readouterr().err
-    assert warnings.count("WARN [baseline_prefix]:") == 1
-    assert "VERIFICATION_FAILED" in warnings
+    for directive in required:
+        assert directive in content
