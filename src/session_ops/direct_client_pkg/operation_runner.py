@@ -469,11 +469,11 @@ class OperationRunnerMixin:
                     if peek_conv:
                         try:
                             with self._db_lock, self._connect() as conn:
-                                conn.execute(
-                                    "UPDATE chatgpt_session_create_receipts "
-                                    "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
-                                    "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED'",
-                                    (peek_conv, job_id, row["active_attempt_id"]),
+                                self._persist_session_create_receipt_conversation_id(
+                                    conn,
+                                    job_id=job_id,
+                                    attempt_id=row["active_attempt_id"],
+                                    conversation_id=peek_conv,
                                 )
                         except Exception:
                             logger.debug(
@@ -503,6 +503,19 @@ class OperationRunnerMixin:
                         or account not in active
                     ):
                         raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
+                    attempt_id = (
+                        row["active_attempt_id"]
+                        if "active_attempt_id" in row.keys()
+                        else None
+                    )
+                    if attempt_id is not None:
+                        with self._db_lock, self._connect() as conn:
+                            self._persist_session_create_receipt_conversation_id(
+                                conn,
+                                job_id=job_id,
+                                attempt_id=attempt_id,
+                                conversation_id=conversation_id,
+                            )
                 elif terminal_cause == "HTTP_413":
                     raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
                 elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":

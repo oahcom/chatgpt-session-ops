@@ -474,7 +474,7 @@ class JobExecutionMixin:
                 # row under the same current fence instead of leaving it leased.
                 if reconciliation_lease is not None and job is not None and job["status"] == "failed" and bool(job["outcome_unknown"]) and job["operation"] in ("session.create", "work_item.submit.v1"):
                     changed_reconcile = conn.execute(
-                        "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=COALESCE(?,probe_attempts),last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                        "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=COALESCE(?,probe_attempts),last_error=?,lease_holder=NULL,lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? "
                         "WHERE job_id=? AND account_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
                         (reconciliation_attempts, (reconciliation_error or code)[:240], _now(), job_id, reconciliation_lease.account_id, reconciliation_lease.holder, reconciliation_lease.fencing_token),
                     )
@@ -570,7 +570,7 @@ class JobExecutionMixin:
             if reconciliation_lease is not None and outcome_unknown:
                 lease = reconciliation_lease
                 changed_reconcile = conn.execute(
-                    "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=COALESCE(?,probe_attempts),last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                    "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=COALESCE(?,probe_attempts),last_error=?,lease_holder=NULL,lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? "
                     "WHERE job_id=? AND account_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
                     (reconciliation_attempts, (reconciliation_error or code)[:240], fail_at, job_id, lease.account_id, lease.holder, lease.fencing_token),
                 )

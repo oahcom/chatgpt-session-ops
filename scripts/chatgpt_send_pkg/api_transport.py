@@ -428,7 +428,7 @@ class ChatGPTAPITransportMixin:
                 else:
                     time.sleep(self._retry_after(20, body))
         return None, None
-    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None, min_updated_epoch=None):
+    def list_conversations(self, page_size=28, max_pages=100, *, timeout=90, total_timeout=None, connect_timeout=None, read_timeout=None, deadline_monotonic=None, min_updated_epoch=None, lease_guard=None):
         """Fetch visible conversation metadata for this authenticated identity."""
         assert 1 <= page_size <= 100 and 1 <= max_pages <= 1000
         from urllib.parse import urlencode
@@ -462,11 +462,15 @@ class ChatGPTAPITransportMixin:
                 else read_timeout
             )
             query = urlencode({"offset": page * page_size, "limit": page_size, "sort": "updated"})
+            if lease_guard is not None and not lease_guard():
+                return conversations, 0, "stale reconciliation fencing token"
             status, body = self.req(
                 "GET", API_BASE + "/backend-api/conversations?" + query,
                 timeout=req_timeout, total_timeout=req_total_timeout,
                 connect_timeout=req_connect_timeout, read_timeout=req_read_timeout,
             )
+            if lease_guard is not None and not lease_guard():
+                return conversations, 0, "stale reconciliation fencing token"
             if status != 200:
                 return conversations, status, body
             try:
