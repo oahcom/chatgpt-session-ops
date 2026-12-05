@@ -436,7 +436,9 @@ class SessionCreateReconciliationMixin:
             )
             conn.execute("COMMIT")
 
-    def mark_session_create_submitted(self, job_id, account, user_message_id, http_status, *, attempt_id=None):
+    def mark_session_create_submitted(
+        self, job_id, account, user_message_id, http_status, *, attempt_id=None, initial_probe_delay_seconds=0.0
+    ):
         """Persist accepted HTTP response headers; recovery after this is GET-only."""
         if http_status != 200:
             raise SessionOpsError("CONFLICT", "only HTTP 200 is an accepted create checkpoint")
@@ -467,11 +469,17 @@ class SessionCreateReconciliationMixin:
                 "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING' WHERE job_id=? AND status='running'",
                 (job_id,),
             )
+            if initial_probe_delay_seconds and float(initial_probe_delay_seconds) > 0:
+                next_probe_at = self._format_harvest_after(
+                    time.time() + float(initial_probe_delay_seconds)
+                )
+            else:
+                next_probe_at = submitted_at
             conn.execute(
                 "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
                 "(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) "
                 "VALUES(?,?,?, ?,200,'pending',?,?)",
-                (job_id, account, user_message_id, submitted_at, submitted_at, _now()),
+                (job_id, account, user_message_id, submitted_at, next_probe_at, _now()),
             )
             reconciliation = conn.execute(
                 "SELECT account_id,user_message_id,submitted_at,http_status "

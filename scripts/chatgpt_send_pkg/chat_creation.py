@@ -29,6 +29,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             # Allocate the immutable message identity before the POST boundary;
             # callbacks are scoped to the account selected by this rotation step.
             api.last_user_message_id = str(uuid.uuid4())
+            api._defer_sse_drain = bool(work_item_context.get("defer_sse_drain"))
             before_callback = work_item_context.get("before_post")
             submitted_callback = work_item_context.get("on_submitted")
             if callable(before_callback):
@@ -472,7 +473,16 @@ def create_chat_rotating(
                     s["cursor"] = (primary.index(name) + 1) % len(primary)
                 s["unavailable"].pop(name, None)
 
-            st.update(mutate_rotation(mark_submitted))
+            try:
+                st.update(mutate_rotation(mark_submitted))
+            except Exception:
+                drain = getattr(conv, "sse_drain", None)
+                if drain is not None:
+                    drain.close()
+                raise
+            if getattr(conv, "sse_deferred", False) and getattr(conv, "sse_drain", None) is not None:
+                result["sse_drain"] = conv.sse_drain
+                return finish(0, "SSE_DEFERRED", None, name)
             if getattr(conv, "sse_done", False) and getattr(conv, "id", None) and getattr(conv, "reply_text", ""):
                 result["sse_reply_text"] = conv.reply_text
                 result["sse_assistant_message_id"] = getattr(conv, "assistant_message_id", None)

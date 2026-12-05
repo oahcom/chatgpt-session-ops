@@ -1,3 +1,51 @@
+class _DeferredSSEDrain:
+    """Owns an open HTTP 200 SSE response so submit locks can be released before draining to [DONE]."""
+
+    def __init__(self, api, resp, sink, content_encoding, deadline, raw_ctx=None):
+        self._api = api
+        self._resp = resp
+        self._raw_ctx = raw_ctx if raw_ctx is not None else resp
+        self._sink = sink
+        self._content_encoding = content_encoding
+        self._deadline = deadline
+        self._closed = False
+
+    def drain(self):
+        if self._closed:
+            return ""
+        try:
+            try:
+                self._api._read_stream_until_ack(
+                    self._resp, self._sink, deadline=self._deadline, until_done=True
+                )
+            except Exception:
+                pass
+            if self._sink:
+                try:
+                    data = self._api._decompress(
+                        b"".join(self._sink), self._content_encoding
+                    )
+                    text = data.decode("utf-8", "replace")
+                    self._api.last_body = text
+                    return text
+                except Exception:
+                    pass
+            return ""
+        finally:
+            self.close()
+
+    def close(self):
+        if not self._closed:
+            self._closed = True
+            try:
+                if hasattr(self._raw_ctx, "__exit__"):
+                    self._raw_ctx.__exit__(None, None, None)
+                elif hasattr(self._resp, "close"):
+                    self._resp.close()
+            except Exception:
+                pass
+
+
 # Generated Wave 6 implementation module.
 # Executed in the compatibility facade's shared globals.
 
@@ -5,7 +53,7 @@ class ChatGPTAPITransportMixin:
     def req(
         self, method, url, body=None, extra_headers=None, timeout=120,
         total_timeout=None, on_response_headers=None, return_after_headers=False,
-        connect_timeout=None, read_timeout=None,
+        connect_timeout=None, read_timeout=None, defer_sse_drain=False,
     ):
         if self.is_anon:
             if not self.cookie:
@@ -48,8 +96,12 @@ class ChatGPTAPITransportMixin:
         self.last_partial_path = None
         self.last_partial_bytes = 0
         self.last_failure_retry_after = None
+        self._pending_sse_drain = None
         try:
-            with self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout)) as resp:
+            raw_resp = self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout))
+            resp = raw_resp.__enter__() if hasattr(raw_resp, "__enter__") else raw_resp
+            keep_open = False
+            try:
                 if read_timeout is not None:
                     sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
                     if sock is not None:
@@ -67,6 +119,18 @@ class ChatGPTAPITransportMixin:
                         peek_deadline = time.monotonic() + 20.0
                         if total_deadline is not None:
                             peek_deadline = min(peek_deadline, total_deadline)
+                        if defer_sse_drain:
+                            self._pending_sse_drain = _DeferredSSEDrain(
+                                self,
+                                resp,
+                                sink,
+                                resp.headers.get("Content-Encoding"),
+                                peek_deadline,
+                                raw_ctx=raw_resp,
+                            )
+                            keep_open = True
+                            self.last_body = ""
+                            return resp.status, ""
                         try:
                             self._read_stream_until_ack(resp, sink, deadline=peek_deadline, until_done=True)
                         except Exception:
@@ -89,6 +153,12 @@ class ChatGPTAPITransportMixin:
                 text = data.decode("utf-8", "replace")
                 self.last_body = text
                 return resp.status, text
+            finally:
+                if not keep_open:
+                    if hasattr(raw_resp, "__exit__"):
+                        raw_resp.__exit__(None, None, None)
+                    elif hasattr(resp, "close"):
+                        resp.close()
         except urllib.error.HTTPError as e:
             # HTTPError owns the response stream. Snapshot headers, read only
             # the bounded diagnostic body when allowed, and always close it;

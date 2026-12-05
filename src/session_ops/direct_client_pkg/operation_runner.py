@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from .common import *  # noqa: F401,F403
 
 
@@ -140,427 +141,472 @@ class OperationRunnerMixin:
             # Re-check at execution: health can change after enqueue preflight.
             active = self._validate_create_account(requested)
             acct_lock = self._get_account_submit_lock(requested if requested != "auto" else "create_rotation")
-            with acct_lock:
+            job_id = row["job_id"]
+            create_result = {}
+            previous = None
+            exit_code = None
+            lock_timeout_cls = getattr(self._cli, "LockTimeout", None)
+            try:
                 try:
-                    # WorkItem context disables anonymous fallback locally; do
-                    # not mutate process-global environment for other callers.
-                    previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
-                    job_id = row["job_id"]
-                    create_result = {}
-                    import inspect
-                    create_kwargs = {
-                        "result_out": create_result,
-                        "work_item_context": {
-                            "job_id": job_id,
-                            "tenant_id": tenant_id,
-                            "principal_id": principal_id,
-                            "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
-                            ),
-                            "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
-                                job_id, account, message_id, status, attempt_id=row["active_attempt_id"]
-                            ),
-                            "return_after_submitted": True,
-                        },
-                        "account": None if requested == "auto" else requested,
-                    }
-                    supports_primary_pool = (
-                        "primary_pool"
-                        in inspect.signature(
-                            self._cli.create_chat_rotating
-                        ).parameters
-                    )
-                    retry_number = 0
-                    while True:
-                        # For auto, rotate the candidate priority without
-                        # changing the durable attempt identity or allowed set.
-                        base_pool = active
-                        if requested == "auto" and active:
-                            now_epoch = time.time()
-                            non_cooled = [
-                                acct for acct in active
-                                if self._get_harvest_cooldown_until(acct) <= now_epoch
-                            ]
-                            if non_cooled:
-                                base_pool = non_cooled
-                        candidate_pool = base_pool
-                        if requested == "auto" and base_pool and retry_number:
-                            offset = retry_number % len(base_pool)
-                            candidate_pool = base_pool[offset:] + base_pool[:offset]
+                    with acct_lock:
+                        # WorkItem context disables anonymous fallback locally; do
+                        # not mutate process-global environment for other callers.
+                        previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
+                        import inspect
+                        create_kwargs = {
+                            "result_out": create_result,
+                            "work_item_context": {
+                                "job_id": job_id,
+                                "tenant_id": tenant_id,
+                                "principal_id": principal_id,
+                                "before_post": lambda account, message_id: self.mark_session_create_post_started(
+                                    job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
+                                ),
+                                "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
+                                    job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
+                                ),
+                                "return_after_submitted": True,
+                                "defer_sse_drain": True,
+                            },
+                            "account": None if requested == "auto" else requested,
+                        }
+                        supports_primary_pool = (
+                            "primary_pool"
+                            in inspect.signature(
+                                self._cli.create_chat_rotating
+                            ).parameters
+                        )
+                        retry_number = 0
+                        while True:
+                            # For auto, rotate the candidate priority without
+                            # changing the durable attempt identity or allowed set.
+                            base_pool = active
+                            if requested == "auto" and active:
+                                now_epoch = time.time()
+                                non_cooled = [
+                                    acct for acct in active
+                                    if self._get_harvest_cooldown_until(acct) <= now_epoch
+                                ]
+                                if non_cooled:
+                                    base_pool = non_cooled
+                            candidate_pool = base_pool
+                            if requested == "auto" and base_pool and retry_number:
+                                offset = retry_number % len(base_pool)
+                                candidate_pool = base_pool[offset:] + base_pool[:offset]
 
-                        if supports_primary_pool:
-                            create_kwargs["primary_pool"] = candidate_pool
-                            exit_code = self._cli.create_chat_rotating(
-                                prompt_path, **create_kwargs
-                            )
-                        else:
-                            with self._rotation_lock:
-                                previous_pool = self._cli.ROTATION_PRIMARY
-                                self._cli.ROTATION_PRIMARY = candidate_pool
-                                try:
-                                    exit_code = self._cli.create_chat_rotating(
-                                        prompt_path, **create_kwargs
+                            if supports_primary_pool:
+                                create_kwargs["primary_pool"] = candidate_pool
+                                exit_code = self._cli.create_chat_rotating(
+                                    prompt_path, **create_kwargs
+                                )
+                            else:
+                                with self._rotation_lock:
+                                    previous_pool = self._cli.ROTATION_PRIMARY
+                                    self._cli.ROTATION_PRIMARY = candidate_pool
+                                    try:
+                                        exit_code = self._cli.create_chat_rotating(
+                                            prompt_path, **create_kwargs
+                                        )
+                                    finally:
+                                        self._cli.ROTATION_PRIMARY = previous_pool
+
+                            if exit_code != 4:
+                                break
+                            attempts = create_result.get("attempts") or []
+                            last_attempt = attempts[-1] if attempts else {}
+                            failure_status = last_attempt.get("status")
+                            transient = (
+                                last_attempt.get("stage") == "requirements"
+                                and last_attempt.get("submitted") is False
+                                and (
+                                    failure_status == 0
+                                    or (
+                                        type(failure_status) is int
+                                        and failure_status >= 500
                                     )
-                                finally:
-                                    self._cli.ROTATION_PRIMARY = previous_pool
-
-                        if exit_code != 4:
-                            break
-                        attempts = create_result.get("attempts") or []
-                        last_attempt = attempts[-1] if attempts else {}
-                        failure_status = last_attempt.get("status")
-                        transient = (
-                            last_attempt.get("stage") == "requirements"
-                            and last_attempt.get("submitted") is False
-                            and (
-                                failure_status == 0
-                                or (
-                                    type(failure_status) is int
-                                    and failure_status >= 500
                                 )
                             )
-                        )
-                        if (
-                            not transient
-                            or retry_number >= self._pre_submit_transient_retries
-                            or not self._pre_submit_retry_state_allows(
-                                job_id,
-                                attempt_id=row["active_attempt_id"],
-                                require_prepared_receipt=True,
-                            )
+                            if (
+                                not transient
+                                or retry_number >= self._pre_submit_transient_retries
+                                or not self._pre_submit_retry_state_allows(
+                                    job_id,
+                                    attempt_id=row["active_attempt_id"],
+                                    require_prepared_receipt=True,
+                                )
+                            ):
+                                break
+                            retry_number += 1
+                            delay = self._pre_submit_retry_delay(retry_number)
+                            if delay:
+                                self._sleep_fn(delay)
+                except Exception as exc:
+                    if lock_timeout_cls is not None and isinstance(exc, lock_timeout_cls):
+                        # Lock acquisition timed out before any POST could be submitted.
+                        if self._pre_submit_retry_state_allows(
+                            job_id,
+                            attempt_id=row["active_attempt_id"],
+                            require_prepared_receipt=False,
                         ):
-                            break
-                        retry_number += 1
-                        delay = self._pre_submit_retry_delay(retry_number)
-                        if delay:
-                            self._sleep_fn(delay)
-                    if exit_code == 5:
-                        failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
-                        failed_account = failure.get("account")
-                        cooldown_seconds = failure.get("cooldown_seconds")
-                        quarantine_targets = (
-                            (failed_account,) if failed_account in active else active
+                            raise SessionOpsError(
+                                "DEPENDENCY_UNAVAILABLE",
+                                "account submit lock busy before conversation POST; safe to retry",
+                                retryable=True,
+                            ) from exc
+                    raise
+                if exit_code == 5:
+                    failure = getattr(self._cli, "LAST_CREATE_FAILURE", None) or {}
+                    failed_account = failure.get("account")
+                    cooldown_seconds = failure.get("cooldown_seconds")
+                    quarantine_targets = (
+                        (failed_account,) if failed_account in active else active
+                    )
+                    for target in quarantine_targets:
+                        self._quarantine_account(
+                            target,
+                            "requirements HTTP 429 cooldown persistence failed; "
+                            "conversation POST was not submitted",
+                            cooldown_seconds=cooldown_seconds,
                         )
-                        for target in quarantine_targets:
-                            self._quarantine_account(
-                                target,
-                                "requirements HTTP 429 cooldown persistence failed; "
-                                "conversation POST was not submitted",
-                                cooldown_seconds=cooldown_seconds,
+                    raise SessionOpsError(
+                        "RESOURCE_EXHAUSTED",
+                        "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                        "cooldown persistence failed, affected account quarantined, "
+                        "and this job will not retry automatically",
+                        retryable=False,
+                    )
+                if exit_code == 4:
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "ChatGPT requirements could not be obtained before the conversation POST; "
+                        "no remote session create was submitted",
+                        retryable=True,
+                    )
+                conversation_id = create_result.get("conversation_id")
+                account = create_result.get("account")
+                terminal_cause = create_result.get("terminal_cause")
+                outcomes = create_result.get("outcomes") or {}
+                for failed_account in active:
+                    if outcomes.get(failed_account) == 401:
+                        self._mark_account_auth_unavailable(
+                            failed_account,
+                            "ChatGPT session.create upstream HTTP 401; credentials rejected",
+                        )
+                sse_drain = create_result.pop("sse_drain", None)
+                if terminal_cause == "SSE_DEFERRED" and sse_drain is not None:
+                    sse_text = sse_drain.drain()
+                    sse_drain = None
+                    peek_conv = self._cli._extract_conversation_id_from_sse(sse_text)
+                    sse_reply, sse_complete, _sse_detail = self._cli.ChatGPTAPI.extract_reply_sse_checked(sse_text)
+                    if peek_conv and sse_complete and isinstance(sse_reply, str) and sse_reply.strip():
+                        conversation_id = peek_conv
+                        create_result["conversation_id"] = peek_conv
+                        create_result["sse_reply_text"] = sse_reply
+                        create_result["sse_assistant_message_id"] = self._cli._extract_assistant_message_id_from_sse(sse_text)
+                        terminal_cause = "SSE_DONE"
+                    else:
+                        conversation_id = peek_conv
+                        terminal_cause = "RECONCILE_PENDING"
+                if terminal_cause == "SSE_DONE":
+                    sse_conv = (
+                        str(conversation_id).lower()
+                        if re.fullmatch(
+                            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                            str(conversation_id or ""),
+                            re.IGNORECASE,
+                        )
+                        else None
+                    )
+                    sse_reply = create_result.get("sse_reply_text")
+                    if (
+                        sse_conv
+                        and sse_conv != previous
+                        and account in active
+                        and isinstance(sse_reply, str)
+                        and sse_reply.strip()
+                    ):
+                        try:
+                            import hashlib as _hashlib
+                            api_arch = self._cli.ChatGPTAPI(account=account)
+                            archive_key = _hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32]
+                            prompt_label = os.path.basename(os.fspath(prompt_path)) if prompt_path else "prompt.txt"
+                            archive_path = api_arch.save_reply(
+                                sse_conv, prompt_label, sse_reply, archive_key=archive_key
                             )
-                        raise SessionOpsError(
-                            "RESOURCE_EXHAUSTED",
-                            "ChatGPT requirements returned HTTP 429 before conversation POST; "
-                            "cooldown persistence failed, affected account quarantined, "
-                            "and this job will not retry automatically",
-                            retryable=False,
+                            raw_arch = Path(archive_path).read_bytes()
+                            if not raw_arch:
+                                raise ValueError("empty archive")
+                            archive_sha256 = _hashlib.sha256(raw_arch).hexdigest()
+                            archive_size = len(raw_arch)
+                            sse_result = {
+                                "conversation_id": sse_conv,
+                                "account": account,
+                                "response_chars": len(sse_reply),
+                                "reply_state": "captured",
+                                "reply_source": "sse_done",
+                                "archive_path": str(archive_path),
+                                "archive_sha256": archive_sha256,
+                                "archive_size": archive_size,
+                            }
+                            raw_asst_mid = create_result.get("sse_assistant_message_id")
+                            sse_asst_mid = (
+                                str(raw_asst_mid).lower()
+                                if isinstance(raw_asst_mid, str)
+                                and re.fullmatch(
+                                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                                    raw_asst_mid,
+                                    re.IGNORECASE,
+                                )
+                                else f"sse-create-{job_id}"
+                            )
+                            attempt_id = row["active_attempt_id"]
+                            with self._db_lock, self._connect() as conn:
+                                conn.execute("BEGIN IMMEDIATE")
+                                try:
+                                    current_job = conn.execute(
+                                        "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                                        (job_id,),
+                                    ).fetchone()
+                                    if (
+                                        current_job is None
+                                        or current_job["status"] != "running"
+                                        or current_job["active_attempt_id"] != attempt_id
+                                    ):
+                                        raise ValueError("job not running or active_attempt_id changed")
+                                    cur_rcpt = conn.execute(
+                                        "SELECT state,account,user_message_id,submitted_at,http_status "
+                                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                                        (job_id, attempt_id),
+                                    ).fetchone()
+                                    if (
+                                        cur_rcpt is None
+                                        or cur_rcpt["state"] != "SUBMITTED"
+                                        or cur_rcpt["account"] != account
+                                        or cur_rcpt["http_status"] != 200
+                                    ):
+                                        raise ValueError("receipt not in SUBMITTED state")
+                                    upd = conn.execute(
+                                        "UPDATE chatgpt_session_create_receipts "
+                                        "SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? "
+                                        "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED' AND account=? AND http_status=200",
+                                        (sse_conv, str(archive_path), archive_sha256, archive_size, job_id, attempt_id, account),
+                                    )
+                                    if upd.rowcount != 1:
+                                        raise ValueError("receipt update raced")
+                                    owner = conn.execute(
+                                        "SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?",
+                                        (sse_conv,),
+                                    ).fetchone()
+                                    if owner and (owner["tenant_id"] != tenant_id or owner["principal_id"] != principal_id or owner["account"] != account):
+                                        raise ValueError("ownership conflict")
+                                    term_at = _now()
+                                    conn.execute(
+                                        "INSERT OR IGNORE INTO chatgpt_session_owners(conversation_id,tenant_id,principal_id,account,created_at) VALUES(?,?,?,?,?)",
+                                        (sse_conv, tenant_id, principal_id, account, term_at),
+                                    )
+                                    link_outcome = self._auto_link_work_item_locked(
+                                        conn, current_job=current_job, conversation_id=sse_conv, linked_at=term_at
+                                    )
+                                    if link_outcome is not None:
+                                        sse_result["work_item_link"] = link_outcome
+                                    self._upsert_conversation_snapshot_in_conn(
+                                        conn,
+                                        conversation_id=sse_conv,
+                                        tenant_id=tenant_id,
+                                        principal_id=principal_id,
+                                        account=account,
+                                        messages=[{
+                                            "message_id": sse_asst_mid,
+                                            "role": "assistant",
+                                            "content": sse_reply,
+                                            "created_at": term_at,
+                                        }],
+                                        complete=True,
+                                        source="session_create_sse_done",
+                                        source_job_id=job_id,
+                                        captured_at=term_at,
+                                    )
+                                    job_upd = conn.execute(
+                                        "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
+                                        "WHERE job_id=? AND status='running' AND active_attempt_id=?",
+                                        (sse_conv, account, json.dumps(sse_result), term_at, job_id, attempt_id),
+                                    )
+                                    if job_upd.rowcount != 1:
+                                        raise ValueError("job update raced")
+                                    conn.execute(
+                                        "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                                        "WHERE job_id=? AND state IN ('pending','leased')",
+                                        (term_at, job_id),
+                                    )
+                                    conn.execute("COMMIT")
+                                except Exception:
+                                    conn.rollback()
+                                    raise
+                            sse_result["_terminalized"] = True
+                            if prompt_path:
+                                self._cleanup_prompt_file(prompt_path)
+                            self._notify_events_dispatcher()
+                            self._notify_job_waiters()
+                            return sse_result
+                        except Exception:
+                            logger.warning(
+                                "chatgpt_create_sse_done_finalize_fallback job_id=%s conv_id=%s",
+                                job_id,
+                                sse_conv,
+                                exc_info=True,
+                            )
+                    terminal_cause = "RECONCILE_PENDING"
+                if terminal_cause == "RECONCILE_PENDING":
+                    peek_conv = (
+                        str(conversation_id).lower()
+                        if re.fullmatch(
+                            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                            str(conversation_id or ""),
+                            re.IGNORECASE,
                         )
-                    if exit_code == 4:
-                        raise SessionOpsError(
-                            "DEPENDENCY_UNAVAILABLE",
-                            "ChatGPT requirements could not be obtained before the conversation POST; "
-                            "no remote session create was submitted",
-                            retryable=True,
-                        )
-                    conversation_id = create_result.get("conversation_id")
-                    account = create_result.get("account")
-                    terminal_cause = create_result.get("terminal_cause")
-                    outcomes = create_result.get("outcomes") or {}
+                        else None
+                    )
+                    if peek_conv:
+                        try:
+                            with self._db_lock, self._connect() as conn:
+                                conn.execute(
+                                    "UPDATE chatgpt_session_create_receipts "
+                                    "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
+                                    "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED'",
+                                    (peek_conv, job_id, row["active_attempt_id"]),
+                                )
+                        except Exception:
+                            logger.debug(
+                                "chatgpt_create_peek_conv_persist_skipped job_id=%s",
+                                job_id,
+                                exc_info=True,
+                            )
+                    try:
+                        with self._db_lock, self._connect() as conn:
+                            conn.execute(
+                                "UPDATE chatgpt_job_reconciliations SET next_probe_at=?, updated_at=? "
+                                "WHERE job_id=? AND state='pending'",
+                                (_now(), _now(), job_id),
+                            )
+                    except Exception:
+                        logger.debug("chatgpt_create_reconcile_probe_reset_skipped job_id=%s", job_id, exc_info=True)
+                    return {
+                        "_reconcile_pending": True,
+                        "user_message_id": None,
+                        "http_status": 200,
+                        "conversation_id": peek_conv,
+                    }
+                if terminal_cause == "SUCCESS":
+                    if (
+                        not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
+                        or conversation_id == previous
+                        or account not in active
+                    ):
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
+                elif terminal_cause == "HTTP_413":
+                    raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
+                elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":
+                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no eligible account provided the required thinking model")
+                elif terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED") or exit_code == 1:
+                    attempted_statuses = [outcomes.get(name) for name in active]
+                    state = self._cli.load_rotation()
+                    unavailable = state.get("unavailable", {})
                     for failed_account in active:
-                        if outcomes.get(failed_account) == 401:
+                        failure_reason = str(unavailable.get(failed_account, {}).get("reason", ""))
+                        if outcomes.get(failed_account) is None and "401" in failure_reason:
                             self._mark_account_auth_unavailable(
                                 failed_account,
                                 "ChatGPT session.create upstream HTTP 401; credentials rejected",
                             )
-                    if terminal_cause == "SSE_DONE":
-                        sse_conv = (
-                            str(conversation_id).lower()
-                            if re.fullmatch(
-                                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                                str(conversation_id or ""),
-                                re.IGNORECASE,
-                            )
-                            else None
-                        )
-                        sse_reply = create_result.get("sse_reply_text")
-                        if (
-                            sse_conv
-                            and sse_conv != previous
-                            and account in active
-                            and isinstance(sse_reply, str)
-                            and sse_reply.strip()
-                        ):
-                            try:
-                                import hashlib as _hashlib
-                                api_arch = self._cli.ChatGPTAPI(account=account)
-                                archive_key = _hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32]
-                                prompt_label = os.path.basename(os.fspath(prompt_path)) if prompt_path else "prompt.txt"
-                                archive_path = api_arch.save_reply(
-                                    sse_conv, prompt_label, sse_reply, archive_key=archive_key
-                                )
-                                raw_arch = Path(archive_path).read_bytes()
-                                if not raw_arch:
-                                    raise ValueError("empty archive")
-                                archive_sha256 = _hashlib.sha256(raw_arch).hexdigest()
-                                archive_size = len(raw_arch)
-                                sse_result = {
-                                    "conversation_id": sse_conv,
-                                    "account": account,
-                                    "response_chars": len(sse_reply),
-                                    "reply_state": "captured",
-                                    "reply_source": "sse_done",
-                                    "archive_path": str(archive_path),
-                                    "archive_sha256": archive_sha256,
-                                    "archive_size": archive_size,
-                                }
-                                raw_asst_mid = create_result.get("sse_assistant_message_id")
-                                sse_asst_mid = (
-                                    str(raw_asst_mid).lower()
-                                    if isinstance(raw_asst_mid, str)
-                                    and re.fullmatch(
-                                        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                                        raw_asst_mid,
-                                        re.IGNORECASE,
-                                    )
-                                    else f"sse-create-{job_id}"
-                                )
-                                attempt_id = row["active_attempt_id"]
-                                with self._db_lock, self._connect() as conn:
-                                    conn.execute("BEGIN IMMEDIATE")
-                                    try:
-                                        current_job = conn.execute(
-                                            "SELECT * FROM chatgpt_jobs WHERE job_id=?",
-                                            (job_id,),
-                                        ).fetchone()
-                                        if (
-                                            current_job is None
-                                            or current_job["status"] != "running"
-                                            or current_job["active_attempt_id"] != attempt_id
-                                        ):
-                                            raise ValueError("job not running or active_attempt_id changed")
-                                        cur_rcpt = conn.execute(
-                                            "SELECT state,account,user_message_id,submitted_at,http_status "
-                                            "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
-                                            (job_id, attempt_id),
-                                        ).fetchone()
-                                        if (
-                                            cur_rcpt is None
-                                            or cur_rcpt["state"] != "SUBMITTED"
-                                            or cur_rcpt["account"] != account
-                                            or cur_rcpt["http_status"] != 200
-                                        ):
-                                            raise ValueError("receipt not in SUBMITTED state")
-                                        upd = conn.execute(
-                                            "UPDATE chatgpt_session_create_receipts "
-                                            "SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? "
-                                            "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED' AND account=? AND http_status=200",
-                                            (sse_conv, str(archive_path), archive_sha256, archive_size, job_id, attempt_id, account),
-                                        )
-                                        if upd.rowcount != 1:
-                                            raise ValueError("receipt update raced")
-                                        owner = conn.execute(
-                                            "SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?",
-                                            (sse_conv,),
-                                        ).fetchone()
-                                        if owner and (owner["tenant_id"] != tenant_id or owner["principal_id"] != principal_id or owner["account"] != account):
-                                            raise ValueError("ownership conflict")
-                                        term_at = _now()
-                                        conn.execute(
-                                            "INSERT OR IGNORE INTO chatgpt_session_owners(conversation_id,tenant_id,principal_id,account,created_at) VALUES(?,?,?,?,?)",
-                                            (sse_conv, tenant_id, principal_id, account, term_at),
-                                        )
-                                        link_outcome = self._auto_link_work_item_locked(
-                                            conn, current_job=current_job, conversation_id=sse_conv, linked_at=term_at
-                                        )
-                                        if link_outcome is not None:
-                                            sse_result["work_item_link"] = link_outcome
-                                        self._upsert_conversation_snapshot_in_conn(
-                                            conn,
-                                            conversation_id=sse_conv,
-                                            tenant_id=tenant_id,
-                                            principal_id=principal_id,
-                                            account=account,
-                                            messages=[{
-                                                "message_id": sse_asst_mid,
-                                                "role": "assistant",
-                                                "content": sse_reply,
-                                                "created_at": term_at,
-                                            }],
-                                            complete=True,
-                                            source="session_create_sse_done",
-                                            source_job_id=job_id,
-                                            captured_at=term_at,
-                                        )
-                                        job_upd = conn.execute(
-                                            "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
-                                            "WHERE job_id=? AND status='running' AND active_attempt_id=?",
-                                            (sse_conv, account, json.dumps(sse_result), term_at, job_id, attempt_id),
-                                        )
-                                        if job_upd.rowcount != 1:
-                                            raise ValueError("job update raced")
-                                        conn.execute(
-                                            "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
-                                            "WHERE job_id=? AND state IN ('pending','leased')",
-                                            (term_at, job_id),
-                                        )
-                                        conn.execute("COMMIT")
-                                    except Exception:
-                                        conn.rollback()
-                                        raise
-                                sse_result["_terminalized"] = True
-                                if prompt_path:
-                                    self._cleanup_prompt_file(prompt_path)
-                                self._notify_events_dispatcher()
-                                self._notify_job_waiters()
-                                return sse_result
-                            except Exception:
-                                logger.warning(
-                                    "chatgpt_create_sse_done_finalize_fallback job_id=%s conv_id=%s",
-                                    job_id,
-                                    sse_conv,
-                                    exc_info=True,
-                                )
-                        terminal_cause = "RECONCILE_PENDING"
-                    if terminal_cause == "RECONCILE_PENDING":
-                        peek_conv = (
-                            str(conversation_id).lower()
-                            if re.fullmatch(
-                                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                                str(conversation_id or ""),
-                                re.IGNORECASE,
-                            )
-                            else None
-                        )
-                        if peek_conv:
-                            try:
-                                with self._db_lock, self._connect() as conn:
-                                    conn.execute(
-                                        "UPDATE chatgpt_session_create_receipts "
-                                        "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
-                                        "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED'",
-                                        (peek_conv, job_id, row["active_attempt_id"]),
-                                    )
-                            except Exception:
-                                logger.debug(
-                                    "chatgpt_create_peek_conv_persist_skipped job_id=%s",
-                                    job_id,
-                                    exc_info=True,
-                                )
-                        return {
-                            "_reconcile_pending": True,
-                            "user_message_id": None,
-                            "http_status": 200,
-                            "conversation_id": peek_conv,
-                        }
-                    if terminal_cause == "SUCCESS":
-                        if (
-                            not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
-                            or conversation_id == previous
-                            or account not in active
-                        ):
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
-                    elif terminal_cause == "HTTP_413":
-                        raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
-                    elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":
-                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no eligible account provided the required thinking model")
-                    elif terminal_cause in ("ALL_ACCOUNTS_FAILED", "ANON_FALLBACK_BLOCKED") or exit_code == 1:
-                        attempted_statuses = [outcomes.get(name) for name in active]
-                        state = self._cli.load_rotation()
-                        unavailable = state.get("unavailable", {})
-                        for failed_account in active:
-                            failure_reason = str(unavailable.get(failed_account, {}).get("reason", ""))
-                            if outcomes.get(failed_account) is None and "401" in failure_reason:
-                                self._mark_account_auth_unavailable(
-                                    failed_account,
-                                    "ChatGPT session.create upstream HTTP 401; credentials rejected",
-                                )
-                        result_attempts = (
-                            create_result.get("attempts", [])
-                            if isinstance(create_result, dict)
-                            else []
-                        )
-                        strict_preflight_403 = bool(result_attempts) and all(
-                            isinstance(attempt, dict)
-                            and attempt.get("status") == 403
-                            and attempt.get("submitted") is False
-                            and attempt.get("failure_kind") == "REQUIREMENTS_PREFLIGHT_403"
-                            and attempt.get("stage") == "requirements"
-                            for attempt in result_attempts
-                        )
-                        if requested != "auto":
-                            status = outcomes.get(requested)
-                            reason = str(unavailable.get(requested, {}).get("reason", ""))
-                            if status == 429 or (status is None and "429" in reason):
-                                raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
-                            if status == 401 or (status is None and "401" in reason):
-                                raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
-                            if status == 403 and strict_preflight_403:
-                                raise SessionOpsError(
-                                    "DEPENDENCY_UNAVAILABLE",
-                                    "ChatGPT requirements preflight rejected the pinned account before conversation POST",
-                                    retryable=True,
-                                )
-                            if status == 403 or (status is None and "403" in reason):
-                                raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
-                            if (isinstance(status, int) and status >= 500) or "requirements" in reason or "HTTP 5" in reason:
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
-                        if attempted_statuses and all(status == 429 for status in attempted_statuses):
-                            raise SessionOpsError(
-                                "RESOURCE_EXHAUSTED",
-                                "all eligible ChatGPT accounts were rate-limited before conversation POST",
-                                retryable=True,
-                            )
-                        if attempted_statuses and all(status == 401 for status in attempted_statuses):
-                            raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
-                        # A 403 is retryable only when the CLI explicitly
-                        # classified every attempted 403 as a requirements
-                        # preflight rejection before conversation POST.
-                        # Generic account 403s remain permission failures.
-                        strict_preflight_403 = strict_preflight_403 and all(
-                            status == 403
-                            for status in attempted_statuses
-                            if status is not None
-                        )
-                        if strict_preflight_403:
+                    result_attempts = (
+                        create_result.get("attempts", [])
+                        if isinstance(create_result, dict)
+                        else []
+                    )
+                    strict_preflight_403 = bool(result_attempts) and all(
+                        isinstance(attempt, dict)
+                        and attempt.get("status") == 403
+                        and attempt.get("submitted") is False
+                        and attempt.get("failure_kind") == "REQUIREMENTS_PREFLIGHT_403"
+                        and attempt.get("stage") == "requirements"
+                        for attempt in result_attempts
+                    )
+                    if requested != "auto":
+                        status = outcomes.get(requested)
+                        reason = str(unavailable.get(requested, {}).get("reason", ""))
+                        if status == 429 or (status is None and "429" in reason):
+                            raise SessionOpsError("RESOURCE_EXHAUSTED", "explicit account is rate limited and has been cooled down", retryable=True)
+                        if status == 401 or (status is None and "401" in reason):
+                            raise SessionOpsError("UNAUTHENTICATED", "explicit account credentials are rejected")
+                        if status == 403 and strict_preflight_403:
                             raise SessionOpsError(
                                 "DEPENDENCY_UNAVAILABLE",
-                                "ChatGPT requirements preflight rejected all eligible accounts before conversation POST",
+                                "ChatGPT requirements preflight rejected the pinned account before conversation POST",
                                 retryable=True,
                             )
-                        if any(status == 403 for status in attempted_statuses):
-                            raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
-                        if any(isinstance(status, int) and status >= 500 for status in attempted_statuses):
+                        if status == 403 or (status is None and "403" in reason):
+                            raise SessionOpsError("PERMISSION_DENIED", "explicit account is blocked by upstream policy")
+                        if (isinstance(status, int) and status >= 500) or "requirements" in reason or "HTTP 5" in reason:
                             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
-                        reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
-                        if active and all("429" in reason for reason in reasons):
-                            raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
-                        if active and all("401" in reason for reason in reasons):
-                            raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
-                        if any("403" in reason for reason in reasons):
-                            raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
-                        if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
-                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                    if attempted_statuses and all(status == 429 for status in attempted_statuses):
                         raise SessionOpsError(
-                            "DEPENDENCY_UNAVAILABLE",
-                            "all account attempts failed before an accepted conversation POST; safe to retry after recovery",
+                            "RESOURCE_EXHAUSTED",
+                            "all eligible ChatGPT accounts were rate-limited before conversation POST",
                             retryable=True,
                         )
-                    elif terminal_cause == "OUTCOME_UNKNOWN" or exit_code == 2:
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
-                    else:
-                        # Compatibility fallback for older CLI adapters that
-                        # only return the integer code and rotation state.
-                        state = self._cli.load_rotation()
-                        last = state.get("last") or {}
-                        if exit_code == 0:
-                            conversation_id = conversation_id or last.get("conv_id")
-                            account = account or last.get("account")
-                        if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified result; do not retry")
-                    if not conversation_id or conversation_id == previous or account not in active:
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified new conversation; do not retry")
-                finally:
-                    pass
+                    if attempted_statuses and all(status == 401 for status in attempted_statuses):
+                        raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                    # A 403 is retryable only when the CLI explicitly
+                    # classified every attempted 403 as a requirements
+                    # preflight rejection before conversation POST.
+                    # Generic account 403s remain permission failures.
+                    strict_preflight_403 = strict_preflight_403 and all(
+                        status == 403
+                        for status in attempted_statuses
+                        if status is not None
+                    )
+                    if strict_preflight_403:
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "ChatGPT requirements preflight rejected all eligible accounts before conversation POST",
+                            retryable=True,
+                        )
+                    if any(status == 403 for status in attempted_statuses):
+                        raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                    if any(isinstance(status, int) and status >= 500 for status in attempted_statuses):
+                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                    reasons = [str(unavailable.get(name, {}).get("reason", "")) for name in active]
+                    if active and all("429" in reason for reason in reasons):
+                        raise SessionOpsError("RESOURCE_EXHAUSTED", "all active accounts are rate limited and have been cooled down", retryable=True)
+                    if active and all("401" in reason for reason in reasons):
+                        raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
+                    if any("403" in reason for reason in reasons):
+                        raise SessionOpsError("PERMISSION_DENIED", "active accounts are blocked by upstream policy")
+                    if any("requirements" in reason or "HTTP 5" in reason for reason in reasons):
+                        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "ChatGPT requirements preflight failed before conversation POST", retryable=True)
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "all account attempts failed before an accepted conversation POST; safe to retry after recovery",
+                        retryable=True,
+                    )
+                elif terminal_cause == "OUTCOME_UNKNOWN" or exit_code == 2:
+                    raise SessionOpsError("OUTCOME_UNKNOWN", "session create may have reached ChatGPT but did not produce a uniquely verified result; do not retry")
+                else:
+                    # Compatibility fallback for older CLI adapters that
+                    # only return the integer code and rotation state.
+                    state = self._cli.load_rotation()
+                    last = state.get("last") or {}
+                    if exit_code == 0:
+                        conversation_id = conversation_id or last.get("conv_id")
+                        account = account or last.get("account")
+                    if exit_code != 0 or not conversation_id or conversation_id == previous or account not in active:
+                        raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified result; do not retry")
+                if not conversation_id or conversation_id == previous or account not in active:
+                    raise SessionOpsError("OUTCOME_UNKNOWN", "session create returned without a uniquely verified new conversation; do not retry")
+            finally:
+                leftover_drain = create_result.pop("sse_drain", None)
+                if leftover_drain is not None:
+                    leftover_drain.close()
             return self._reconcile_session_create(row, conversation_id=conversation_id)
 
         conversation_id = row["conversation_id"]
@@ -582,7 +628,28 @@ class OperationRunnerMixin:
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
         send_job_id = row["job_id"] if "job_id" in row.keys() else None
-        with conv_lock, acct_lock:
+        lock_timeout_cls = getattr(self._cli, "LockTimeout", None)
+        @contextmanager
+        def _retryable_submit_lock(lock):
+            try:
+                lock.__enter__()
+            except Exception as exc:
+                if lock_timeout_cls is not None and isinstance(exc, lock_timeout_cls):
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "account submit lock busy before conversation POST; safe to retry",
+                        retryable=True,
+                    ) from exc
+                raise
+            try:
+                yield
+            except BaseException as exc:
+                if not lock.__exit__(type(exc), exc, exc.__traceback__):
+                    raise
+            else:
+                lock.__exit__(None, None, None)
+
+        with conv_lock, _retryable_submit_lock(acct_lock):
             local_tail_id = None
             if self.enable_async_harvest:
                 try:
