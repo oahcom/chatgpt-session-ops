@@ -15,7 +15,7 @@ def _iso_offset(seconds: float) -> str:
     ).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _make_raw_mapping(messages: list[tuple[str, str, str]]) -> str:
+def _make_raw_mapping(messages: list[tuple[str, str, str]], *, base_ts: float = 1700000000.0) -> str:
     mapping = {}
     for idx, (mid, role, text) in enumerate(messages):
         node = {
@@ -26,7 +26,7 @@ def _make_raw_mapping(messages: list[tuple[str, str, str]]) -> str:
                 "content": {"parts": [text]},
                 "status": "finished_successfully",
                 "end_turn": True,
-                "create_time": 1700000000.0 + idx,
+                "create_time": base_ts + idx,
             },
         }
         mapping[mid] = node
@@ -85,10 +85,11 @@ class TestPRBReadIsolationAndStallDiagnostics(ClientTestCase):
         self._seed_owner(worker, conv_id, "acct1")
         self._seed_running_harvest_job(worker, job_id, conv_id, "acct1")
 
+        base_ts = float(int(time.time())) + 10.0
         raw = _make_raw_mapping([
             ("u1", "user", "hello"),
             ("a1", "assistant", "worker harvested reply " + ("漢" * 100)),
-        ])
+        ], base_ts=base_ts)
         fake_api = MagicMock()
         fake_api.live_tail_once.return_value = ("", raw, 200, "")
 
@@ -112,7 +113,7 @@ class TestPRBReadIsolationAndStallDiagnostics(ClientTestCase):
             )
 
         self.assertEqual(len(page["messages"]), 1)
-        self.assertEqual(page["messages"][0]["message_id"], "1700000001.0")
+        self.assertEqual(page["messages"][0]["message_id"], str(base_ts + 1.0))
         self.assertIn("worker harvested reply", page["messages"][0]["content"])
         self.assertTrue(page["complete"])
 

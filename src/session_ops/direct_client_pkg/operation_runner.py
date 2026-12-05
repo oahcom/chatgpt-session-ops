@@ -272,6 +272,155 @@ class OperationRunnerMixin:
                                 failed_account,
                                 "ChatGPT session.create upstream HTTP 401; credentials rejected",
                             )
+                    if terminal_cause == "SSE_DONE":
+                        sse_conv = (
+                            str(conversation_id).lower()
+                            if re.fullmatch(
+                                r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                                str(conversation_id or ""),
+                                re.IGNORECASE,
+                            )
+                            else None
+                        )
+                        sse_reply = create_result.get("sse_reply_text")
+                        if (
+                            sse_conv
+                            and sse_conv != previous
+                            and account in active
+                            and isinstance(sse_reply, str)
+                            and sse_reply.strip()
+                        ):
+                            try:
+                                import hashlib as _hashlib
+                                api_arch = self._cli.ChatGPTAPI(account=account)
+                                archive_key = _hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32]
+                                prompt_label = os.path.basename(os.fspath(prompt_path)) if prompt_path else "prompt.txt"
+                                archive_path = api_arch.save_reply(
+                                    sse_conv, prompt_label, sse_reply, archive_key=archive_key
+                                )
+                                raw_arch = Path(archive_path).read_bytes()
+                                if not raw_arch:
+                                    raise ValueError("empty archive")
+                                archive_sha256 = _hashlib.sha256(raw_arch).hexdigest()
+                                archive_size = len(raw_arch)
+                                sse_result = {
+                                    "conversation_id": sse_conv,
+                                    "account": account,
+                                    "response_chars": len(sse_reply),
+                                    "reply_state": "captured",
+                                    "reply_source": "sse_done",
+                                    "archive_path": str(archive_path),
+                                    "archive_sha256": archive_sha256,
+                                    "archive_size": archive_size,
+                                }
+                                raw_asst_mid = create_result.get("sse_assistant_message_id")
+                                sse_asst_mid = (
+                                    str(raw_asst_mid).lower()
+                                    if isinstance(raw_asst_mid, str)
+                                    and re.fullmatch(
+                                        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                                        raw_asst_mid,
+                                        re.IGNORECASE,
+                                    )
+                                    else f"sse-create-{job_id}"
+                                )
+                                attempt_id = row["active_attempt_id"]
+                                with self._db_lock, self._connect() as conn:
+                                    conn.execute("BEGIN IMMEDIATE")
+                                    try:
+                                        current_job = conn.execute(
+                                            "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                                            (job_id,),
+                                        ).fetchone()
+                                        if (
+                                            current_job is None
+                                            or current_job["status"] != "running"
+                                            or current_job["active_attempt_id"] != attempt_id
+                                        ):
+                                            raise ValueError("job not running or active_attempt_id changed")
+                                        cur_rcpt = conn.execute(
+                                            "SELECT state,account,user_message_id,submitted_at,http_status "
+                                            "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                                            (job_id, attempt_id),
+                                        ).fetchone()
+                                        if (
+                                            cur_rcpt is None
+                                            or cur_rcpt["state"] != "SUBMITTED"
+                                            or cur_rcpt["account"] != account
+                                            or cur_rcpt["http_status"] != 200
+                                        ):
+                                            raise ValueError("receipt not in SUBMITTED state")
+                                        upd = conn.execute(
+                                            "UPDATE chatgpt_session_create_receipts "
+                                            "SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? "
+                                            "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED' AND account=? AND http_status=200",
+                                            (sse_conv, str(archive_path), archive_sha256, archive_size, job_id, attempt_id, account),
+                                        )
+                                        if upd.rowcount != 1:
+                                            raise ValueError("receipt update raced")
+                                        owner = conn.execute(
+                                            "SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?",
+                                            (sse_conv,),
+                                        ).fetchone()
+                                        if owner and (owner["tenant_id"] != tenant_id or owner["principal_id"] != principal_id or owner["account"] != account):
+                                            raise ValueError("ownership conflict")
+                                        term_at = _now()
+                                        conn.execute(
+                                            "INSERT OR IGNORE INTO chatgpt_session_owners(conversation_id,tenant_id,principal_id,account,created_at) VALUES(?,?,?,?,?)",
+                                            (sse_conv, tenant_id, principal_id, account, term_at),
+                                        )
+                                        link_outcome = self._auto_link_work_item_locked(
+                                            conn, current_job=current_job, conversation_id=sse_conv, linked_at=term_at
+                                        )
+                                        if link_outcome is not None:
+                                            sse_result["work_item_link"] = link_outcome
+                                        self._upsert_conversation_snapshot_in_conn(
+                                            conn,
+                                            conversation_id=sse_conv,
+                                            tenant_id=tenant_id,
+                                            principal_id=principal_id,
+                                            account=account,
+                                            messages=[{
+                                                "message_id": sse_asst_mid,
+                                                "role": "assistant",
+                                                "content": sse_reply,
+                                                "created_at": term_at,
+                                            }],
+                                            complete=True,
+                                            source="session_create_sse_done",
+                                            source_job_id=job_id,
+                                            captured_at=term_at,
+                                        )
+                                        job_upd = conn.execute(
+                                            "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
+                                            "WHERE job_id=? AND status='running' AND active_attempt_id=?",
+                                            (sse_conv, account, json.dumps(sse_result), term_at, job_id, attempt_id),
+                                        )
+                                        if job_upd.rowcount != 1:
+                                            raise ValueError("job update raced")
+                                        conn.execute(
+                                            "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                                            "WHERE job_id=? AND state IN ('pending','leased')",
+                                            (term_at, job_id),
+                                        )
+                                        conn.execute("COMMIT")
+                                    except Exception:
+                                        conn.rollback()
+                                        raise
+                                sse_result["_terminalized"] = True
+                                if prompt_path:
+                                    self._cleanup_prompt_file(prompt_path)
+                                self._notify_events_dispatcher()
+                                self._notify_job_waiters()
+                                return sse_result
+                            except Exception:
+                                logger.warning(
+                                    "chatgpt_create_sse_done_finalize_fallback job_id=%s conv_id=%s",
+                                    job_id,
+                                    sse_conv,
+                                    exc_info=True,
+                                )
+                        terminal_cause = "RECONCILE_PENDING"
                     if terminal_cause == "RECONCILE_PENDING":
                         peek_conv = (
                             str(conversation_id).lower()
@@ -430,66 +579,44 @@ class OperationRunnerMixin:
                 retryable=True,
             )
         api = self._cli.ChatGPTAPI(account=account)
-        if self.enable_async_harvest:
-            try:
-                hist_cooldown_until = None
-                base_asst_count = None
-                with self._get_harvest_get_lock(account):
-                    if self._get_harvest_cooldown_until(account) <= time.time():
-                        rate_limit_gen = self._get_harvest_rate_limit_generation(account)
-                        try:
-                            _ht, hist_raw, hist_status, _he = api.live_tail_once(
-                                conversation_id,
-                                timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-                            )
-                        finally:
-                            self._record_harvest_account_get(account)
-                        if hist_status == 429:
-                            hist_cooldown_until, _cooldown_seconds = (
-                                self._record_harvest_rate_limit(
-                                    account,
-                                    getattr(api, "last_failure_retry_after", None),
-                                )
-                            )
-                        elif hist_status == 200:
-                            self._clear_harvest_rate_limit_strikes(
-                                account, rate_limit_gen
-                            )
-                            if hist_raw:
-                                # Reuse this response inside send_prompt instead of
-                                # performing another conversation-history GET.
-                                api._prefetched_tail_conv_id = conversation_id
-                                api._prefetched_tail_raw = hist_raw
-                                hist_asst_msgs, _hc = self._extract_completed_assistant_replies(
-                                    hist_raw, require_complete=False
-                                )
-                                base_asst_count = len(hist_asst_msgs)
-
-                # Do SQLite writes only after releasing the per-account GET lock.
-                if hist_cooldown_until is not None:
-                    harvest_after = self._format_harvest_after(
-                        hist_cooldown_until + self._jitter_fn(0.5, 3.0)
-                    )
-                    with self._db_lock, self._connect() as conn:
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
-                            (harvest_after, row["job_id"]),
-                        )
-                if base_asst_count is not None:
-                    with self._db_lock, self._connect() as conn:
-                        conn.execute(
-                            "UPDATE chatgpt_jobs SET base_asst_count=? WHERE job_id=? AND status='running'",
-                            (base_asst_count, row["job_id"]),
-                        )
-            except Exception:
-                pass
-        if self.enable_async_harvest:
-            api.fast_submit = True
-            api.last_fast_submit_acked = False
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
         send_job_id = row["job_id"] if "job_id" in row.keys() else None
         with conv_lock, acct_lock:
+            local_tail_id = None
+            if self.enable_async_harvest:
+                try:
+                    base_asst_count = None
+                    with self._connect() as conn:
+                        snap_row = conn.execute(
+                            "SELECT messages_json, complete FROM chatgpt_conversation_snapshots "
+                            "WHERE conversation_id=? AND tenant_id=? AND principal_id=? AND account=?",
+                            (conversation_id, tenant_id, principal_id, account),
+                        ).fetchone()
+                    if snap_row is not None and snap_row["messages_json"]:
+                        snap_msgs = json.loads(snap_row["messages_json"])
+                        if isinstance(snap_msgs, list):
+                            base_asst_count = sum(
+                                1 for m in snap_msgs
+                                if isinstance(m, dict) and m.get("role") == "assistant"
+                            )
+                            if bool(snap_row["complete"]) and snap_msgs and isinstance(snap_msgs[-1], dict):
+                                cand_id = snap_msgs[-1].get("message_id") or snap_msgs[-1].get("id")
+                                if isinstance(cand_id, str) and cand_id.strip() and not cand_id.startswith("sse-create-"):
+                                    local_tail_id = cand_id.strip()
+                    if base_asst_count is not None:
+                        with self._db_lock, self._connect() as conn:
+                            conn.execute(
+                                "UPDATE chatgpt_jobs SET base_asst_count=? WHERE job_id=? AND status='running'",
+                                (base_asst_count, row["job_id"]),
+                            )
+                except Exception:
+                    pass
+                api.fast_submit = True
+                api.last_fast_submit_acked = False
+                api._skip_pre_post_tail = True
+                if local_tail_id:
+                    api._prefetched_tail = local_tail_id
             retry_number = 0
             while True:
                 if retry_number > 0:
@@ -497,6 +624,9 @@ class OperationRunnerMixin:
                     if self.enable_async_harvest:
                         api.fast_submit = True
                         api.last_fast_submit_acked = False
+                        api._skip_pre_post_tail = True
+                        if local_tail_id:
+                            api._prefetched_tail = local_tail_id
                 send_exception = None
                 try:
                     # Commit before entering the adapter that may issue POST.

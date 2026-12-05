@@ -534,6 +534,15 @@ class HarvestMemoryMixin:
                         reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
                         if sub_ep is not None and reply_ep is not None and reply_ep > sub_ep:
                             time_matched = True
+                # Guardrail against stale local snapshot base_asst_count: if a real
+                # reply timestamp is strictly older than submitted_at minus a 5s
+                # clock-skew margin, it is provably stale.
+                if not is_session_create and timed_msgs and submitted_raw:
+                    sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+                    reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
+                    if sub_ep is not None and reply_ep is not None and reply_ep < sub_ep - 5.0:
+                        count_matched = False
+                        time_matched = False
                 if complete and timed_msgs and (count_matched or time_matched):
                     reply = timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)

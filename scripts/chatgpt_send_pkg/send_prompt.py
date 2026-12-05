@@ -56,6 +56,7 @@ def _send_prompt_impl(
         raw = None
         prefetched_conv_id = getattr(api, "_prefetched_tail_conv_id", None)
         prefetched_raw = getattr(api, "_prefetched_tail_raw", None)
+        skip_pre_post_tail = bool(getattr(api, "_skip_pre_post_tail", False))
 
         if prefetched_conv_id == conv_id and prefetched_raw:
             raw = prefetched_raw
@@ -66,6 +67,9 @@ def _send_prompt_impl(
                     tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
                 if callable(tail_parser):
                     tail = tail_parser(raw)
+        elif skip_pre_post_tail:
+            raw = ""
+            tail = getattr(api, "_prefetched_tail", None)
         else:
             if callable(getattr(api, "live_tail_once", None)):
                 tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
@@ -282,7 +286,18 @@ def _send_prompt_impl(
                 status=st,
             )
         if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
-            return st, None, _extract_conversation_id_from_sse(resp)
+            peek_conv = _extract_conversation_id_from_sse(resp)
+            sse_reply, sse_complete, _sse_detail = ChatGPTAPI.extract_reply_sse_checked(resp)
+            if peek_conv and sse_complete and isinstance(sse_reply, str) and sse_reply.strip():
+                import types
+                return st, None, types.SimpleNamespace(
+                    id=peek_conv,
+                    sse_done=True,
+                    reply_text=sse_reply,
+                    assistant_message_id=_extract_assistant_message_id_from_sse(resp),
+                    send_truncated=False,
+                )
+            return st, None, peek_conv
         # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
         # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
         # 在日志、退出码、会话登记三个门禁上同时是绿的（DEF-ops-01）。

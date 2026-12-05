@@ -64,11 +64,11 @@ class ChatGPTAPITransportMixin:
                 if return_after_headers and method == "POST" and 200 <= resp.status < 300:
                     url_clean = url.split("?", 1)[0].rstrip("/")
                     if url_clean.endswith("/backend-api/conversation") or url_clean.endswith("/backend-anon/conversation"):
-                        peek_deadline = time.monotonic() + 5.0
+                        peek_deadline = time.monotonic() + 20.0
                         if total_deadline is not None:
                             peek_deadline = min(peek_deadline, total_deadline)
                         try:
-                            self._read_stream_until_ack(resp, sink, deadline=peek_deadline)
+                            self._read_stream_until_ack(resp, sink, deadline=peek_deadline, until_done=True)
                         except Exception:
                             pass
                         if sink:
@@ -136,8 +136,8 @@ class ChatGPTAPITransportMixin:
             self.last_status = 0
             return 0, "EXC " + str(e)
     @staticmethod
-    def _read_stream_until_ack(resp, sink, deadline=None):
-        """Read SSE chunks until a valid conversation_id frame is confirmed, then return."""
+    def _read_stream_until_ack(resp, sink, deadline=None, until_done=False):
+        """Read SSE chunks until a valid conversation_id frame (or [DONE] when until_done=True) is confirmed."""
         buf = b""
         enc = (getattr(resp, "headers", None) or {}).get("Content-Encoding", "")
         enc = enc.lower() if isinstance(enc, str) else ""
@@ -177,7 +177,10 @@ class ChatGPTAPITransportMixin:
                         buf += chunk
             else:
                 buf += chunk
-            if b'"conversation_id"' in buf:
+            if until_done:
+                if re.search(rb"(?:^|\r?\n)data:\s*\[DONE\][ \t]*(?:\r?\n|$)", buf):
+                    return True
+            elif b'"conversation_id"' in buf:
                 if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf, re.IGNORECASE):
                     return True
     @staticmethod

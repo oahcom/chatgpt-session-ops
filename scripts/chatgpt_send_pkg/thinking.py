@@ -121,3 +121,37 @@ def _extract_conversation_id_from_sse(text):
         re.IGNORECASE,
     )
     return m.group(1).lower() if m else None
+
+
+def _extract_assistant_message_id_from_sse(text):
+    if not isinstance(text, str) or '"assistant"' not in text:
+        return None
+    last_id = None
+    for line in text.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        msg = obj.get("message")
+        if not isinstance(msg, dict):
+            v = obj.get("v")
+            if isinstance(v, dict):
+                msg = v.get("message")
+        if isinstance(msg, dict):
+            author = msg.get("author")
+            if isinstance(author, dict) and author.get("role") == "assistant":
+                mid = msg.get("id")
+                if isinstance(mid, str) and re.fullmatch(
+                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                    mid,
+                    re.IGNORECASE,
+                ):
+                    last_id = mid.lower()
+    return last_id
