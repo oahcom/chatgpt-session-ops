@@ -19,7 +19,7 @@ env:
   # and UTC timestamp implementation reviewed in ai-memory-adapter PR #45.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
   # SHA in the same PR that depends on it.
-  MA_PINNED_SHA: 2eb0f21a0c647de86455248bd2f7f7dcb5cef138
+  MA_PINNED_SHA: 6281b426cbde1539c2466af4d045101b170efe0c
 
 jobs:
   unit:
