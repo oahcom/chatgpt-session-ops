@@ -64,16 +64,18 @@ implementation in `src/session_ops/capability.py`, including
 `canonical_signing_bytes`. The fixed signing vector is also present in
 `references/ma-capability-vectors.v1.json`.
 
-This establishes SO-side capability generation and verification
-functionality; it does not establish production-path interoperability with
-the pinned MA process. The production `MemoryAdapterClient` request envelope
-still has no capability field, and the production call path does not inject
-or verify a capability as part of the MA request.
+`MemoryAdapterClient` (`src/session_ops/memory_adapter_ops.py` and
+`src/session_ops/memory_adapter_process.py`) supports SO-side capability
+issuance and injection (`Dark-Launched (Opt-in)`) when
+`SO_MCP_MEMORY_CAPABILITY_ENABLED` and key configuration
+(`SO_MCP_MEMORY_CAPABILITY_KEY` or `SO_MCP_MEMORY_CAPABILITY_KEY_FILE`,
+ASCII hex-encoded) are explicitly enabled. Note that MA `--capability-key-file`
+reads raw binary bytes, so SO and MA cannot share the same raw key file directly.
 
-Consequently, an MA deployment configured with `--require-capability`
-rejects the current SO production request because that request does not
-carry a capability. The existence of the SO capability module and signing
-vector does not change this request-path limitation.
+By default (and as observed in `vm-43-ubuntu` production on 2026-12-05),
+`SO_MCP_MEMORY_CONTRACT_VERSION` defaults to `0.1` and capability injection is
+disabled. Consequently, an MA deployment configured with `--require-capability`
+rejects default SO requests unless capability injection is explicitly enabled.
 
 This is a real integration limitation, not a successful authorization
 flow. test06 verifies fail-closed parser mapping under the explicitly enabled MA
@@ -138,10 +140,10 @@ The v0.1 request envelope is:
       "payload": {}
     }
 
-The SO repository can generate capabilities through
-`src/session_ops/capability.py`, but the production
-`MemoryAdapterClient` does not currently inject a generated capability
-into its MA request envelope.
+`MemoryAdapterClient` can issue and inject a generated capability via
+`src/session_ops/capability.py` when `SO_MCP_MEMORY_CAPABILITY_ENABLED` is
+enabled (`Dark-Launched (Opt-in)`); under the default `0.1` configuration,
+capability injection remains disabled.
 
 A capability-aware caller may supply:
 
@@ -558,10 +560,12 @@ The integration test must additionally demonstrate that the real
 pinned MA binary returns CAPABILITY_MISSING for a request without
 capability while capability enforcement is enabled.
 
-The resulting SO error must satisfy:
+Because `CAPABILITY_MISSING` is registered in SO's closed
+`KNOWN_ERROR_CODES` set (`src/session_ops/memory_adapter_protocol.py`),
+the resulting SO error must satisfy (`test_cross_repo_contract.py` test06):
 
-    code == "UNKNOWN_ERROR_CODE"
-    raw_code == "CAPABILITY_MISSING"
+    code == "CAPABILITY_MISSING"
+    raw_code is None
     code != "INTERNAL_ERROR"
 
 This rule prevents a fail-closed authorization response from being
@@ -676,7 +680,7 @@ The cross-repository suite must execute at least six tests:
 4. Dead-letter correction and same-event retry.
 5. Scheduler CAS conflict: first mismatch, code 7, one actual attempt.
 6. Real MA CAPABILITY_MISSING response mapped by the real SO
-   error parser to UNKNOWN_ERROR_CODE with raw_code preserved.
+   error parser to CAPABILITY_MISSING (with raw_code None and never INTERNAL_ERROR).
 
 The suite must execute at least six tests and report zero skips.
 
@@ -690,7 +694,7 @@ This suite does not implement or claim:
 - MA v0.2.
 - Durable MA request_id receipts.
 - Exactly-once memory writes.
-- Capability propagation by the current SO production client.
+- Production activation of capability propagation (client support is Dark-Launched / Opt-in, disabled by default on `vm-43-ubuntu`).
 - ChatGPT network/session integration.
 - A scheduler CAS clarification: state revision conflicts are single-attempt
   failures, not three-attempt retries.
