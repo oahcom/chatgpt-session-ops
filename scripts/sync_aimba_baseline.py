@@ -12,7 +12,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Optional, Sequence
+from typing import Optional, Sequence
 
 try:
     from scripts.baseline_prefix import DEFAULT_MAX_DIGEST_BYTES, _is_safe_text
@@ -40,7 +40,6 @@ EXPECTED_RUN_URI_RE = re.compile(
     r"^https://github\.com/oahcom/AiMemoryBrainArchitecture/"
     r"actions/runs/[0-9]+/attempts/[0-9]+$"
 )
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 GH_VERSION_RE = re.compile(r"\bgh version\s+(\d+)\.(\d+)\.(\d+)\b")
 
@@ -398,7 +397,7 @@ def sync_once(
     parsed = _parse_digest_payload(raw)
     if parsed is None:
         return 1
-    text, head_sha = parsed
+    _text, head_sha = parsed
     expected_sha256 = hashlib.sha256(raw).hexdigest()
 
     temporary_path: Optional[str] = None
@@ -439,7 +438,7 @@ def sync_once(
         return 1
 
     try:
-        _atomic_install(dest, (text + "\n").encode("utf-8"))
+        _atomic_install(dest, raw)
     except Exception as exc:
         _error(f"unable to atomically install verified digest: {exc}")
         return 1
