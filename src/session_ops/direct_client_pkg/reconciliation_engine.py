@@ -423,17 +423,73 @@ class ReconciliationEngineMixin:
             # Release only the cross-process flock. The SQLite fencing lease
             # remains alive and is renewed until lease.release() in finally.
             lease.release_flock()
-            account_cooling_down = self._get_harvest_cooldown_until(account) > time.time()
-            for row in claimed:
-                if self._closed:
+            account_cooling_down = (
+                self._get_harvest_cooldown_until(account) > time.time()
+            )
+            pacing_seconds = reconciliation_candidate_pacing_seconds(
+                self._get_harvest_account_min_interval_seconds()
+            )
+
+            for index, row in enumerate(claimed):
+                if self._closed or lease._stop.is_set():
                     break
-                if account_cooling_down or self._get_harvest_cooldown_until(account) > time.time():
-                    self._release_cooldown_deferred_reconciliation(lease, row)
+
+                if not lease.valid():
+                    break
+
+                if (
+                    account_cooling_down
+                    or self._get_harvest_cooldown_until(account) > time.time()
+                ):
+                    self._release_cooldown_deferred_reconciliation(
+                        lease, row
+                    )
                     account_cooling_down = True
                     continue
+
                 self._process_reconciliation_claim(lease, row)
-                if self._get_harvest_cooldown_until(account) > time.time():
-                    account_cooling_down = True
+
+                account_cooling_down = (
+                    self._get_harvest_cooldown_until(account) > time.time()
+                )
+
+                # An unknown-ID probe is limited to one candidate per job.
+                # Therefore, pacing must happen between jobs rather than
+                # inside the candidate loop.
+                #
+                # Do not sleep after the final claimed row. In particular,
+                # a batch of 7 known IDs followed by 1 unknown ID must not
+                # pay an unnecessary trailing delay.
+                is_unknown_id = not row.get("conversation_id")
+
+                if (
+                    is_unknown_id
+                    and index + 1 < len(claimed)
+                    and not account_cooling_down
+                ):
+                    deadline = time.monotonic() + pacing_seconds
+
+                    while True:
+                        if self._closed or lease._stop.is_set():
+                            break
+
+                        if not lease.valid():
+                            break
+
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+
+                        # Short sleep slices make shutdown and fencing
+                        # loss observable without holding _db_lock.
+                        self._sleep_fn(min(0.1, remaining))
+
+                    if (
+                        self._closed
+                        or lease._stop.is_set()
+                        or not lease.valid()
+                    ):
+                        break
         except Exception:
             logger.exception("chatgpt_reconcile_account_worker_error")
         finally:

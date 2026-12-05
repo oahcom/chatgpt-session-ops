@@ -449,7 +449,8 @@ class ReconciliationWorkerTests(ClientTestCase):
         self.assertGreaterEqual(
             kwargs["candidate_pacing_seconds"], 4.5
         )
-        # Without a conv_id, scanning must be bounded to avoid holding the
-        # account lock long enough to exceed LOCK_TIMEOUT_SEC=3.0.
-        self.assertLessEqual(kwargs["max_probe_seconds"], 2.5)
+        # Unknown-ID scans use the longer request timeout. The account
+        # flock is released before probing; lease_guard and the single-
+        # candidate limit bound the actual reconciliation work.
+        self.assertEqual(kwargs["max_probe_seconds"], 25.0)
         self.assertNotIn("max_probe_candidates", kwargs)

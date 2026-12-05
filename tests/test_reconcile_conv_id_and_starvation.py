@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import threading
 import unittest
 import uuid
 from datetime import datetime, timezone
@@ -88,6 +89,38 @@ class ReconciliationPolicyTests(unittest.TestCase):
         self.assertIsNone(canonical_conversation_id(" " + valid))
         self.assertIsNone(canonical_conversation_id(valid + " "))
         self.assertIsNone(canonical_conversation_id("not-a-uuid"))
+
+    def test_unknown_probe_default_timeout_is_25_seconds(self):
+        from src.session_ops.reconciliation import (
+            DEFAULT_UNKNOWN_PROBE_SECONDS,
+            reconciliation_unknown_probe_seconds,
+        )
+
+        self.assertEqual(DEFAULT_UNKNOWN_PROBE_SECONDS, 25.0)
+
+        with patch.dict(
+            "os.environ",
+            {},
+            clear=True,
+        ):
+            self.assertEqual(
+                reconciliation_unknown_probe_seconds(),
+                25.0,
+            )
+
+    def test_unknown_probe_timeout_environment_override(self):
+        from src.session_ops.reconciliation import (
+            reconciliation_unknown_probe_seconds,
+        )
+
+        with patch.dict(
+            "os.environ",
+            {"SO_RECONCILE_UNKNOWN_PROBE_SECONDS": "30"},
+        ):
+            self.assertEqual(
+                reconciliation_unknown_probe_seconds(),
+                30.0,
+            )
 
 
 class ReconciliationCoreTests(ClientTestCase):
@@ -494,11 +527,325 @@ class ReconciliationCoreTests(ClientTestCase):
                 self.client, "_process_reconciliation_claim",
                 side_effect=lambda _lease, row: claimed.append(row["job_id"]),
             ),
+            patch.object(
+                self.client,
+                "_sleep_fn",
+                create=True,
+            ) as sleep_mock,
         ):
             self.client._run_reconciliation_account("acct1")
 
         self.assertEqual(len(claimed), 8)
         self.assertIn(unknown_job["job_id"], claimed)
+        sleep_mock.assert_not_called()
+
+    def test_ensure_schema_preserves_outer_transaction(self):
+        from src.session_ops.reconciliation import ensure_schema
+
+        conn = self.client._connect()
+        try:
+            conn.execute("BEGIN")
+
+            ensure_schema(conn)
+
+            self.assertTrue(conn.in_transaction)
+
+            columns = {
+                row[1]
+                for row in conn.execute(
+                    "PRAGMA table_info(chatgpt_job_reconciliations)"
+                ).fetchall()
+            }
+            self.assertIn("scan_state_json", columns)
+
+            conn.rollback()
+            self.assertFalse(conn.in_transaction)
+        finally:
+            conn.close()
+
+    def test_released_lease_cannot_be_renewed_and_keeps_fence(self):
+        lease = self.make_lease()
+        token = lease.fencing_token
+
+        lease.release()
+
+        self.assertFalse(lease.renew())
+        self.assertFalse(lease.valid())
+
+        with self.client._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT lease_holder,fencing_token,expires_at
+                FROM chatgpt_reconcile_leases
+                WHERE account_id=?
+                """,
+                ("acct1",),
+            ).fetchone()
+
+        self.assertIsNotNone(row)
+        self.assertEqual(row["lease_holder"], lease.holder)
+        self.assertEqual(row["fencing_token"], token)
+        self.assertEqual(
+            row["expires_at"],
+            "1970-01-01T00:00:00Z",
+        )
+
+        next_lease = AccountReconcileLease(
+            self.client._connect,
+            self.runtime,
+            "acct1",
+            lease_seconds=90,
+        )
+        try:
+            self.assertTrue(next_lease.acquire())
+            self.assertGreater(next_lease.fencing_token, token)
+        finally:
+            next_lease.release()
+
+    def test_unknown_jobs_are_paced_across_account_batch(self):
+        first, _ = self.enqueue_row(conversation_id=None)
+        second, _ = self.enqueue_row(conversation_id=None)
+
+        with self.client._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_job_reconciliations
+                SET next_probe_at='2000-01-01T00:00:00Z',
+                    state='pending'
+                """
+            )
+            conn.commit()
+
+        processed = []
+        sleeps = []
+
+        def process(_lease, row):
+            processed.append(row["job_id"])
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            time.sleep(seconds)
+
+        with (
+            patch(
+                "src.session_ops.direct_client_pkg.reconciliation_engine._now",
+                return_value="2099-01-01T00:00:00Z",
+            ),
+            patch(
+                "src.session_ops.direct_client_pkg.reconciliation_engine.reconciliation_candidate_pacing_seconds",
+                return_value=0.02,
+            ),
+            patch.object(
+                self.client,
+                "_get_harvest_cooldown_until",
+                return_value=0.0,
+            ),
+            patch.object(
+                self.client,
+                "_process_reconciliation_claim",
+                side_effect=process,
+            ),
+            patch.object(
+                self.client,
+                "_sleep_fn",
+                side_effect=sleep,
+                create=True,
+            ),
+        ):
+            self.client._run_reconciliation_account("acct1")
+
+        self.assertEqual(len(processed), 2)
+        self.assertIn(first["job_id"], processed)
+        self.assertIn(second["job_id"], processed)
+        self.assertTrue(sleeps)
+        # The pacing deadline includes loop overhead, so the sum of
+        # requested sleep slices can be slightly below the nominal duration.
+        self.assertGreaterEqual(sum(sleeps), 0.015)
+
+    def test_reconciliation_stops_after_shutdown_during_pacing(self):
+        self.enqueue_row(conversation_id=None)
+        self.enqueue_row(conversation_id=None)
+
+        with self.client._connect() as conn:
+            conn.execute(
+                """
+                UPDATE chatgpt_job_reconciliations
+                SET next_probe_at='2000-01-01T00:00:00Z',
+                    state='pending'
+                """
+            )
+            conn.commit()
+
+        processed = []
+
+        def process(_lease, row):
+            processed.append(row["job_id"])
+            if len(processed) == 1:
+                self.client._closed = True
+
+        try:
+            with (
+                patch(
+                    "src.session_ops.direct_client_pkg.reconciliation_engine._now",
+                    return_value="2099-01-01T00:00:00Z",
+                ),
+                patch.object(
+                    self.client,
+                    "_get_harvest_cooldown_until",
+                    return_value=0.0,
+                ),
+                patch.object(
+                    self.client,
+                    "_process_reconciliation_claim",
+                    side_effect=process,
+                ),
+                patch.object(
+                    self.client,
+                    "_sleep_fn",
+                    side_effect=lambda _seconds: None,
+                    create=True,
+                ),
+            ):
+                self.client._run_reconciliation_account("acct1")
+
+            self.assertEqual(len(processed), 1)
+        finally:
+            self.client._closed = False
+
+    def test_release_cannot_be_resurrected_by_blocked_renew(self):
+        """release() must tombstone after an in-flight renew completes."""
+        lease = self.make_lease()
+
+        renew_entered_transaction = threading.Event()
+        allow_renew_transaction = threading.Event()
+        release_started = threading.Event()
+        release_finished = threading.Event()
+
+        renew_results = []
+        errors = []
+
+        original_connect = lease.connect
+
+        class BlockingRenewConnection:
+            def __init__(self, wrapped):
+                self.wrapped = wrapped
+
+            def execute(self, sql, parameters=()):
+                if (
+                    sql.strip().upper() == "BEGIN IMMEDIATE"
+                    and threading.current_thread().name == "controlled-renew"
+                ):
+                    renew_entered_transaction.set()
+                    if not allow_renew_transaction.wait(timeout=5.0):
+                        raise TimeoutError(
+                            "controlled renew was not released"
+                        )
+
+                return self.wrapped.execute(sql, parameters)
+
+            def __getattr__(self, name):
+                return getattr(self.wrapped, name)
+
+        lease.connect = lambda: BlockingRenewConnection(
+            original_connect()
+        )
+
+        def run_renew():
+            try:
+                renew_results.append(lease.renew())
+            except BaseException as exc:
+                errors.append(exc)
+
+        def run_release():
+            release_started.set()
+            try:
+                lease.release()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                release_finished.set()
+
+        renew_thread = threading.Thread(
+            target=run_renew,
+            name="controlled-renew",
+        )
+        release_thread = threading.Thread(
+            target=run_release,
+            name="controlled-release",
+        )
+
+        try:
+            renew_thread.start()
+
+            self.assertTrue(
+                renew_entered_transaction.wait(timeout=5.0),
+                "renew did not reach its controlled write transaction",
+            )
+
+            # renew is now blocked while holding the lease state lock.
+            self.assertFalse(
+                lease._state_lock.acquire(blocking=False),
+                "renew did not hold the state lock",
+            )
+
+            release_thread.start()
+
+            self.assertTrue(
+                release_started.wait(timeout=5.0),
+                "release thread did not start",
+            )
+
+            # release must wait for renew, not race past its SQLite write.
+            self.assertFalse(
+                release_finished.wait(timeout=0.05),
+                "release unexpectedly finished while renew was blocked",
+            )
+
+        finally:
+            # Always unblock renew, including when an assertion fails.
+            allow_renew_transaction.set()
+
+            renew_thread.join(timeout=5.0)
+
+            if renew_thread.is_alive():
+                errors.append(
+                    AssertionError("renew thread did not terminate")
+                )
+
+            if release_thread.ident is not None:
+                release_thread.join(timeout=5.0)
+
+            if release_thread.ident is not None and release_thread.is_alive():
+                errors.append(
+                    AssertionError("release thread did not terminate")
+                )
+
+        self.assertEqual(errors, [])
+        self.assertEqual(renew_results, [True])
+        self.assertTrue(release_finished.is_set())
+
+        # The final database state must be the release tombstone,
+        # never the expiration written by the earlier renewal.
+        with self.client._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT lease_holder,fencing_token,expires_at
+                FROM chatgpt_reconcile_leases
+                WHERE account_id=?
+                """,
+                ("acct1",),
+            ).fetchone()
+
+        self.assertIsNotNone(row)
+        self.assertEqual(row["lease_holder"], lease.holder)
+        self.assertEqual(row["fencing_token"], lease.fencing_token)
+        self.assertEqual(
+            row["expires_at"],
+            "1970-01-01T00:00:00Z",
+        )
+
+        self.assertFalse(lease.valid())
+        self.assertFalse(lease.renew())
 
 
 if __name__ == "__main__":

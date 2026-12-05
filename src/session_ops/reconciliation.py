@@ -18,7 +18,7 @@ LEASE_SECONDS = 90
 RENEW_SECONDS = 20
 DEFAULT_MAX_ATTEMPTS = 140
 DEFAULT_MAX_AGE_SECONDS = 7200
-DEFAULT_UNKNOWN_PROBE_SECONDS = 2.0
+DEFAULT_UNKNOWN_PROBE_SECONDS = 25.0
 DEFAULT_UNKNOWN_MAX_CANDIDATES = 1
 
 
@@ -240,33 +240,110 @@ def max_age_seconds() -> int:
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Idempotent additive migration, safe to run at every service startup."""
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS chatgpt_job_reconciliations (
-      job_id TEXT PRIMARY KEY NOT NULL REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
-      account_id TEXT NOT NULL, user_message_id TEXT NOT NULL, submitted_at TEXT NOT NULL,
-      http_status INTEGER NOT NULL CHECK(http_status=200),
-      state TEXT NOT NULL CHECK(state IN ('pending','leased','completed','outcome_unknown')),
-      next_probe_at TEXT NOT NULL, probe_attempts INTEGER NOT NULL DEFAULT 0 CHECK(probe_attempts>=0),
-      lease_holder TEXT, lease_fencing_token INTEGER, last_error TEXT, updated_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_job_reconcile_due ON chatgpt_job_reconciliations(state,next_probe_at,submitted_at);
-    CREATE INDEX IF NOT EXISTS idx_job_reconcile_account ON chatgpt_job_reconciliations(account_id,state,next_probe_at);
-    CREATE TABLE IF NOT EXISTS chatgpt_reconcile_leases (
-      account_id TEXT PRIMARY KEY NOT NULL, lease_holder TEXT NOT NULL,
-      fencing_token INTEGER NOT NULL CHECK(fencing_token>0), expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    );
-    """)
-    columns = {
-        row[1]
-        for row in conn.execute(
-            "PRAGMA table_info(chatgpt_job_reconciliations)"
-        ).fetchall()
-    }
-    if "scan_state_json" not in columns:
-        conn.execute(
-            "ALTER TABLE chatgpt_job_reconciliations ADD COLUMN scan_state_json TEXT"
-        )
+    """Idempotent additive migration, serialized across service processes."""
+    nested = conn.in_transaction
+    savepoint = "ensure_reconciliation_schema"
+
+    if nested:
+        conn.execute(f"SAVEPOINT {savepoint}")
+    else:
+        conn.execute("BEGIN IMMEDIATE")
+
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chatgpt_job_reconciliations (
+              job_id TEXT PRIMARY KEY NOT NULL
+                REFERENCES chatgpt_jobs(job_id) ON DELETE RESTRICT,
+              account_id TEXT NOT NULL,
+              user_message_id TEXT NOT NULL,
+              submitted_at TEXT NOT NULL,
+              http_status INTEGER NOT NULL CHECK(http_status=200),
+              state TEXT NOT NULL CHECK(
+                state IN ('pending','leased','completed','outcome_unknown')
+              ),
+              next_probe_at TEXT NOT NULL,
+              probe_attempts INTEGER NOT NULL DEFAULT 0
+                CHECK(probe_attempts>=0),
+              lease_holder TEXT,
+              lease_fencing_token INTEGER,
+              last_error TEXT,
+              updated_at TEXT NOT NULL
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_job_reconcile_due
+            ON chatgpt_job_reconciliations(
+                state,next_probe_at,submitted_at
+            )
+        """)
+
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_job_reconcile_account
+            ON chatgpt_job_reconciliations(
+                account_id,state,next_probe_at
+            )
+        """)
+
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS chatgpt_reconcile_leases (
+              account_id TEXT PRIMARY KEY NOT NULL,
+              lease_holder TEXT NOT NULL,
+              fencing_token INTEGER NOT NULL CHECK(fencing_token>0),
+              expires_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+        """)
+
+        # Force acquisition of the SQLite write lock before inspecting
+        # the additive column. This also upgrades an existing deferred
+        # transaction before the schema check.
+        conn.execute("""
+            UPDATE chatgpt_job_reconciliations
+            SET updated_at=updated_at
+            WHERE 0
+        """)
+
+        columns = {
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(chatgpt_job_reconciliations)"
+            ).fetchall()
+        }
+
+        if "scan_state_json" not in columns:
+            try:
+                conn.execute(
+                    "ALTER TABLE chatgpt_job_reconciliations "
+                    "ADD COLUMN scan_state_json TEXT"
+                )
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+
+                # A duplicate-column error is acceptable only if the
+                # requested column really exists after the failed DDL.
+                columns = {
+                    row[1]
+                    for row in conn.execute(
+                        "PRAGMA table_info(chatgpt_job_reconciliations)"
+                    ).fetchall()
+                }
+                if "scan_state_json" not in columns:
+                    raise
+
+        if nested:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        else:
+            conn.commit()
+
+    except BaseException:
+        if nested:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        elif conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 class AccountReconcileLease(AbstractContextManager):
@@ -280,6 +357,7 @@ class AccountReconcileLease(AbstractContextManager):
         self.now_fn, self.lease_seconds = now_fn, int(lease_seconds)
         self.holder, self.fencing_token, self.fd = str(uuid.uuid4()), None, None
         self._released = False
+        self._state_lock = threading.Lock()
         self._stop, self._renew_thread = threading.Event(), None
 
     @property
@@ -341,23 +419,55 @@ class AccountReconcileLease(AbstractContextManager):
             conn.close()
 
     def renew(self):
-        if self.fencing_token is None or self._released:
-            return False
-        now = self.now_fn()
-        expires = (datetime.fromisoformat(now.replace("Z", "+00:00")) + timedelta(seconds=self.lease_seconds)).isoformat(timespec="seconds").replace("+00:00", "Z")
-        conn = self.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute("""UPDATE chatgpt_reconcile_leases SET expires_at=?,updated_at=?
-              WHERE account_id=? AND lease_holder=? AND fencing_token=? AND expires_at>?""",
-              (expires, now, self.account_id, self.holder, self.fencing_token, now))
-            conn.commit()
-            return cur.rowcount == 1
-        except BaseException:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        # Serialize the entire renewal transaction against release().
+        with self._state_lock:
+            if self.fencing_token is None or self._released:
+                return False
+
+            now = self.now_fn()
+            expires = (
+                datetime.fromisoformat(now.replace("Z", "+00:00"))
+                + timedelta(seconds=self.lease_seconds)
+            ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+            # Recheck immediately before starting the write transaction.
+            if self._released:
+                return False
+
+            conn = self.connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+
+                if self._released:
+                    conn.rollback()
+                    return False
+
+                cur = conn.execute(
+                    """
+                    UPDATE chatgpt_reconcile_leases
+                    SET expires_at=?,updated_at=?
+                    WHERE account_id=?
+                      AND lease_holder=?
+                      AND fencing_token=?
+                      AND expires_at>?
+                    """,
+                    (
+                        expires,
+                        now,
+                        self.account_id,
+                        self.holder,
+                        self.fencing_token,
+                        now,
+                    ),
+                )
+                conn.commit()
+                return cur.rowcount == 1
+
+            except BaseException:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def start_renewal(self):
         if self._renew_thread is not None:
@@ -384,22 +494,60 @@ class AccountReconcileLease(AbstractContextManager):
 
     def release(self):
         self._stop.set()
-        if self._renew_thread is not None and self._renew_thread is not threading.current_thread():
-            self._renew_thread.join(timeout=1.0)
-        self._released = True
-        if self.fencing_token is not None:
-            conn = self.connect()
+
+        # Never join the renewal thread while holding _state_lock:
+        # renew() needs that lock to finish.
+        try:
+            with self._state_lock:
+                if self._released:
+                    return
+
+                # Fence all future renew() calls before touching SQLite.
+                self._released = True
+
+                if self.fencing_token is not None:
+                    conn = self.connect()
+                    try:
+                        conn.execute("BEGIN IMMEDIATE")
+
+                        # Keep the row as a fencing-token tombstone.
+                        # This UTC timestamp is strictly before every
+                        # valid modern UTC lease expiration.
+                        tombstone = "1970-01-01T00:00:00Z"
+
+                        conn.execute(
+                            """
+                            UPDATE chatgpt_reconcile_leases
+                            SET expires_at=?,updated_at=?
+                            WHERE account_id=?
+                              AND lease_holder=?
+                              AND fencing_token=?
+                            """,
+                            (
+                                tombstone,
+                                self.now_fn(),
+                                self.account_id,
+                                self.holder,
+                                self.fencing_token,
+                            ),
+                        )
+                        conn.commit()
+
+                    except BaseException:
+                        conn.rollback()
+                        raise
+                    finally:
+                        conn.close()
+        finally:
+            # Joining occurs outside _state_lock.
             try:
-                # Retain the last token as a tombstone.  Deleting the row would
-                # reset the next acquisition to token 1 and break monotonicity.
-                now = self.now_fn()
-                conn.execute("UPDATE chatgpt_reconcile_leases SET expires_at=?,updated_at=? "
-                             "WHERE account_id=? AND lease_holder=? AND fencing_token=?",
-                             (now, now, self.account_id, self.holder, self.fencing_token))
-                conn.commit()
+                if (
+                    self._renew_thread is not None
+                    and self._renew_thread is not threading.current_thread()
+                ):
+                    self._renew_thread.join(timeout=1.0)
             finally:
-                conn.close()
-        self.release_flock()
+                self.release_flock()
 
     def __enter__(self):
         if not self.acquire():
