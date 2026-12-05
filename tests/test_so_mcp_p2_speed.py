@@ -471,9 +471,9 @@ class TestSendTailOptimization(ClientTestCase):
         self.assertEqual(factory.call_count, 1)
         self.assertIs(captured["api"], api)
         self.assertEqual(captured["conv"], self.CONV)
-        self.assertEqual(captured["prefetched"], raw)
+        self.assertTrue(getattr(captured["api"], "_skip_pre_post_tail", False))
         self.assertEqual(result["_harvest_pending"], True)
-        api.live_tail_once.assert_called_once()
+        api.live_tail_once.assert_not_called()
 
 
 class TestLatencyReport(unittest.TestCase):

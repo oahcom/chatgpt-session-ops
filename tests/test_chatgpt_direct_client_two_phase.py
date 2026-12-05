@@ -83,6 +83,17 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         try:
             def fake_api(account="acct1"):
                 return SimpleNamespace(account=account, live_tail_once=fake_live_tail, last_status=200, last_failure_status=None)
+            with client._connect() as conn:
+                client._upsert_conversation_snapshot_in_conn(
+                    conn,
+                    conversation_id=conv_id,
+                    tenant_id="t1",
+                    principal_id="p1",
+                    account="acct3",
+                    messages=[],
+                    complete=True,
+                    source="test_seed",
+                )
             with patch.object(client._cli, "send_prompt", side_effect=fake_send), \
                  patch.object(client._cli, "_scan_mapping", side_effect=fake_scan), \
                  patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api):
@@ -277,6 +288,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
 
         # Snapshot 2: leftover in_progress thoughts node + finished end_turn=True full reply -> MUST succeed.
         full_code = "open()\n\n" + ("pub fn open() {}\n" * 100)
+        future_ts = time.time() + 10.0
         snap_done = _make_mapping({
             "n_thought": {
                 "message": {
@@ -284,7 +296,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                     "status": "in_progress",
                     "end_turn": False,
                     "recipient": "all",
-                    "create_time": 200.5,
+                    "create_time": future_ts - 1.0,
                     "content": {"content_type": "thoughts", "parts": []},
                 }
             },
@@ -294,7 +306,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                     "status": "finished_successfully",
                     "end_turn": True,
                     "recipient": "all",
-                    "create_time": 202.0,
+                    "create_time": future_ts,
                     "content": {"content_type": "text", "parts": [full_code]},
                 }
             },
@@ -659,6 +671,28 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 # Even with submitted_at present, ctime=0.0 -> Fail-Closed (stays running)
                 with sqlite3.connect(self.db_path) as conn:
                     conn.execute("UPDATE chatgpt_jobs SET submitted_at=? WHERE job_id=?", (now_iso, job_id))
+                client._harvest_one(_get_row())
+                self.assertEqual(_get_row()["status"], "running")
+                # Guardrail against stale local snapshot: even when base_asst_count=0 and 1 reply exists,
+                # if reply create_time <= submitted_at it MUST be rejected (stays running).
+                stale_ts = time.time() - 60.0
+                snap_stale_ts = json.dumps({
+                    "mapping": {
+                        "n1": {
+                            "message": {
+                                "author": {"role": "assistant"},
+                                "status": "finished_successfully",
+                                "end_turn": True,
+                                "recipient": "all",
+                                "create_time": stale_ts,
+                                "content": {"content_type": "text", "parts": ["Old reply before submit"]},
+                            }
+                        }
+                    }
+                })
+                with sqlite3.connect(self.db_path) as conn:
+                    conn.execute("UPDATE chatgpt_jobs SET base_asst_count=0 WHERE job_id=?", (job_id,))
+                mock_api.live_tail_once.return_value = (None, snap_stale_ts, 200, None)
                 client._harvest_one(_get_row())
                 self.assertEqual(_get_row()["status"], "running")
         finally:

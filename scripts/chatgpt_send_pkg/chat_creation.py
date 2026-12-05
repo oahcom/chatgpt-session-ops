@@ -465,10 +465,6 @@ def create_chat_rotating(
             )
             return finish(1, "HTTP_413", account=name)
 
-        if conv:
-            _mark_success(st, name, conv, record_prompt_file or prompt_file, attempts)
-            return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
-
         if status == 200 and work_item_context and work_item_context.get("return_after_submitted"):
             def mark_submitted(s):
                 primary = _rotation_primary()
@@ -477,7 +473,15 @@ def create_chat_rotating(
                 s["unavailable"].pop(name, None)
 
             st.update(mutate_rotation(mark_submitted))
+            if getattr(conv, "sse_done", False) and getattr(conv, "id", None) and getattr(conv, "reply_text", ""):
+                result["sse_reply_text"] = conv.reply_text
+                result["sse_assistant_message_id"] = getattr(conv, "assistant_message_id", None)
+                return finish(0, "SSE_DONE", conv, name)
             return finish(0, "RECONCILE_PENDING", conv, name)
+
+        if conv:
+            _mark_success(st, name, conv, record_prompt_file or prompt_file, attempts)
+            return finish(_send_exit_code(status, conv), "SUCCESS", conv, name)
 
         if status == 200:
             print(

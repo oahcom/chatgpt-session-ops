@@ -252,6 +252,33 @@ class TestSendPromptFastSubmit(unittest.TestCase):
         self.assertEqual(status2, 200)
         self.assertEqual(body2, "")
 
+    def test_until_done_ignores_inline_done_literal_and_stops_on_line_anchored_done(self):
+        import io
+        conv_id = "99999999-9999-4999-8999-999999999999"
+        asst_id = "12121212-1212-4121-8121-121212121212"
+        chunks = [
+            (f'data: {{"conversation_id": "{conv_id}", "message": {{"id": "{asst_id}", "author": {{"role": "assistant"}}, "content": {{"parts": ["example data: [DONE] text"]}}}}}}\n\n').encode("utf-8"),
+            b'data: [DONE]\n\n',
+        ]
+
+        class _ChunkResp:
+            status = 200
+            headers = {"Content-Type": "text/event-stream"}
+            def __init__(self, parts):
+                self._parts = list(parts)
+            def read(self, n=-1):
+                return self._parts.pop(0) if self._parts else b""
+
+        sink = []
+        resp = _ChunkResp(chunks)
+        acked = chatgpt_send.ChatGPTAPI._read_stream_until_ack(resp, sink, until_done=True)
+        self.assertTrue(acked)
+        self.assertEqual(len(sink), 2)
+        self.assertEqual(
+            chatgpt_send._extract_assistant_message_id_from_sse(b"".join(sink).decode("utf-8")),
+            asst_id,
+        )
+
 
 class TestSessionCreateReconciliation(unittest.TestCase):
     def make_api(self):
@@ -764,34 +791,32 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
 
     def test_session_send_records_cooldown_when_pre_post_tail_returns_429(self):
         self.insert_running_job()
-        cooldown_before = time.time()
+        with self.client._connect() as conn:
+            self.client._upsert_conversation_snapshot_in_conn(
+                conn,
+                conversation_id=CONV_ID,
+                tenant_id="t1",
+                principal_id="p1",
+                account="acct1",
+                messages=[{"message_id": "msg-prev-1", "role": "assistant", "content": "prev", "created_at": "2026-12-05T10:00:00Z"}],
+                complete=True,
+                source="test_seed",
+            )
         api, result = self.run_session_send(
             cooldown_until=0.0,
             history_status=429,
         )
 
-        api.live_tail_once.assert_called_once()
-        self.client._record_harvest_rate_limit.assert_called_once_with(
-            "acct1", 25.0
-        )
-        self.assertGreater(
-            self.client._harvest_account_cooldowns["acct1"],
-            time.time(),
-        )
+        # Zero upstream pre-post GET: reads local snapshot instead and skips live_tail_once.
+        api.live_tail_once.assert_not_called()
+        self.assertTrue(getattr(api, "_skip_pre_post_tail", False))
+        self.assertEqual(getattr(api, "_prefetched_tail", None), "msg-prev-1")
         with self.client._connect() as conn:
             saved = conn.execute(
-                "SELECT harvest_after FROM chatgpt_jobs "
+                "SELECT base_asst_count FROM chatgpt_jobs "
                 "WHERE job_id='job-hardening'"
             ).fetchone()
-        self.assertIsNotNone(saved["harvest_after"])
-        scheduled = datetime.fromisoformat(
-            saved["harvest_after"].replace("Z", "+00:00")
-        ).timestamp()
-        self.assertGreater(
-            scheduled,
-            self.client._harvest_account_cooldowns["acct1"],
-        )
-        self.assertGreater(scheduled, cooldown_before)
+        self.assertEqual(saved["base_asst_count"], 1)
         self.assertTrue(result["_harvest_pending"])
 
     def test_session_send_pre_post_200_clears_only_preexisting_rate_limit_strikes(self):
@@ -802,9 +827,12 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
             history_status=200,
         )
 
+        # No upstream pre-post GET is issued on session.send, so strikes are untouched until harvest GET.
+        api.live_tail_once.assert_not_called()
+        self.assertTrue(getattr(api, "_skip_pre_post_tail", False))
         self.assertEqual(
             self.client._harvest_account_429_strikes.get("acct1", 0),
-            0,
+            2,
         )
         self.assertTrue(result["_harvest_pending"])
 
@@ -817,6 +845,153 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
             self.client._harvest_account_429_strikes["acct1"],
             2,
         )
+
+    def test_session_create_sse_done_finalizes_without_get_and_seeds_snapshot(self):
+        job_id = "job-sse-done"
+        attempt_id = "att_" + "a" * 36
+        prompt_file = self.runtime / "create-sse-done.txt"
+        prompt_file.write_text("Ping", encoding="utf-8")
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with self.client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation, idempotency_key,
+                    status, conversation_id, requested_account, resolved_account,
+                    prompt_path, created_at, started_at, submitted_at, phase,
+                    active_attempt_id
+                ) VALUES (?,?,?,?,?,'running',NULL,'auto','acct1',?,?,?,?,'submitted',NULL)""",
+                (job_id, "t1", "p1", "session.create", "99999999-9999-4999-8999-999999999999",
+                 str(prompt_file), now_iso, now_iso, now_iso),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts(attempt_id, job_id, created_at) VALUES(?,?,?)",
+                (attempt_id, job_id, now_iso),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?",
+                (attempt_id, job_id),
+            )
+            conn.execute(
+                """INSERT INTO chatgpt_session_create_receipts(
+                    attempt_id, job_id, tenant_id, principal_id, requested_account,
+                    account, state, user_message_id, submitted_at, http_status, created_at
+                ) VALUES (?,?,?,?,?,?,'SUBMITTED',?,?,200,?)""",
+                (attempt_id, job_id, "t1", "p1", "auto", "acct1", USER_MESSAGE_ID, now_iso, now_iso),
+            )
+            job_row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+        archive_path = self.runtime / "sse-done-archive.md"
+
+        def fake_save_reply(_conv, _label, text, archive_key=None):
+            archive_path.write_text(text, encoding="utf-8")
+            return str(archive_path)
+
+        def fake_create(_prompt_path, **kwargs):
+            out = kwargs["result_out"]
+            out.clear()
+            out.update({
+                "terminal_cause": "SSE_DONE",
+                "conversation_id": CONV_ID,
+                "account": "acct1",
+                "sse_reply_text": "Pong. Ready.",
+                "outcomes": {"acct1": 200},
+            })
+            return 0
+
+        api_mock = SimpleNamespace(save_reply=fake_save_reply)
+        with patch.object(self.client, "_validate_create_account", return_value=["acct1"]), patch.object(
+            self.client._cli, "load_rotation", return_value={}
+        ), patch.object(
+            self.client._cli, "create_chat_rotating", side_effect=fake_create
+        ), patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api_mock
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", side_effect=AssertionError("must not GET")
+        ):
+            res = self.client._run_operation(job_row)
+
+        self.assertTrue(res["_terminalized"])
+        self.assertEqual(res["conversation_id"], CONV_ID)
+        self.assertEqual(res["reply_source"], "sse_done")
+        with self.client._connect() as conn:
+            job = conn.execute("SELECT status, phase, conversation_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+            rcpt = conn.execute("SELECT state, conversation_id, archive_size FROM chatgpt_session_create_receipts WHERE job_id=?", (job_id,)).fetchone()
+            snap = conn.execute("SELECT complete, messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV_ID,)).fetchone()
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(job["conversation_id"], CONV_ID)
+        self.assertEqual(rcpt["state"], "FINALIZED")
+        self.assertEqual(rcpt["conversation_id"], CONV_ID)
+        self.assertGreater(rcpt["archive_size"], 0)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["complete"], 1)
+
+    def test_session_create_sse_done_rolls_back_when_job_not_running(self):
+        job_id = "job-sse-done-raced"
+        attempt_id = "att_" + "b" * 36
+        prompt_file = self.runtime / "create-sse-raced.txt"
+        prompt_file.write_text("Ping", encoding="utf-8")
+        now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with self.client._connect() as conn:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation, idempotency_key,
+                    status, conversation_id, requested_account, resolved_account,
+                    prompt_path, created_at, started_at, submitted_at, phase,
+                    active_attempt_id
+                ) VALUES (?,?,?,?,?,'failed',NULL,'auto','acct1',?,?,?,?,'failed',NULL)""",
+                (job_id, "t1", "p1", "session.create", "88888888-8888-4888-8888-888888888881",
+                 str(prompt_file), now_iso, now_iso, now_iso),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts(attempt_id, job_id, created_at) VALUES(?,?,?)",
+                (attempt_id, job_id, now_iso),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?",
+                (attempt_id, job_id),
+            )
+            conn.execute(
+                """INSERT INTO chatgpt_session_create_receipts(
+                    attempt_id, job_id, tenant_id, principal_id, requested_account,
+                    account, state, user_message_id, submitted_at, http_status, created_at
+                ) VALUES (?,?,?,?,?,?,'SUBMITTED',?,?,200,?)""",
+                (attempt_id, job_id, "t1", "p1", "auto", "acct1", USER_MESSAGE_ID, now_iso, now_iso),
+            )
+            job_row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+
+        archive_path = self.runtime / "sse-done-raced-archive.md"
+        def fake_save_reply(_conv, _label, text, archive_key=None):
+            archive_path.write_text(text, encoding="utf-8")
+            return str(archive_path)
+
+        def fake_create(_prompt_path, **kwargs):
+            out = kwargs["result_out"]
+            out.clear()
+            out.update({
+                "terminal_cause": "SSE_DONE",
+                "conversation_id": CONV_ID,
+                "account": "acct1",
+                "sse_reply_text": "Pong. Ready.",
+                "outcomes": {"acct1": 200},
+            })
+            return 0
+
+        api_mock = SimpleNamespace(save_reply=fake_save_reply)
+        with patch.object(self.client, "_validate_create_account", return_value=["acct1"]), patch.object(
+            self.client._cli, "load_rotation", return_value={}
+        ), patch.object(
+            self.client._cli, "create_chat_rotating", side_effect=fake_create
+        ), patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api_mock
+        ):
+            res = self.client._run_operation(job_row)
+
+        self.assertTrue(res.get("_reconcile_pending"))
+        with self.client._connect() as conn:
+            rcpt = conn.execute("SELECT state FROM chatgpt_session_create_receipts WHERE job_id=?", (job_id,)).fetchone()
+            snap = conn.execute("SELECT 1 FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV_ID,)).fetchone()
+        self.assertEqual(rcpt["state"], "SUBMITTED")
+        self.assertIsNone(snap)
 
 
 class TestSessionCreate429HarvestDeferral(ClientTestCase):
