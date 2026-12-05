@@ -5,8 +5,10 @@ from contextlib import AbstractContextManager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import math
 import os
 from pathlib import Path
+import random
 import sqlite3
 import stat
 import threading
@@ -16,6 +18,205 @@ LEASE_SECONDS = 90
 RENEW_SECONDS = 20
 DEFAULT_MAX_ATTEMPTS = 140
 DEFAULT_MAX_AGE_SECONDS = 7200
+DEFAULT_UNKNOWN_PROBE_SECONDS = 2.0
+DEFAULT_UNKNOWN_MAX_CANDIDATES = 1
+
+
+def canonical_conversation_id(*candidates: object) -> str | None:
+    """Return the first canonical UUID conversation ID, ignoring dirty values."""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        if (
+            len(candidate) != 36
+            or candidate[8] != "-"
+            or candidate[13] != "-"
+            or candidate[18] != "-"
+            or candidate[23] != "-"
+        ):
+            continue
+        try:
+            parsed = uuid.UUID(candidate)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        canonical = str(parsed)
+        if canonical == candidate.lower():
+            return canonical
+    return None
+
+
+def reconciliation_claim_order_by() -> str:
+    """Prioritize known conversation IDs, then jobs with fewer probes."""
+    return (
+        "CASE WHEN NULLIF(j.conversation_id, '') IS NOT NULL "
+        "THEN 0 ELSE 1 END ASC, "
+        "r.probe_attempts ASC, "
+        "r.next_probe_at ASC, "
+        "r.submitted_at ASC, "
+        "r.rowid ASC"
+    )
+
+
+def reconciliation_unknown_probe_seconds() -> float:
+    try:
+        value = float(
+            os.environ.get(
+                "SO_RECONCILE_UNKNOWN_PROBE_SECONDS",
+                str(DEFAULT_UNKNOWN_PROBE_SECONDS),
+            ).strip()
+        )
+    except (TypeError, ValueError, OverflowError):
+        return DEFAULT_UNKNOWN_PROBE_SECONDS
+    return (
+        value
+        if math.isfinite(value) and value > 0
+        else DEFAULT_UNKNOWN_PROBE_SECONDS
+    )
+
+
+def reconciliation_unknown_max_candidates() -> int:
+    return _positive_env(
+        "SO_RECONCILE_UNKNOWN_MAX_CANDIDATES",
+        DEFAULT_UNKNOWN_MAX_CANDIDATES,
+    )
+
+
+def select_fair_reconciliation_rows(
+    conn: sqlite3.Connection,
+    account: str,
+    now_ts: str,
+    *,
+    limit: int = 8,
+    unknown_reserved: int = 1,
+) -> list:
+    """Select due rows fairly without starving unknown-conversation jobs."""
+    limit = max(0, int(limit))
+    if limit == 0:
+        return []
+    unknown_reserved = max(0, min(limit, int(unknown_reserved)))
+
+    base_sql = """
+        SELECT r.*, j.operation, j.conversation_id
+        FROM chatgpt_job_reconciliations AS r
+        JOIN chatgpt_jobs AS j ON j.job_id = r.job_id
+        WHERE r.account_id=?
+          AND r.state='pending'
+          AND r.next_probe_at<=?
+          AND j.status='running'
+    """
+    order_sql = """
+        ORDER BY r.probe_attempts ASC,
+                 r.next_probe_at ASC,
+                 r.submitted_at ASC,
+                 r.rowid ASC
+        LIMIT ?
+    """
+
+    known_rows = conn.execute(
+        base_sql
+        + " AND NULLIF(j.conversation_id,'') IS NOT NULL "
+        + order_sql,
+        (account, now_ts, limit),
+    ).fetchall()
+    unknown_rows = conn.execute(
+        base_sql
+        + " AND NULLIF(j.conversation_id,'') IS NULL "
+        + order_sql,
+        (account, now_ts, limit),
+    ).fetchall()
+
+    if not known_rows or not unknown_rows:
+        return (known_rows + unknown_rows)[:limit]
+
+    known_cap = limit - unknown_reserved
+    selected_known = list(known_rows[:known_cap])
+    remaining = limit - len(selected_known)
+    selected_unknown = list(unknown_rows[:remaining])
+
+    remaining = limit - len(selected_known) - len(selected_unknown)
+    if remaining:
+        selected_known.extend(
+            known_rows[len(selected_known):len(selected_known) + remaining]
+        )
+
+    remaining = limit - len(selected_known) - len(selected_unknown)
+    if remaining:
+        selected_unknown.extend(
+            unknown_rows[len(selected_unknown):len(selected_unknown) + remaining]
+        )
+
+    return selected_known + selected_unknown
+
+
+def reconciliation_retry_delay(
+    attempts: int,
+    *,
+    error_status: int | None = None,
+    base_seconds: float = 2.0,
+    max_seconds: float = 120.0,
+    rate_limit_base_seconds: float = 60.0,
+    rate_limit_max_seconds: float = 900.0,
+    jitter_fn=None,
+) -> float:
+    """Calculate bounded retry delay, preventing zero-delay 429 retries."""
+    try:
+        attempts = max(1, int(attempts))
+    except (TypeError, ValueError, OverflowError):
+        attempts = 1
+
+    jitter = jitter_fn or random.uniform
+    exponent = min(attempts - 1, 30)
+
+    if error_status == 429:
+        ceiling = max(1.0, float(rate_limit_max_seconds))
+        base = min(
+            ceiling,
+            max(1.0, float(rate_limit_base_seconds))
+            * (2 ** exponent),
+        )
+        # Positive-only jitter preserves the 60-second minimum.
+        jitter_ceiling = min(5.0, max(0.0, ceiling - base))
+        try:
+            extra = float(jitter(0.0, jitter_ceiling))
+        except (TypeError, ValueError, OverflowError):
+            extra = 0.0
+        if not math.isfinite(extra):
+            extra = 0.0
+        return min(ceiling, max(base, base + extra))
+
+    ceiling = max(0.0, float(max_seconds))
+    base = max(0.0, float(base_seconds))
+    upper = min(ceiling, base * (2 ** min(exponent, 16)))
+    try:
+        delay = float(jitter(0.0, upper))
+    except (TypeError, ValueError, OverflowError):
+        delay = 0.0
+    if not math.isfinite(delay):
+        delay = 0.0
+    return min(ceiling, max(0.0, delay))
+
+
+def reconciliation_candidate_pacing_seconds(
+    account_min_interval_seconds: float,
+    *,
+    minimum_seconds: float = 4.5,
+) -> float:
+    """Enforce safe pacing between unknown-conversation candidate GETs."""
+    try:
+        interval = float(account_min_interval_seconds)
+    except (TypeError, ValueError, OverflowError):
+        interval = 4.5
+    if not math.isfinite(interval):
+        interval = 4.5
+
+    try:
+        minimum = float(minimum_seconds)
+    except (TypeError, ValueError, OverflowError):
+        minimum = 4.5
+    if not math.isfinite(minimum):
+        minimum = 4.5
+
+    return max(4.5, minimum, min(60.0, max(0.0, interval)))
 
 
 def utc_now() -> str:
@@ -56,6 +257,16 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
       fencing_token INTEGER NOT NULL CHECK(fencing_token>0), expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     """)
+    columns = {
+        row[1]
+        for row in conn.execute(
+            "PRAGMA table_info(chatgpt_job_reconciliations)"
+        ).fetchall()
+    }
+    if "scan_state_json" not in columns:
+        conn.execute(
+            "ALTER TABLE chatgpt_job_reconciliations ADD COLUMN scan_state_json TEXT"
+        )
 
 
 class AccountReconcileLease(AbstractContextManager):
@@ -68,11 +279,12 @@ class AccountReconcileLease(AbstractContextManager):
         self.lock_path = Path(lock_path) if lock_path is not None else None
         self.now_fn, self.lease_seconds = now_fn, int(lease_seconds)
         self.holder, self.fencing_token, self.fd = str(uuid.uuid4()), None, None
+        self._released = False
         self._stop, self._renew_thread = threading.Event(), None
 
     @property
     def acquired(self):
-        return self.fd is not None and self.fencing_token is not None
+        return self.fencing_token is not None and not self._released
 
     def acquire(self):
         self.runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -108,6 +320,7 @@ class AccountReconcileLease(AbstractContextManager):
               (self.account_id, self.holder, token, expires, now))
             conn.commit()
             self.fencing_token = token
+            self._released = False
             return True
         except BaseException:
             conn.rollback()
@@ -117,7 +330,7 @@ class AccountReconcileLease(AbstractContextManager):
             conn.close()
 
     def valid(self):
-        if not self.acquired:
+        if self.fencing_token is None or self._released:
             return False
         conn = self.connect()
         try:
@@ -128,7 +341,7 @@ class AccountReconcileLease(AbstractContextManager):
             conn.close()
 
     def renew(self):
-        if not self.acquired:
+        if self.fencing_token is None or self._released:
             return False
         now = self.now_fn()
         expires = (datetime.fromisoformat(now.replace("Z", "+00:00")) + timedelta(seconds=self.lease_seconds)).isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -173,6 +386,7 @@ class AccountReconcileLease(AbstractContextManager):
         self._stop.set()
         if self._renew_thread is not None and self._renew_thread is not threading.current_thread():
             self._renew_thread.join(timeout=1.0)
+        self._released = True
         if self.fencing_token is not None:
             conn = self.connect()
             try:
