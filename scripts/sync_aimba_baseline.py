@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
+import urllib.error
 import urllib.request
 
 try:
@@ -14,12 +16,20 @@ except ImportError:
 
 DEFAULT_URL = "https://raw.githubusercontent.com/oahcom/AiMemoryBrainArchitecture/baseline-digest/baseline-digest.md"
 DEFAULT_DEST = "/var/lib/aimba/baseline_digest.md"
+FETCH_ATTEMPTS = 4  # initial request plus three retries
 
 
 def sync_once(url: str = DEFAULT_URL, dest: str = DEFAULT_DEST) -> int:
     req = urllib.request.Request(url, headers={"User-Agent": "aimba-baseline-sync/1.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        raw = resp.read(DEFAULT_MAX_DIGEST_BYTES + 1)
+    for attempt in range(FETCH_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                raw = resp.read(DEFAULT_MAX_DIGEST_BYTES + 1)
+            break
+        except (urllib.error.URLError, TimeoutError, ConnectionResetError, OSError):
+            if attempt + 1 >= FETCH_ATTEMPTS:
+                raise
+            time.sleep(0.25 * (2 ** attempt))
     if not raw or len(raw) > DEFAULT_MAX_DIGEST_BYTES:
         print(f"ERROR: digest size invalid ({len(raw)} bytes)", file=sys.stderr)
         return 1
@@ -37,6 +47,12 @@ def sync_once(url: str = DEFAULT_URL, dest: str = DEFAULT_DEST) -> int:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, dest)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+        dir_fd = os.open(dest_dir, dir_flags)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
     except Exception:
         try:
             os.unlink(tmp_path)

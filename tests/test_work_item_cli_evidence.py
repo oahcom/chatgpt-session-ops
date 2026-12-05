@@ -567,6 +567,74 @@ def test_save_reply_creates_owner_only_archive_and_directory(tmp_path, capsys):
     assert "saved reply" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("runtime_env", ["CHATGPT_RUNTIME_DIR", "CHATGPT_SESSION_OPS_RUNTIME_DIR"])
+def test_save_reply_uses_runtime_root_with_read_only_auth_dir(
+    tmp_path, monkeypatch, capsys, runtime_env
+):
+    auth_dir = tmp_path / "readonly-auth"
+    credentials = auth_dir / "accounts" / "acct7"
+    credentials.mkdir(parents=True)
+    (credentials / "cookies.json").write_text("[]", encoding="utf-8")
+    (credentials / "access_token.txt").write_text("token", encoding="utf-8")
+    for path in (credentials / "cookies.json", credentials / "access_token.txt"):
+        path.chmod(0o400)
+    credentials.chmod(0o500)
+    (auth_dir / "accounts").chmod(0o500)
+    (auth_dir).chmod(0o500)
+
+    runtime = tmp_path / "writable-runtime"
+    monkeypatch.setenv("CHATGPT_AUTH_DIR", str(auth_dir))
+    monkeypatch.setattr(sender, "AUTH_BASE", None)
+    monkeypatch.setenv(runtime_env, str(runtime))
+    other_runtime_env = (
+        "CHATGPT_SESSION_OPS_RUNTIME_DIR"
+        if runtime_env == "CHATGPT_RUNTIME_DIR"
+        else "CHATGPT_RUNTIME_DIR"
+    )
+    monkeypatch.delenv(other_runtime_env, raising=False)
+    monkeypatch.setattr(sender, "resolve_proxy_info", lambda **_kwargs: {"source": "test"})
+    monkeypatch.setattr(sender, "require_proxy", lambda **_kwargs: "http://127.0.0.1:7897")
+    monkeypatch.setattr(sender, "build_opener_for", lambda *_args: object())
+
+    api = sender.ChatGPTAPI(account="acct7")
+    assert Path(api.base_dir) == runtime / "accounts" / "acct7"
+    archive_path = api.save_reply(str(uuid.uuid4()), "prompt.txt", "runtime reply")
+
+    assert Path(archive_path).is_file()
+    assert Path(archive_path).parent == runtime / "accounts" / "acct7" / "replies"
+    assert not (auth_dir / "accounts" / "acct7" / "replies").exists()
+    assert stat.S_IMODE(auth_dir.stat().st_mode) == 0o500
+    output = capsys.readouterr().out
+    assert "saved reply -> replies/" in output
+    assert "runtime reply" not in output
+    credentials.chmod(0o700)
+    (auth_dir / "accounts").chmod(0o700)
+    auth_dir.chmod(0o700)
+
+
+def test_save_reply_without_runtime_env_keeps_auth_root_compatibility(
+    tmp_path, monkeypatch, capsys
+):
+    auth_dir = tmp_path / "legacy-auth"
+    credentials = auth_dir / "accounts" / "acct7"
+    credentials.mkdir(parents=True)
+    (credentials / "cookies.json").write_text("[]", encoding="utf-8")
+    (credentials / "access_token.txt").write_text("token", encoding="utf-8")
+    monkeypatch.setenv("CHATGPT_AUTH_DIR", str(auth_dir))
+    monkeypatch.setattr(sender, "AUTH_BASE", None)
+    monkeypatch.delenv("CHATGPT_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("CHATGPT_SESSION_OPS_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(sender, "resolve_proxy_info", lambda **_kwargs: {"source": "test"})
+    monkeypatch.setattr(sender, "require_proxy", lambda **_kwargs: "http://127.0.0.1:7897")
+    monkeypatch.setattr(sender, "build_opener_for", lambda *_args: object())
+
+    api = sender.ChatGPTAPI(account="acct7")
+    archive_path = api.save_reply(str(uuid.uuid4()), "prompt.txt", "legacy reply")
+
+    assert Path(archive_path).parent == credentials / "replies"
+    assert "saved reply -> replies/" in capsys.readouterr().out
+
+
 def test_save_reply_concurrent_writers_never_overwrite_evidence(tmp_path, monkeypatch):
     class FixedDateTime(RealDateTime):
         @classmethod
