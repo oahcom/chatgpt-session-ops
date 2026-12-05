@@ -33,7 +33,8 @@ import urllib.request
 import uuid
 import zlib
 from datetime import datetime
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pow_solver import solve  # noqa: E402
 BASE = os.path.abspath(
     os.environ.get("CHATGPT_RUNTIME_DIR")

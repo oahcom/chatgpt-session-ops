@@ -132,20 +132,30 @@ Python 3.11+, standard library only."""
 import os
 import sys
 
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
 
-from chatgpt_send_pkg import MODULE_ORDER as _MODULE_ORDER
+def _load_chatgpt_send_implementation():
+    _script_dir = os.path.dirname(os.path.abspath(__file__))
+    _package_dir = os.path.join(_script_dir, "chatgpt_send_pkg")
+    _init_path = os.path.join(_package_dir, "__init__.py")
 
-for _module_name in _MODULE_ORDER:
-    _module_path = os.path.join(
-        _SCRIPT_DIR, "chatgpt_send_pkg", _module_name + ".py"
-    )
-    with open(_module_path, "r", encoding="utf-8") as _module_file:
-        _module_source = _module_file.read()
-    _module_code = compile(_module_source, _module_path, "exec")
-    exec(_module_code, globals())
+    _package_namespace = {
+        "__file__": _init_path,
+        "__name__": "_chatgpt_send_pkg_bootstrap",
+    }
+    with open(_init_path, "r", encoding="utf-8") as _init_file:
+        _init_source = _init_file.read()
+    exec(compile(_init_source, _init_path, "exec"), _package_namespace)
+
+    for _name in _package_namespace["MODULE_ORDER"]:
+        _module_path = os.path.join(_package_dir, f"{_name}.py")
+        with open(_module_path, "r", encoding="utf-8") as _module_file:
+            _module_source = _module_file.read()
+        exec(compile(_module_source, _module_path, "exec"), globals())
+
+
+_load_chatgpt_send_implementation()
+del _load_chatgpt_send_implementation
+
 
 if __name__ == "__main__":
     sys.exit(main())
