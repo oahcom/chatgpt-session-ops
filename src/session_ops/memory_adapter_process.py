@@ -345,11 +345,11 @@ def load_capability_key_file(key_file: str) -> bytes:
     try:
         if os.name == "posix":
             import stat as _stat
-            flags = os.O_RDONLY
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            if hasattr(os, "O_NONBLOCK"):
-                flags |= os.O_NONBLOCK
+            if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+                raise ValueError(
+                    "POSIX O_NOFOLLOW and O_NONBLOCK are required to safely load SO_MCP_MEMORY_CAPABILITY_KEY_FILE"
+                )
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
             fd = os.open(path_str, flags)
             try:
                 st = os.fstat(fd)
@@ -410,6 +410,22 @@ def load_capability_key_file(key_file: str) -> bytes:
     raise ValueError(
         "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain at least 32 raw bytes or a valid hex-encoded key"
     )
+
+
+
+def parse_capability_key_hex(raw_key: str) -> bytes:
+    """Decode and validate an ASCII hex capability key with >= 32-byte minimum length."""
+    if not isinstance(raw_key, str) or not raw_key.strip():
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded")
+    try:
+        decoded = bytes.fromhex(raw_key.strip())
+    except ValueError as exc:
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded") from exc
+    if len(decoded) < MIN_CAPABILITY_KEY_BYTES:
+        raise ValueError(
+            "SO_MCP_MEMORY_CAPABILITY_KEY must decode to at least 32 bytes"
+        )
+    return decoded
 
 
 def resolve_memory_capability_enabled(
@@ -483,12 +499,7 @@ def build_memory_adapter_client(
         key_file = os.environ.get("SO_MCP_MEMORY_CAPABILITY_KEY_FILE", "").strip()
 
         if raw_key:
-            try:
-                capability_key = bytes.fromhex(raw_key)
-            except ValueError as exc:
-                raise ValueError(
-                    "SO_MCP_MEMORY_CAPABILITY_KEY must be hex encoded"
-                ) from exc
+            capability_key = parse_capability_key_hex(raw_key)
         elif key_file:
             capability_key = load_capability_key_file(key_file)
 
@@ -515,5 +526,6 @@ __all__ = [
     '_run_bounded_process_posix',
     'build_memory_adapter_client',
     'load_capability_key_file',
+    'parse_capability_key_hex',
     'resolve_memory_capability_enabled',
 ]

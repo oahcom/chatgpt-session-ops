@@ -133,3 +133,16 @@ class TestMemoryAdapterErrorCodesAndKeyFile(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRound1ReviewFixes(unittest.TestCase):
+    def test_idempotency_conflict_preserved_alongside_v02_codes(self):
+        from src.session_ops.memory_adapter_protocol import KNOWN_ERROR_CODES
+        self.assertIn("IDEMPOTENCY_CONFLICT", KNOWN_ERROR_CODES)
+        self.assertIn("IDENTITY_CONFLICT", KNOWN_ERROR_CODES)
+
+    def test_short_env_hex_key_rejected(self):
+        from src.session_ops.memory_adapter_client import parse_capability_key_hex
+        with self.assertRaises(ValueError):
+            parse_capability_key_hex("aa" * 16)
+        self.assertEqual(len(parse_capability_key_hex("aa" * 32)), 32)

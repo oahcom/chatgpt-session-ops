@@ -63,6 +63,7 @@ KNOWN_ERROR_CODES: frozenset[str] = frozenset(
         "COMPILE_CONTEXT_FAILED",
         "INVALID_TYPED_MEMORY",
         "UNKNOWN_MEMORY_KIND",
+        "IDEMPOTENCY_CONFLICT",
         "IDENTITY_CONFLICT",
         "NOT_FOUND",
     }
