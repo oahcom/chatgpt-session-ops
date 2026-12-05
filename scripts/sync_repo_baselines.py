@@ -36,7 +36,8 @@ DEFAULT_OUTPUT_DIR = "/var/lib/so-mcp/repo-baselines"
 DEFAULT_BRANCH = "main"
 DEFAULT_REPO_PATH = ".ai/BASELINE_PROMPT.md"
 DEFAULT_TIMEOUT_SECONDS = 15
-RAW_GITHUB_BASE = "https://raw.githubusercontent.com"
+RAW_GITHUB_HOST = "raw.githubusercontent.com"
+RAW_GITHUB_BASE = f"https://{RAW_GITHUB_HOST}"
 
 
 def _redact_token(msg: str, token: Optional[str]) -> str:
@@ -89,18 +90,68 @@ def _encode_bounded_payload(text: str, *, max_bytes: int = DEFAULT_MAX_DIGEST_BY
     return raw_bytes
 
 
+def _validate_raw_url(url: str) -> str:
+    """Enforce strictly https://raw.githubusercontent.com/<path> with no userinfo or custom port."""
+    if not isinstance(url, str):
+        raise ValueError("URL must be a string")
+    cleaned = url.strip()
+    if not cleaned or cleaned != url or any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise ValueError("URL contains invalid whitespace or control characters")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme != "https":
+        raise ValueError(f"URL scheme must be https (got {parsed.scheme!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URL must not contain userinfo credentials")
+    if (parsed.hostname or "").lower() != RAW_GITHUB_HOST:
+        raise ValueError(f"URL host not allowed (got {parsed.hostname!r})")
+    if parsed.port is not None:
+        raise ValueError(f"URL custom port not allowed (got {parsed.port!r})")
+    if not parsed.path.startswith("/") or len(parsed.path) <= 1:
+        raise ValueError("URL path must be non-empty")
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject all HTTP 3xx redirects to prevent cross-origin credential leaks and SSRF."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"HTTP redirect rejected (status {code})")
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise ValueError(f"HTTP redirect rejected (status {code})")
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
+
+def _build_opener() -> urllib.request.OpenerDirector:
+    return urllib.request.build_opener(_NoRedirectHandler())
+
+
 def _fetch_validated_text(
     url: str,
     *,
     token: Optional[str] = None,
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
+    opener: Optional[urllib.request.OpenerDirector] = None,
 ) -> str:
+    _validate_raw_url(url)
     headers = {"User-Agent": "so-mcp-repo-baselines-sync/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    active_opener = opener if opener is not None else _build_opener()
+    with active_opener.open(req, timeout=timeout) as resp:
+        geturl = getattr(resp, "geturl", None)
+        final_url = geturl() if callable(geturl) else None
+        if not isinstance(final_url, str):
+            raise ValueError("response missing final URL")
+        _validate_raw_url(final_url)
         raw = resp.read(max_bytes + 1)
     if not raw or len(raw) > max_bytes:
         raise ValueError(f"baseline size invalid ({len(raw)} bytes, max {max_bytes})")

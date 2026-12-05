@@ -1,25 +1,42 @@
+import email.message
 import io
 import json
 import os
 import stat
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path
+
+import pytest
 
 from scripts import baseline_prefix, sync_repo_baselines
 
 
 class _FakeResponse:
-    def __init__(self, body: bytes):
+    def __init__(self, body: bytes, *, url: str = "https://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md"):
         self._buf = io.BytesIO(body)
+        self._url = url
 
     def read(self, n: int = -1) -> bytes:
         return self._buf.read(n)
+
+    def geturl(self) -> str:
+        return self._url
 
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, tb):
         return False
+
+
+class _FakeOpener:
+    def __init__(self, fn):
+        self._fn = fn
+
+    def open(self, req, timeout=15):
+        return self._fn(req, timeout=timeout)
 
 
 def test_sync_all_multi_repo_and_extra_files_atomic_0640(tmp_path, monkeypatch):
@@ -60,9 +77,9 @@ def test_sync_all_multi_repo_and_extra_files_atomic_0640(tmp_path, monkeypatch):
 
     def fake_urlopen(req, timeout=15):
         seen_requests.append((req.full_url, dict(req.header_items())))
-        return _FakeResponse(responses[req.full_url])
+        return _FakeResponse(responses[req.full_url], url=req.full_url)
 
-    monkeypatch.setattr(sync_repo_baselines.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sync_repo_baselines, "_build_opener", lambda: _FakeOpener(fake_urlopen))
 
     result = sync_repo_baselines.sync_all(
         config_path=str(cfg_path),
@@ -139,10 +156,10 @@ def test_sync_all_fault_isolation_preserves_old_cache_and_redacts_token(tmp_path
         if "unsafe-bidi" in req.full_url:
             return _FakeResponse("bad\u202etext".encode("utf-8"))
         if "healthy-repo" in req.full_url:
-            return _FakeResponse(b"# Healthy Baseline\n")
+            return _FakeResponse(b"# Healthy Baseline\n", url=req.full_url)
         raise AssertionError(f"unexpected url: {req.full_url}")
 
-    monkeypatch.setattr(sync_repo_baselines.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sync_repo_baselines, "_build_opener", lambda: _FakeOpener(fake_urlopen))
 
     result = sync_repo_baselines.sync_all(
         config_path=str(cfg_path),
@@ -186,9 +203,9 @@ def test_sync_all_rejects_symlink_destination(tmp_path, monkeypatch):
     )
 
     monkeypatch.setattr(
-        sync_repo_baselines.urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeResponse(b"# Attacker Content\n"),
+        sync_repo_baselines,
+        "_build_opener",
+        lambda: _FakeOpener(lambda req, timeout=15: _FakeResponse(b"# Attacker Content\n", url=req.full_url)),
     )
 
     result = sync_repo_baselines.sync_all(
@@ -226,9 +243,9 @@ def test_repo_alias_and_enabled_false_skip(tmp_path, monkeypatch, capsys):
 
     def fake_urlopen(req, timeout=15):
         fetched_urls.append(req.full_url)
-        return _FakeResponse(b"# Baseline OK\n")
+        return _FakeResponse(b"# Baseline OK\n", url=req.full_url)
 
-    monkeypatch.setattr(sync_repo_baselines.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sync_repo_baselines, "_build_opener", lambda: _FakeOpener(fake_urlopen))
 
     result = sync_repo_baselines.sync_all(
         config_path=str(cfg_path),
@@ -263,9 +280,9 @@ def test_cli_args_config_output_dir_and_allow_partial(tmp_path, monkeypatch):
     def fake_urlopen(req, timeout=15):
         if "missing-404" in req.full_url:
             raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)
-        return _FakeResponse(b"# CLI Synced\n")
+        return _FakeResponse(b"# CLI Synced\n", url=req.full_url)
 
-    monkeypatch.setattr(sync_repo_baselines.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(sync_repo_baselines, "_build_opener", lambda: _FakeOpener(fake_urlopen))
 
     # Without --allow-partial: partial failure returns 1
     rc_strict = sync_repo_baselines.main(["--config", str(cfg_path), "--output-dir", str(out_dir)])
@@ -298,9 +315,9 @@ def test_4096_byte_without_trailing_newline_stays_within_limit_and_loads(tmp_pat
     assert not exact_4096_no_nl.endswith(b"\n")
 
     monkeypatch.setattr(
-        sync_repo_baselines.urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeResponse(exact_4096_no_nl),
+        sync_repo_baselines,
+        "_build_opener",
+        lambda: _FakeOpener(lambda req, timeout=15: _FakeResponse(exact_4096_no_nl, url=req.full_url)),
     )
 
     result = sync_repo_baselines.sync_all(
@@ -363,9 +380,9 @@ def test_extra_files_explicit_dest_rejects_parent_symlink_and_dotdot(tmp_path, m
     )
 
     monkeypatch.setattr(
-        sync_repo_baselines.urllib.request,
-        "urlopen",
-        lambda req, timeout=15: _FakeResponse(b"# Synced Content\n"),
+        sync_repo_baselines,
+        "_build_opener",
+        lambda: _FakeOpener(lambda req, timeout=15: _FakeResponse(b"# Synced Content\n", url=req.full_url)),
     )
 
     result = sync_repo_baselines.sync_all(
@@ -378,3 +395,178 @@ def test_extra_files_explicit_dest_rejects_parent_symlink_and_dotdot(tmp_path, m
         "oahcom/aimba:other-digest.md",
     }
     assert victim_file.read_text(encoding="utf-8") == "KEEP ME"
+
+
+# ---- P1-01 / P2 Redirect, URL & Credential Security Tests ----
+
+
+def test_validate_raw_url_rejects_non_https_and_untrusted_hosts(monkeypatch):
+    open_called = []
+    monkeypatch.setattr(
+        sync_repo_baselines,
+        "_build_opener",
+        lambda: _FakeOpener(lambda req, timeout=15: open_called.append(req.full_url)),
+    )
+
+    bad_urls = [
+        "http://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "https://evil.example.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "https://raw.githubusercontent.com.evil.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "https://raw.githubusercontent.com@evil.example.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "https://raw.githubusercontent.com:8443/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "file:///etc/passwd",
+        "https://raw.githubusercontent.com/",
+        "https://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md\nX-Injected: 1",
+    ]
+    for bad in bad_urls:
+        with pytest.raises(ValueError):
+            sync_repo_baselines._fetch_validated_text(bad, token="ghp_NEVER_SENT_TOKEN")
+
+    assert open_called == []
+
+
+def test_build_opener_installs_no_redirect_handler_exclusively():
+    opener = sync_repo_baselines._build_opener()
+    redirect_handlers = [
+        h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)
+    ]
+    assert len(redirect_handlers) == 1
+    assert isinstance(redirect_handlers[0], sync_repo_baselines._NoRedirectHandler)
+
+
+@pytest.mark.parametrize(
+    "status,location",
+    [
+        (301, "https://evil.example.com/steal-token"),
+        (302, "https://evil.example.com/steal-token"),
+        (303, "https://evil.example.com/steal-token"),
+        (307, "http://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md"),
+        (308, "https://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md"),
+    ],
+)
+def test_fetch_rejects_redirects_and_never_forwards_authorization(status, location):
+    seen_requests = []
+
+    class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            seen_requests.append((req.full_url, dict(req.header_items())))
+            hdrs = email.message.Message()
+            hdrs["Location"] = location
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b"redirecting"), hdrs, req.full_url, code=status
+            )
+            resp.msg = "Redirect"
+            return resp
+
+    class _FailHTTPHandler(urllib.request.HTTPHandler):
+        def http_open(self, req):
+            seen_requests.append((req.full_url, dict(req.header_items())))
+            raise AssertionError("HTTP downgrade request must never be issued")
+
+    opener = urllib.request.build_opener(
+        sync_repo_baselines._NoRedirectHandler(),
+        _FakeHTTPSHandler(),
+        _FailHTTPHandler(),
+    )
+    start_url = "https://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md"
+    with pytest.raises(ValueError, match=rf"HTTP redirect rejected \(status {status}\)"):
+        sync_repo_baselines._fetch_validated_text(
+            start_url,
+            token="ghp_SECRET_NO_FORWARD_TOKEN",
+            opener=opener,
+        )
+
+    # Exactly one request to raw.githubusercontent.com; zero follow-up requests to redirect target.
+    assert len(seen_requests) == 1
+    assert seen_requests[0][0] == start_url
+
+
+@pytest.mark.parametrize(
+    "bad_final_url",
+    [
+        "https://evil.example.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        "http://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md",
+        None,
+    ],
+)
+def test_fetch_rejects_untrusted_final_response_url(bad_final_url):
+    class _SpoofedResp:
+        def read(self, n: int = -1) -> bytes:
+            return b"# Spoofed\n"
+
+        def geturl(self):
+            return bad_final_url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    opener = _FakeOpener(lambda req, timeout=15: _SpoofedResp())
+    url = "https://raw.githubusercontent.com/oahcom/repo/main/.ai/BASELINE_PROMPT.md"
+    with pytest.raises(ValueError):
+        sync_repo_baselines._fetch_validated_text(url, opener=opener)
+
+
+def test_sync_all_isolates_redirect_failure_preserves_cache_and_redacts_token(
+    tmp_path, monkeypatch, capsys
+):
+    out_dir = tmp_path / "repo-baselines"
+    old_cache = out_dir / "oahcom" / "redirect-repo" / "BASELINE_PROMPT.md"
+    old_cache.parent.mkdir(parents=True)
+    old_cache.write_text("# Old Cached Baseline\n", encoding="utf-8")
+
+    cfg_path = tmp_path / "repo-baselines.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "repositories": [
+                    {"repository": "oahcom/redirect-repo"},
+                    {"repository": "oahcom/healthy-repo"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    secret_token = "ghp_REDIRECT_REDACT_TEST_TOKEN"
+
+    class _FakeHTTPSHandler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            hdrs = email.message.Message()
+            if "redirect-repo" in req.full_url:
+                hdrs["Location"] = f"https://evil.example.com/leak?t={secret_token}"
+                resp = urllib.response.addinfourl(
+                    io.BytesIO(b"moved"), hdrs, req.full_url, code=302
+                )
+                resp.msg = "Found"
+                return resp
+            resp = urllib.response.addinfourl(
+                io.BytesIO(b"# Healthy Synced\n"), hdrs, req.full_url, code=200
+            )
+            resp.msg = "OK"
+            return resp
+
+    monkeypatch.setattr(
+        sync_repo_baselines,
+        "_build_opener",
+        lambda: urllib.request.build_opener(
+            sync_repo_baselines._NoRedirectHandler(),
+            _FakeHTTPSHandler(),
+        ),
+    )
+
+    result = sync_repo_baselines.sync_all(
+        config_path=str(cfg_path),
+        output_dir=str(out_dir),
+        token=secret_token,
+    )
+    assert result["failed"] == ["oahcom/redirect-repo"]
+    assert result["succeeded"] == ["oahcom/healthy-repo"]
+    assert old_cache.read_text(encoding="utf-8") == "# Old Cached Baseline\n"
+    assert (out_dir / "oahcom" / "healthy-repo" / "BASELINE_PROMPT.md").read_text(
+        encoding="utf-8"
+    ) == "# Healthy Synced\n"
+    stderr = capsys.readouterr().err
+    assert secret_token not in stderr
