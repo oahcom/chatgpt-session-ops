@@ -545,6 +545,15 @@ class ReconciliationEngineMixin:
                     )
                     return
                 if isinstance(result, dict) and result.get("_scan_pending"):
+                    max_age = _facade_attr(
+                        "reconcile_max_age_seconds",
+                        reconcile_max_age_seconds,
+                    )()
+                    max_attempts = _facade_attr(
+                        "reconcile_max_attempts",
+                        reconcile_max_attempts,
+                    )()
+                    next_attempts = int(row["probe_attempts"] or 0) + 1
                     try:
                         submitted = datetime.fromisoformat(
                             row["submitted_at"].replace("Z", "+00:00")
@@ -554,14 +563,23 @@ class ReconciliationEngineMixin:
                             (datetime.now(timezone.utc) - submitted).total_seconds(),
                         )
                     except (TypeError, ValueError, OverflowError, AttributeError):
-                        age = reconcile_max_age_seconds()
-                    if age >= reconcile_max_age_seconds():
+                        age = max_age
+                    if next_attempts >= max_attempts or age >= max_age:
                         self._finalize_or_reschedule_reconciliation(
                             lease, row, job,
                             probe_started=probe_started,
-                            error="session.create candidate scan exceeded maximum age",
+                            error=(
+                                "session.create candidate scan exceeded "
+                                "maximum attempts"
+                                if next_attempts >= max_attempts
+                                else "session.create candidate scan exceeded maximum age"
+                            ),
                             status=200,
-                            error_type="CandidateScanExpired",
+                            error_type=(
+                                "CandidateScanAttemptsExceeded"
+                                if next_attempts >= max_attempts
+                                else "CandidateScanExpired"
+                            ),
                         )
                         return
                     if not self._reconciliation_claim_valid(lease, job_id):
@@ -608,7 +626,7 @@ class ReconciliationEngineMixin:
                                  )""",
                             (
                                 scan_state_json,
-                                int(row["probe_attempts"] or 0) + 1,
+                                next_attempts,
                                 next_probe_at,
                                 now_ts,
                                 job_id,

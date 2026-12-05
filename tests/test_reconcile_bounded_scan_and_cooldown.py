@@ -843,6 +843,148 @@ class BoundedScanAndCooldownTests(ClientTestCase):
         self.assertIsNone(rows[succeeded_job["job_id"]]["scan_state_json"])
         self.assertIsNone(rows[failed_job["job_id"]]["scan_state_json"])
 
+    def test_ttl_refresh_preserves_checked_ids_and_matches_without_reprobing(self):
+        from scripts import chatgpt_send as sender
+
+        user_id = str(uuid.uuid4())
+        c0, c1, c2, c3 = (str(uuid.uuid4()) for _ in range(4))
+        prior_id = str(uuid.uuid4())
+        submitted_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        prior_match = {"id": prior_id, "reply": "previous reply"}
+
+        class FakeAPI:
+            account = "acct1"
+            is_anon = False
+            last_failure_retry_after = None
+            last_headers = {}
+            _require_secure_reply_archive = False
+
+            def __init__(self):
+                self.list_calls = 0
+                self.probed = []
+                self.last_user_message_id = None
+
+            def list_conversations(self, **kwargs):
+                self.list_calls += 1
+                return [{"id": cid} for cid in (c0, c1, c2, c3)], 200, None
+
+            def req(self, method, url, **kwargs):
+                candidate = url.rsplit("/", 1)[-1]
+                self.probed.append(candidate)
+                return 200, json.dumps({"mapping": {}})
+
+            def harvest_mapping_checked(self, _body):
+                return "assistant reply", True
+
+            def save_reply(self, *_args, **_kwargs):
+                return "/tmp/fake-reply-archive"
+
+        api = FakeAPI()
+        state = {
+            "captured_at": time.time() - sender.SCAN_STATE_TTL_SECONDS - 10,
+            "candidates": [c1, c2],
+            "cursor": 1,
+            "checked_ids": [c0],
+            "matches": [prior_match],
+        }
+        with (
+            patch.object(sender, "reply_digest", return_value="digest"),
+            patch.object(sender, "_verify_work_item_mapping", return_value=False),
+            patch.object(sender, "_read_work_item_reply_archive", return_value=None),
+        ):
+            result = sender.reconcile_session_create(
+                api, "prompt.txt", "durable prompt", user_id, submitted_at,
+                max_probe_candidates=1, scan_state=state,
+            )
+
+        self.assertEqual(api.list_calls, 1)
+        self.assertNotIn(c0, api.probed)
+        self.assertNotIn(c1, api.probed)
+        self.assertEqual(api.probed, [c2])
+        self.assertTrue(result["_scan_pending"])
+        refreshed = result["scan_state"]
+        self.assertEqual(refreshed["candidates"], [c2, c3])
+        self.assertEqual(refreshed["cursor"], 1)
+        self.assertTrue({c0, c1, c2}.issubset(set(refreshed["checked_ids"])))
+        self.assertIn(prior_match, refreshed["matches"])
+
+    def test_scan_pending_honors_facade_max_attempts_and_max_age(self):
+        cases = (
+            (1, "2026-12-05T00:00:00Z", "attempts"),
+            (0, "2000-01-01T00:00:00Z", "age"),
+        )
+        for attempts, submitted_at, limit in cases:
+            with self.subTest(limit=limit):
+                job, rec = self.enqueue_row(attempts=attempts)
+                lease = self.make_lease()
+                scan_state = {
+                    "candidates": [str(uuid.uuid4()), str(uuid.uuid4())],
+                    "cursor": 1,
+                    "matches": [],
+                    "captured_at": time.time(),
+                }
+                try:
+                    with self.client._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET submitted_at=? WHERE job_id=?",
+                            (submitted_at, job["job_id"]),
+                        )
+                        conn.execute(
+                            "UPDATE chatgpt_job_reconciliations "
+                            "SET submitted_at=?,state='leased',lease_holder=?,"
+                            "lease_fencing_token=?,probe_attempts=?,scan_state_json=? "
+                            "WHERE job_id=?",
+                            (
+                                submitted_at, lease.holder, lease.fencing_token,
+                                attempts, json.dumps(scan_state), job["job_id"],
+                            ),
+                        )
+                        conn.commit()
+                        row = dict(conn.execute(
+                            "SELECT * FROM chatgpt_job_reconciliations WHERE job_id=?",
+                            (job["job_id"],),
+                        ).fetchone())
+                    row["operation"] = "session.create"
+                    limit_patch = (
+                        patch(
+                            "src.session_ops.chatgpt_direct_client.reconcile_max_attempts",
+                            return_value=2,
+                        )
+                        if limit == "attempts"
+                        else patch(
+                            "src.session_ops.chatgpt_direct_client.reconcile_max_age_seconds",
+                            return_value=1.0,
+                        )
+                    )
+                    with (
+                        patch.object(
+                            self.client, "_reconcile_session_create",
+                            return_value={
+                                "_scan_pending": True,
+                                "account": "acct1",
+                                "scan_state": scan_state,
+                            },
+                        ),
+                        limit_patch,
+                    ):
+                        self.client._process_reconciliation_claim(lease, row)
+
+                    with self.client._connect() as conn:
+                        saved_job = conn.execute(
+                            "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+                            (job["job_id"],),
+                        ).fetchone()
+                        saved_rec = conn.execute(
+                            "SELECT state,scan_state_json FROM chatgpt_job_reconciliations WHERE job_id=?",
+                            (job["job_id"],),
+                        ).fetchone()
+                    self.assertEqual(saved_job["status"], "failed")
+                    self.assertEqual(saved_job["outcome_unknown"], 1)
+                    self.assertEqual(saved_rec["state"], "outcome_unknown")
+                    self.assertIsNone(saved_rec["scan_state_json"])
+                finally:
+                    lease.release()
+
 
 if __name__ == "__main__":
     unittest.main()
