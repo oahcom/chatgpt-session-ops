@@ -1,3 +1,163 @@
+_THINKING_MODEL_CACHE_THREAD_LOCK = threading.Lock()
+_DEFAULT_MODEL_CACHE_TTL_SEC = 86400.0
+_MAX_MODEL_CACHE_TTL_SEC = 604800.0
+
+
+def _thinking_model_disk_cache_path():
+    try:
+        base_dir = os.path.dirname(os.path.abspath(os.fspath(ROTATION_FILE)))
+    except Exception:
+        return None
+    return os.path.join(base_dir, "thinking-model-cache.json")
+
+
+def _thinking_model_cache_ttl():
+    raw = os.environ.get("CHATGPT_MODEL_CACHE_TTL_SEC", "86400")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_MODEL_CACHE_TTL_SEC
+    if not math.isfinite(val):
+        return _DEFAULT_MODEL_CACHE_TTL_SEC
+    if val <= 0:
+        return 0.0
+    return min(val, _MAX_MODEL_CACHE_TTL_SEC)
+
+
+def _is_valid_cache_entry(entry, now, ttl):
+    if not isinstance(entry, dict):
+        return False
+    slug = entry.get("slug")
+    ts = entry.get("ts")
+    return (
+        isinstance(slug, str)
+        and "-t-" in slug
+        and isinstance(ts, (int, float))
+        and not isinstance(ts, bool)
+        and math.isfinite(ts)
+        and ts <= now + 300.0
+        and (now - ts) < ttl
+    )
+
+
+def _update_thinking_model_disk_cache(mutator, *, prune_ttl=None):
+    """Thread-safe and process-safe Read-Modify-Write atomic update for thinking-model disk cache."""
+    path = _thinking_model_disk_cache_path()
+    if not path:
+        return
+    parent = os.path.dirname(path)
+    lock_path = path + ".lock"
+    with _THINKING_MODEL_CACHE_THREAD_LOCK:
+        lock_fd = None
+        try:
+            os.makedirs(parent, exist_ok=True)
+            lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "posix":
+                import fcntl as _fcntl
+                _fcntl.flock(lock_fd, _fcntl.LOCK_EX)
+            data = {}
+            corrupt = False
+            if os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                    if isinstance(loaded, dict):
+                        data = loaded
+                    else:
+                        corrupt = True
+                except Exception as exc:
+                    corrupt = True
+                    print("WARN: thinking-model cache unreadable, resetting (%s)" % type(exc).__name__, flush=True)
+            if prune_ttl is not None and prune_ttl > 0 and data:
+                now = time.time()
+                data = {k: v for k, v in data.items() if _is_valid_cache_entry(v, now, prune_ttl)}
+            changed = mutator(data)
+            if not changed and not corrupt:
+                return
+            tmp = "%s.tmp.%d.%s" % (path, os.getpid(), uuid.uuid4().hex)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False)
+            except Exception:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+            os.replace(tmp, path)
+        except Exception as exc:
+            print("WARN: thinking-model cache update skipped (%s)" % type(exc).__name__, flush=True)
+        finally:
+            if lock_fd is not None:
+                try:
+                    if os.name == "posix":
+                        import fcntl as _fcntl
+                        _fcntl.flock(lock_fd, _fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+
+
+def _load_thinking_model_disk_cache(account, preferred):
+    if not isinstance(account, str) or not account.strip():
+        return None
+    ttl = _thinking_model_cache_ttl()
+    if ttl <= 0:
+        return None
+    path = _thinking_model_disk_cache_path()
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return None
+        entry = data.get("%s|%s" % (account, preferred))
+        if _is_valid_cache_entry(entry, time.time(), ttl):
+            return entry["slug"]
+    except Exception as exc:
+        print("WARN: thinking-model cache read failed (%s)" % type(exc).__name__, flush=True)
+        return None
+    return None
+
+
+def _save_thinking_model_disk_cache(account, preferred, slug):
+    if not isinstance(account, str) or not account.strip():
+        return
+    ttl = _thinking_model_cache_ttl()
+    if ttl <= 0 or not isinstance(slug, str) or "-t-" not in slug:
+        return
+    cache_key = "%s|%s" % (account, preferred)
+
+    def _mutate(data):
+        data[cache_key] = {"slug": slug, "ts": time.time()}
+        return True
+
+    _update_thinking_model_disk_cache(_mutate, prune_ttl=ttl)
+
+
+def invalidate_thinking_model_cache(account):
+    """Evict memory and disk cached thinking-model entries for an account."""
+    if not isinstance(account, str) or not account.strip():
+        return
+    with _THINKING_MODEL_CACHE_THREAD_LOCK:
+        for k in [k for k in list(_THINKING_MODEL_CACHE.keys()) if isinstance(k, tuple) and k and k[0] == account]:
+            _THINKING_MODEL_CACHE.pop(k, None)
+    prefix = "%s|" % account
+
+    def _mutate(data):
+        removed = [k for k in list(data.keys()) if isinstance(k, str) and k.startswith(prefix)]
+        for k in removed:
+            data.pop(k, None)
+        return bool(removed)
+
+    _update_thinking_model_disk_cache(_mutate)
+
+
 # Generated Wave 6 implementation module.
 # Executed in the compatibility facade's shared globals.
 
@@ -120,6 +280,13 @@ class ChatGPTAPIModelsReplyMixin:
             # upstream contract. Keep UNKNOWN; only requirements preflight 429
             # is safely NOT_SUBMITTED because no conversation POST was made.
             self.last_send_certainty = "NOT_SUBMITTED"
+            if status in (400, 403, 404, 422):
+                resp_text = response if isinstance(response, str) else (
+                    json.dumps(response, ensure_ascii=False) if isinstance(response, dict) else ""
+                )
+                low = resp_text.lower()
+                if any(tok in low for tok in ("model", "slug", "entitlement")):
+                    invalidate_thinking_model_cache(getattr(self, "account", None))
         return status, response
     @staticmethod
     def resolve_thinking_model(api, cache=None):
@@ -136,6 +303,7 @@ class ChatGPTAPIModelsReplyMixin:
         - 只有成功解析的模型才进入 cache。
         """
 
+        use_disk_cache = cache is None
         if cache is None:
             cache = _THINKING_MODEL_CACHE
 
@@ -151,6 +319,11 @@ class ChatGPTAPIModelsReplyMixin:
 
         if key in cache:
             return cache[key]
+        if use_disk_cache and not explicit:
+            disk_slug = _load_thinking_model_disk_cache(account, preferred)
+            if disk_slug:
+                cache[key] = disk_slug
+                return disk_slug
 
         def unavailable(reason_code, detail):
             raise ThinkingModelUnavailable(
@@ -296,6 +469,8 @@ class ChatGPTAPIModelsReplyMixin:
 
         # 只有成功结果可以缓存。
         cache[key] = chosen
+        if use_disk_cache and not explicit:
+            _save_thinking_model_disk_cache(account, preferred, chosen)
 
         print(
             "thinking model: %s（默认 %s）" % (chosen, default),
