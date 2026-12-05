@@ -68,9 +68,11 @@ implementation in `src/session_ops/capability.py`, including
 `src/session_ops/memory_adapter_process.py`) supports SO-side capability
 issuance and injection (`Dark-Launched (Opt-in)`) when
 `SO_MCP_MEMORY_CAPABILITY_ENABLED` and key configuration
-(`SO_MCP_MEMORY_CAPABILITY_KEY` or `SO_MCP_MEMORY_CAPABILITY_KEY_FILE`,
-ASCII hex-encoded) are explicitly enabled. Note that MA `--capability-key-file`
-reads raw binary bytes, so SO and MA cannot share the same raw key file directly.
+(`SO_MCP_MEMORY_CAPABILITY_KEY` as >=64-char ASCII hex, or
+`SO_MCP_MEMORY_CAPABILITY_KEY_FILE` via `load_capability_key_file` supporting
+both >=64-char ASCII hex and >=32-byte raw binary symmetrically with MA
+`--capability-key-file`, under POSIX `O_NOFOLLOW`/owner/`0600` checks) are
+explicitly enabled.
 
 By default (and as observed in `vm-43-ubuntu` production on 2026-12-05),
 `SO_MCP_MEMORY_CONTRACT_VERSION` defaults to `0.1` and capability injection is
