@@ -161,7 +161,11 @@ from datetime import datetime
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pow_solver import solve  # noqa: E402
 
-BASE = os.path.abspath(os.environ.get("CHATGPT_RUNTIME_DIR") or os.path.dirname(os.path.abspath(__file__)))
+BASE = os.path.abspath(
+    os.environ.get("CHATGPT_RUNTIME_DIR")
+    or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR")
+    or os.path.dirname(os.path.abspath(__file__))
+)
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36 Edg/157.0.4341.60")
 CTX = ssl.create_default_context()
@@ -5626,6 +5630,14 @@ class ChatGPTAPI:
             runtime_dir = os.path.join(
                 os.path.abspath(BASE), "accounts", account
             )
+        elif (os.environ.get("CHATGPT_RUNTIME_DIR", "").strip()
+              or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR", "").strip()):
+            # Explicit runtime roots are writable state, never the credential vault.
+            runtime_root = (
+                os.environ.get("CHATGPT_RUNTIME_DIR", "").strip()
+                or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR", "").strip()
+            )
+            runtime_dir = os.path.join(os.path.abspath(runtime_root), "accounts", account)
         else:
             runtime_dir = cred_dir
 
