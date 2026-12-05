@@ -90,6 +90,7 @@ _ACTIVE_REQUEST_DEADLINE: ContextVar[Optional[float]] = ContextVar(
 )
 AUTH_VERIFY_DEADLINE_SECONDS = 3.5
 logger = logging.getLogger(__name__)
+_AUTH_LOG_CLOCK = time.monotonic
 
 MCP_SERVER_NAME = "chatgpt-session-ops"
 MCP_SERVER_VERSION = "0.1.0"
@@ -823,7 +824,7 @@ TOOL_DESCRIPTIONS = {
     ),
     "work_item.update": "Update a non-terminal WorkItem status with optional optimistic concurrency; use for workflow progress and prefer work_item.accept for recording formal acceptance. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.pr.bind": "Bind a GitHub pull request explicitly to a non-terminal WorkItem after the PR exists; a pull request can be bound to only one WorkItem. Reuse the same UUIDv4 idempotency_key for retries.",
-    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Stateless HTTP clients may pass an optional session_id to ensure Memory Adapter evidence is written back without degradation. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
+    "work_item.finish": "Complete or cancel a WorkItem as its immutable owner after acceptance; terminal state, session unlink, and completion event are atomic. Stateless clients may omit session_id: the server resolves the sole active session link visible to the principal for that WorkItem and uses its session_id for Memory Adapter evidence. Zero or multiple active links fail closed with SCOPE_VIOLATION degradation; an explicit session_id (or stateful request session) is also supported. Pass a stable UUIDv4 idempotency_key and reuse it across retries and MCP sessions.",
     "work_item.spec.create": "Create the immutable, versioned specification for a formal WorkItem before assigning sessions; include objective, scope, non-goals, acceptance criteria, dependencies and required knowledge provenance. Pass a stable UUIDv4 idempotency_key.",
     "work_item.spec.get": "Retrieve a WorkItem specification by work_item_id and optional spec_version. Omit spec_version to retrieve the current specification.",
     "work_item.accept": "Record immutable acceptance after independent review, using distinct worker and reviewer assignments, an accepted Git commit SHA, evidence references and expected updated_at. Pass a stable UUIDv4 idempotency_key; follow with work_item.finish.",
@@ -2500,15 +2501,36 @@ class MCPToolService:
                 memory_capability_snapshot = None
                 memory_degraded_code = None
 
-                # An explicit session_id supports stateless HTTP; otherwise
-                # use the stateful transport session. The store lookup remains
-                # principal-scoped and the WorkItem match is checked below.
+                # Explicit/stateful sessions are preferred. Stateless clients
+                # without either value may resolve only a unique active link
+                # visible to this principal for the target WorkItem.
                 finish_session_id = args.get("session_id") or request_session_id
                 if self.memory_adapter_command is None:
                     memory_degraded_code = "ADAPTER_UNAVAILABLE"
-                elif not isinstance(finish_session_id, str) or not finish_session_id.strip():
+                elif finish_session_id is None:
+                    try:
+                        active_links = self._run_db(
+                            lambda: self.store.list_sessions(
+                                principal,
+                                finish_work_item_id,
+                                include_unlinked=False,
+                                page_size=2,
+                            )
+                        )
+                        candidates = list(active_links)
+                        if len(candidates) == 1:
+                            finish_session_id = candidates[0].session_id
+                        else:
+                            memory_degraded_code = "SCOPE_VIOLATION"
+                    except (OSError, ValueError):
+                        memory_degraded_code = "SCOPE_VIOLATION"
+
+                if memory_degraded_code is None and (
+                    not isinstance(finish_session_id, str)
+                    or not finish_session_id.strip()
+                ):
                     memory_degraded_code = "SCOPE_VIOLATION"
-                else:
+                elif memory_degraded_code is None:
                     try:
                         active_link = self._run_db(
                             lambda: self.store.get_active_link(
@@ -3738,7 +3760,7 @@ def build_mcp_server(
     _auth_log_windows: Dict[str, Tuple[float, int]] = {}
 
     def _auth_log_event(level: str, reason: str, method: str, path: str, has_session_header: bool = False) -> None:
-        now = time.monotonic()
+        now = _AUTH_LOG_CLOCK()
         key = level + ":" + reason
         with _auth_log_lock:
             started, count = _auth_log_windows.get(key, (now, 0))
