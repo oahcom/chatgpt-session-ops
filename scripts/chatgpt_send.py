@@ -5619,7 +5619,10 @@ def parse_utc_epoch(raw):
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        val = float(raw)
+        try:
+            val = float(raw)
+        except OverflowError:
+            return None
         if not math.isfinite(val) or val <= 0.0:
             return None
         return val / 1000.0 if val > 1e12 else val
@@ -5938,7 +5941,17 @@ class ChatGPTAPI:
             return data
         try:
             if enc == "gzip":
-                return gzip.decompress(data)
+                try:
+                    return gzip.decompress(data)
+                except Exception:
+                    # Streaming fallback for truncated gzip SSE peeks (missing CRC/ISIZE trailer).
+                    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                    out = dec.decompress(data)
+                    try:
+                        out += dec.flush()
+                    except Exception:
+                        pass
+                    return out if out else data
             if enc == "deflate":
                 try:
                     return zlib.decompress(data)
@@ -6008,7 +6021,8 @@ class ChatGPTAPI:
                 if callable(on_response_headers):
                     on_response_headers(resp.status, self.last_headers)
                 if return_after_headers and method == "POST" and 200 <= resp.status < 300:
-                    if "/backend-api/conversation" in url or "/backend-anon/conversation" in url:
+                    url_clean = url.split("?", 1)[0].rstrip("/")
+                    if url_clean.endswith("/backend-api/conversation") or url_clean.endswith("/backend-anon/conversation"):
                         peek_deadline = time.monotonic() + 5.0
                         if total_deadline is not None:
                             peek_deadline = min(peek_deadline, total_deadline)
@@ -6017,10 +6031,13 @@ class ChatGPTAPI:
                         except Exception:
                             pass
                         if sink:
-                            data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
-                            text = data.decode("utf-8", "replace")
-                            self.last_body = text
-                            return resp.status, text
+                            try:
+                                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
+                                text = data.decode("utf-8", "replace")
+                                self.last_body = text
+                                return resp.status, text
+                            except Exception:
+                                pass
                     self.last_body = ""
                     return resp.status, ""
                 if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
@@ -6082,6 +6099,13 @@ class ChatGPTAPI:
     def _read_stream_until_ack(resp, sink, deadline=None):
         """Read SSE chunks until a valid conversation_id frame is confirmed, then return."""
         buf = b""
+        enc = (getattr(resp, "headers", None) or {}).get("Content-Encoding", "")
+        enc = enc.lower() if isinstance(enc, str) else ""
+        decompressor = None
+        if enc == "gzip":
+            decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif enc == "deflate":
+            decompressor = zlib.decompressobj()
         while True:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -6097,9 +6121,24 @@ class ChatGPTAPI:
             if not chunk:
                 return False
             sink.append(chunk)
-            buf += chunk
+            if decompressor is not None:
+                try:
+                    buf += decompressor.decompress(chunk)
+                except zlib.error:
+                    if enc == "deflate":
+                        try:
+                            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                            buf += decompressor.decompress(b"".join(sink))
+                        except zlib.error:
+                            decompressor = None
+                            buf += chunk
+                    else:
+                        decompressor = None
+                        buf += chunk
+            else:
+                buf += chunk
             if b'"conversation_id"' in buf:
-                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf):
+                if re.search(rb'"conversation_id"\s*:\s*"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"', buf, re.IGNORECASE):
                     return True
 
     @staticmethod
@@ -6353,9 +6392,7 @@ class ChatGPTAPI:
                     # Only trust update_time/updated_at for early-stop (never create_time),
                     # and stop only when the page's MAX timestamp is older than min_ep
                     # so pinned/out-of-order old items never truncate page 1.
-                    sort_raw = item.get("update_time")
-                    if sort_raw is None:
-                        sort_raw = item.get("updated_at")
+                    sort_raw = item.get("update_time") or item.get("updated_at")
                     upd_ep = parse_utc_epoch(sort_raw)
                     if upd_ep is not None and (page_max_epoch is None or upd_ep > page_max_epoch):
                         page_max_epoch = upd_ep

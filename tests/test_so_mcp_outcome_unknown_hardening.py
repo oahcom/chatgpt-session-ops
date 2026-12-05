@@ -198,6 +198,60 @@ class TestSendPromptFastSubmit(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(chatgpt_send._extract_conversation_id_from_sse(body), conv_id)
 
+    def test_return_after_headers_peeks_truncated_gzip_sse_and_falls_back_on_error(self):
+        import io
+        import zlib
+        conv_id = "88888888-8888-4888-8888-888888888888"
+        comp = zlib.compressobj(6, zlib.DEFLATED, 16 + zlib.MAX_WBITS)
+        # Truncated gzip stream (no Z_FINISH / no CRC32 trailer)
+        partial_gz = comp.compress(
+            f'data: {{"conversation_id": "{conv_id}", "message": {{"id": "m1"}}}}\n\n'.encode("utf-8")
+        ) + comp.flush(zlib.Z_SYNC_FLUSH)
+
+        class _FakeGzipResp:
+            status = 200
+            headers = {"Content-Type": "text/event-stream", "Content-Encoding": "gzip"}
+            def __init__(self, raw):
+                self._buf = io.BytesIO(raw)
+            def read(self, n=-1):
+                return self._buf.read(n)
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        api = chatgpt_send.ChatGPTAPI.__new__(chatgpt_send.ChatGPTAPI)
+        api.is_anon = False
+        api.cookie = ""
+        api.token = "tok"
+        api.account = "acct1"
+        api._opener = Mock()
+        api._opener.open.return_value = _FakeGzipResp(partial_gz)
+
+        status, body = api.req(
+            "POST",
+            "https://chatgpt.com/backend-api/conversation",
+            body={"action": "next"},
+            return_after_headers=True,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(chatgpt_send._extract_conversation_id_from_sse(body), conv_id)
+
+        # Decompress/read error must still return (200, "") without breaking HTTP 200 contract
+        class _BoomResp(_FakeGzipResp):
+            def read(self, n=-1):
+                raise OSError("boom")
+
+        api._opener.open.return_value = _BoomResp(b"")
+        status2, body2 = api.req(
+            "POST",
+            "https://chatgpt.com/backend-api/conversation",
+            body={"action": "next"},
+            return_after_headers=True,
+        )
+        self.assertEqual(status2, 200)
+        self.assertEqual(body2, "")
+
 
 class TestSessionCreateReconciliation(unittest.TestCase):
     def make_api(self):
@@ -948,6 +1002,47 @@ class TestSessionCreate429HarvestDeferral(ClientTestCase):
         self.assertFalse(prompt_file.exists())
         self.assertEqual(receipt["state"], "FINALIZED")
         self.assertEqual(receipt["conversation_id"], CONV_ID)
+
+    def test_harvest_one_uses_receipt_peek_conv_id_when_job_conv_id_is_null(self):
+        row, _prompt = self.insert_submitted_create_job(
+            phase="harvesting", conv_id=None
+        )
+        with self.client._connect() as conn:
+            conn.execute(
+                "UPDATE chatgpt_session_create_receipts "
+                "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
+                "WHERE job_id=? AND state='SUBMITTED'",
+                (CONV_ID, row["job_id"]),
+            )
+        archive_file = self.runtime / "reply-create-peek.md"
+        archive_file.write_text("verified reply", encoding="utf-8")
+        mock_reconcile = Mock(
+            return_value={
+                "conversation_id": CONV_ID,
+                "account": "acct1",
+                "response_chars": 14,
+                "reply_state": "captured",
+                "archive_path": str(archive_file),
+                "archive_sha256": "b" * 64,
+                "archive_size": 14,
+            }
+        )
+        with patch.object(self.client._cli, "ChatGPTAPI"), patch.object(
+            self.client._cli, "load_prompt_text", return_value=PROMPT
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", mock_reconcile
+        ):
+            self.client._harvest_one(row)
+
+        mock_reconcile.assert_called_once()
+        self.assertEqual(mock_reconcile.call_args.kwargs.get("conversation_id"), CONV_ID)
+        with self.client._connect() as conn:
+            job = conn.execute(
+                "SELECT status, conversation_id FROM chatgpt_jobs WHERE job_id=?",
+                (row["job_id"],),
+            ).fetchone()
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(job["conversation_id"], CONV_ID)
 
     def test_harvest_one_reschedules_when_session_create_hits_429_again(self):
         row, _prompt = self.insert_submitted_create_job(

@@ -4708,6 +4708,7 @@ class ChatGPTDirectClient:
 
         account = initial_receipt["account"]
         api = None
+        initial_conv_id = conversation_id or initial_receipt["conversation_id"]
 
         if self.enable_async_harvest and initial_receipt["state"] != "FINALIZED":
             cooldown_until = self._get_harvest_cooldown_until(account)
@@ -4716,18 +4717,18 @@ class ChatGPTDirectClient:
                     "chatgpt_create_reconcile_deferred job_id=%s account=%s conv_id=%s cooldown_remaining=%.1fs",
                     job_id,
                     account,
-                    conversation_id or "-",
+                    initial_conv_id or "-",
                     max(0.0, cooldown_until - time.time()),
                 )
                 if reconcile_lease is None:
                     return self._defer_session_create_reconciliation(
                         row, initial_receipt, next_probe_at=cooldown_until,
-                        conversation_id=conversation_id,
+                        conversation_id=initial_conv_id,
                     )
                 return {
                     "_harvest_pending": True,
                     "_cooldown_deferred": True,
-                    "conversation_id": conversation_id,
+                    "conversation_id": initial_conv_id,
                     "account": account,
                 }
 
@@ -4799,17 +4800,18 @@ class ChatGPTDirectClient:
                     api = self._cli.ChatGPTAPI(account=account)
                     prompt_text = self._cli.load_prompt_text(prompt_path)
                     rate_limit_gen = self._get_harvest_rate_limit_generation(account)
+                    effective_conv_id = conversation_id or receipt["conversation_id"]
                     if self.enable_async_harvest and self._get_harvest_cooldown_until(account) > time.time():
                         if reconcile_lease is None:
                             return self._defer_session_create_reconciliation(
                                 row, receipt,
                                 next_probe_at=self._get_harvest_cooldown_until(account),
-                                conversation_id=conversation_id,
+                                conversation_id=effective_conv_id,
                             )
                         return {
                             "_harvest_pending": True,
                             "_cooldown_deferred": True,
-                            "conversation_id": conversation_id,
+                            "conversation_id": effective_conv_id,
                             "account": account,
                         }
                     if lease_guard is not None and not lease_guard():
@@ -4833,7 +4835,7 @@ class ChatGPTDirectClient:
                     }
                     result = reconcile_fn(
                         api, prompt_path, prompt_text, receipt["user_message_id"],
-                        receipt["submitted_at"], conversation_id=conversation_id,
+                        receipt["submitted_at"], conversation_id=effective_conv_id,
                         archive_key=hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32],
                         **options,
                     )
@@ -7593,14 +7595,19 @@ class ChatGPTDirectClient:
                             else None
                         )
                         if peek_conv:
-                            with self._db_lock, self._connect() as conn:
-                                conn.execute(
-                                    "UPDATE chatgpt_jobs SET conversation_id=COALESCE(conversation_id,?) WHERE job_id=? AND status='running'",
-                                    (peek_conv, job_id),
-                                )
-                                conn.execute(
-                                    "UPDATE chatgpt_session_create_receipts SET conversation_id=COALESCE(conversation_id,?) WHERE job_id=? AND attempt_id=?",
-                                    (peek_conv, job_id, row["active_attempt_id"]),
+                            try:
+                                with self._db_lock, self._connect() as conn:
+                                    conn.execute(
+                                        "UPDATE chatgpt_session_create_receipts "
+                                        "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
+                                        "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED'",
+                                        (peek_conv, job_id, row["active_attempt_id"]),
+                                    )
+                            except Exception:
+                                logger.debug(
+                                    "chatgpt_create_peek_conv_persist_skipped job_id=%s",
+                                    job_id,
+                                    exc_info=True,
                                 )
                         return {
                             "_reconcile_pending": True,
