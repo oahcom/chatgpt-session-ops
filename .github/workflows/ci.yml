@@ -173,7 +173,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          python -m pytest -q tests/test_baseline_prefix.py tests/test_baseline_prefix_security.py 2>&1 | tee baseline-prefix-pytest.log
+          python -m pytest -q tests/test_baseline_prefix.py tests/test_baseline_prefix_security.py tests/test_sync_aimba_baseline.py 2>&1 | tee baseline-prefix-pytest.log
           python - <<'PY'
           from pathlib import Path
           import re
@@ -187,8 +187,8 @@ jobs:
           )
           passed_match = re.search(r"\b(\d+) passed\b", summary)
           passed = int(passed_match.group(1)) if passed_match else 0
-          if passed < 70:
-              sys.exit("baseline prefix suites ran %d tests; expected at least 70" % passed)
+          if passed < 100:
+              sys.exit("baseline prefix suites ran %d tests; expected at least 100" % passed)
           if re.search(r"\b\d+ (?:failed|error|skipped|xfailed|xpassed)\b", summary):
               sys.exit("baseline prefix suites failed or skipped tests")
           print("PASS: baseline prefix suites ran %d tests" % passed)

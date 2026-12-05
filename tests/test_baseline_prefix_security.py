@@ -887,3 +887,239 @@ def test_atomic_install_failure_does_not_double_close_adopted_fd(
         assert destination.read_bytes() == b"verified baseline\n"
     else:
         assert not destination.exists()
+
+# SEC-MULTI-LAYER-BASELINE-REGRESSION-TESTS
+#
+# These cases exercise the structured status path used by the two-layer
+# baseline loader. Environment fallbacks are cleared so each test controls
+# exactly which layers are configured.
+
+def multi_layer_result(
+    *,
+    text="Please inspect the repository.",
+    repository=None,
+    global_prompt_path=None,
+    repo_baselines_dir=None,
+    max_total_chars=32768,
+    ttl_seconds=prefix.DEFAULT_TTL_SECONDS,
+    allowed_uids=None,
+):
+    return prefix.prepend_baseline_digest_result(
+        text,
+        repository=repository,
+        global_prompt_path=global_prompt_path,
+        repo_baselines_dir=repo_baselines_dir,
+        max_total_chars=max_total_chars,
+        ttl_seconds=ttl_seconds,
+        allowed_uids=allowed_uids,
+    )
+
+
+def clear_multi_layer_environment(monkeypatch):
+    monkeypatch.delenv(prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(prefix.ENV_REPO_BASELINES_DIR, raising=False)
+    monkeypatch.delenv(prefix.ENV_DIGEST_PATH, raising=False)
+
+
+def write_repo_prompt(root, content=DIGEST_TEXT, *, age=0, mode=0o640):
+    destination = root / "owner" / "repo" / prefix.REPO_BASELINE_FILENAME
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    return write_digest(destination, content, age=age, mode=mode)
+
+
+def test_multi_layer_repository_traversal_is_security_rejected(
+    tmp_path, monkeypatch, capsys
+):
+    clear_multi_layer_environment(monkeypatch)
+    result = multi_layer_result(
+        repository="../etc/passwd",
+        repo_baselines_dir=str(tmp_path),
+    )
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+    assert "SECURITY_REJECTED" in capsys.readouterr().err
+
+
+def test_multi_layer_repository_symlink_is_security_rejected(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    write_digest(outside / prefix.REPO_BASELINE_FILENAME)
+
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    (baselines / "owner").symlink_to(outside, target_is_directory=True)
+
+    result = multi_layer_result(
+        repository="owner/repo",
+        repo_baselines_dir=str(baselines),
+    )
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_global_symlink_is_security_rejected(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    target = write_digest(tmp_path / "target.md")
+    link = tmp_path / "global.md"
+    link.symlink_to(target)
+
+    result = multi_layer_result(global_prompt_path=str(link))
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_global_world_writable_file_is_security_rejected(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    global_prompt = write_digest(
+        tmp_path / "global.md",
+        mode=0o602,
+    )
+
+    result = multi_layer_result(
+        global_prompt_path=str(global_prompt),
+    )
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_global_untrusted_owner_is_security_rejected(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    global_prompt = write_digest(tmp_path / "global.md")
+
+    monkeypatch.setattr(
+        prefix.os,
+        "fstat",
+        lambda fd: SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o640,
+            st_uid=999999,
+            st_size=len(DIGEST_BYTES),
+            st_mtime=time.time(),
+        ),
+    )
+
+    result = multi_layer_result(
+        global_prompt_path=str(global_prompt),
+        allowed_uids=[os.geteuid()],
+    )
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_repository_stale_digest_preserves_stale_status(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    write_repo_prompt(baselines, age=21601)
+
+    result = multi_layer_result(
+        repository="owner/repo",
+        repo_baselines_dir=str(baselines),
+        ttl_seconds=21600,
+    )
+
+    assert_status(result, prefix.InjectionStatus.STALE)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_security_rejection_takes_precedence_over_stale_layer(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    global_prompt = write_digest(
+        tmp_path / "global.md",
+        mode=0o602,
+    )
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    write_repo_prompt(baselines, age=21601)
+
+    result = multi_layer_result(
+        repository="owner/repo",
+        global_prompt_path=str(global_prompt),
+        repo_baselines_dir=str(baselines),
+        ttl_seconds=21600,
+    )
+
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_valid_repository_survives_global_layer_rejection(
+    tmp_path, monkeypatch, capsys
+):
+    clear_multi_layer_environment(monkeypatch)
+    global_prompt = write_digest(
+        tmp_path / "global.md",
+        mode=0o602,
+    )
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    write_repo_prompt(baselines)
+
+    result = multi_layer_result(
+        repository="owner/repo",
+        global_prompt_path=str(global_prompt),
+        repo_baselines_dir=str(baselines),
+    )
+
+    assert_status(result, prefix.InjectionStatus.INJECTED)
+    assert "<!-- SO_MCP_REPO_BASELINE:" in result.text
+    assert "Please inspect the repository." in result.text
+    warnings = capsys.readouterr().err
+    assert warnings.count("WARN [baseline_prefix]:") == 1
+    assert "SECURITY_REJECTED" in warnings
+
+
+def test_multi_layer_no_applicable_layer_is_disabled(
+    tmp_path, monkeypatch
+):
+    clear_multi_layer_environment(monkeypatch)
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+
+    result = multi_layer_result(
+        repository=None,
+        repo_baselines_dir=str(baselines),
+    )
+
+    assert_status(result, prefix.InjectionStatus.DISABLED)
+    assert result.text == "Please inspect the repository."
+
+
+def test_multi_layer_combined_size_failure_warns_exactly_once(
+    tmp_path, monkeypatch, capsys
+):
+    clear_multi_layer_environment(monkeypatch)
+    global_prompt = write_digest(tmp_path / "global.md")
+    baselines = tmp_path / "baselines"
+    baselines.mkdir()
+    write_repo_prompt(baselines)
+
+    result = multi_layer_result(
+        repository="owner/repo",
+        global_prompt_path=str(global_prompt),
+        repo_baselines_dir=str(baselines),
+        max_total_chars=80,
+    )
+
+    assert_status(result, prefix.InjectionStatus.VERIFICATION_FAILED)
+    assert result.text == "Please inspect the repository."
+    warnings = capsys.readouterr().err
+    assert warnings.count("WARN [baseline_prefix]:") == 1
+    assert "VERIFICATION_FAILED" in warnings

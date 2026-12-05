@@ -355,26 +355,38 @@ def validate_repository_name(
     return owner, repo
 
 
-def resolve_repo_baseline_path(
+
+def _resolve_repo_baseline_path_result(
     baselines_dir: str,
     repository: str,
-) -> Optional[str]:
-    """Resolve a repository baseline strictly within realpath(baselines_dir)."""
+) -> tuple[Optional[str], InjectionStatus, str]:
+    """Resolve a repository baseline and preserve its failure status."""
     parsed = validate_repository_name(repository)
 
     if parsed is None:
-        _warn(f"invalid repository identifier rejected: {repository!r}")
-        return None
+        return (
+            None,
+            InjectionStatus.SECURITY_REJECTED,
+            f"invalid repository identifier rejected: {repository!r}",
+        )
 
     owner, repo = parsed
 
     if not baselines_dir:
-        return None
+        return (
+            None,
+            InjectionStatus.DISABLED,
+            "repository baseline directory is not configured",
+        )
 
     base_real = os.path.realpath(baselines_dir)
 
     if not os.path.isdir(base_real):
-        return None
+        return (
+            None,
+            InjectionStatus.VERIFICATION_FAILED,
+            f"repository baseline directory is missing or unreadable: {base_real}",
+        )
 
     expected = os.path.join(
         base_real,
@@ -389,25 +401,87 @@ def resolve_repo_baseline_path(
         cur = os.path.join(cur, segment)
 
         if os.path.islink(cur):
-            _warn(
-                f"symlink rejected in repo baseline path for {owner}/{repo}"
+            return (
+                None,
+                InjectionStatus.SECURITY_REJECTED,
+                f"symlink rejected in repo baseline path for {owner}/{repo}",
             )
-            return None
 
     cand_real = os.path.realpath(expected)
 
     try:
         common = os.path.commonpath([base_real, cand_real])
     except ValueError:
-        _warn(f"repo baseline path escapes root for {owner}/{repo}")
-        return None
+        return (
+            None,
+            InjectionStatus.SECURITY_REJECTED,
+            f"repo baseline path escapes root for {owner}/{repo}",
+        )
 
     if common != base_real or cand_real != expected:
-        _warn(f"repo baseline realpath mismatch for {owner}/{repo}")
-        return None
+        return (
+            None,
+            InjectionStatus.SECURITY_REJECTED,
+            f"repo baseline realpath mismatch for {owner}/{repo}",
+        )
 
-    return cand_real
+    return cand_real, InjectionStatus.INJECTED, ""
 
+def resolve_repo_baseline_path(
+    baselines_dir: str,
+    repository: str,
+) -> Optional[str]:
+    """Backward-compatible path-only repository baseline resolver."""
+    path, status, reason = _resolve_repo_baseline_path_result(
+        baselines_dir,
+        repository,
+    )
+
+    if path is None and status not in (
+        InjectionStatus.INJECTED,
+        InjectionStatus.DISABLED,
+    ):
+        _warn(f"{status.value}: {reason}")
+
+    return path
+
+
+def _load_valid_prompt_file_result(
+    path: str,
+    *,
+    marker_prefix: str,
+    anchored_re: re.Pattern[str],
+    marker_attrs: str = "",
+    max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
+    ttl_seconds: Optional[int] = DEFAULT_TTL_SECONDS,
+    check_future_skew: bool = True,
+    allowed_uids: Optional[Sequence[int]] = None,
+    label: str = "digest",
+) -> tuple[Optional[str], InjectionStatus, str]:
+    """Load a hardened prompt file without discarding its failure status."""
+    content, status, reason, mtime = _read_digest_result(
+        path,
+        max_bytes=max_bytes,
+        ttl_seconds=ttl_seconds,
+        check_future_skew=check_future_skew,
+        allowed_uids=allowed_uids,
+    )
+
+    if content is None:
+        return (
+            None,
+            status,
+            f"{label} rejected ({path}): {reason}",
+        )
+
+    if not anchored_re.match(content + "\n"):
+        attrs = f"{marker_attrs} " if marker_attrs else ""
+        content = (
+            f"{marker_prefix} {attrs}mtime={mtime} -->\n"
+            f"{content}"
+        )
+
+    return content, InjectionStatus.INJECTED, ""
 
 def _load_valid_prompt_file(
     path: str,
@@ -421,25 +495,24 @@ def _load_valid_prompt_file(
     allowed_uids: Optional[Sequence[int]] = None,
     label: str = "digest",
 ) -> Optional[str]:
-    """Load a hardened prompt file and add its marker when absent."""
-    content, status, reason, mtime = _read_digest_result(
+    """Backward-compatible string-returning prompt-file loader."""
+    content, status, reason = _load_valid_prompt_file_result(
         path,
+        marker_prefix=marker_prefix,
+        anchored_re=anchored_re,
+        marker_attrs=marker_attrs,
         max_bytes=max_bytes,
         ttl_seconds=ttl_seconds,
         check_future_skew=check_future_skew,
         allowed_uids=allowed_uids,
+        label=label,
     )
 
-    if content is None:
-        _warn(f"{label} rejected ({path}): {status.value}: {reason}")
-        return None
-
-    if not anchored_re.match(content + "\n"):
-        attrs = f"{marker_attrs} " if marker_attrs else ""
-        content = (
-            f"{marker_prefix} {attrs}mtime={mtime} -->\n"
-            f"{content}"
-        )
+    if content is None and status not in (
+        InjectionStatus.INJECTED,
+        InjectionStatus.DISABLED,
+    ):
+        _warn(f"{status.value}: {reason}")
 
     return content
 
@@ -487,12 +560,7 @@ def _combine_if_within_limits(
         len(combined) > max_total_chars
         or combined_bytes > DEFAULT_MAX_TOTAL_UTF8_BYTES
     ):
-        _warn(
-            f"prefixed prompt exceeds limits "
-            f"(chars={len(combined)}/{max_total_chars}, "
-            f"bytes={combined_bytes}/{DEFAULT_MAX_TOTAL_UTF8_BYTES}); "
-            "fail-open"
-        )
+        # The caller owns status selection and emits exactly one warning.
         return text
 
     return combined
@@ -590,9 +658,10 @@ def _multi_repo_prefix_result(
     )
 
     layers: list[str] = []
+    failures: list[tuple[InjectionStatus, str]] = []
 
     if eff_global:
-        layer1 = _load_valid_prompt_file(
+        layer1, status, reason = _load_valid_prompt_file_result(
             eff_global,
             marker_prefix=GLOBAL_MARKER,
             anchored_re=_ANCHORED_GLOBAL_RE,
@@ -605,14 +674,24 @@ def _multi_repo_prefix_result(
 
         if layer1:
             layers.append(layer1)
+        else:
+            failures.append((status, reason))
 
     if eff_repo_dir and repository is not None:
-        repo_path = resolve_repo_baseline_path(
-            eff_repo_dir,
-            repository,
+        repo_path, path_status, path_reason = (
+            _resolve_repo_baseline_path_result(
+                eff_repo_dir,
+                repository,
+            )
         )
 
-        if repo_path:
+        if repo_path is None:
+            if path_status not in (
+                InjectionStatus.INJECTED,
+                InjectionStatus.DISABLED,
+            ):
+                failures.append((path_status, path_reason))
+        else:
             parsed = validate_repository_name(repository)
             repo_attr = (
                 f"repo={parsed[0]}/{parsed[1]}"
@@ -620,7 +699,7 @@ def _multi_repo_prefix_result(
                 else ""
             )
 
-            layer2 = _load_valid_prompt_file(
+            layer2, status, reason = _load_valid_prompt_file_result(
                 repo_path,
                 marker_prefix=REPO_MARKER,
                 anchored_re=_ANCHORED_REPO_RE,
@@ -634,13 +713,36 @@ def _multi_repo_prefix_result(
 
             if layer2:
                 layers.append(layer2)
+            else:
+                failures.append((status, reason))
 
     if not layers:
-        return PrefixResult(
-            text=text,
-            status=InjectionStatus.DISABLED,
-            reason="no valid global or repository baseline prompt is available",
+        if not failures:
+            return PrefixResult(
+                text=text,
+                status=InjectionStatus.DISABLED,
+                reason=(
+                    "no configured baseline layer applies to this prompt"
+                ),
+            )
+
+        # A security rejection must not be hidden by a less severe
+        # verification or freshness failure in another configured layer.
+        severity = {
+            InjectionStatus.SECURITY_REJECTED: 3,
+            InjectionStatus.VERIFICATION_FAILED: 2,
+            InjectionStatus.STALE: 1,
+        }
+        status, reason = max(
+            failures,
+            key=lambda item: severity.get(item[0], 0),
         )
+        return _failure(text, status, reason)
+
+    # A valid layer remains usable when another configured layer fails.
+    # Keep the rejected layer observable without downgrading the result.
+    for status, reason in failures:
+        _warn(f"{status.value}: {reason}")
 
     prefix = "\n\n---\n\n".join(layers)
     combined = _combine_if_within_limits(
