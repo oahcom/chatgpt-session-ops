@@ -63,3 +63,11 @@ src/session_ops/events_store/subscriptions_outbox.py
 src/session_ops/events_store/github_bindings.py
 src/session_ops/events_store/delivery_reconcile.py
 src/session_ops/events_store/delivery_wakeup.py
+src/session_ops/mcp_server_pkg/__init__.py
+src/session_ops/mcp_server_pkg/schemas.py
+src/session_ops/mcp_server_pkg/executors.py
+src/session_ops/mcp_server_pkg/redaction_validation.py
+src/session_ops/mcp_server_pkg/projections.py
+src/session_ops/mcp_server_pkg/tool_handlers_work_items.py
+src/session_ops/mcp_server_pkg/tool_handlers_sessions_events.py
+src/session_ops/mcp_server_pkg/asgi_builder.py
