@@ -1,9 +1,10 @@
 class _DeferredSSEDrain:
     """Owns an open HTTP 200 SSE response so submit locks can be released before draining to [DONE]."""
 
-    def __init__(self, api, resp, sink, content_encoding, deadline):
+    def __init__(self, api, resp, sink, content_encoding, deadline, raw_ctx=None):
         self._api = api
         self._resp = resp
+        self._raw_ctx = raw_ctx if raw_ctx is not None else resp
         self._sink = sink
         self._content_encoding = content_encoding
         self._deadline = deadline
@@ -37,7 +38,10 @@ class _DeferredSSEDrain:
         if not self._closed:
             self._closed = True
             try:
-                self._resp.close()
+                if hasattr(self._raw_ctx, "__exit__"):
+                    self._raw_ctx.__exit__(None, None, None)
+                elif hasattr(self._resp, "close"):
+                    self._resp.close()
             except Exception:
                 pass
 
@@ -94,7 +98,8 @@ class ChatGPTAPITransportMixin:
         self.last_failure_retry_after = None
         self._pending_sse_drain = None
         try:
-            resp = self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout))
+            raw_resp = self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout))
+            resp = raw_resp.__enter__() if hasattr(raw_resp, "__enter__") else raw_resp
             keep_open = False
             try:
                 if read_timeout is not None:
@@ -121,6 +126,7 @@ class ChatGPTAPITransportMixin:
                                 sink,
                                 resp.headers.get("Content-Encoding"),
                                 peek_deadline,
+                                raw_ctx=raw_resp,
                             )
                             keep_open = True
                             self.last_body = ""
@@ -149,7 +155,10 @@ class ChatGPTAPITransportMixin:
                 return resp.status, text
             finally:
                 if not keep_open:
-                    resp.close()
+                    if hasattr(raw_resp, "__exit__"):
+                        raw_resp.__exit__(None, None, None)
+                    elif hasattr(resp, "close"):
+                        resp.close()
         except urllib.error.HTTPError as e:
             # HTTPError owns the response stream. Snapshot headers, read only
             # the bounded diagnostic body when allowed, and always close it;
