@@ -35,7 +35,6 @@ class SessionCreateReconciliationMixin:
 
     def _defer_session_create_reconciliation(
         self, row, receipt, *, next_probe_at, conversation_id=None,
-        scan_state_json=None,
     ):
         """Keep non-lease create recovery inside the bounded reconciliation queue."""
         job_id = row["job_id"]
@@ -78,18 +77,15 @@ class SessionCreateReconciliationMixin:
                 conn.execute(
                     "INSERT OR IGNORE INTO chatgpt_job_reconciliations "
                     "(job_id,account_id,user_message_id,submitted_at,http_status,"
-                    "state,next_probe_at,updated_at,scan_state_json) "
-                    "VALUES(?,?,?,?,200,'pending',?,?,?)",
+                    "state,next_probe_at,updated_at) "
+                    "VALUES(?,?,?,?,200,'pending',?,?)",
                     (job_id, receipt["account"], receipt["user_message_id"],
-                     receipt["submitted_at"], next_probe_at, now_ts,
-                     scan_state_json),
+                     receipt["submitted_at"], next_probe_at, now_ts),
                 )
                 conn.execute(
-                    "UPDATE chatgpt_job_reconciliations "
-                    "SET next_probe_at=?,updated_at=?,"
-                    "scan_state_json=COALESCE(?,scan_state_json) "
+                    "UPDATE chatgpt_job_reconciliations SET next_probe_at=?,updated_at=? "
                     "WHERE job_id=? AND state='pending'",
-                    (next_probe_at, now_ts, scan_state_json, job_id),
+                    (next_probe_at, now_ts, job_id),
                 )
                 conn.execute("COMMIT")
         if invalid_state:
@@ -106,7 +102,7 @@ class SessionCreateReconciliationMixin:
 
     def _reconcile_session_create(
         self, row, conversation_id=None, lease_guard=None,
-        reconcile_lease=None, account_lock_held=False, scan_state=None,
+        reconcile_lease=None, skip_submit_lock=False, account_lock_held=False,
     ):
         """Recover an accepted create through GET under the account submit lock."""
         job_id = row["job_id"]
@@ -173,7 +169,7 @@ class SessionCreateReconciliationMixin:
                 }
 
         try:
-            with (nullcontext() if account_lock_held else self._get_account_submit_lock(account)):
+            with (nullcontext() if (skip_submit_lock or account_lock_held) else self._get_account_submit_lock(account)):
                 # Re-read both durable records after acquiring the same lock
                 # used by session.create POST. The initial receipt is only a
                 # lock-selection hint and is never used as recovery authority.
@@ -282,28 +278,8 @@ class SessionCreateReconciliationMixin:
                                 "lease_guard",
                                 lease_guard,
                             ),
-                            (
-                                "max_probe_seconds",
-                                reconciliation_unknown_probe_seconds()
-                                if effective_conv_id is None else None,
-                            ),
-                            (
-                                "max_probe_candidates",
-                                reconciliation_unknown_max_candidates()
-                                if effective_conv_id is None
-                                and self.enable_async_harvest else None,
-                            ),
-                            (
-                                "scan_state",
-                                scan_state if effective_conv_id is None else None,
-                            ),
                         )
-                        if (name in params or accepts_kwargs)
-                        and (
-                            name in ("retry_429", "candidate_pacing_seconds",
-                                     "lease_guard")
-                            or value is not None
-                        )
+                        if name in params or accepts_kwargs
                     }
                     result = reconcile_fn(
                         api, prompt_path, prompt_text, receipt["user_message_id"],
@@ -312,31 +288,6 @@ class SessionCreateReconciliationMixin:
                         **options,
                     )
                     self._clear_harvest_rate_limit_strikes(account, rate_limit_gen)
-
-                    if result.get("_scan_pending"):
-                        if reconcile_lease is not None:
-                            return result
-                        if not self.enable_async_harvest:
-                            raise SessionOpsError(
-                                "OUTCOME_UNKNOWN",
-                                "session.create scan pending without async harvest",
-                            )
-                        return self._defer_session_create_reconciliation(
-                            row,
-                            receipt,
-                            next_probe_at=(
-                                time.time()
-                                + reconciliation_candidate_pacing_seconds(
-                                    self._get_harvest_account_min_interval_seconds()
-                                )
-                            ),
-                            conversation_id=effective_conv_id,
-                            scan_state_json=json.dumps(
-                                result["scan_state"],
-                                ensure_ascii=False,
-                                separators=(",", ":"),
-                            ),
-                        )
 
                 if (
                     result.get("account") != account
@@ -416,13 +367,8 @@ class SessionCreateReconciliationMixin:
                                             (term_at, job_id, reconcile_lease.holder, reconcile_lease.fencing_token))
                         if done.rowcount != 1:
                             raise SessionOpsError("OUTCOME_UNKNOWN", "reconciliation claim changed before completion")
-                        conn.execute(
-                            "UPDATE chatgpt_job_reconciliations "
-                            "SET scan_state_json=NULL WHERE job_id=?",
-                            (job_id,),
-                        )
                     else:
-                        conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? WHERE job_id=? AND state IN ('pending','leased')", (term_at, job_id))
+                        conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state IN ('pending','leased')", (term_at, job_id))
                     if lease_guard is not None and not lease_guard():
                         raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
                     conn.execute("COMMIT")

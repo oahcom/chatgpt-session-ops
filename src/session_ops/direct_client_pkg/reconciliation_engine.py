@@ -104,7 +104,6 @@ class ReconciliationEngineMixin:
                         SET state = ?,
                             lease_holder = NULL,
                             lease_fencing_token = NULL,
-                            scan_state_json = NULL,
                             updated_at = ?
                         WHERE job_id = ?
                           AND state = 'pending'
@@ -125,7 +124,6 @@ class ReconciliationEngineMixin:
                         SET state = ?,
                             lease_holder = NULL,
                             lease_fencing_token = NULL,
-                            scan_state_json = NULL,
                             updated_at = ?
                         WHERE job_id = ?
                           AND state = 'leased'
@@ -514,14 +512,8 @@ class ReconciliationEngineMixin:
         api = None
         try:
             if row["operation"] == "session.create":
-                try:
-                    scan_state = (
-                        json.loads(row["scan_state_json"])
-                        if row.get("scan_state_json")
-                        else None
-                    )
-                except (TypeError, ValueError):
-                    scan_state = None
+                # Reconcile probes are GET-only and fenced by the SQLite lease;
+                # intentionally skip the submit flock so concurrent POSTs never hit LockTimeout.
                 result = self._reconcile_session_create(
                     job,
                     conversation_id=job.get("conversation_id"),
@@ -529,8 +521,7 @@ class ReconciliationEngineMixin:
                         lease, job_id
                     ),
                     reconcile_lease=lease,
-                    account_lock_held=True,
-                    scan_state=scan_state,
+                    skip_submit_lock=True,
                 )
                 if isinstance(result, dict) and result.get("_cooldown_deferred"):
                     self._release_cooldown_deferred_reconciliation(lease, row, job)
@@ -543,106 +534,6 @@ class ReconciliationEngineMixin:
                         status=429,
                         error_type="UpstreamRateLimited",
                     )
-                    return
-                if isinstance(result, dict) and result.get("_scan_pending"):
-                    max_age = _facade_attr(
-                        "reconcile_max_age_seconds",
-                        reconcile_max_age_seconds,
-                    )()
-                    max_attempts = _facade_attr(
-                        "reconcile_max_attempts",
-                        reconcile_max_attempts,
-                    )()
-                    next_attempts = int(row["probe_attempts"] or 0) + 1
-                    try:
-                        submitted = datetime.fromisoformat(
-                            row["submitted_at"].replace("Z", "+00:00")
-                        )
-                        age = max(
-                            0.0,
-                            (datetime.now(timezone.utc) - submitted).total_seconds(),
-                        )
-                    except (TypeError, ValueError, OverflowError, AttributeError):
-                        age = max_age
-                    if next_attempts >= max_attempts or age >= max_age:
-                        self._finalize_or_reschedule_reconciliation(
-                            lease, row, job,
-                            probe_started=probe_started,
-                            error=(
-                                "session.create candidate scan exceeded "
-                                "maximum attempts"
-                                if next_attempts >= max_attempts
-                                else "session.create candidate scan exceeded maximum age"
-                            ),
-                            status=200,
-                            error_type=(
-                                "CandidateScanAttemptsExceeded"
-                                if next_attempts >= max_attempts
-                                else "CandidateScanExpired"
-                            ),
-                        )
-                        return
-                    if not self._reconciliation_claim_valid(lease, job_id):
-                        return
-                    next_probe_at = self._format_harvest_after(
-                        time.time()
-                        + reconciliation_candidate_pacing_seconds(
-                            self._get_harvest_account_min_interval_seconds()
-                        )
-                    )
-                    scan_state_json = json.dumps(
-                        result["scan_state"],
-                        ensure_ascii=False,
-                        separators=(",", ":"),
-                    )
-                    with self._db_lock, self._connect() as conn:
-                        conn.execute("BEGIN IMMEDIATE")
-                        if not self._reconciliation_claim_valid(
-                            lease, job_id
-                        ):
-                            conn.rollback()
-                            return
-                        now_ts = _now()
-                        updated = conn.execute(
-                            """UPDATE chatgpt_job_reconciliations
-                               SET state='pending',
-                                   scan_state_json=?,
-                                   probe_attempts=?,
-                                   lease_holder=NULL,
-                                   lease_fencing_token=NULL,
-                                   next_probe_at=?,
-                                   updated_at=?
-                               WHERE job_id=?
-                                 AND state='leased'
-                                 AND lease_holder=?
-                                 AND lease_fencing_token=?
-                                 AND EXISTS (
-                                     SELECT 1
-                                     FROM chatgpt_reconcile_leases l
-                                     WHERE l.account_id=?
-                                       AND l.lease_holder=?
-                                       AND l.fencing_token=?
-                                       AND l.expires_at>?
-                                 )""",
-                            (
-                                scan_state_json,
-                                next_attempts,
-                                next_probe_at,
-                                now_ts,
-                                job_id,
-                                lease.holder,
-                                lease.fencing_token,
-                                lease.account_id,
-                                lease.holder,
-                                lease.fencing_token,
-                                now_ts,
-                            ),
-                        )
-                        if updated.rowcount != 1:
-                            conn.rollback()
-                            return
-                        conn.commit()
-                    self._notify_job_waiters()
                     return
                 if result.get("_terminalized"):
                     logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
@@ -666,7 +557,7 @@ class ReconciliationEngineMixin:
                         return
                     if changed.rowcount == 1:
                         conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
-                                     "lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? WHERE job_id=? AND state='leased' "
+                                     "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
                                      "AND lease_holder=? AND lease_fencing_token=?",
                                      (term_at, job_id, lease.holder, lease.fencing_token))
                     conn.commit()
@@ -685,7 +576,7 @@ class ReconciliationEngineMixin:
                 raise SessionOpsError("OUTCOME_UNKNOWN", "accepted WorkItem checkpoint is incomplete")
             api = self._cli.ChatGPTAPI(account=context["account"])
             evidence = self._reconcile_work_item_submit_get(
-                api, context, job, account_lock_held=True,
+                api, context, job, skip_submit_lock=True,
                 lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
             )
             if not self._reconciliation_claim_valid(lease, job_id):
@@ -738,7 +629,7 @@ class ReconciliationEngineMixin:
                 conn.rollback()
                 return
             conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
-                         "lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? WHERE job_id=? AND state='leased' "
+                         "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
                          "AND lease_holder=? AND lease_fencing_token=?",
                          (_now(), job_id, lease.holder, lease.fencing_token))
             conn.commit()
@@ -750,7 +641,7 @@ class ReconciliationEngineMixin:
                 conn.rollback()
                 return
             conn.execute("UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',probe_attempts=?,"
-                         "last_error=?,lease_holder=NULL,lease_fencing_token=NULL,scan_state_json=NULL,updated_at=? "
+                         "last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
                          "WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
                          (attempts, error, _now(), job_id, lease.holder, lease.fencing_token))
             conn.commit()
@@ -775,8 +666,7 @@ class ReconciliationEngineMixin:
                 conn.rollback()
                 return
             conn.execute("UPDATE chatgpt_job_reconciliations SET state='pending',probe_attempts=?,"
-                         "next_probe_at=?,last_error=?,lease_holder=NULL,lease_fencing_token=NULL,"
-                         "scan_state_json=CASE WHEN ? IN (0,429) THEN scan_state_json ELSE NULL END,updated_at=? "
+                         "next_probe_at=?,last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
                          "WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
-                         (attempts, next_probe, error[:240], error_status, _now(), row["job_id"], lease.holder, lease.fencing_token))
+                         (attempts, next_probe, error[:240], _now(), row["job_id"], lease.holder, lease.fencing_token))
             conn.commit()

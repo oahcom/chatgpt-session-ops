@@ -416,10 +416,10 @@ class WorkItemSubmitMixin:
             "link_id": link_id,
         }
 
-    def _reconcile_work_item_submit_get(self, api, context, row, *, account_lock_held=False, lease_guard=None):
-        """Run accepted WorkItem reconciliation under the pinned account lock."""
+    def _reconcile_work_item_submit_get(self, api, context, row, *, skip_submit_lock=False, account_lock_held=False, lease_guard=None):
+        """Run accepted WorkItem GET reconciliation; skips submit flock when fenced by reconcile lease."""
         account = context["account"]
-        with (nullcontext() if account_lock_held else self._get_account_submit_lock(account)):
+        with (nullcontext() if (skip_submit_lock or account_lock_held) else self._get_account_submit_lock(account)):
             # Accepted work is pinned to its original account. This check
             # preserves operator-disable and cooldown behavior immediately
             # before the read-only remote reconciliation.

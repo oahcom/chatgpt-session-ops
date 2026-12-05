@@ -446,10 +446,5 @@ class ReconciliationWorkerTests(ClientTestCase):
 
         kwargs = reconcile.call_args.kwargs
         self.assertIs(kwargs["retry_429"], False)
-        self.assertGreaterEqual(
-            kwargs["candidate_pacing_seconds"], 4.5
-        )
-        # Without a conv_id, scanning must be bounded to avoid holding the
-        # account lock long enough to exceed LOCK_TIMEOUT_SEC=3.0.
-        self.assertLessEqual(kwargs["max_probe_seconds"], 2.5)
-        self.assertNotIn("max_probe_candidates", kwargs)
+        self.assertGreaterEqual(kwargs["candidate_pacing_seconds"], 4.5)
+        self.assertNotIn("max_probe_seconds", kwargs)

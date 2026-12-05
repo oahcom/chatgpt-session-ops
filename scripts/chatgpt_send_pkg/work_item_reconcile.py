@@ -213,14 +213,11 @@ def _verify_work_item_mapping(
             "OUTCOME_UNKNOWN", "assistant reply is not a direct child of the submitted user message", True
         )
     return assistant_message_id
-SCAN_STATE_TTL_SECONDS = 600.0
-
-
 def reconcile_session_create(
     api, prompt_file, prompt_text, user_message_id, submitted_at,
     conversation_id=None, archive_key=None, *, retry_429=True,
     max_probe_seconds=None, candidate_pacing_seconds=0.0,
-    max_probe_candidates=None, lease_guard=None, scan_state=None,
+    lease_guard=None,
 ):
     """GET-only reconciliation for an accepted session.create POST.
 
@@ -329,206 +326,77 @@ def reconcile_session_create(
 
     if conversation_id:
         candidates = [{"id": conversation_id}]
-        next_cursor = 0
-        matches = []
-        scan_captured_at = time.time()
-        checked_ids = []
     else:
+        submitted_epoch = parse_utc_epoch(submitted_at)
+        if submitted_epoch is None:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
+            )
         import inspect
-
-        expired_scan_state = (
-            isinstance(scan_state, dict)
-            and isinstance(scan_state.get("captured_at"), (int, float))
-            and math.isfinite(scan_state["captured_at"])
-            and time.time() - scan_state["captured_at"] > SCAN_STATE_TTL_SECONDS
-        )
-        valid_scan_state = (
-            isinstance(scan_state, dict)
-            and isinstance(scan_state.get("candidates"), list)
-            and type(scan_state.get("cursor")) is int
-            and isinstance(scan_state.get("matches"), list)
-            and 0 <= scan_state["cursor"] < len(scan_state["candidates"])
-            and isinstance(scan_state.get("captured_at"), (int, float))
-            and math.isfinite(scan_state["captured_at"])
-            and 0.0 <= time.time() - scan_state["captured_at"]
-            <= SCAN_STATE_TTL_SECONDS
-            and all(
-                isinstance(candidate_id, str)
-                for candidate_id in scan_state["candidates"]
-            )
-            and all(
-                isinstance(match, dict)
-                and isinstance(match.get("id"), str)
-                and isinstance(match.get("reply"), str)
-                for match in scan_state["matches"]
-            )
-        )
-        if valid_scan_state:
-            candidates = [
-                {"id": candidate_id}
-                for candidate_id in scan_state["candidates"]
-            ]
-            next_cursor = scan_state["cursor"]
-            scan_captured_at = float(scan_state["captured_at"])
-            checked_ids = list(dict.fromkeys(
-                [
-                    item for item in scan_state.get("checked_ids", [])
-                    if isinstance(item, str)
-                ]
-                + [item["id"] for item in candidates[:next_cursor]]
-            ))
-            matches = [
-                (match["id"], match["reply"])
-                for match in scan_state["matches"]
-            ]
-            if len(matches) > 1:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create message identity appears in multiple conversations",
-                    True,
-                    status=200,
-                )
-        else:
-            checked_ids = []
-            matches = []
-            if expired_scan_state:
-                old_checked = scan_state.get("checked_ids", [])
-                if isinstance(old_checked, list):
-                    checked_ids.extend(
-                        item for item in old_checked if isinstance(item, str)
-                    )
-                old_candidates = scan_state.get("candidates", [])
-                old_cursor = scan_state.get("cursor", 0)
-                if (
-                    isinstance(old_candidates, list)
-                    and type(old_cursor) is int
-                    and old_cursor >= 0
-                ):
-                    checked_ids.extend(
-                        item for item in old_candidates[:old_cursor]
-                        if isinstance(item, str)
-                    )
-                checked_ids = list(dict.fromkeys(checked_ids))
-                old_matches = scan_state.get("matches", [])
-                if isinstance(old_matches, list):
-                    matches = [
-                        (item["id"], item["reply"])
-                        for item in old_matches
-                        if isinstance(item, dict)
-                        and isinstance(item.get("id"), str)
-                        and isinstance(item.get("reply"), str)
-                    ]
-            submitted_epoch = parse_utc_epoch(submitted_at)
-            if submitted_epoch is None:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
-                )
-            for retry_index in range(4):
-                _check_lease()
-                _check_deadline()
+        for retry_index in range(4):
+            _check_lease()
+            _check_deadline()
+            try:
+                api.last_failure_retry_after = None
+            except Exception:
+                pass
+            list_kwargs = {
+                "page_size": 100, "max_pages": 5, "timeout": 15,
+                "total_timeout": 25, "connect_timeout": 5, "read_timeout": 15,
+                "min_updated_epoch": submitted_epoch - 600,
+            }
+            if deadline is not None:
+                list_kwargs["deadline_monotonic"] = deadline
+            if lease_guard is not None:
                 try:
-                    api.last_failure_retry_after = None
-                except Exception:
-                    pass
-                list_kwargs = {
-                    "page_size": 100, "max_pages": 5, "timeout": 15,
-                    "total_timeout": 25, "connect_timeout": 5, "read_timeout": 15,
-                    "min_updated_epoch": submitted_epoch - 600,
-                }
-                if deadline is not None:
-                    list_kwargs["deadline_monotonic"] = deadline
-                if lease_guard is not None:
-                    try:
-                        parameters = inspect.signature(
-                            api.list_conversations
-                        ).parameters.values()
-                        supports_guard = any(
-                            parameter.name == "lease_guard"
-                            or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                            for parameter in parameters
-                        )
-                    except (TypeError, ValueError):
-                        supports_guard = False
-                    if supports_guard:
-                        list_kwargs["lease_guard"] = lease_guard
-                conversations, list_status, detail = api.list_conversations(**list_kwargs)
-                _check_lease()
-                if (
-                    list_status == 200
-                    or not _is_retryable_get_status(list_status)
-                    or retry_index == 3
-                ):
-                    break
-                _retry_sleep(_get_retry_delay(retry_index))
-            if list_status != 200 or detail:
-                err = WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN",
-                    "conversation list is incomplete during session.create reconciliation",
-                    True,
-                    status=list_status,
-                )
-                if list_status == 429:
-                    err.retry_after = _extract_retry_after()
-                raise err
-            candidates = []
-            for item in conversations:
-                updated_epoch = parse_utc_epoch(item.get("updated"))
-                # Unknown timestamps are retained as candidates, never silently
-                # discarded; a failed GET therefore leaves the receipt unresolved.
-                if updated_epoch is None or updated_epoch >= submitted_epoch - 600:
-                    candidates.append(item)
-            if len(candidates) > 200:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "too many recent conversations to safely reconcile session.create", True
-                )
-            checked_set = set(checked_ids)
-            candidates = [
-                item for item in candidates
-                if item.get("id") not in checked_set
-            ]
-            if len(checked_set) + len({
-                item["id"] for item in candidates
-                if isinstance(item.get("id"), str)
-            }) > 200:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN",
-                    "too many recent conversations to safely reconcile session.create",
-                    True,
-                )
-            next_cursor = 0
-            scan_captured_at = time.time()
+                    parameters = inspect.signature(
+                        api.list_conversations
+                    ).parameters.values()
+                    supports_guard = any(
+                        parameter.name == "lease_guard"
+                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters
+                    )
+                except (TypeError, ValueError):
+                    supports_guard = False
+                if supports_guard:
+                    list_kwargs["lease_guard"] = lease_guard
+            conversations, list_status, detail = api.list_conversations(**list_kwargs)
+            _check_lease()
+            if (
+                list_status == 200
+                or not _is_retryable_get_status(list_status)
+                or retry_index == 3
+            ):
+                break
+            _retry_sleep(_get_retry_delay(retry_index))
+        if list_status != 200 or detail:
+            err = WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "conversation list is incomplete during session.create reconciliation",
+                True,
+                status=list_status,
+            )
+            if list_status == 429:
+                err.retry_after = _extract_retry_after()
+            raise err
+        candidates = []
+        for item in conversations:
+            updated_epoch = parse_utc_epoch(item.get("updated"))
+            # Unknown timestamps are retained as candidates, never silently
+            # discarded; a failed GET therefore leaves the receipt unresolved.
+            if updated_epoch is None or updated_epoch >= submitted_epoch - 600:
+                candidates.append(item)
+        if len(candidates) > 200:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "too many recent conversations to safely reconcile session.create", True
+            )
 
     api._require_secure_reply_archive = True
     api.last_user_message_id = user_message_id
-    probe_limit = (
-        max(1, int(max_probe_candidates))
-        if not conversation_id and max_probe_candidates is not None
-        else None
-    )
-    probe_count = 0
-    while next_cursor < len(candidates):
-        if probe_limit is not None and probe_count >= probe_limit:
-            return {
-                "_scan_pending": True,
-                "account": account,
-                "scan_state": {
-                    "candidates": [candidate["id"] for candidate in candidates],
-                    "cursor": next_cursor,
-                    "captured_at": scan_captured_at,
-                    "checked_ids": list(dict.fromkeys(
-                        checked_ids
-                        + [candidate["id"] for candidate in candidates[:next_cursor]]
-                    )),
-                    "matches": [
-                        {"id": match[0], "reply": match[1]}
-                        for match in matches
-                    ],
-                },
-            }
-        item = candidates[next_cursor]
-        next_cursor += 1
-        probe_count += 1
-        if probe_count > 1:
+    matches = []
+    for candidate_index, item in enumerate(candidates):
+        if candidate_index > 0:
             _check_lease()
             if deadline is not None and time.monotonic() + pacing >= deadline:
                 raise WorkItemSubmitEvidenceError(
@@ -626,10 +494,7 @@ def reconcile_session_create(
             or digest.get("sha256") != hashlib.sha256(reply.encode("utf-8")).hexdigest()
         ):
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN",
-                "session.create mapping does not contain a complete assistant reply",
-                True,
-                status=200,
+                "OUTCOME_UNKNOWN", "session.create mapping does not contain a complete assistant reply", True, status=200
             )
         assistant_message_id = _verify_work_item_mapping(
             raw_body, user_message_id, prompt_text, digest, reply, candidate_id
@@ -646,26 +511,16 @@ def reconcile_session_create(
             or terminal[0].get("recipient") not in (None, "all")
         ):
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True,
-                status=200,
+                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
             )
         matches.append((candidate_id, reply))
         if len(matches) > 1:
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True,
-                status=200,
+                "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True, status=200
             )
-    if len(matches) > 1:
-        raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN",
-            "session.create message identity appears in multiple conversations",
-            True,
-            status=200,
-        )
     if len(matches) != 1:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True,
-            status=200,
+            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True, status=200
         )
     matched_conversation_id, matched_reply = matches[0]
     api._last_reply_text = matched_reply
@@ -673,8 +528,7 @@ def reconcile_session_create(
     archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply, archive_key=archive_key) if archive_key is not None else api.save_reply(matched_conversation_id, prompt_label, matched_reply)
     if not archive_path:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True,
-            status=200,
+            "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True, status=200
         )
     archive = _read_work_item_reply_archive(
         api, archive_path, matched_conversation_id, prompt_label, matched_reply

@@ -18,8 +18,6 @@ LEASE_SECONDS = 90
 RENEW_SECONDS = 20
 DEFAULT_MAX_ATTEMPTS = 140
 DEFAULT_MAX_AGE_SECONDS = 7200
-DEFAULT_UNKNOWN_PROBE_SECONDS = 2.0
-DEFAULT_UNKNOWN_MAX_CANDIDATES = 1
 
 
 def canonical_conversation_id(*candidates: object) -> str | None:
@@ -54,30 +52,6 @@ def reconciliation_claim_order_by() -> str:
         "r.next_probe_at ASC, "
         "r.submitted_at ASC, "
         "r.rowid ASC"
-    )
-
-
-def reconciliation_unknown_probe_seconds() -> float:
-    try:
-        value = float(
-            os.environ.get(
-                "SO_RECONCILE_UNKNOWN_PROBE_SECONDS",
-                str(DEFAULT_UNKNOWN_PROBE_SECONDS),
-            ).strip()
-        )
-    except (TypeError, ValueError, OverflowError):
-        return DEFAULT_UNKNOWN_PROBE_SECONDS
-    return (
-        value
-        if math.isfinite(value) and value > 0
-        else DEFAULT_UNKNOWN_PROBE_SECONDS
-    )
-
-
-def reconciliation_unknown_max_candidates() -> int:
-    return _positive_env(
-        "SO_RECONCILE_UNKNOWN_MAX_CANDIDATES",
-        DEFAULT_UNKNOWN_MAX_CANDIDATES,
     )
 
 
@@ -257,16 +231,6 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
       fencing_token INTEGER NOT NULL CHECK(fencing_token>0), expires_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
     """)
-    columns = {
-        row[1]
-        for row in conn.execute(
-            "PRAGMA table_info(chatgpt_job_reconciliations)"
-        ).fetchall()
-    }
-    if "scan_state_json" not in columns:
-        conn.execute(
-            "ALTER TABLE chatgpt_job_reconciliations ADD COLUMN scan_state_json TEXT"
-        )
 
 
 class AccountReconcileLease(AbstractContextManager):

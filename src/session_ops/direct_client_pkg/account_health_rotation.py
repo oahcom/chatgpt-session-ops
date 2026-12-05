@@ -138,56 +138,40 @@ class AccountHealthRotationMixin:
         )
         now_ts = _now()
         try:
+            # Never nest _harvest_rate_limit_lock inside _db_lock (prevents AB-BA deadlock).
             if clearing and expected_generation is not None:
                 with self._harvest_rate_limit_lock:
                     if (
                         self._harvest_account_429_generations.get(account, 0)
                         != expected_generation
+                        or self._harvest_account_cooldowns.get(account) is not None
                     ):
                         return
             with self._db_lock, self._connect() as conn:
-                if clearing and expected_generation is not None:
-                    # Recheck while holding the DB lock, and keep the rate-limit
-                    # lock through the write so a newer in-process 429 cannot
-                    # race this stale clear.
-                    with self._harvest_rate_limit_lock:
-                        if (
-                            self._harvest_account_429_generations.get(account, 0)
-                            != expected_generation
-                            or self._harvest_account_cooldowns.get(account) is not None
-                        ):
-                            return
-                        if expected_cooldown_until is not None:
-                            expected_ts = self._format_harvest_after(
-                                expected_cooldown_until
-                            )
-                            conn.execute(
-                                """UPDATE chatgpt_account_cooldowns
-                                   SET cooldown_until=NULL, updated_at=?
-                                   WHERE account=?
-                                     AND (NULLIF(cooldown_until,'') IS ?
-                                          OR NULLIF(cooldown_until,'') IS NULL)""",
-                                (now_ts, account, expected_ts),
-                            )
-                        else:
-                            conn.execute(
-                                "UPDATE chatgpt_account_cooldowns "
-                                "SET cooldown_until=NULL,updated_at=? WHERE account=?",
-                                (now_ts, account),
-                            )
-                    return
-                if clearing and expected_cooldown_until is not None:
-                    expected_ts = self._format_harvest_after(
-                        expected_cooldown_until
-                    )
-                    conn.execute(
-                        """UPDATE chatgpt_account_cooldowns
-                           SET cooldown_until=NULL, updated_at=?
-                           WHERE account=?
-                             AND (NULLIF(cooldown_until,'') IS ?
-                                  OR NULLIF(cooldown_until,'') IS NULL)""",
-                        (now_ts, account, expected_ts),
-                    )
+                if clearing:
+                    if expected_cooldown_until is not None:
+                        expected_ts = self._format_harvest_after(
+                            expected_cooldown_until
+                        )
+                        conn.execute(
+                            """UPDATE chatgpt_account_cooldowns
+                               SET cooldown_until=NULL, updated_at=?
+                               WHERE account=?
+                                 AND NULLIF(cooldown_until,'') IS ?""",
+                            (now_ts, account, expected_ts),
+                        )
+                    else:
+                        # Cross-process CAS: when this process holds no prior
+                        # cooldown timestamp, only clear already-expired rows so
+                        # we never wipe an active cooldown written by another worker.
+                        conn.execute(
+                            """UPDATE chatgpt_account_cooldowns
+                               SET cooldown_until=NULL, updated_at=?
+                               WHERE account=?
+                                 AND NULLIF(cooldown_until,'') IS NOT NULL
+                                 AND NULLIF(cooldown_until,'') <= ?""",
+                            (now_ts, account, now_ts),
+                        )
                     return
                 conn.execute(
                     """INSERT INTO chatgpt_account_cooldowns(
