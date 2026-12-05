@@ -1,4 +1,7 @@
-"""Compatibility facade for the modular authority implementation."""
+"""Compatibility facade for the modular authority implementation.
+
+Python 3.11+, standard library only.
+"""
 
 from __future__ import annotations
 
