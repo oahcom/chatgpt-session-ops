@@ -71,3 +71,13 @@ src/session_ops/mcp_server_pkg/projections.py
 src/session_ops/mcp_server_pkg/tool_handlers_work_items.py
 src/session_ops/mcp_server_pkg/tool_handlers_sessions_events.py
 src/session_ops/mcp_server_pkg/asgi_builder.py
+src/session_ops/authority_pkg/schema_constants.py
+src/session_ops/authority_pkg/models_authz.py
+src/session_ops/authority_pkg/store_init_core.py
+src/session_ops/authority_pkg/research_gate_ops.py
+src/session_ops/authority_pkg/assignments_ops.py
+src/session_ops/authority_pkg/work_items_ops.py
+src/session_ops/authority_pkg/specs_acceptance_ops.py
+src/session_ops/authority_pkg/grants_landing_ops.py
+src/session_ops/authority_pkg/session_links_ops.py
+src/session_ops/authority_pkg/__init__.py
