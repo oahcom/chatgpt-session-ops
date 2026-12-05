@@ -5,7 +5,12 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=ubuntu
+User=so-mcp
 Group=chatgpt-sender
 UMask=0027
+EnvironmentFile=-/etc/default/aimba-baseline-sync
 ExecStart=/usr/bin/python3 /srv/chatgpt-session-ops/scripts/sync_aimba_baseline.py
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aimba

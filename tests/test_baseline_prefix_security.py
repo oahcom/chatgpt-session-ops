@@ -6,6 +6,7 @@ import json
 import os
 import stat
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -205,6 +206,19 @@ def test_untrusted_uid_is_security_rejected(tmp_path):
     digest = write_digest(tmp_path / "digest.md")
     result = result_for(digest, allowed_uids=[999999])
     assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+
+
+@pytest.mark.parametrize("allowed_uids", [[True], [False], [-1]])
+def test_invalid_explicit_allowed_uids_fail_closed(
+    tmp_path, allowed_uids
+):
+    digest = write_digest(tmp_path / "digest.md")
+    result = result_for(digest, allowed_uids=allowed_uids)
+    assert_status(result, prefix.InjectionStatus.SECURITY_REJECTED)
+
+    permitted, error = prefix._resolve_permitted_uids(allowed_uids)
+    assert permitted is None
+    assert error == "allowed_uids contains an invalid UID"
 
 
 @pytest.mark.parametrize(
@@ -431,6 +445,45 @@ def test_maybe_prefixed_prompt_file_reports_status_out_and_callback(
     assert callback_results[-1][0] is prefix.InjectionStatus.INJECTED
 
 
+def test_maybe_prefixed_prompt_file_closes_fd_when_fchmod_fails(
+    tmp_path, monkeypatch
+):
+    digest = write_digest(tmp_path / "digest.md")
+    prompt_file = tmp_path / "prompt.txt"
+    prompt_file.write_text("Inspect this repository.\n", encoding="utf-8")
+    monkeypatch.setenv("AIMBA_BASELINE_DIGEST_PATH", str(digest))
+
+    real_mkstemp = prefix.tempfile.mkstemp
+    real_close = os.close
+    created = {}
+    closed = []
+
+    def tracked_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created["fd"] = fd
+        created["path"] = path
+        return fd, path
+
+    def tracked_close(fd):
+        if fd == created.get("fd"):
+            closed.append(fd)
+        return real_close(fd)
+
+    def fail_fchmod(fd, mode):
+        raise OSError("simulated fchmod failure")
+
+    monkeypatch.setattr(prefix.tempfile, "mkstemp", tracked_mkstemp)
+    monkeypatch.setattr(prefix.os, "close", tracked_close)
+    monkeypatch.setattr(prefix.os, "fchmod", fail_fchmod)
+
+    with pytest.raises(OSError, match="simulated fchmod failure"):
+        with prefix.maybe_prefixed_prompt_file(str(prompt_file)):
+            pass
+
+    assert closed == [created["fd"]]
+    assert not os.path.exists(created["path"])
+
+
 def test_maybe_prefixed_prompt_file_reports_disabled_when_unconfigured(
     tmp_path, monkeypatch
 ):
@@ -630,6 +683,28 @@ def test_sync_once_rejects_invalid_attestation_fields(
     assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
 
 
+@pytest.mark.parametrize("source_digest", [None, ""])
+def test_sync_once_rejects_missing_or_empty_source_repository_digest(
+    tmp_path, monkeypatch, source_digest
+):
+    install_sync_mocks(
+        monkeypatch,
+        attestation=attestation_payload(source_digest=source_digest),
+    )
+    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
+
+
+def test_sync_once_rejects_missing_source_repository_digest_key(
+    tmp_path, monkeypatch
+):
+    payload = attestation_payload()
+    del payload[0]["verificationResult"]["signature"]["certificate"][
+        "sourceRepositoryDigest"
+    ]
+    install_sync_mocks(monkeypatch, attestation=payload)
+    assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
+
+
 @pytest.mark.parametrize("status", ["diverged", "behind"])
 def test_sync_once_rejects_non_fast_forward_compare_status(
     tmp_path, monkeypatch, status
@@ -641,3 +716,114 @@ def test_sync_once_rejects_non_fast_forward_compare_status(
 def test_sync_once_rejects_compare_api_failure(tmp_path, monkeypatch):
     install_sync_mocks(monkeypatch, compare_returncode=1)
     assert sync.sync_once(dest=str(tmp_path / "baseline"), gh_bin="gh") == 1
+
+
+@pytest.mark.parametrize(
+    "head_sha",
+    ["../main", "", "not-a-sha"],
+)
+def test_origin_main_verification_rejects_invalid_sha_before_running_gh(
+    monkeypatch, head_sha
+):
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("gh must not execute for an invalid commit SHA")
+
+    monkeypatch.setattr(sync, "_run", unexpected_run)
+    assert sync._verify_commit_is_on_origin_main("gh", head_sha) is False
+
+
+def test_baseline_sync_systemd_service_security_contract():
+    service_path = (
+        Path(__file__).resolve().parents[1]
+        / "deploy"
+        / "aimba-baseline-sync.service"
+    )
+    service = service_path.read_text(encoding="utf-8")
+
+    required_directives = [
+        "User=so-mcp",
+        "Group=chatgpt-sender",
+        "UMask=0027",
+        "EnvironmentFile=-/etc/default/aimba-baseline-sync",
+        "ExecStart=/usr/bin/python3 /srv/chatgpt-session-ops/scripts/sync_aimba_baseline.py",
+        "NoNewPrivileges=true",
+        "ProtectSystem=strict",
+        "ProtectHome=true",
+        "ReadWritePaths=/var/lib/aimba",
+    ]
+    for directive in required_directives:
+        assert directive in service.splitlines(), directive
+
+    assert "/home/ubuntu" not in service
+    assert ".local/bin/gh" not in service
+
+
+@pytest.mark.parametrize(
+    "failure_stage",
+    ["replace", "file-fsync", "directory-fsync"],
+)
+def test_atomic_install_failure_does_not_double_close_adopted_fd(
+    tmp_path, monkeypatch, failure_stage
+):
+    real_mkstemp = sync.tempfile.mkstemp
+    real_close = os.close
+    real_fsync = os.fsync
+    real_replace = os.replace
+    created = {}
+    close_calls = []
+    directory_fds = []
+    fsync_calls = []
+
+    def tracked_mkstemp(*args, **kwargs):
+        fd, path = real_mkstemp(*args, **kwargs)
+        created["fd"] = fd
+        created["path"] = path
+        return fd, path
+
+    def tracked_close(fd):
+        if fd == created.get("fd") or fd in directory_fds:
+            close_calls.append(fd)
+        return real_close(fd)
+
+    real_open = os.open
+
+    def tracked_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        if os.fspath(path) == str(tmp_path):
+            directory_fds.append(fd)
+        return fd
+
+    def failing_fsync(fd):
+        fsync_calls.append(fd)
+        if failure_stage == "file-fsync" and len(fsync_calls) == 1:
+            raise OSError("simulated file fsync failure")
+        if failure_stage == "directory-fsync" and len(fsync_calls) == 2:
+            raise OSError("simulated directory fsync failure")
+        return real_fsync(fd)
+
+    def failing_replace(source, destination):
+        if failure_stage == "replace":
+            raise OSError("simulated replace failure")
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(sync.tempfile, "mkstemp", tracked_mkstemp)
+    monkeypatch.setattr(sync.os, "close", tracked_close)
+    monkeypatch.setattr(sync.os, "open", tracked_open)
+    monkeypatch.setattr(sync.os, "fsync", failing_fsync)
+    monkeypatch.setattr(sync.os, "replace", failing_replace)
+
+    destination = tmp_path / "baseline.md"
+    with pytest.raises(OSError):
+        sync._atomic_install(str(destination), b"verified baseline\n")
+
+    if failure_stage == "directory-fsync":
+        assert len(directory_fds) == 1
+        assert close_calls == directory_fds
+    else:
+        assert close_calls == []
+    assert not os.path.exists(created["path"])
+    assert list(tmp_path.glob(".baseline_digest.")) == []
+    if failure_stage == "directory-fsync":
+        assert destination.read_bytes() == b"verified baseline\n"
+    else:
+        assert not destination.exists()

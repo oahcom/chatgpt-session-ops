@@ -51,7 +51,12 @@ def _resolve_permitted_uids(
     """Resolve trusted digest owners using explicit, environment, then defaults."""
     if allowed_uids is not None:
         try:
-            return {int(uid) for uid in allowed_uids}, None
+            permitted_uids: set[int] = set()
+            for uid in allowed_uids:
+                if isinstance(uid, bool) or not isinstance(uid, int) or uid < 0:
+                    return None, "allowed_uids contains an invalid UID"
+                permitted_uids.add(uid)
+            return permitted_uids, None
         except (TypeError, ValueError):
             return None, "allowed_uids contains an invalid UID"
 
@@ -477,12 +482,19 @@ def maybe_prefixed_prompt_file(
     fd, tmp_path = tempfile.mkstemp(prefix=f"aimba_{base}_", suffix=".tmp")
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as temporary:
+        temporary = os.fdopen(fd, "w", encoding="utf-8")
+        fd = None
+        with temporary:
             temporary.write(result.text)
             temporary.flush()
             os.fsync(temporary.fileno())
         yield tmp_path
     finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:

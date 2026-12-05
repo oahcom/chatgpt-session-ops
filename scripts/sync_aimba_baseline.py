@@ -165,11 +165,12 @@ def _valid_attestation_record(
         return False
 
     source_digest = certificate.get("sourceRepositoryDigest")
-    if source_digest is not None:
-        if not isinstance(source_digest, str):
-            return False
-        if source_digest.lower() != expected_head_sha.lower():
-            return False
+    if (
+        not isinstance(source_digest, str)
+        or not source_digest.strip()
+        or source_digest.lower() != expected_head_sha.lower()
+    ):
+        return False
 
     return _statement_has_exact_digest(statement, expected_sha256)
 
@@ -261,6 +262,10 @@ def _verify_commit_is_on_origin_main(
     gh_bin: str,
     head_sha: str,
 ) -> bool:
+    if not isinstance(head_sha, str) or not COMMIT_SHA_RE.fullmatch(head_sha):
+        _error("origin/main ancestry check requires a valid 40-character commit SHA")
+        return False
+
     command = [
         gh_bin,
         "api",
@@ -348,9 +353,12 @@ def _atomic_install(dest: str, content: bytes) -> None:
     os.makedirs(dest_dir, mode=0o750, exist_ok=True)
 
     fd, tmp_path = tempfile.mkstemp(prefix=".baseline_digest.", dir=dest_dir)
+    dir_fd: Optional[int] = None
     try:
         os.fchmod(fd, 0o640)
-        with os.fdopen(fd, "wb") as output:
+        output = os.fdopen(fd, "wb")
+        fd = None
+        with output:
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
@@ -359,20 +367,24 @@ def _atomic_install(dest: str, content: bytes) -> None:
 
         # Persist the directory entry where the platform supports directory fsync.
         dir_fd = os.open(dest_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
+        os.fsync(dir_fd)
     except Exception:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             os.unlink(tmp_path)
         except OSError:
             pass
         raise
+    finally:
+        if dir_fd is not None:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
 
 def sync_once(
