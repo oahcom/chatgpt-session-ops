@@ -17,6 +17,9 @@ from src.session_ops.memory_adapter_client import (
     MemoryAdapterClient, MemoryAdapterError, MemoryProvenance, _compute_payload_digest,
 )
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from src.session_ops.capability import CapabilityAuthoritySnapshot
+
+CAPABILITY_KEY = bytes(range(32))
 
 
 def resolve_memory_stdio_binary() -> Path | None:
@@ -57,20 +60,39 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         self.content = 'v02-e2e-' + str(uuid.uuid4())
         self.prov = MemoryProvenance('execution_result', 'e2e-test', '2026-11-30T12:00:00Z')
         self.key = 'e2e-key-' + str(uuid.uuid4())
-        self.payload = {'work_item_id': self.wid, 'session_id': self.sid, 'content': self.content,
-                        'provenance': {'source_type': self.prov.source_type, 'source_id': self.prov.source_id,
-                                       'captured_at': self.prov.captured_at}, 'metadata': {}}
+        self.metadata = {"confidentiality_level": "public"}
+        self.payload = {
+            "work_item_id": self.wid,
+            "session_id": self.sid,
+            "content": self.content,
+            "provenance": {
+                "source_type": self.prov.source_type,
+                "source_id": self.prov.source_id,
+                "captured_at": self.prov.captured_at,
+            },
+            "metadata": self.metadata,
+        }
         self.digest = _compute_payload_digest(
-            content=self.content, metadata={}, provenance=self.prov,
-            session_id=self.sid, work_item_id=self.wid,
+            content=self.content,
+            metadata=self.metadata,
+            provenance=self.prov,
+            session_id=self.sid,
+            work_item_id=self.wid,
         )
 
     def tearDown(self):
         self.tmp.cleanup()
 
     def store(self, **kw):
-        args = dict(work_item_id=self.wid, session_id=self.sid, content=self.content,
-                    provenance=self.prov, idempotency_key=self.key, payload_digest=self.digest)
+        args = dict(
+            work_item_id=self.wid,
+            session_id=self.sid,
+            content=self.content,
+            provenance=self.prov,
+            metadata=self.metadata,
+            idempotency_key=self.key,
+            payload_digest=self.digest,
+        )
         args.update(kw)
         return self.client.store(**args)
 
@@ -92,7 +114,8 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         first = self.store()
         restarted = MemoryAdapterClient(self.command, timeout_seconds=20)
         second = restarted.store(work_item_id=self.wid, session_id=self.sid, content=self.content,
-                                 provenance=self.prov, idempotency_key=self.key, payload_digest=self.digest)
+                                 provenance=self.prov, metadata=self.metadata,
+                                 idempotency_key=self.key, payload_digest=self.digest)
         self.assertEqual(first.memory_id, second.memory_id)
 
     def test_e2e_5_store_receipt_replay_and_scope_isolated(self):
@@ -106,7 +129,7 @@ class MemoryAdapterV02E2E(unittest.TestCase):
         self.assertFalse(any(e.content == self.content for e in hidden_session.entries))
         changed = dict(self.payload, content=self.content + '-conflict')
         changed_digest = _compute_payload_digest(
-            content=changed['content'], metadata={}, provenance=self.prov,
+            content=changed['content'], metadata=self.metadata, provenance=self.prov,
             session_id=self.sid, work_item_id=self.wid,
         )
         with self.assertRaises(MemoryAdapterError):
@@ -149,12 +172,31 @@ class MemoryAdapterV02Gate(unittest.TestCase):
 
 @unittest.skipUnless(real_memory_stdio_available(), 'real memory-stdio binary unavailable')
 class SessionHarvestMemoryE2E(unittest.TestCase):
+    """Harvest store/retrieve against the real memory-stdio.
+
+    Scope of the proof: SO signs a capability with the real key, the real
+    adapter verifies it, and a non-public harvest is read back through
+    ``cross_session=True``. The authority snapshot passed to the client is
+    built by this test, so this suite does not exercise the production
+    SessionLink -> snapshot resolution in ``mcp_server``.
+    """
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='so-harvest-e2e-')
         os.chmod(self.tmp.name, 0o700)
+        self.contract_version = patch.dict(
+            os.environ, {'SO_MCP_MEMORY_CONTRACT_VERSION': '0.2'}
+        )
+        self.contract_version.start()
+        self.addCleanup(self.contract_version.stop)
         root = Path(self.tmp.name)
         self.so_db, self.ma_db = root / 'so.sqlite3', root / 'ma.sqlite3'
-        self.command = [str(BINARY), '--db', str(self.ma_db)]
+        self.key_file = root / 'cap.key'
+        self.key_file.write_bytes(CAPABILITY_KEY)
+        self.command = [
+            str(BINARY), '--db', str(self.ma_db),
+            '--capability-key-file', str(self.key_file),
+        ]
         self.wid = 'wi_' + str(uuid.uuid4())
         self.sid, self.tenant, self.principal = str(uuid.uuid4()), 'tenant-a', 'principal-a'
         self.content = 'harvest-e2e-' + str(uuid.uuid4())
@@ -165,6 +207,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
           CREATE TABLE session_links(link_id TEXT,session_id TEXT,work_item_id TEXT,unlinked_at TEXT);
           CREATE TABLE chatgpt_jobs(job_id TEXT PRIMARY KEY,tenant_id TEXT,principal_id TEXT,operation TEXT,status TEXT,phase TEXT,conversation_id TEXT,resolved_account TEXT,harvest_attempts INTEGER,base_asst_count INTEGER,result_json TEXT,completed_at TEXT,arguments_json TEXT,harvest_after TEXT);
           CREATE TABLE chatgpt_session_send_attempts(job_id TEXT PRIMARY KEY, state TEXT, updated_at TEXT);
+          CREATE TABLE chatgpt_account_cooldowns(account TEXT PRIMARY KEY, cooldown_until TEXT, updated_at TEXT NOT NULL);
           CREATE TABLE chatgpt_memory_harvests(job_id TEXT PRIMARY KEY,work_item_id TEXT,session_id TEXT,idempotency_key TEXT UNIQUE,payload_digest TEXT,payload_json TEXT,status TEXT,memory_id TEXT,request_id TEXT,updated_at TEXT);
         ''')
         conn.execute('INSERT INTO work_item_owners VALUES(?,?,?)', (self.wid,self.tenant,self.principal))
@@ -180,6 +223,12 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         client.database_path = self.so_db
         client._db_lock = threading.RLock()
         client.memory_adapter_command = self.command
+
+        # Real SO capability issuance for harvest and reconciliation.
+        client.memory_capability_key = CAPABILITY_KEY
+        client.memory_capability_signer = None
+        client.memory_capability_enabled = True
+
         client._locks_guard = threading.Lock()
         client._harvest_rate_limit_lock = threading.Lock()
         client._harvest_get_locks = {}
@@ -196,6 +245,46 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         client.events_store = None
         client._notify_job_waiters = lambda: None
         return client
+
+    def retrieve_harvest_with_cross_session_capability(self):
+        def snapshot_provider(
+            *,
+            work_item_id,
+            session_id,
+            operation,
+            current_spawn_depth,
+        ):
+            if operation not in (
+                "memory.retrieve",
+                "memory.retrieve_cross_session",
+            ):
+                raise AssertionError(
+                    "unexpected capability operation %r" % (operation,)
+                )
+            if current_spawn_depth != 0:
+                raise AssertionError("unexpected capability spawn depth")
+
+            return CapabilityAuthoritySnapshot(
+                principal_id=self.principal,
+                tenant_id=self.tenant,
+                work_item_id=work_item_id,
+                session_id=session_id,
+                scope="read",
+                session_link_active=True,
+            )
+
+        reader = MemoryAdapterClient(
+            self.command,
+            contract_version="0.2",
+            capability_key=CAPABILITY_KEY,
+            capability_snapshot_provider=snapshot_provider,
+        )
+        return reader.retrieve(
+            work_item_id=self.wid,
+            session_id=self.sid,
+            query=self.content,
+            cross_session=True,
+        )
 
     def job(self, *, owner_tenant=None, session_tenant=None, work_item_id=None, bind_work_item_arg=True):
         conn = sqlite3.connect(self.so_db)
@@ -218,29 +307,90 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
             memory = conn.execute('SELECT status,memory_id FROM chatgpt_memory_harvests WHERE job_id=?',(jid,)).fetchone()
         self.assertEqual(job['status'],'succeeded')
         self.assertEqual(memory['status'],'PERSISTED')
-        result = MemoryAdapterClient(self.command).retrieve(
-            work_item_id=self.wid, query=self.content)
-        self.assertTrue(any(e.content == self.content and e.session_id == self.sid for e in result.entries))
+        self.assertTrue(memory['memory_id'])
+
+        result = self.retrieve_harvest_with_cross_session_capability()
+
+        self.assertTrue(
+            any(
+                entry.content == self.content
+                and entry.work_item_id == self.wid
+                and entry.session_id == self.sid
+                for entry in result.entries
+            ),
+            "signed cross-session retrieve must expose the private harvest",
+        )
 
     def test_so_ma_f02_b_lost_store_response_reconciles_without_duplicate(self):
-        client = self.client(); jid,row = self.job()
+        client = self.client()
+        jid, row = self.job()
+
         real_store = MemoryAdapterClient.store
-        def lost(**kwargs):
-            real_store(MemoryAdapterClient(self.command), **kwargs)
-            raise MemoryAdapterError('ADAPTER_TIMEOUT', kwargs.get('request_id'), 'response lost')
-        with patch.object(MemoryAdapterClient, 'store', side_effect=lost):
-            ChatGPTDirectClient._harvest_one(client,row)
+
+        def lost_response(**kwargs):
+            # Simulate a successful real MA commit followed by a lost response.
+            # This client also signs the real store capability.
+            retry_client = MemoryAdapterClient(
+                self.command,
+                contract_version="0.2",
+                capability_key=CAPABILITY_KEY,
+            )
+            real_store(retry_client, **kwargs)
+            raise MemoryAdapterError(
+                "ADAPTER_TIMEOUT",
+                kwargs.get("request_id"),
+                "response lost after MA commit",
+            )
+
+        with patch.object(
+            MemoryAdapterClient,
+            "store",
+            side_effect=lost_response,
+        ):
+            ChatGPTDirectClient._harvest_one(client, row)
+
         with client._connect() as conn:
-            job = conn.execute('SELECT status FROM chatgpt_jobs WHERE job_id=?',(jid,)).fetchone()
-            state = conn.execute('SELECT status FROM chatgpt_memory_harvests WHERE job_id=?',(jid,)).fetchone()
-        self.assertEqual(job['status'],'succeeded')
-        self.assertEqual(state['status'],'OUTCOME_UNKNOWN')
-        self.assertEqual(ChatGPTDirectClient.reconcile_memory_harvests(client), 1)
+            job = conn.execute(
+                "SELECT status FROM chatgpt_jobs WHERE job_id=?",
+                (jid,),
+            ).fetchone()
+            state = conn.execute(
+                "SELECT status FROM chatgpt_memory_harvests WHERE job_id=?",
+                (jid,),
+            ).fetchone()
+
+        self.assertEqual(job["status"], "succeeded")
+        self.assertEqual(state["status"], "OUTCOME_UNKNOWN")
+
+        # Reconciliation uses the real SO key and re-derives its write
+        # snapshot from the current active SessionLink.
+        self.assertEqual(
+            ChatGPTDirectClient.reconcile_memory_harvests(client),
+            1,
+        )
+
         with client._connect() as conn:
-            state = conn.execute('SELECT status,memory_id FROM chatgpt_memory_harvests WHERE job_id=?',(jid,)).fetchone()
-        self.assertEqual(state['status'],'PERSISTED')
-        found = MemoryAdapterClient(self.command).retrieve(work_item_id=self.wid, query=self.content)
-        self.assertEqual(sum(e.content == self.content for e in found.entries), 1)
+            state = conn.execute(
+                "SELECT status,memory_id FROM chatgpt_memory_harvests WHERE job_id=?",
+                (jid,),
+            ).fetchone()
+
+        self.assertEqual(state["status"], "PERSISTED")
+        self.assertTrue(state["memory_id"])
+
+        found = self.retrieve_harvest_with_cross_session_capability()
+
+        matching = [
+            entry for entry in found.entries
+            if entry.content == self.content
+            and entry.work_item_id == self.wid
+            and entry.session_id == self.sid
+        ]
+        self.assertEqual(
+            len(matching),
+            1,
+            "reconciliation must not create a duplicate harvest entry",
+        )
 
     def test_so_ma_f02_c_scope_mismatch_fails_closed_without_failing_job(self):
         client = self.client()

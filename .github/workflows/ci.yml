@@ -19,7 +19,7 @@ env:
   # and UTC timestamp implementation reviewed in ai-memory-adapter PR #45.
   # Any MA-side implementation change the SO E2E suite depends on MUST bump this
   # SHA in the same PR that depends on it.
-  MA_PINNED_SHA: 21571d64d6abfab29a28835ef9f5d1dd1134bb9d
+  MA_PINNED_SHA: 6281b426cbde1539c2466af4d045101b170efe0c
 
 jobs:
   unit:
@@ -295,7 +295,7 @@ jobs:
           # Expected skips are derived from the tree, not from a magic number.
           # On a base without the E2E suite the only legitimate skip is the
           # one POSIX-only directory-fsync test. Once the E2E suite lands it
-          # adds 5 conditional skips (1 gate test + 4 adapter tests).
+          # adds 6 conditional skips (1 gate test + 5 adapter tests).
           #
           # This job installs requirements-mcp.txt above, so both the RS256
           # suite and the real-SDK integration suite must execute here. If
@@ -324,7 +324,7 @@ jobs:
                   r'|@unittest\.skipUnless\(os\.name == "nt"', body))
 
           expected = (platform_skips
-                      + (5 if e2e_present else 0)
+                      + (6 if e2e_present else 0)
                       + (10 if e2e_v02_present else 0))
 
           found = re.search(r"skipped=(\d+)", text)
