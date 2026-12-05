@@ -332,9 +332,16 @@ def reconcile_session_create(
         next_cursor = 0
         matches = []
         scan_captured_at = time.time()
+        checked_ids = []
     else:
         import inspect
 
+        expired_scan_state = (
+            isinstance(scan_state, dict)
+            and isinstance(scan_state.get("captured_at"), (int, float))
+            and math.isfinite(scan_state["captured_at"])
+            and time.time() - scan_state["captured_at"] > SCAN_STATE_TTL_SECONDS
+        )
         valid_scan_state = (
             isinstance(scan_state, dict)
             and isinstance(scan_state.get("candidates"), list)
@@ -363,6 +370,13 @@ def reconcile_session_create(
             ]
             next_cursor = scan_state["cursor"]
             scan_captured_at = float(scan_state["captured_at"])
+            checked_ids = list(dict.fromkeys(
+                [
+                    item for item in scan_state.get("checked_ids", [])
+                    if isinstance(item, str)
+                ]
+                + [item["id"] for item in candidates[:next_cursor]]
+            ))
             matches = [
                 (match["id"], match["reply"])
                 for match in scan_state["matches"]
@@ -375,6 +389,35 @@ def reconcile_session_create(
                     status=200,
                 )
         else:
+            checked_ids = []
+            matches = []
+            if expired_scan_state:
+                old_checked = scan_state.get("checked_ids", [])
+                if isinstance(old_checked, list):
+                    checked_ids.extend(
+                        item for item in old_checked if isinstance(item, str)
+                    )
+                old_candidates = scan_state.get("candidates", [])
+                old_cursor = scan_state.get("cursor", 0)
+                if (
+                    isinstance(old_candidates, list)
+                    and type(old_cursor) is int
+                    and old_cursor >= 0
+                ):
+                    checked_ids.extend(
+                        item for item in old_candidates[:old_cursor]
+                        if isinstance(item, str)
+                    )
+                checked_ids = list(dict.fromkeys(checked_ids))
+                old_matches = scan_state.get("matches", [])
+                if isinstance(old_matches, list):
+                    matches = [
+                        (item["id"], item["reply"])
+                        for item in old_matches
+                        if isinstance(item, dict)
+                        and isinstance(item.get("id"), str)
+                        and isinstance(item.get("reply"), str)
+                    ]
             submitted_epoch = parse_utc_epoch(submitted_at)
             if submitted_epoch is None:
                 raise WorkItemSubmitEvidenceError(
@@ -438,8 +481,21 @@ def reconcile_session_create(
                 raise WorkItemSubmitEvidenceError(
                     "OUTCOME_UNKNOWN", "too many recent conversations to safely reconcile session.create", True
                 )
+            checked_set = set(checked_ids)
+            candidates = [
+                item for item in candidates
+                if item.get("id") not in checked_set
+            ]
+            if len(checked_set) + len({
+                item["id"] for item in candidates
+                if isinstance(item.get("id"), str)
+            }) > 200:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN",
+                    "too many recent conversations to safely reconcile session.create",
+                    True,
+                )
             next_cursor = 0
-            matches = []
             scan_captured_at = time.time()
 
     api._require_secure_reply_archive = True
@@ -459,6 +515,10 @@ def reconcile_session_create(
                     "candidates": [candidate["id"] for candidate in candidates],
                     "cursor": next_cursor,
                     "captured_at": scan_captured_at,
+                    "checked_ids": list(dict.fromkeys(
+                        checked_ids
+                        + [candidate["id"] for candidate in candidates[:next_cursor]]
+                    )),
                     "matches": [
                         {"id": match[0], "reply": match[1]}
                         for match in matches
