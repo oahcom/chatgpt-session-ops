@@ -97,6 +97,8 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
         "scripts/pow_solver.py",
         "scripts/baseline_prefix.py",
         "scripts/sync_aimba_baseline.py",
+        "scripts/sync_repo_baselines.py",
+        "config/global-baseline-prompt.md",
         "src",
         "requirements-mcp.txt",
         "tools/verify_deploy.py",

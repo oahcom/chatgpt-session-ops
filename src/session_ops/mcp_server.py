@@ -690,8 +690,16 @@ TOOL_SCHEMAS = {
     # lost enqueue acknowledgement. Legacy clients are normalized from their
     # MCP request id before this schema is validated.
     "chatgpt.session.create": _object_schema(
-        {"account": _ACCOUNT, "idempotency_key": _IDEMPOTENCY_KEY,
-         "work_item_id": _WORK_ITEM_ID},
+        {
+            "account": _ACCOUNT,
+            "idempotency_key": _IDEMPOTENCY_KEY,
+            "work_item_id": _WORK_ITEM_ID,
+            "repository": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*/[A-Za-z0-9][A-Za-z0-9.-]*$",
+                "maxLength": 201,
+            },
+        },
     ),
     "chatgpt.session.list": _object_schema({
         "page_size": _PAGE_SIZE,
@@ -2802,6 +2810,7 @@ class MCPToolService:
             elif name == "chatgpt.session.create":
                 create_prompt = "ping"
                 work_item_id = args.get("work_item_id")
+                resolved_repository = args.get("repository")
                 if work_item_id is not None:
                     auth.require("session_ops.work_item.write")
                     session_store = self._session_ops()
@@ -2823,8 +2832,14 @@ class MCPToolService:
                         connection.row_factory = sqlite3.Row
                         connection.execute("PRAGMA busy_timeout = 10000")
                         try:
+                            work_item_columns = {
+                                row["name"]
+                                for row in connection.execute("PRAGMA table_info(work_items)")
+                            }
+                            has_repo_col = "github_repository_full_name" in work_item_columns
+                            select_repo = ", w.github_repository_full_name" if has_repo_col else ""
                             work_item = connection.execute(
-                                "SELECT o.tenant_id, o.owner_principal_id, w.status "
+                                f"SELECT o.tenant_id, o.owner_principal_id, w.status{select_repo} "
                                 "FROM work_item_owners AS o "
                                 "JOIN work_items AS w ON w.work_item_id = o.work_item_id "
                                 "WHERE o.work_item_id = ?",
@@ -2860,10 +2875,17 @@ class MCPToolService:
                                 raise InvalidTransition(
                                     "WorkItem already has an active session link"
                                 )
+                            return (
+                                work_item["github_repository_full_name"]
+                                if has_repo_col
+                                else None
+                            )
                         finally:
                             connection.close()
 
-                    self._run_db(validate_work_item_link)
+                    work_item_repository = self._run_db(validate_work_item_link)
+                    if resolved_repository is None and work_item_repository:
+                        resolved_repository = work_item_repository
                     if self.memory_adapter_command is not None:
                         from src.session_ops.memory_adapter_client import (
                             MemoryAdapterError,
@@ -2955,13 +2977,20 @@ class MCPToolService:
                                     "cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s",
                                     work_item_id, request_id, exc.code,
                                 )
+                create_arguments = {
+                    "account": args["account"],
+                    "prompt": create_prompt,
+                    "work_item_id": work_item_id,
+                }
+                if resolved_repository is not None:
+                    create_arguments["repository"] = resolved_repository
                 data = _project_job_submission(
                     self._run_db(
                         lambda: self._session_ops().enqueue(
                             principal_id=principal.principal_id,
                             tenant_id=principal.tenant_id,
                             operation="session.create",
-                            arguments={"account": args["account"], "prompt": create_prompt, "work_item_id": work_item_id},
+                            arguments=create_arguments,
                             idempotency_key=args["idempotency_key"],
                         ),
                         mutation=True,
