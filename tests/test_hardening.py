@@ -5042,9 +5042,12 @@ class TestEvidenceMatrix(unittest.TestCase):
                 with open(os.path.join(HERE, fn), encoding="utf-8") as f:
                     test_names |= set(re.findall(r"def (test_\w+)\s*\(", f.read()))
         scripts = ""
-        for fn in os.listdir(os.path.join(self.ROOT, "scripts")):
-            if fn.endswith(".py"):
-                scripts += open(os.path.join(self.ROOT, "scripts", fn), encoding="utf-8").read()
+        for dirpath, dirnames, filenames in os.walk(os.path.join(self.ROOT, "scripts")):
+            dirnames[:] = [name for name in dirnames if name != "__pycache__"]
+            for fn in filenames:
+                if fn.endswith(".py"):
+                    with open(os.path.join(dirpath, fn), encoding="utf-8") as f:
+                        scripts += f.read()
         symbols = set(re.findall(r"^\s*(?:def|class)\s+([A-Za-z_]\w*)", scripts, re.M))
         symbols |= set(re.findall(r"^([A-Z][A-Z0-9_]*)\s*=", scripts, re.M))
         for clause, cells in self._rows().items():

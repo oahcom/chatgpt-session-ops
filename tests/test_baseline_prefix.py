@@ -11,10 +11,14 @@ from scripts import baseline_prefix, chatgpt_send
 
 def test_prepend_disabled_when_env_unset(monkeypatch):
     monkeypatch.delenv(baseline_prefix.ENV_DIGEST_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     assert baseline_prefix.prepend_baseline_digest("hello world") == "hello world"
 
 
 def test_prepend_success_and_idempotent(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Main Baseline\n- 6 gates\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -26,6 +30,8 @@ def test_prepend_success_and_idempotent(tmp_path, monkeypatch):
 
 
 def test_h1_spoofed_marker_in_body_or_incomplete_still_injects(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Real Baseline\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -44,6 +50,8 @@ def test_h1_spoofed_marker_in_body_or_incomplete_still_injects(tmp_path, monkeyp
 
 
 def test_h2_future_mtime_fails_open(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     future = tmp_path / "future.md"
     future.write_text("# Future Baseline\n", encoding="utf-8")
     fut_ts = time.time() + 3600 * 24 * 30
@@ -53,6 +61,8 @@ def test_h2_future_mtime_fails_open(tmp_path, monkeypatch):
 
 
 def test_prepend_fail_open_on_missing_stale_corrupt_or_oversized(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(tmp_path / "missing.md"))
     assert baseline_prefix.prepend_baseline_digest("hello") == "hello"
 
@@ -75,6 +85,8 @@ def test_prepend_fail_open_on_missing_stale_corrupt_or_oversized(tmp_path, monke
 
 
 def test_maybe_prefixed_prompt_file_preserves_comment_only_and_missing_file(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Baseline\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -90,6 +102,8 @@ def test_maybe_prefixed_prompt_file_preserves_comment_only_and_missing_file(tmp_
 
 
 def test_multibyte_utf8_byte_limit_fails_open(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# 基线摘要\n" + "中" * 500, encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -98,6 +112,8 @@ def test_multibyte_utf8_byte_limit_fails_open(tmp_path, monkeypatch):
 
 
 def test_multithreaded_concurrent_temp_files_are_isolated_and_cleaned(tmp_path, monkeypatch):
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.delenv(baseline_prefix.ENV_REPO_BASELINES_DIR, raising=False)
     digest = tmp_path / "baseline_digest.md"
     digest.write_text("# Baseline\n", encoding="utf-8")
     monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(digest))
@@ -188,3 +204,139 @@ def test_utf8_byte_limit_131072_isolated_from_char_limit(tmp_path):
         max_total_chars=60000,
     )
     assert res == cjk_prompt
+
+
+# ---- Two-layer & multi-repo baseline tests ----
+
+
+def test_shipped_global_baseline_prompt_within_2048_bytes_and_safe():
+    root = Path(__file__).resolve().parents[1]
+    global_file = root / "config" / "global-baseline-prompt.md"
+    assert global_file.is_file()
+    raw = global_file.read_bytes()
+    assert 0 < len(raw) <= 2048
+    text = raw.decode("utf-8")
+    assert baseline_prefix._is_safe_text(text)
+
+
+def test_two_layer_prepend_order_and_idempotency(tmp_path, monkeypatch):
+    global_file = tmp_path / "global.md"
+    global_file.write_text("# Global Rules\n- Source of truth", encoding="utf-8")
+    # Static global file older than 6h must NOT expire.
+    very_old = time.time() - (30 * 24 * 3600)
+    os.utime(global_file, (very_old, very_old))
+
+    repo_dir = tmp_path / "baselines"
+    target = repo_dir / "oahcom" / "chatgpt-session-ops" / "BASELINE_PROMPT.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("# SO-MCP Repo Baseline\n- Keep SQLite atomic", encoding="utf-8")
+
+    monkeypatch.setenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, str(global_file))
+    monkeypatch.setenv(baseline_prefix.ENV_REPO_BASELINES_DIR, str(repo_dir))
+    monkeypatch.delenv(baseline_prefix.ENV_DIGEST_PATH, raising=False)
+
+    out = baseline_prefix.prepend_baseline_digest(
+        "review PR #1",
+        repository="oahcom/chatgpt-session-ops",
+    )
+    assert out.startswith(baseline_prefix.GLOBAL_MARKER)
+    assert baseline_prefix.REPO_MARKER in out
+    assert "repo=oahcom/chatgpt-session-ops" in out
+    assert out.index("# Global Rules") < out.index("# SO-MCP Repo Baseline") < out.index("review PR #1")
+    # Idempotent: second call must not double-prepend.
+    assert baseline_prefix.prepend_baseline_digest(out, repository="oahcom/chatgpt-session-ops") == out
+
+
+def test_multi_repo_mode_never_leaks_legacy_aimba_digest(tmp_path, monkeypatch):
+    global_file = tmp_path / "global.md"
+    global_file.write_text("# Global Rules Only", encoding="utf-8")
+    repo_dir = tmp_path / "baselines"
+    repo_dir.mkdir()
+    legacy_aimba = tmp_path / "aimba_legacy.md"
+    legacy_aimba.write_text("# AIMBA SECRET BASELINE", encoding="utf-8")
+
+    monkeypatch.setenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, str(global_file))
+    monkeypatch.setenv(baseline_prefix.ENV_REPO_BASELINES_DIR, str(repo_dir))
+    monkeypatch.setenv(baseline_prefix.ENV_DIGEST_PATH, str(legacy_aimba))
+
+    # repository=None -> only Layer 1, never AIMBA legacy digest
+    out_none = baseline_prefix.prepend_baseline_digest("task", repository=None)
+    assert "# Global Rules Only" in out_none
+    assert "# AIMBA SECRET BASELINE" not in out_none
+
+    # Unmatched repository -> only Layer 1, never AIMBA legacy digest
+    out_miss = baseline_prefix.prepend_baseline_digest("task", repository="oahcom/other-repo")
+    assert "# Global Rules Only" in out_miss
+    assert "# AIMBA SECRET BASELINE" not in out_miss
+
+
+def test_repo_layer_stale_or_future_fails_open_while_keeping_global_layer(tmp_path, monkeypatch):
+    global_file = tmp_path / "global.md"
+    global_file.write_text("# Global Rules", encoding="utf-8")
+    repo_dir = tmp_path / "baselines"
+    target = repo_dir / "oahcom" / "demo" / "BASELINE_PROMPT.md"
+    target.parent.mkdir(parents=True)
+    target.write_text("# Stale Repo Baseline", encoding="utf-8")
+
+    stale_ts = time.time() - (7 * 3600)
+    os.utime(target, (stale_ts, stale_ts))
+
+    monkeypatch.setenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, str(global_file))
+    monkeypatch.setenv(baseline_prefix.ENV_REPO_BASELINES_DIR, str(repo_dir))
+    monkeypatch.delenv(baseline_prefix.ENV_DIGEST_PATH, raising=False)
+
+    out_stale = baseline_prefix.prepend_baseline_digest("task", repository="oahcom/demo")
+    assert "# Global Rules" in out_stale
+    assert "# Stale Repo Baseline" not in out_stale
+
+    future_ts = time.time() + 600
+    os.utime(target, (future_ts, future_ts))
+    out_future = baseline_prefix.prepend_baseline_digest("task", repository="oahcom/demo")
+    assert "# Global Rules" in out_future
+    assert "# Stale Repo Baseline" not in out_future
+
+
+def test_repository_validation_and_symlink_escape_rejected(tmp_path, monkeypatch):
+    repo_dir = tmp_path / "baselines"
+    repo_dir.mkdir()
+    outside = tmp_path / "secret.md"
+    outside.write_text("TOP SECRET", encoding="utf-8")
+
+    # Symlink file escape
+    escape_dir = repo_dir / "oahcom" / "escape-file"
+    escape_dir.mkdir(parents=True)
+    os.symlink(outside, escape_dir / "BASELINE_PROMPT.md")
+
+    # Symlink directory escape
+    outside_repo = tmp_path / "outside_repo"
+    outside_repo.mkdir()
+    (outside_repo / "BASELINE_PROMPT.md").write_text("OUTSIDE DIR", encoding="utf-8")
+    (repo_dir / "oahcom").mkdir(exist_ok=True)
+    os.symlink(outside_repo, repo_dir / "oahcom" / "escape-dir")
+
+    monkeypatch.delenv(baseline_prefix.ENV_GLOBAL_PROMPT_PATH, raising=False)
+    monkeypatch.setenv(baseline_prefix.ENV_REPO_BASELINES_DIR, str(repo_dir))
+    monkeypatch.delenv(baseline_prefix.ENV_DIGEST_PATH, raising=False)
+
+    bad_repos = [
+        "",
+        "../etc/passwd",
+        "oahcom/../secret",
+        "oahcom/repo..name",
+        "/oahcom/repo",
+        "oahcom\\repo",
+        "oahcom/repo/extra",
+        "-bad/repo",
+        "oahcom/.hidden",
+        "oahcom/repo with space",
+        "oahcom/escape-file",
+        "oahcom/escape-dir",
+    ]
+    for bad in bad_repos:
+        assert baseline_prefix.prepend_baseline_digest("hello", repository=bad) == "hello"
+
+    assert baseline_prefix.validate_repository_name("oahcom/chatgpt-session-ops") == (
+        "oahcom",
+        "chatgpt-session-ops",
+    )
+    assert baseline_prefix.validate_repository_name("oahcom/repo.v2") == ("oahcom", "repo.v2")

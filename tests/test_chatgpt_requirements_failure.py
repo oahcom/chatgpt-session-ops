@@ -662,3 +662,62 @@ def test_create_rotation_stops_with_dependency_exit_code_before_anonymous_fallba
 
     assert code == 4
     attempt.assert_called_once()
+
+
+def test_list_conversations_stops_pagination_at_min_updated_epoch():
+    api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.account = "acct1"
+    calls = []
+
+    def fake_req(method, url, **_kwargs):
+        calls.append(url)
+        if "offset=0" in url:
+            # Page 1 has a pinned old conversation at index 0 plus recent items;
+            # page_max_epoch is still >= cutoff so page 2 MUST be fetched.
+            items = [{"id": "00000000-0000-4000-8000-999999999999", "title": "pinned", "update_time": 1600000000}]
+            items += [
+                {"id": f"00000000-0000-4000-8000-{i:012d}", "title": f"c{i}", "update_time": 1700000000 - i * 2}
+                for i in range(1, 100)
+            ]
+            return 200, json.dumps({"items": items})
+        if "offset=100" in url:
+            # Page 2 has only items older than cutoff (plus bool/NaN noise) -> stops here.
+            items = [
+                {"id": "00000000-0000-4000-8000-888888888888", "title": "bool_noise", "update_time": True},
+                {"id": "00000000-0000-4000-8000-777777777777", "title": "old_target", "update_time": 1700000000 - 900},
+            ] + [
+                {"id": f"00000000-0000-4000-8000-{100 + i:012d}", "title": f"o{i}", "update_time": 1700000000 - 1000 - i}
+                for i in range(98)
+            ]
+            return 200, json.dumps({"items": items})
+        raise AssertionError("Should not fetch page 3 once page 2 max_epoch < min_updated_epoch")
+
+    api.req = fake_req
+    convs, status, detail = api.list_conversations(
+        page_size=100, max_pages=100, min_updated_epoch=1700000000 - 600
+    )
+    assert status == 200
+    assert detail == ""
+    assert len(convs) == 200
+    assert len(calls) == 2
+
+
+def test_parse_utc_epoch_rejects_bool_nan_inf_and_handles_naive_iso():
+    import math
+    assert sender.parse_utc_epoch(None) is None
+    assert sender.parse_utc_epoch(True) is None
+    assert sender.parse_utc_epoch(False) is None
+    assert sender.parse_utc_epoch(0) is None
+    assert sender.parse_utc_epoch(0.0) is None
+    assert sender.parse_utc_epoch(-10.0) is None
+    assert sender.parse_utc_epoch(float("nan")) is None
+    assert sender.parse_utc_epoch(float("inf")) is None
+    assert sender.parse_utc_epoch(float("-inf")) is None
+    assert sender.parse_utc_epoch(1700000000000) == 1700000000.0
+    assert sender.parse_utc_epoch("2026-12-05T10:00:00Z") == sender.parse_utc_epoch("2026-12-05T10:00:00")
+
+
+def test_extract_conversation_id_from_sse_parses_first_frame():
+    sse = 'data: {"conversation_id": "6B13E573-4530-83EC-B44C-F10798153BCD", "message": {}}\n\n'
+    assert sender._extract_conversation_id_from_sse(sse) == "6b13e573-4530-83ec-b44c-f10798153bcd"
+    assert sender._extract_conversation_id_from_sse("") is None

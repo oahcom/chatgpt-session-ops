@@ -3,10 +3,40 @@ scripts/run_mcp_server.py
 
 # In-process ChatGPT execution dependencies
 scripts/chatgpt_send.py
+scripts/chatgpt_send_pkg/__init__.py
+scripts/chatgpt_send_pkg/account_identity.py
+scripts/chatgpt_send_pkg/anonymous.py
+scripts/chatgpt_send_pkg/api_core.py
+scripts/chatgpt_send_pkg/api_models_reply.py
+scripts/chatgpt_send_pkg/api_transport.py
+scripts/chatgpt_send_pkg/atomic_io.py
+scripts/chatgpt_send_pkg/chat_creation.py
+scripts/chatgpt_send_pkg/cli_local_cmds.py
+scripts/chatgpt_send_pkg/cli_main.py
+scripts/chatgpt_send_pkg/conversation_logs.py
+scripts/chatgpt_send_pkg/conversation_registry.py
+scripts/chatgpt_send_pkg/custody_schedule.py
+scripts/chatgpt_send_pkg/leases.py
+scripts/chatgpt_send_pkg/locks.py
+scripts/chatgpt_send_pkg/ownership.py
+scripts/chatgpt_send_pkg/proxy_core.py
+scripts/chatgpt_send_pkg/proxy_socks.py
+scripts/chatgpt_send_pkg/registry_audit.py
+scripts/chatgpt_send_pkg/reply_parsing.py
+scripts/chatgpt_send_pkg/rotation_state.py
+scripts/chatgpt_send_pkg/runtime.py
+scripts/chatgpt_send_pkg/send_log.py
+scripts/chatgpt_send_pkg/send_prompt.py
+scripts/chatgpt_send_pkg/thinking.py
+scripts/chatgpt_send_pkg/work_item_reconcile.py
+scripts/chatgpt_send_pkg/work_item_submit.py
 scripts/pow_solver.py
 scripts/baseline_prefix.py
 scripts/sync_aimba_baseline.py
+scripts/sync_repo_baselines.py
 
+# Static global baseline prompt
+config/global-baseline-prompt.md
 
 # Application package
 src/session_ops/event_consumer_receipts.py
@@ -60,3 +90,38 @@ src/session_ops/events_store/subscriptions_outbox.py
 src/session_ops/events_store/github_bindings.py
 src/session_ops/events_store/delivery_reconcile.py
 src/session_ops/events_store/delivery_wakeup.py
+src/session_ops/mcp_server_pkg/__init__.py
+src/session_ops/mcp_server_pkg/schemas.py
+src/session_ops/mcp_server_pkg/executors.py
+src/session_ops/mcp_server_pkg/redaction_validation.py
+src/session_ops/mcp_server_pkg/projections.py
+src/session_ops/mcp_server_pkg/tool_handlers_work_items.py
+src/session_ops/mcp_server_pkg/tool_handlers_sessions_events.py
+src/session_ops/mcp_server_pkg/asgi_builder.py
+src/session_ops/authority_pkg/schema_constants.py
+src/session_ops/authority_pkg/models_authz.py
+src/session_ops/authority_pkg/store_init_core.py
+src/session_ops/authority_pkg/research_gate_ops.py
+src/session_ops/authority_pkg/assignments_ops.py
+src/session_ops/authority_pkg/work_items_ops.py
+src/session_ops/authority_pkg/specs_acceptance_ops.py
+src/session_ops/authority_pkg/grants_landing_ops.py
+src/session_ops/authority_pkg/session_links_ops.py
+src/session_ops/authority_pkg/__init__.py
+src/session_ops/direct_client_pkg/__init__.py
+src/session_ops/direct_client_pkg/account_health_rotation.py
+src/session_ops/direct_client_pkg/common.py
+src/session_ops/direct_client_pkg/database_schema.py
+src/session_ops/direct_client_pkg/harvest_memory.py
+src/session_ops/direct_client_pkg/harvest_pacing_executor.py
+src/session_ops/direct_client_pkg/harvest_worker_recovery.py
+src/session_ops/direct_client_pkg/job_execution.py
+src/session_ops/direct_client_pkg/job_queries_wait.py
+src/session_ops/direct_client_pkg/job_queue_recovery.py
+src/session_ops/direct_client_pkg/lifecycle_runtime.py
+src/session_ops/direct_client_pkg/operation_runner.py
+src/session_ops/direct_client_pkg/reconciliation_engine.py
+src/session_ops/direct_client_pkg/session_create_reconciliation.py
+src/session_ops/direct_client_pkg/snapshot_sessions.py
+src/session_ops/direct_client_pkg/work_item_intents_evidence.py
+src/session_ops/direct_client_pkg/work_item_submit.py
