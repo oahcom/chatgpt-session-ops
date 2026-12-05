@@ -230,8 +230,15 @@ class HarvestPacingExecutorMixin:
             if self._harvest_account_429_generations.get(account, 0) != expected_generation:
                 return False
             self._harvest_account_429_strikes.pop(account, None)
-            self._harvest_account_cooldowns.pop(account, None)
-        self._persist_account_cooldown(account, None)
+            prev_cooldown = self._harvest_account_cooldowns.pop(
+                account, None
+            )
+        self._persist_account_cooldown(
+            account,
+            None,
+            expected_cooldown_until=prev_cooldown,
+            expected_generation=expected_generation,
+        )
         return True
 
     @staticmethod
