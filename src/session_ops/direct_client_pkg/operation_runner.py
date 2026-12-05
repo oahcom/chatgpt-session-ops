@@ -457,23 +457,15 @@ class OperationRunnerMixin:
                             )
                     terminal_cause = "RECONCILE_PENDING"
                 if terminal_cause == "RECONCILE_PENDING":
-                    peek_conv = (
-                        str(conversation_id).lower()
-                        if re.fullmatch(
-                            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                            str(conversation_id or ""),
-                            re.IGNORECASE,
-                        )
-                        else None
-                    )
+                    peek_conv = canonical_conversation_id(conversation_id)
                     if peek_conv:
                         try:
                             with self._db_lock, self._connect() as conn:
-                                conn.execute(
-                                    "UPDATE chatgpt_session_create_receipts "
-                                    "SET conversation_id=COALESCE(NULLIF(conversation_id,''),?) "
-                                    "WHERE job_id=? AND attempt_id=? AND state='SUBMITTED'",
-                                    (peek_conv, job_id, row["active_attempt_id"]),
+                                self._persist_session_create_receipt_conversation_id(
+                                    conn,
+                                    job_id=job_id,
+                                    attempt_id=row["active_attempt_id"],
+                                    conversation_id=peek_conv,
                                 )
                         except Exception:
                             logger.debug(
@@ -497,12 +489,31 @@ class OperationRunnerMixin:
                         "conversation_id": peek_conv,
                     }
                 if terminal_cause == "SUCCESS":
+                    canonical_conv = canonical_conversation_id(
+                        conversation_id
+                    )
                     if (
-                        not re.fullmatch(r"[0-9a-f-]{36}", str(conversation_id or ""))
-                        or conversation_id == previous
+                        canonical_conv is None
+                        or canonical_conv == previous
                         or account not in active
                     ):
                         raise SessionOpsError("OUTCOME_UNKNOWN", "create reported success without a valid new conversation/account binding; do not retry")
+                    conversation_id = canonical_conv
+                    # Persist the discovered identity before reconciliation
+                    # can be deferred to the background worker.
+                    attempt_id = (
+                        row["active_attempt_id"]
+                        if "active_attempt_id" in row.keys()
+                        else None
+                    )
+                    if attempt_id is not None:
+                        with self._db_lock, self._connect() as conn:
+                            self._persist_session_create_receipt_conversation_id(
+                                conn,
+                                job_id=job_id,
+                                attempt_id=attempt_id,
+                                conversation_id=conversation_id,
+                            )
                 elif terminal_cause == "HTTP_413":
                     raise SessionOpsError("RESOURCE_EXHAUSTED", "ChatGPT rejected the create payload with HTTP 413; no conversation was created")
                 elif terminal_cause == "THINKING_MODEL_UNAVAILABLE":
