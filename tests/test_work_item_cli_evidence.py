@@ -596,20 +596,22 @@ def test_save_reply_uses_runtime_root_with_read_only_auth_dir(
     monkeypatch.setattr(sender, "require_proxy", lambda **_kwargs: "http://127.0.0.1:7897")
     monkeypatch.setattr(sender, "build_opener_for", lambda *_args: object())
 
-    api = sender.ChatGPTAPI(account="acct7")
-    assert Path(api.base_dir) == runtime / "accounts" / "acct7"
-    archive_path = api.save_reply(str(uuid.uuid4()), "prompt.txt", "runtime reply")
+    try:
+        api = sender.ChatGPTAPI(account="acct7")
+        assert Path(api.base_dir) == runtime / "accounts" / "acct7"
+        archive_path = api.save_reply(str(uuid.uuid4()), "prompt.txt", "runtime reply")
 
-    assert Path(archive_path).is_file()
-    assert Path(archive_path).parent == runtime / "accounts" / "acct7" / "replies"
-    assert not (auth_dir / "accounts" / "acct7" / "replies").exists()
-    assert stat.S_IMODE(auth_dir.stat().st_mode) == 0o500
-    output = capsys.readouterr().out
-    assert "saved reply -> replies/" in output
-    assert "runtime reply" not in output
-    credentials.chmod(0o700)
-    (auth_dir / "accounts").chmod(0o700)
-    auth_dir.chmod(0o700)
+        assert Path(archive_path).is_file()
+        assert Path(archive_path).parent == runtime / "accounts" / "acct7" / "replies"
+        assert not (auth_dir / "accounts" / "acct7" / "replies").exists()
+        assert stat.S_IMODE(auth_dir.stat().st_mode) == 0o500
+        output = capsys.readouterr().out
+        assert "saved reply -> replies/" in output
+        assert "runtime reply" not in output
+    finally:
+        credentials.chmod(0o700)
+        (auth_dir / "accounts").chmod(0o700)
+        auth_dir.chmod(0o700)
 
 
 def test_save_reply_without_runtime_env_keeps_auth_root_compatibility(
@@ -633,6 +635,73 @@ def test_save_reply_without_runtime_env_keeps_auth_root_compatibility(
 
     assert Path(archive_path).parent == credentials / "replies"
     assert "saved reply -> replies/" in capsys.readouterr().out
+
+
+def _init_nologin_api(monkeypatch, *, auth_base, base, runtime=None, session_runtime=None):
+    monkeypatch.setattr(sender, "AUTH_BASE", auth_base)
+    monkeypatch.setattr(sender, "BASE", base)
+    monkeypatch.delenv("CHATGPT_AUTH_DIR", raising=False)
+    monkeypatch.setattr(sender, "resolve_proxy_info", lambda **_kwargs: {"source": "test"})
+    monkeypatch.setattr(sender, "require_proxy", lambda **_kwargs: "http://127.0.0.1:7897")
+    monkeypatch.setattr(sender, "build_opener_for", lambda *_args: object())
+    if runtime is None:
+        monkeypatch.delenv("CHATGPT_RUNTIME_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CHATGPT_RUNTIME_DIR", runtime)
+    if session_runtime is None:
+        monkeypatch.delenv("CHATGPT_SESSION_OPS_RUNTIME_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CHATGPT_SESSION_OPS_RUNTIME_DIR", session_runtime)
+    return sender.ChatGPTAPI(account="nologin")
+
+
+def test_auth_base_separation_precedes_runtime_environment(monkeypatch, tmp_path):
+    auth_base = tmp_path / "auth-vault"
+    base = tmp_path / "adapter-runtime"
+    api = _init_nologin_api(
+        monkeypatch,
+        auth_base=str(auth_base),
+        base=str(base),
+        runtime=str(tmp_path / "polluting-runtime"),
+        session_runtime=str(tmp_path / "polluting-session-runtime"),
+    )
+    assert Path(api.base_dir) == base / "accounts" / "nologin"
+
+
+def test_chatgpt_runtime_dir_precedes_session_runtime_dir(monkeypatch, tmp_path):
+    runtime = tmp_path / "primary-runtime"
+    api = _init_nologin_api(
+        monkeypatch,
+        auth_base=None,
+        base=str(tmp_path / "base"),
+        runtime=f"  {runtime}  ",
+        session_runtime=str(tmp_path / "fallback-runtime"),
+    )
+    assert Path(api.base_dir) == runtime / "accounts" / "nologin"
+
+
+def test_blank_chatgpt_runtime_dir_falls_back_to_session_runtime_dir(monkeypatch, tmp_path):
+    runtime = tmp_path / "session-runtime"
+    api = _init_nologin_api(
+        monkeypatch,
+        auth_base=None,
+        base=str(tmp_path / "base"),
+        runtime="   ",
+        session_runtime=str(runtime),
+    )
+    assert Path(api.base_dir) == runtime / "accounts" / "nologin"
+
+
+def test_blank_runtime_environment_values_fall_back_to_default(monkeypatch, tmp_path):
+    base = tmp_path / "base"
+    api = _init_nologin_api(
+        monkeypatch,
+        auth_base=None,
+        base=str(base),
+        runtime="   ",
+        session_runtime="  \t ",
+    )
+    assert Path(api.base_dir) == base / "accounts" / "nologin"
 
 
 def test_save_reply_concurrent_writers_never_overwrite_evidence(tmp_path, monkeypatch):

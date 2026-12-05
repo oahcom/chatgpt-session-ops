@@ -5626,17 +5626,18 @@ class ChatGPTAPI:
         if base_dir is not None:
             # Explicit base_dir preserves standalone CLI and test semantics.
             runtime_dir = cred_dir
-        elif os.environ.get("CHATGPT_RUNTIME_DIR") or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR"):
-            # Explicit runtime roots are writable state, never the credential vault.
-            runtime_root = (
-                os.environ.get("CHATGPT_RUNTIME_DIR")
-                or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR")
-            )
-            runtime_dir = os.path.join(os.path.abspath(runtime_root), "accounts", account)
         elif AUTH_BASE and os.path.abspath(AUTH_BASE) != os.path.abspath(BASE):
             runtime_dir = os.path.join(
                 os.path.abspath(BASE), "accounts", account
             )
+        elif (os.environ.get("CHATGPT_RUNTIME_DIR", "").strip()
+              or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR", "").strip()):
+            # Explicit runtime roots are writable state, never the credential vault.
+            runtime_root = (
+                os.environ.get("CHATGPT_RUNTIME_DIR", "").strip()
+                or os.environ.get("CHATGPT_SESSION_OPS_RUNTIME_DIR", "").strip()
+            )
+            runtime_dir = os.path.join(os.path.abspath(runtime_root), "accounts", account)
         else:
             runtime_dir = cred_dir
 
