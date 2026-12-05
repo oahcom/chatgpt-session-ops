@@ -85,3 +85,56 @@ class TestCutCModelDiskCacheAndSSECid(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCutCHardeningAndConcurrency(unittest.TestCase):
+    def test_delta_patch_list_conversation_id(self):
+        real_cid = "44444444-4444-4444-8444-444444444444"
+        sse = f'data: {{"v":[{{"o":"replace","p":"/conversation_id","v":"{real_cid}"}}]}}\n\ndata: [DONE]\n\n'
+        self.assertEqual(cli._extract_conversation_id_from_sse(sse), real_cid)
+
+    def test_ttl_rejects_nan_inf_and_clamps_max(self):
+        with mock.patch.dict(os.environ, {"CHATGPT_MODEL_CACHE_TTL_SEC": "inf"}, clear=False):
+            self.assertEqual(cli._thinking_model_cache_ttl(), 86400.0)
+        with mock.patch.dict(os.environ, {"CHATGPT_MODEL_CACHE_TTL_SEC": "nan"}, clear=False):
+            self.assertEqual(cli._thinking_model_cache_ttl(), 86400.0)
+        with mock.patch.dict(os.environ, {"CHATGPT_MODEL_CACHE_TTL_SEC": "99999999"}, clear=False):
+            self.assertEqual(cli._thinking_model_cache_ttl(), 604800.0)
+
+    def test_concurrent_saves_do_not_lose_updates_or_collide(self):
+        import threading
+        with tempfile.TemporaryDirectory() as td:
+            rot = Path(td) / "account-rotation.json"
+            errors = []
+            with mock.patch.object(cli, "ROTATION_FILE", str(rot)):
+                def worker(idx):
+                    try:
+                        cli._save_thinking_model_disk_cache(f"acct_{idx}", "pref", f"gpt-5-t-{idx}")
+                    except Exception as exc:
+                        errors.append(exc)
+                threads = [threading.Thread(target=worker, args=(i,)) for i in range(12)]
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join()
+                self.assertEqual(errors, [])
+                data = json.loads((Path(td) / "thinking-model-cache.json").read_text(encoding="utf-8"))
+                self.assertEqual(len(data), 12)
+
+    def test_corrupt_cache_file_reset_on_invalidate(self):
+        with tempfile.TemporaryDirectory() as td:
+            rot = Path(td) / "account-rotation.json"
+            cache_path = Path(td) / "thinking-model-cache.json"
+            cache_path.write_text("{corrupt json", encoding="utf-8")
+            with mock.patch.object(cli, "ROTATION_FILE", str(rot)):
+                self.assertIsNone(cli._load_thinking_model_disk_cache("acct1", "pref"))
+                cli.invalidate_thinking_model_cache("acct1")
+                self.assertEqual(json.loads(cache_path.read_text(encoding="utf-8")), {})
+
+    def test_empty_account_never_persisted(self):
+        with tempfile.TemporaryDirectory() as td:
+            rot = Path(td) / "account-rotation.json"
+            with mock.patch.object(cli, "ROTATION_FILE", str(rot)):
+                cli._save_thinking_model_disk_cache("", "pref", "gpt-5-t-mini")
+                cli._save_thinking_model_disk_cache(None, "pref", "gpt-5-t-mini")
+                self.assertFalse((Path(td) / "thinking-model-cache.json").exists())

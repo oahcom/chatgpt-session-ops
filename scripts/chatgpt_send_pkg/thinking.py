@@ -112,13 +112,15 @@ def parse_utc_epoch(raw):
         val = dt.timestamp()
         return val if math.isfinite(val) and val > 0.0 else None
     return None
+_SSE_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
 def _extract_conversation_id_from_sse(text):
-    if not isinstance(text, str) or '"conversation_id"' not in text:
+    if not isinstance(text, str) or "conversation_id" not in text:
         return None
-    uuid_re = re.compile(
-        r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-        re.IGNORECASE,
-    )
     for line in text.splitlines():
         if not line.startswith("data:"):
             continue
@@ -136,7 +138,12 @@ def _extract_conversation_id_from_sse(text):
             v = obj.get("v")
             if isinstance(v, dict):
                 cid = v.get("conversation_id")
-        if isinstance(cid, str) and uuid_re.fullmatch(cid):
+            elif isinstance(v, list):
+                for patch in v:
+                    if isinstance(patch, dict) and patch.get("p") == "/conversation_id" and isinstance(patch.get("v"), str):
+                        cid = patch.get("v")
+                        break
+        if isinstance(cid, str) and _SSE_UUID_RE.fullmatch(cid):
             return cid.lower()
     return None
 
