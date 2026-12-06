@@ -161,6 +161,9 @@ jobs:
                   sys.exit(f"ERROR: cannot read tracked source file {path}: {exc}")
               counts.append((str(path), line_count))
 
+          if not counts:
+              sys.exit("ERROR: no tracked production source files found")
+
           offenders = [(path, count) for path, count in counts if count >= 1000]
           if offenders:
               print("ERROR: production source files must contain fewer than 1,000 lines:")

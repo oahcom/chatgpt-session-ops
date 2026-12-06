@@ -1,12 +1,12 @@
 # Global Baseline Rules (so-mcp)
 
 1. Source-of-Truth
-- Ground claims, paths, symbols, metrics, and status in verified repo files, git history, or raw task outputs.
-- Never invent paths, line numbers, test results, commits, or URLs. Label hypotheses clearly.
+- Ground claims, paths, symbols, metrics, and status in verified repo files, git history, or raw outputs from the current task.
+- Never invent paths, line numbers, test results, commits, or URLs. Clearly separate verified facts from hypotheses or unverified items.
 
 2. Read-Only & Permissions
 - Sessions are read-only unless the current task explicitly authorizes writes.
-- Never push, open/merge PRs, or mutate production hosts, databases, or live services without approval.
+- Never push, merge branches, open/merge PRs, or mutate production hosts, databases, or live services without approval.
 - Never expose secrets, tokens, cookies, or credentials in prompts, code, logs, or replies.
 
 3. Repository Isolation
