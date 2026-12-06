@@ -1013,3 +1013,48 @@ def test_429_retries_bounded_and_closes_http_errors():
     assert attempts["n"] == 3
     assert closed["n"] == 2
     assert sleeps == [0.25, 0.5]
+
+
+def test_open_pinned_dir_fd_never_calls_mkdir_on_existing_readonly_ancestors(tmp_path):
+    import errno
+    from unittest import mock
+
+    target = tmp_path / "new-leaf"
+    real_mkdir = os.mkdir
+    mkdir_calls = []
+
+    def guarded_mkdir(path, mode=0o777, *, dir_fd=None):
+        mkdir_calls.append(path)
+        if path != "new-leaf":
+            raise OSError(errno.EROFS, "Read-only file system")
+        return real_mkdir(path, mode, dir_fd=dir_fd)
+
+    with mock.patch("os.mkdir", side_effect=guarded_mkdir):
+        fd = srb._open_pinned_dir_fd(str(target), create=True)
+        os.close(fd)
+    assert mkdir_calls == ["new-leaf"]
+    assert target.is_dir()
+
+
+def test_sync_all_rejects_parent_symlink_without_writing_outside(tmp_path):
+    from unittest import mock
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent_link = tmp_path / "trusted-link"
+    os.symlink(str(outside), str(parent_link))
+    nested_out = parent_link / "nested-out"
+
+    cfg_path = tmp_path / "repos.json"
+    cfg_path.write_text(
+        json.dumps({"repositories": [{"repo": "oahcom/demo"}]}),
+        encoding="utf-8",
+    )
+
+    with mock.patch.object(srb, "_fetch_validated_text", return_value="# Demo Baseline"):
+        res = srb.sync_all(config_path=str(cfg_path), output_dir=str(nested_out))
+
+    assert "oahcom/demo" in res["failed"]
+    assert srb.SYNC_STATUS_FILENAME in res["failed"]
+    assert res["succeeded"] == []
+    assert not (outside / "nested-out").exists()

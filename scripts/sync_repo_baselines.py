@@ -207,26 +207,35 @@ def _normalize_dir_path(path: str) -> str:
 
 
 def _open_pinned_dir_fd(dir_path: str, *, create: bool = True) -> int:
-    """Traverse from '/' with per-component O_DIRECTORY|O_NOFOLLOW to reject any symlink ancestor."""
+    """Traverse from '/' with open-first per-component O_DIRECTORY|O_NOFOLLOW (safe under ProtectSystem=strict)."""
     norm_dir = os.path.abspath(_normalize_dir_path(dir_path))
     parts = [seg for seg in norm_dir.split("/") if seg]
     dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
         for seg in parts:
-            if create:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
                 try:
                     os.mkdir(seg, 0o750, dir_fd=cur_fd)
                 except FileExistsError:
                     pass
-            try:
-                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
+                    raise
             except OSError as exc:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
                 raise
-            os.close(cur_fd)
+            old_fd = cur_fd
             cur_fd = next_fd
+            os.close(old_fd)
         return cur_fd
     except BaseException:
         os.close(cur_fd)
@@ -351,20 +360,20 @@ def _validate_explicit_dest(explicit_dest: Any) -> str:
 
 
 def _safe_repo_dest(output_dir: str, owner: str, repo: str, filename: str) -> str:
-    os.makedirs(output_dir, mode=0o750, exist_ok=True)
-    base_real = os.path.realpath(output_dir)
-    repo_dir = os.path.join(base_real, owner, repo)
-    os.makedirs(repo_dir, mode=0o750, exist_ok=True)
-    cur = base_real
-    for seg in (owner, repo):
-        cur = os.path.join(cur, seg)
-        if os.path.islink(cur):
-            raise ValueError(f"symlink rejected in destination directory for {owner}/{repo}")
+    norm_out = os.path.abspath(_normalize_dir_path(output_dir))
+    repo_dir = os.path.join(norm_out, owner, repo)
+    dir_fd = _open_pinned_dir_fd(repo_dir, create=True)
+    try:
+        try:
+            st = os.lstat(filename, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink rejected at destination file for {owner}/{repo}/{filename}")
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(dir_fd)
     dest = os.path.join(repo_dir, filename)
-    if os.path.islink(dest):
-        raise ValueError(f"symlink rejected at destination file for {owner}/{repo}/{filename}")
-    dest_real = os.path.realpath(dest)
-    if os.path.commonpath([base_real, dest_real]) != base_real or dest_real != dest:
+    if os.path.commonpath([norm_out, dest]) != norm_out:
         raise ValueError(f"destination path escapes output root for {owner}/{repo}/{filename}")
     return dest
 
