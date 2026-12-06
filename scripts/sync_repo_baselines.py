@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
+import http.client
 import json
 import os
 import sys
-import tempfile
+import secrets
+import stat
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     from scripts.baseline_prefix import (
@@ -36,6 +42,11 @@ DEFAULT_OUTPUT_DIR = "/var/lib/so-mcp/repo-baselines"
 DEFAULT_BRANCH = "main"
 DEFAULT_REPO_PATH = ".ai/BASELINE_PROMPT.md"
 DEFAULT_TIMEOUT_SECONDS = 15
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_RETRY_BACKOFF_SECONDS = 1.0
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+SYNC_STATUS_FILENAME = ".sync-status.json"
+MAX_SYNC_STATUS_BYTES = 65536
 RAW_GITHUB_HOST = "raw.githubusercontent.com"
 RAW_GITHUB_BASE = f"https://{RAW_GITHUB_HOST}"
 
@@ -132,6 +143,12 @@ def _build_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_NoRedirectHandler())
 
 
+def _is_retryable_fetch_error(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in RETRYABLE_HTTP_STATUSES
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError))
+
+
 def _fetch_validated_text(
     url: str,
     *,
@@ -139,20 +156,39 @@ def _fetch_validated_text(
     timeout: int = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
     opener: Optional[urllib.request.OpenerDirector] = None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     _validate_raw_url(url)
     headers = {"User-Agent": "so-mcp-repo-baselines-sync/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
     active_opener = opener if opener is not None else _build_opener()
-    with active_opener.open(req, timeout=timeout) as resp:
-        geturl = getattr(resp, "geturl", None)
-        final_url = geturl() if callable(geturl) else None
-        if not isinstance(final_url, str):
-            raise ValueError("response missing final URL")
-        _validate_raw_url(final_url)
-        raw = resp.read(max_bytes + 1)
+    attempts = max(0, int(max_retries)) + 1
+    raw = b""
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with active_opener.open(req, timeout=timeout) as resp:
+                geturl = getattr(resp, "geturl", None)
+                final_url = geturl() if callable(geturl) else None
+                if not isinstance(final_url, str):
+                    raise ValueError("response missing final URL")
+                _validate_raw_url(final_url)
+                raw = resp.read(max_bytes + 1)
+            break
+        except Exception as exc:
+            if attempt + 1 >= attempts or not _is_retryable_fetch_error(exc):
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            delay = max(0.0, float(retry_backoff_seconds)) * (attempt + 1)
+            if delay > 0:
+                sleep_fn(delay)
     if not raw or len(raw) > max_bytes:
         raise ValueError(f"baseline size invalid ({len(raw)} bytes, max {max_bytes})")
     text = raw.decode("utf-8").strip()
@@ -163,6 +199,96 @@ def _fetch_validated_text(
     return text
 
 
+def _normalize_dir_path(path: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise ValueError("directory path must be a non-empty string")
+    stripped = path.rstrip("/")
+    return stripped if stripped else "/"
+
+
+def _open_pinned_dir_fd(dir_path: str, *, create: bool = True) -> int:
+    """Traverse from '/' with open-first per-component O_DIRECTORY|O_NOFOLLOW (safe under ProtectSystem=strict)."""
+    norm_dir = os.path.abspath(_normalize_dir_path(dir_path))
+    parts = [seg for seg in norm_dir.split("/") if seg]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for seg in parts:
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(seg, 0o750, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                try:
+                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
+                    raise
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
+                raise
+            old_fd = cur_fd
+            cur_fd = next_fd
+            os.close(old_fd)
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
+def _atomic_write_bytes_in_dir(dir_path: str, dest_name: str, payload: bytes, *, prefix: str) -> None:
+    """Atomically write bytes strictly relative to a pinned O_DIRECTORY|O_NOFOLLOW dir_fd."""
+    if not dest_name or dest_name in (".", "..") or "/" in dest_name or "/" in prefix or chr(92) in dest_name or chr(92) in prefix:
+        raise ValueError("dest_name and prefix must be plain filenames within dir_path")
+    norm_dir = _normalize_dir_path(dir_path)
+    if os.path.islink(norm_dir):
+        raise ValueError(f"symlink rejected at directory: {dir_path}")
+    dir_fd = _open_pinned_dir_fd(norm_dir, create=True)
+    tmp_name = None
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = None
+        for _ in range(16):
+            cand = f"{prefix}{secrets.token_hex(8)}"
+            try:
+                fd = os.open(cand, open_flags, 0o600, dir_fd=dir_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp_name is None or fd is None:
+            raise OSError("failed to allocate unique temp file in pinned directory")
+        try:
+            f = os.fdopen(fd, "wb")
+            fd = None
+        finally:
+            if fd is not None:
+                os.close(fd)
+        with f:
+            f.write(payload)
+            f.flush()
+            os.fchmod(f.fileno(), 0o640)
+            os.fsync(f.fileno())
+        os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        os.fsync(dir_fd)
+    except BaseException:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_text(
     dest: str,
     text: str,
@@ -170,22 +296,44 @@ def _atomic_write_text(
     max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
 ) -> None:
     payload = _encode_bounded_payload(text, max_bytes=max_bytes)
-    dest_dir = os.path.dirname(os.path.abspath(dest))
-    os.makedirs(dest_dir, mode=0o750, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".baseline.", dir=dest_dir)
+    dest_abs = os.path.abspath(dest)
+    _atomic_write_bytes_in_dir(os.path.dirname(dest_abs), os.path.basename(dest_abs), payload, prefix=".baseline.")
+
+
+def _write_sync_status(output_dir: str, repo_statuses: Dict[str, Dict[str, Any]]) -> None:
+    """Atomically write machine-readable sync metadata (never includes tokens or prompt bodies)."""
+    if not repo_statuses:
+        raise ValueError("sync status requires at least one repository entry")
+    norm_dir = _normalize_dir_path(output_dir)
+    if os.path.islink(norm_dir):
+        raise ValueError(f"symlink rejected at output_dir: {output_dir}")
+    check_fd = _open_pinned_dir_fd(norm_dir, create=True)
     try:
-        os.chmod(tmp_path, 0o640)
-        with os.fdopen(fd, "wb") as f:
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, dest)
-    except Exception:
         try:
-            os.unlink(tmp_path)
-        except OSError:
+            st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=check_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink rejected at sync status path: {os.path.join(norm_dir, SYNC_STATUS_FILENAME)}")
+        except FileNotFoundError:
             pass
-        raise
+    finally:
+        os.close(check_fd)
+    now = time.time()
+    counts = {"synced": 0, "optional_404": 0, "disabled": 0, "failed": 0}
+    for info in repo_statuses.values():
+        st = info.get("status", "failed")
+        if st in counts:
+            counts[st] += 1
+    payload_obj = {
+        "schema_version": 1,
+        "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "updated_epoch": int(now),
+        "counts": counts,
+        "repositories": repo_statuses,
+    }
+    payload = (json.dumps(payload_obj, sort_keys=True, indent=2) + "\n").encode("utf-8")
+    if len(payload) > MAX_SYNC_STATUS_BYTES:
+        raise ValueError(f"sync status exceeds max size ({len(payload)} > {MAX_SYNC_STATUS_BYTES} bytes)")
+    _atomic_write_bytes_in_dir(norm_dir, SYNC_STATUS_FILENAME, payload, prefix=".sync-status.")
 
 
 def _validate_explicit_dest(explicit_dest: Any) -> str:
@@ -212,20 +360,20 @@ def _validate_explicit_dest(explicit_dest: Any) -> str:
 
 
 def _safe_repo_dest(output_dir: str, owner: str, repo: str, filename: str) -> str:
-    os.makedirs(output_dir, mode=0o750, exist_ok=True)
-    base_real = os.path.realpath(output_dir)
-    repo_dir = os.path.join(base_real, owner, repo)
-    os.makedirs(repo_dir, mode=0o750, exist_ok=True)
-    cur = base_real
-    for seg in (owner, repo):
-        cur = os.path.join(cur, seg)
-        if os.path.islink(cur):
-            raise ValueError(f"symlink rejected in destination directory for {owner}/{repo}")
+    norm_out = os.path.abspath(_normalize_dir_path(output_dir))
+    repo_dir = os.path.join(norm_out, owner, repo)
+    dir_fd = _open_pinned_dir_fd(repo_dir, create=True)
+    try:
+        try:
+            st = os.lstat(filename, dir_fd=dir_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink rejected at destination file for {owner}/{repo}/{filename}")
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(dir_fd)
     dest = os.path.join(repo_dir, filename)
-    if os.path.islink(dest):
-        raise ValueError(f"symlink rejected at destination file for {owner}/{repo}/{filename}")
-    dest_real = os.path.realpath(dest)
-    if os.path.commonpath([base_real, dest_real]) != base_real or dest_real != dest:
+    if os.path.commonpath([norm_out, dest]) != norm_out:
         raise ValueError(f"destination path escapes output root for {owner}/{repo}/{filename}")
     return dest
 
@@ -273,12 +421,14 @@ def sync_all(
     succeeded: List[str] = []
     failed: List[str] = []
     skipped: List[str] = []
+    repo_statuses: Dict[str, Dict[str, Any]] = {}
 
     for idx, entry in enumerate(cfg["repositories"]):
         if not isinstance(entry, dict):
             label = f"entry[{idx}]"
             _warn(f"skipping non-object config entry {label}", token=eff_token)
             failed.append(label)
+            repo_statuses[label] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         raw_repo = (
@@ -289,29 +439,54 @@ def sync_all(
         enabled = entry.get("enabled", True)
         if enabled is False:
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
+            if label in repo_statuses:
+                _warn(f"duplicate repository entry in config (disabled): {label}", token=eff_token)
+                failed.append(f"{label}:duplicate[{idx}]")
+                repo_statuses[f"{label}:duplicate[{idx}]"] = {"status": "failed", "http_status": None, "bytes": 0}
+                continue
             _info(f"skipping disabled repository {label}", token=eff_token)
             skipped.append(label)
+            repo_statuses[label] = {"status": "disabled", "http_status": None, "bytes": 0}
             continue
         if not isinstance(enabled, bool):
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
             _warn(f"invalid enabled flag for {label}: expected boolean", token=eff_token)
-            failed.append(label)
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
+            continue
+
+        optional = entry.get("optional", False)
+        if not isinstance(optional, bool):
+            label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
+            _warn(f"invalid optional flag for {label}: expected boolean", token=eff_token)
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         parsed = validate_repository_name(raw_repo)
         if parsed is None:
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
             _warn(f"invalid repository name in config: {label!r}", token=eff_token)
-            failed.append(label)
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
         owner, repo = parsed
         repo_full = f"{owner}/{repo}"
+        if repo_full in repo_statuses:
+            _warn(f"duplicate repository entry in config: {repo_full}", token=eff_token)
+            failed.append(f"{repo_full}:duplicate[{idx}]")
+            repo_statuses[f"{repo_full}:duplicate[{idx}]"] = {"status": "failed", "http_status": None, "bytes": 0}
+            continue
 
         branch = _validate_ref_or_path(entry.get("branch", DEFAULT_BRANCH))
         repo_path = _validate_ref_or_path(entry.get("path", DEFAULT_REPO_PATH))
         if branch is None or repo_path is None:
             _warn(f"invalid branch or path for {repo_full}", token=eff_token)
             failed.append(repo_full)
+            repo_statuses[repo_full] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         try:
@@ -320,9 +495,22 @@ def sync_all(
             dest = _safe_repo_dest(eff_output_dir, owner, repo, REPO_BASELINE_FILENAME)
             _atomic_write_text(dest, text)
             succeeded.append(repo_full)
+            repo_statuses[repo_full] = {
+                "status": "synced",
+                "http_status": 200,
+                "bytes": len(_encode_bounded_payload(text)),
+            }
         except Exception as exc:
-            _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=eff_token)
-            failed.append(repo_full)
+            http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+            if optional and http_status == 404:
+                _info(f"optional repository unavailable (404), skipping {repo_full}", token=eff_token)
+                skipped.append(repo_full)
+                repo_statuses[repo_full] = {"status": "optional_404", "http_status": 404, "bytes": 0}
+                continue
+            else:
+                _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=eff_token)
+                failed.append(repo_full)
+                repo_statuses[repo_full] = {"status": "failed", "http_status": http_status, "bytes": 0}
 
         extra_files = entry.get("extra_files")
         if extra_files is None:
@@ -330,6 +518,7 @@ def sync_all(
         if not isinstance(extra_files, list):
             _warn(f"invalid extra_files (expected list) for {repo_full}", token=eff_token)
             failed.append(f"{repo_full}:extra_files")
+            repo_statuses[f"{repo_full}:extra_files"] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         for eidx, extra in enumerate(extra_files):
@@ -337,13 +526,16 @@ def sync_all(
             if not isinstance(extra, dict):
                 _warn(f"skipping non-object extra_file {extra_label}", token=eff_token)
                 failed.append(extra_label)
+                repo_statuses[extra_label] = {"status": "failed", "http_status": None, "bytes": 0}
                 continue
             extra_branch = _validate_ref_or_path(extra.get("branch", branch))
             extra_path = _validate_ref_or_path(extra.get("path"))
             if extra_branch is None or extra_path is None:
                 _warn(f"invalid extra_file branch/path for {extra_label}", token=eff_token)
                 failed.append(extra_label)
+                repo_statuses[extra_label] = {"status": "failed", "http_status": None, "bytes": 0}
                 continue
+            extra_key = f"{repo_full}:{extra_path}"
             try:
                 extra_url = _build_raw_url(owner, repo, extra_branch, extra_path)
                 extra_text = _fetch_validated_text(extra_url, token=eff_token, timeout=timeout)
@@ -357,13 +549,43 @@ def sync_all(
                         raise ValueError(f"invalid extra_file filename: {fname!r}")
                     extra_dest = _safe_repo_dest(eff_output_dir, owner, repo, valid_fname)
                 _atomic_write_text(extra_dest, extra_text)
-                succeeded.append(f"{repo_full}:{extra_path}")
+                status_key = f"{repo_full}:extra[{eidx}]:{extra_path}"
+                succeeded.append(extra_key)
+                repo_statuses[status_key] = {
+                    "status": "synced",
+                    "http_status": 200,
+                    "bytes": len(_encode_bounded_payload(extra_text)),
+                }
             except Exception as exc:
+                http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+                status_key = f"{repo_full}:extra[{eidx}]:{extra_path}"
                 _warn(
                     f"failed to sync extra_file {repo_full} ({extra_branch}:{extra_path}): {exc}",
                     token=eff_token,
                 )
-                failed.append(f"{repo_full}:{extra_path}")
+                failed.append(extra_key)
+                repo_statuses[status_key] = {"status": "failed", "http_status": http_status, "bytes": 0}
+
+    try:
+        _write_sync_status(eff_output_dir, repo_statuses)
+    except Exception as exc:
+        _warn(f"failed to write {SYNC_STATUS_FILENAME}: {exc}", token=eff_token)
+        failed.append(SYNC_STATUS_FILENAME)
+        try:
+            clean_dir = _normalize_dir_path(eff_output_dir)
+            c_fd = _open_pinned_dir_fd(clean_dir, create=False)
+        except (OSError, ValueError):
+            c_fd = -1
+        if c_fd >= 0:
+            try:
+                st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=c_fd)
+                if stat.S_ISREG(st.st_mode):
+                    os.unlink(SYNC_STATUS_FILENAME, dir_fd=c_fd)
+                    os.fsync(c_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(c_fd)
 
     return {"succeeded": succeeded, "failed": failed, "skipped": skipped}
 
