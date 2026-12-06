@@ -370,6 +370,8 @@ class DatabaseSchemaMixin:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN harvest_after TEXT")
             if "harvest_attempts" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN harvest_attempts INTEGER NOT NULL DEFAULT 0")
+            if "rate_limit_deferrals" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN rate_limit_deferrals INTEGER NOT NULL DEFAULT 0")
             if "submitted_at" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN submitted_at TEXT")
             if "base_asst_count" not in job_columns:

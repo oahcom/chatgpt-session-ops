@@ -271,13 +271,20 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
                 if params.name == 'chatgpt.session.read':
                     _identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
                     _facade_attr('logger', logger).warning('chatgpt_read_admission_rejected tool=%s request_hash=%s resource_hash=%s reason=%s', params.name, request_hash, resource_hash, str(exc))
-                envelope = _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', request_id)
+                envelope = _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', request_id, _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
             except asyncio.TimeoutError:
                 if params.name == 'chatgpt.session.read':
                     identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
                     _facade_attr('logger', logger).warning('chatgpt_read_waiter_timeout tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, request_hash, identity_hash, resource_hash)
                 envelope = _facade_attr('_error', _error)('TIMEOUT', request_id)
-        return types.CallToolResult(content=[types.TextContent(type='text', text=json.dumps(envelope, ensure_ascii=False, separators=(',', ':')) if envelope['ok'] else envelope['error']['message'])], structured_content=envelope, is_error=not envelope['ok'])
+        if envelope['ok']:
+            text_content = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
+        else:
+            err = envelope['error']
+            msg = err['message']
+            detail = err.get('details', {}).get('detail') if isinstance(err.get('details'), dict) else None
+            text_content = f'{msg}: {detail}' if isinstance(detail, str) and detail and detail not in msg else msg
+        return types.CallToolResult(content=[types.TextContent(type='text', text=text_content)], structured_content=envelope, is_error=not envelope['ok'])
     server = Server(_facade_attr('MCP_SERVER_NAME', MCP_SERVER_NAME), version=_facade_attr('MCP_SERVER_VERSION', MCP_SERVER_VERSION), instructions=_facade_attr('build_mcp_server_instructions', build_mcp_server_instructions)(available_tools=service.list_tool_names()), on_list_tools=on_list_tools, on_call_tool=on_call_tool)
     if events_store is not None:
         from src.session_ops.mcp_events import CallbackEndpointError, build_event_request_models

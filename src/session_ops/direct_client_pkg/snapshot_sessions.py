@@ -798,6 +798,13 @@ class SnapshotSessionsMixin:
                 "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
             )
         owner = self._owner(conversation_id, tenant_id, principal_id)
+        def cached_fallback():
+            with self._connect() as conn:
+                row = conn.execute("SELECT * FROM chatgpt_conversation_snapshots WHERE conversation_id=? AND tenant_id=? AND principal_id=? AND account=?", (conversation_id, tenant_id, principal_id, owner["account"])).fetchone()
+            try: messages = json.loads(row["messages_json"]) if row is not None else None
+            except Exception: messages = None
+            if not isinstance(messages, list): return None
+            return self._paginate_normalized_messages(conversation_id=conversation_id, raw_messages=messages, complete=bool(row["complete"]), after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id)
         if self.execution_mode == "gateway":
             with self._connect() as conn:
                 snap_row = conn.execute(
@@ -881,6 +888,9 @@ class SnapshotSessionsMixin:
                             retryable=True,
                         )
                     if req_row is not None and int(req_row["failed_gen"] or 0) >= target_gen:
+                        if (req_row["error_code"] or "") == "RESOURCE_EXHAUSTED":
+                            cached = cached_fallback()
+                            if cached is not None: return cached
                         raise SessionOpsError(
                             req_row["error_code"] or "DEPENDENCY_UNAVAILABLE",
                             req_row["error_detail"] or "conversation snapshot refresh failed",
@@ -928,6 +938,8 @@ class SnapshotSessionsMixin:
                 cooldown_persisted = self._cooldown_bound_account_after_429(
                     owner["account"], cooldown_seconds=cooldown_seconds
                 )
+                cached = cached_fallback()
+                if cached is not None: return cached
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
                     detail + ("; pinned account cooldown recorded" if cooldown_persisted

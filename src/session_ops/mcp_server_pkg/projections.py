@@ -291,6 +291,11 @@ def _project_job(payload: Any) -> Dict[str, Any]:
         if harvest_attempts is not None and harvest_attempts < 0:
             raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job harvest_attempts is malformed')
         projected['harvest_attempts'] = harvest_attempts
+    if 'rate_limit_deferrals' in payload:
+        deferrals = _facade_attr('_optional_int', _optional_int)(payload, 'rate_limit_deferrals')
+        if deferrals is not None and deferrals < 0:
+            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job rate_limit_deferrals is malformed')
+        projected['rate_limit_deferrals'] = deferrals
     if 'next_harvest_at' in payload:
         projected['next_harvest_at'] = _facade_attr('_optional_text', _optional_text)(payload, 'next_harvest_at', max_chars=64)
     if 'worker_heartbeat_stale' in payload:
@@ -416,7 +421,7 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     if isinstance(exc, DuplicateGitHubIssueRef):
         return ('CONFLICT', {'reason': 'github_issue_already_linked', 'detail': _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc)))})
     if isinstance(exc, (InvalidTransition, SessionAlreadyLinked)):
-        return ('CONFLICT', {})
+        return ('CONFLICT', _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
     if isinstance(exc, PrincipalDirectoryUnavailable):
         return ('DEPENDENCY_UNAVAILABLE', {})
     if isinstance(exc, (InvalidIdentifier, InvalidPrincipal, ValueError, TypeError)):
@@ -424,7 +429,7 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     if isinstance(exc, _facade_attr('_IndeterminateOperation', _IndeterminateOperation)):
         return ('INDETERMINATE', {'outcome': 'indeterminate', 'retry_with_same_idempotency_key': True})
     if isinstance(exc, _facade_attr('_ResourceExhausted', _ResourceExhausted)):
-        return ('RESOURCE_EXHAUSTED', {})
+        return ('RESOURCE_EXHAUSTED', _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
     if isinstance(exc, _facade_attr('_DeadlineExceeded', _DeadlineExceeded)):
         return ('TIMEOUT', {})
     if isinstance(exc, sqlite3.OperationalError):

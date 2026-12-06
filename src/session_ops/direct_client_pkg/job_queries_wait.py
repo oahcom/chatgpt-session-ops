@@ -516,6 +516,7 @@ class JobQueriesWaitMixin:
         payload["elapsed_seconds"] = elapsed_seconds
         payload["age_seconds"] = age_seconds
         payload["harvest_attempts"] = harvest_attempts
+        payload["rate_limit_deferrals"] = int(row_dict.get("rate_limit_deferrals") or 0)
         payload["next_harvest_at"] = next_harvest_at if isinstance(next_harvest_at, str) else None
         payload["worker_heartbeat_stale"] = worker_heartbeat_stale
         payload["account_cooldown_remaining_seconds"] = account_cooldown_remaining
