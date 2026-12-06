@@ -431,10 +431,6 @@ class HarvestMemoryMixin:
                             rate_limit_result = self._record_harvest_rate_limit(
                                 account, getattr(api, "last_failure_retry_after", None)
                             )
-                        elif status == 200:
-                            self._clear_harvest_rate_limit_strikes(
-                                account, rate_limit_gen
-                            )
                         elif status == 401:
                             auth_failed = True
 
@@ -580,6 +576,9 @@ class HarvestMemoryMixin:
                                 captured_at=term_at,
                             )
                     if cur.rowcount == 1:
+                        self._clear_harvest_rate_limit_strikes(
+                            account, rate_limit_gen
+                        )
                         self._notify_events_dispatcher()
                         try:
                             self._persist_harvest_memory(row, reply, captured_at=term_at)
@@ -588,8 +587,14 @@ class HarvestMemoryMixin:
                     self._notify_job_waiters()
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
+            if status == 200:
+                self._record_harvest_incomplete_200(
+                    account, rate_limit_gen
+                )
             backoff_s = self._compute_harvest_backoff_seconds(
-                attempts, elapsed_seconds
+                attempts,
+                elapsed_seconds,
+                strikes=self._get_harvest_rate_limit_strikes(account),
             )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
@@ -599,7 +604,10 @@ class HarvestMemoryMixin:
                 )
         except Exception as exc:
             backoff_s = self._compute_harvest_backoff_seconds(
-                attempts, elapsed_seconds, is_error=True
+                attempts,
+                elapsed_seconds,
+                is_error=True,
+                strikes=self._get_harvest_rate_limit_strikes(account),
             )
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
