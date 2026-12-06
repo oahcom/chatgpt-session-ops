@@ -579,6 +579,15 @@ class DatabaseSchemaMixin:
                         (finalized["job_id"], finalized["prompt_path"]),
                     )
             conn.execute(
+                "UPDATE chatgpt_job_reconciliations "
+                "SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                "WHERE state='outcome_unknown' AND EXISTS ("
+                "SELECT 1 FROM chatgpt_jobs j "
+                "WHERE j.job_id=chatgpt_job_reconciliations.job_id "
+                "AND j.status='succeeded')",
+                (now,),
+            )
+            conn.execute(
                 "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
                 "outcome_unknown=0,error_json=NULL WHERE status='failed' AND operation='session.create' "
                 "AND outcome_unknown=1 AND EXISTS ("

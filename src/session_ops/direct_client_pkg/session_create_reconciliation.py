@@ -288,7 +288,6 @@ class SessionCreateReconciliationMixin:
                         archive_key=hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:32],
                         **options,
                     )
-                    self._clear_harvest_rate_limit_strikes(account, rate_limit_gen)
 
                 if (
                     result.get("account") != account
@@ -374,6 +373,10 @@ class SessionCreateReconciliationMixin:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
                     conn.execute("COMMIT")
 
+                if rate_limit_gen is not None:
+                    self._clear_harvest_rate_limit_strikes(
+                        account, rate_limit_gen
+                    )
                 result["_terminalized"] = True
                 if current_job["prompt_path"]:
                     self._cleanup_prompt_file(current_job["prompt_path"])
@@ -386,14 +389,14 @@ class SessionCreateReconciliationMixin:
                 getattr(exc, "status", None) == 200
                 and rate_limit_gen is not None
             ):
-                self._clear_harvest_rate_limit_strikes(
+                self._record_harvest_incomplete_200(
                     account, rate_limit_gen
                 )
             raise
         except Exception as exc:
             status = getattr(exc, "status", None)
             if status == 200 and rate_limit_gen is not None:
-                self._clear_harvest_rate_limit_strikes(
+                self._record_harvest_incomplete_200(
                     account, rate_limit_gen
                 )
             if status == 401:

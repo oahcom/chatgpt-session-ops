@@ -65,7 +65,7 @@ class TestHarvestBackoff(ClientTestCase):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
         values = [fn(n, elapsed) for n, elapsed in
                   ((25, 120), (35, 180), (60, 300))]
-        self.assertTrue(all(2.0 <= x <= 20.0 for x in values))
+        self.assertTrue(all(2.0 <= x <= 45.0 for x in values))
 
     def test_error_bump(self):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
@@ -78,7 +78,7 @@ class TestHarvestBackoff(ClientTestCase):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
         for value in (fn(0, 0), fn(1, 0), fn(10000, 100000)):
             self.assertGreaterEqual(value, 2.0)
-            self.assertLessEqual(value, 20.0)
+            self.assertLessEqual(value, 45.0)
 
 
 class TestHarvestElapsed(ClientTestCase):

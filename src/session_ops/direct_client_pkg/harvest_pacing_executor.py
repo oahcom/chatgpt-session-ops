@@ -6,6 +6,24 @@ from .common import *  # noqa: F401,F403
 
 
 class HarvestPacingExecutorMixin:
+    def _ensure_harvest_rate_limit_state(self) -> None:
+        """Initialize rate-limit state lazily for real clients and lightweight test stubs."""
+        lock = getattr(self, "_harvest_rate_limit_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            setattr(self, "_harvest_rate_limit_lock", lock)
+        with lock:
+            for name in (
+                "_harvest_account_429_strikes",
+                "_harvest_account_429_generations",
+                "_harvest_account_cooldowns",
+                "_harvest_account_clean_streaks",
+                "_harvest_account_last_429",
+                "_harvest_account_last_get",
+            ):
+                if getattr(self, name, None) is None:
+                    setattr(self, name, {})
+
     @staticmethod
     def _harvest_elapsed_seconds(
         row: Any, now: datetime | None = None
@@ -27,10 +45,7 @@ class HarvestPacingExecutorMixin:
             current = now or datetime.now(timezone.utc)
             if current.tzinfo is None:
                 current = current.replace(tzinfo=timezone.utc)
-            return max(
-                0.0,
-                (current - submitted).total_seconds(),
-            )
+            return max(0.0, (current - submitted).total_seconds())
         except (TypeError, ValueError, OverflowError):
             return 0.0
 
@@ -40,35 +55,64 @@ class HarvestPacingExecutorMixin:
         elapsed_seconds: float,
         *,
         is_error: bool = False,
+        strikes: int = 0,
     ) -> float:
-        """Adaptive polling: dense early probes, bounded later retries."""
+        """Adaptive polling with a bounded penalty for account-level 429 history."""
         attempts = max(1, int(attempts))
         elapsed = max(0.0, float(elapsed_seconds))
+        strikes = max(0, int(strikes))
 
         if elapsed < 60.0:
             early = (4.0, 5.0, 6.0, 7.0, 8.0, 10.0)
             delay = early[min(attempts - 1, len(early) - 1)]
         elif elapsed < 120.0:
-            delay = min(14.0, 8.0 + (attempts - 6) * 0.5)
+            delay = min(14.0, 8.0 + max(0, attempts - 6) * 0.5)
         elif elapsed < 180.0:
-            delay = min(15.0, 10.0 + (attempts - 12) * 0.5)
+            delay = min(30.0, 14.0 + max(0, attempts - 10) * 1.5)
         else:
-            delay = min(20.0, 10.0 + (attempts - 18) * 0.5)
+            delay = min(45.0, 20.0 + max(0, attempts - 14) * 2.0)
+
+        if strikes:
+            delay *= 1.0 + 0.5 * min(strikes, 2)
 
         if is_error:
-            delay = min(25.0, delay + 5.0)
+            error_cap = 25.0 if elapsed < 120.0 and strikes == 0 else 50.0
+            delay = min(error_cap, delay + 5.0)
+            return max(2.0, min(error_cap, delay))
 
-        return max(2.0, min(25.0 if is_error else 20.0, delay))
+        return max(2.0, min(45.0, delay))
+
+    def _get_harvest_rate_limit_strikes(self, account: str) -> int:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            return max(
+                0,
+                int(self._harvest_account_429_strikes.get(account, 0) or 0),
+            )
+
+    def _get_effective_harvest_min_interval_seconds(self, account: str) -> float:
+        base = self._get_harvest_account_min_interval_seconds()
+        strikes = self._get_harvest_rate_limit_strikes(account)
+        return min(60.0, base * (2 ** min(strikes, 2)))
+
+    def _reset_harvest_clean_200_streak(self, account: str) -> None:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            self._harvest_account_clean_streaks[account] = 0
 
     def _record_harvest_rate_limit(
         self, account: str, retry_after: float | None = None
     ) -> tuple[float, float]:
+        self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
             strikes = self._harvest_account_429_strikes.get(account, 0) + 1
             self._harvest_account_429_strikes[account] = strikes
             self._harvest_account_429_generations[account] = (
                 self._harvest_account_429_generations.get(account, 0) + 1
             )
+            self._harvest_account_clean_streaks[account] = 0
+            self._harvest_account_last_429[account] = time.time()
+
             cooldown_seconds = (60.0, 90.0, 120.0)[min(strikes - 1, 2)]
             try:
                 retry_after_seconds = float(retry_after)
@@ -79,85 +123,169 @@ class HarvestPacingExecutorMixin:
                     )
             except (TypeError, ValueError, OverflowError):
                 pass
+
             cooldown_seconds += self._jitter_fn(0.0, 5.0)
             cooldown_until = time.time() + cooldown_seconds
             self._harvest_account_cooldowns[account] = cooldown_until
-        # A concurrent harvest worker may have already written a shorter
-        # exponential retry before this 429 was observed. Clamp durable due
-        # times here as well, so a later observer cannot see a probe scheduled
-        # inside the newly extended account cooldown.
+
+        # Clamp every running harvesting job for this account, irrespective
+        # of whether it originated from session.send or session.create.
+        effective_interval = self._get_effective_harvest_min_interval_seconds(
+            account
+        )
         try:
-            target = self._format_harvest_after(cooldown_until + self._jitter_fn(0.5, 3.0))
             with self._db_lock, self._connect() as conn:
                 rows = conn.execute(
-                    "SELECT job_id,harvest_after FROM chatgpt_jobs WHERE status='running' "
-                    "AND operation='session.create' AND resolved_account=? AND phase='harvesting'",
+                    "SELECT job_id, harvest_after FROM chatgpt_jobs "
+                    "WHERE status='running' AND resolved_account=? "
+                    "AND phase='harvesting' "
+                    "ORDER BY created_at ASC, job_id ASC",
                     (account,),
                 ).fetchall()
-                target_epoch = datetime.fromisoformat(target.replace("Z", "+00:00")).timestamp()
-                for row in rows:
+
+                target_base = (
+                    cooldown_until + self._jitter_fn(1.0, 3.0)
+                )
+                for idx, row in enumerate(rows):
+                    target_epoch = target_base + idx * effective_interval
+                    target = self._format_harvest_after(target_epoch)
                     current = row["harvest_after"]
-                    try:
-                        current_epoch = datetime.fromisoformat(current.replace("Z", "+00:00")).timestamp() if current else 0.0
-                    except (TypeError, ValueError, AttributeError):
-                        current_epoch = 0.0
-                    if current_epoch < target_epoch:
-                        conn.execute("UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
-                                     (target, row["job_id"]))
-                rows = conn.execute(
-                    "SELECT job_id,next_probe_at "
-                    "FROM chatgpt_job_reconciliations "
-                    "WHERE account_id=? AND state IN ('pending','leased')",
-                    (account,),
-                ).fetchall()
-                for row in rows:
-                    current = row["next_probe_at"]
                     try:
                         current_epoch = (
                             datetime.fromisoformat(
                                 current.replace("Z", "+00:00")
-                            ).timestamp() if current else 0.0
+                            ).timestamp()
+                            if current else 0.0
                         )
                     except (TypeError, ValueError, AttributeError):
                         current_epoch = 0.0
                     if current_epoch < target_epoch:
                         conn.execute(
+                            "UPDATE chatgpt_jobs SET harvest_after=? "
+                            "WHERE job_id=? AND status='running' "
+                            "AND phase='harvesting'",
+                            (target, row["job_id"]),
+                        )
+
+                reconcile_target = self._format_harvest_after(
+                    cooldown_until + self._jitter_fn(1.0, 3.0)
+                )
+                reconcile_target_epoch = datetime.fromisoformat(
+                    reconcile_target.replace("Z", "+00:00")
+                ).timestamp()
+                reconcile_rows = conn.execute(
+                    "SELECT job_id, next_probe_at "
+                    "FROM chatgpt_job_reconciliations "
+                    "WHERE account_id=? AND state IN ('pending','leased')",
+                    (account,),
+                ).fetchall()
+                for row in reconcile_rows:
+                    current = row["next_probe_at"]
+                    try:
+                        current_epoch = (
+                            datetime.fromisoformat(
+                                current.replace("Z", "+00:00")
+                            ).timestamp()
+                            if current else 0.0
+                        )
+                    except (TypeError, ValueError, AttributeError):
+                        current_epoch = 0.0
+                    if current_epoch < reconcile_target_epoch:
+                        conn.execute(
                             "UPDATE chatgpt_job_reconciliations "
-                            "SET next_probe_at=?,updated_at=? "
+                            "SET next_probe_at=?, updated_at=? "
                             "WHERE job_id=? AND state IN ('pending','leased')",
-                            (target, _now(), row["job_id"]),
+                            (reconcile_target, _now(), row["job_id"]),
                         )
         except Exception:
-            logger.exception("chatgpt_harvest_429_schedule_clamp_failed account=%s", account)
+            logger.exception(
+                "chatgpt_harvest_429_schedule_clamp_failed account=%s",
+                account,
+            )
+
         self._persist_account_cooldown(account, cooldown_until)
         return cooldown_until, cooldown_seconds
 
+    def _record_harvest_incomplete_200(
+        self, account: str, expected_generation: int
+    ) -> bool:
+        """Count a clean HTTP 200 only when it belongs to the current 429 generation."""
+        self._ensure_harvest_rate_limit_state()
+        cooldown_to_clear = None
+        with self._harvest_rate_limit_lock:
+            if (
+                self._harvest_account_429_generations.get(account, 0)
+                != expected_generation
+            ):
+                return False
+            strikes = self._harvest_account_429_strikes.get(account, 0)
+            if strikes <= 0:
+                return False
+
+            self._harvest_account_clean_streaks[account] = (
+                self._harvest_account_clean_streaks.get(account, 0) + 1
+            )
+            last_429 = self._harvest_account_last_429.get(account, 0.0)
+            old_enough = last_429 > 0 and time.time() - last_429 >= 120.0
+            clean_enough = (
+                self._harvest_account_clean_streaks[account] >= 2
+            )
+            if not (clean_enough or old_enough):
+                return True
+
+            strikes -= 1
+            if strikes > 0:
+                self._harvest_account_429_strikes[account] = strikes
+                self._harvest_account_clean_streaks[account] = 0
+            else:
+                self._harvest_account_429_strikes.pop(account, None)
+                self._harvest_account_clean_streaks.pop(account, None)
+                self._harvest_account_last_429.pop(account, None)
+                cooldown_to_clear = self._harvest_account_cooldowns.pop(
+                    account, None
+                )
+
+        if cooldown_to_clear is not None:
+            self._persist_account_cooldown(
+                account,
+                None,
+                expected_cooldown_until=cooldown_to_clear,
+                expected_generation=expected_generation,
+            )
+        return True
+
     def _get_harvest_cooldown_until(self, account: str) -> float:
-        lock = getattr(self, "_harvest_rate_limit_lock", None)
-        cooldowns = getattr(self, "_harvest_account_cooldowns", None)
-        mem_until = 0.0
-        if lock is not None and cooldowns is not None:
-            with lock:
-                mem_until = float(cooldowns.get(account, 0.0) or 0.0)
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            mem_until = float(
+                self._harvest_account_cooldowns.get(account, 0.0) or 0.0
+            )
         db_until = 0.0
         if account and hasattr(self, "_connect"):
             try:
                 with self._connect() as conn:
                     row = conn.execute(
-                        "SELECT cooldown_until FROM chatgpt_account_cooldowns WHERE account=?",
+                        "SELECT cooldown_until FROM chatgpt_account_cooldowns "
+                        "WHERE account=?",
                         (account,),
                     ).fetchone()
                 if row is not None and row["cooldown_until"]:
                     dt = self._parse_iso_utc(row["cooldown_until"])
                     if dt is not None:
                         db_until = dt.timestamp()
-                        if db_until > mem_until and lock is not None and cooldowns is not None:
-                            with lock:
-                                if db_until > float(cooldowns.get(account, 0.0) or 0.0):
-                                    cooldowns[account] = db_until
-                                    generations = getattr(self, "_harvest_account_429_generations", None)
-                                    if generations is not None:
-                                        generations[account] = generations.get(account, 0) + 1
+                        if db_until > mem_until:
+                            with self._harvest_rate_limit_lock:
+                                if db_until > float(
+                                    self._harvest_account_cooldowns.get(
+                                        account, 0.0
+                                    ) or 0.0
+                                ):
+                                    self._harvest_account_cooldowns[account] = db_until
+                                    self._harvest_account_429_generations[account] = (
+                                        self._harvest_account_429_generations.get(
+                                            account, 0
+                                        ) + 1
+                                    )
             except Exception as exc:
                 if "no such table" in str(exc).lower():
                     db_until = 0.0
@@ -174,33 +302,34 @@ class HarvestPacingExecutorMixin:
         raw = getattr(
             self,
             "_harvest_account_min_interval_seconds",
-            os.getenv("SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC", "4.5"),
+            os.getenv("SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC", "8.0"),
         )
         try:
             value = float(raw)
             if not math.isfinite(value):
-                return 4.5
+                return 8.0
         except (TypeError, ValueError, OverflowError):
-            return 4.5
+            return 8.0
         return max(0.0, min(value, 60.0))
 
     def _get_harvest_initial_delay_seconds(self) -> float:
         raw = getattr(
             self,
             "_harvest_initial_delay_seconds",
-            os.getenv("SO_MCP_HARVEST_INITIAL_DELAY_SEC", "4.0"),
+            os.getenv("SO_MCP_HARVEST_INITIAL_DELAY_SEC", "8.0"),
         )
         try:
             value = float(raw)
             if not math.isfinite(value):
-                return 4.0
+                return 8.0
         except (TypeError, ValueError, OverflowError):
-            return 4.0
+            return 8.0
         return max(0.0, min(value, 60.0))
 
     def _record_harvest_account_get(
         self, account: str, at_epoch: float | None = None
     ) -> float:
+        self._ensure_harvest_rate_limit_state()
         ts = time.time() if at_epoch is None else float(at_epoch)
         with self._harvest_rate_limit_lock:
             prev = self._harvest_account_last_get.get(account, 0.0)
@@ -209,7 +338,8 @@ class HarvestPacingExecutorMixin:
             return self._harvest_account_last_get[account]
 
     def _get_harvest_pacing_until(self, account: str) -> float:
-        min_interval = self._get_harvest_account_min_interval_seconds()
+        self._ensure_harvest_rate_limit_state()
+        min_interval = self._get_effective_harvest_min_interval_seconds(account)
         if min_interval <= 0.0:
             return 0.0
         with self._harvest_rate_limit_lock:
@@ -227,19 +357,26 @@ class HarvestPacingExecutorMixin:
             return lock
 
     def _get_harvest_rate_limit_generation(self, account: str) -> int:
+        self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
             return self._harvest_account_429_generations.get(account, 0)
 
     def _clear_harvest_rate_limit_strikes(
         self, account: str, expected_generation: int
     ) -> bool:
+        self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
-            if self._harvest_account_429_generations.get(account, 0) != expected_generation:
+            if (
+                self._harvest_account_429_generations.get(account, 0)
+                != expected_generation
+            ):
                 return False
-            self._harvest_account_429_strikes.pop(account, None)
             prev_cooldown = self._harvest_account_cooldowns.pop(
                 account, None
             )
+            self._harvest_account_429_strikes.pop(account, None)
+            self._harvest_account_clean_streaks.pop(account, None)
+            self._harvest_account_last_429.pop(account, None)
         self._persist_account_cooldown(
             account,
             None,
