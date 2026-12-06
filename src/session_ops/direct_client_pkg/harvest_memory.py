@@ -498,7 +498,7 @@ class HarvestMemoryMixin:
                 )
                 with self._db_lock, self._connect() as conn:
                     conn.execute(
-                        "UPDATE chatgpt_jobs SET harvest_after="
+                        "UPDATE chatgpt_jobs SET rate_limit_deferrals=COALESCE(rate_limit_deferrals, 0) + 1, harvest_after="
                         "CASE WHEN harvest_after IS NOT NULL AND harvest_after > ? "
                         "THEN harvest_after ELSE ? END "
                         "WHERE job_id=? AND status='running'",
