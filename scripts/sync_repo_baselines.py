@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import http.client
 import json
 import os
@@ -205,6 +206,33 @@ def _normalize_dir_path(path: str) -> str:
     return stripped if stripped else "/"
 
 
+def _open_pinned_dir_fd(dir_path: str, *, create: bool = True) -> int:
+    """Traverse from '/' with per-component O_DIRECTORY|O_NOFOLLOW to reject any symlink ancestor."""
+    norm_dir = os.path.abspath(_normalize_dir_path(dir_path))
+    parts = [seg for seg in norm_dir.split("/") if seg]
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        for seg in parts:
+            if create:
+                try:
+                    os.mkdir(seg, 0o750, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+            try:
+                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except BaseException:
+        os.close(cur_fd)
+        raise
+
+
 def _atomic_write_bytes_in_dir(dir_path: str, dest_name: str, payload: bytes, *, prefix: str) -> None:
     """Atomically write bytes strictly relative to a pinned O_DIRECTORY|O_NOFOLLOW dir_fd."""
     if not dest_name or dest_name in (".", "..") or "/" in dest_name or "/" in prefix or chr(92) in dest_name or chr(92) in prefix:
@@ -212,8 +240,7 @@ def _atomic_write_bytes_in_dir(dir_path: str, dest_name: str, payload: bytes, *,
     norm_dir = _normalize_dir_path(dir_path)
     if os.path.islink(norm_dir):
         raise ValueError(f"symlink rejected at directory: {dir_path}")
-    os.makedirs(norm_dir, mode=0o750, exist_ok=True)
-    dir_fd = os.open(norm_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    dir_fd = _open_pinned_dir_fd(norm_dir, create=True)
     tmp_name = None
     open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -271,10 +298,16 @@ def _write_sync_status(output_dir: str, repo_statuses: Dict[str, Dict[str, Any]]
     norm_dir = _normalize_dir_path(output_dir)
     if os.path.islink(norm_dir):
         raise ValueError(f"symlink rejected at output_dir: {output_dir}")
-    os.makedirs(norm_dir, mode=0o750, exist_ok=True)
-    dest = os.path.join(norm_dir, SYNC_STATUS_FILENAME)
-    if os.path.islink(dest):
-        raise ValueError(f"symlink rejected at sync status path: {dest}")
+    check_fd = _open_pinned_dir_fd(norm_dir, create=True)
+    try:
+        try:
+            st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=check_fd)
+            if stat.S_ISLNK(st.st_mode):
+                raise ValueError(f"symlink rejected at sync status path: {os.path.join(norm_dir, SYNC_STATUS_FILENAME)}")
+        except FileNotFoundError:
+            pass
+    finally:
+        os.close(check_fd)
     now = time.time()
     counts = {"synced": 0, "optional_404": 0, "disabled": 0, "failed": 0}
     for info in repo_statuses.values():
@@ -531,7 +564,7 @@ def sync_all(
         failed.append(SYNC_STATUS_FILENAME)
         try:
             clean_dir = _normalize_dir_path(eff_output_dir)
-            c_fd = os.open(clean_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+            c_fd = _open_pinned_dir_fd(clean_dir, create=False)
         except (OSError, ValueError):
             c_fd = -1
         if c_fd >= 0:

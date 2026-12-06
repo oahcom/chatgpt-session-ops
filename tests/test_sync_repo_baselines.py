@@ -963,3 +963,53 @@ def test_optional_404_skips_extra_files(tmp_path):
     data = json.loads((out_dir / srb.SYNC_STATUS_FILENAME).read_text(encoding="utf-8"))
     assert data["counts"]["optional_404"] == 1
     assert data["counts"]["failed"] == 0
+
+
+def test_parent_directory_symlink_rejected_before_mkdir_or_write(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    parent_link = tmp_path / "trusted-link"
+    os.symlink(str(outside), str(parent_link))
+    nested_output = str(parent_link / "nested-output")
+    with pytest.raises(ValueError):
+        srb._write_sync_status(
+            nested_output,
+            {"oahcom/demo": {"status": "synced", "http_status": 200, "bytes": 10}},
+        )
+    assert not (outside / "nested-output").exists()
+    with pytest.raises(ValueError):
+        srb._atomic_write_text(
+            os.path.join(nested_output, "BASELINE_PROMPT.md"),
+            "# Should Not Write",
+        )
+    assert not (outside / "nested-output").exists()
+
+
+def test_429_retries_bounded_and_closes_http_errors():
+    import urllib.error
+    closed = {"n": 0}
+    attempts = {"n": 0}
+    sleeps = []
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self):
+            closed["n"] += 1
+            super().close()
+
+    class _Always429Opener:
+        def open(self, req, timeout=15):
+            attempts["n"] += 1
+            raise _TrackedHTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+
+    with pytest.raises(urllib.error.HTTPError) as exc_info:
+        srb._fetch_validated_text(
+            "https://raw.githubusercontent.com/oahcom/demo/main/.ai/BASELINE_PROMPT.md",
+            opener=_Always429Opener(),
+            max_retries=2,
+            retry_backoff_seconds=0.25,
+            sleep_fn=sleeps.append,
+        )
+    assert exc_info.value.code == 429
+    assert attempts["n"] == 3
+    assert closed["n"] == 2
+    assert sleeps == [0.25, 0.5]
