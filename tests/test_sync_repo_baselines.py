@@ -630,6 +630,24 @@ class TestSyncRepoBaselinesHardening(unittest.TestCase):
         self.assertEqual(attempts["n"], 1)
         self.assertEqual(sleeps, [])
 
+        redirect_attempts = {"n": 0}
+        redirect_sleeps = []
+
+        class _OpenerRedirect:
+            def open(self, req, timeout=15):
+                redirect_attempts["n"] += 1
+                srb._NoRedirectHandler().http_error_302(req, None, 302, "Found", {})
+
+        with self.assertRaisesRegex(ValueError, "HTTP redirect rejected"):
+            srb._fetch_validated_text(
+                "https://raw.githubusercontent.com/oahcom/demo/main/.ai/BASELINE_PROMPT.md",
+                opener=_OpenerRedirect(),
+                max_retries=2,
+                sleep_fn=redirect_sleeps.append,
+            )
+        self.assertEqual(redirect_attempts["n"], 1)
+        self.assertEqual(redirect_sleeps, [])
+
     def test_optional_404_skipped_and_status_file_written(self):
         import urllib.error, json, stat
         from unittest import mock
@@ -679,8 +697,10 @@ class TestSyncRepoBaselinesHardening(unittest.TestCase):
             os.makedirs(out_dir)
             target = os.path.join(td, "outside.json")
             os.symlink(target, os.path.join(out_dir, srb.SYNC_STATUS_FILENAME))
-            with self.assertRaises(ValueError):
-                srb._write_sync_status(out_dir, {})
+            valid_statuses = {"oahcom/a": {"status": "synced", "http_status": 200, "bytes": 4}}
+            with self.assertRaisesRegex(ValueError, "symlink rejected"):
+                srb._write_sync_status(out_dir, valid_statuses)
+            self.assertFalse(os.path.exists(target))
 
     def test_401_and_403_never_retry(self):
         import urllib.error
@@ -740,8 +760,11 @@ class TestSyncRepoBaselinesHardening(unittest.TestCase):
             os.makedirs(real_dir)
             link_dir = os.path.join(td, "link")
             os.symlink(real_dir, link_dir)
-            with self.assertRaises(ValueError):
-                srb._write_sync_status(link_dir, {})
+            valid_statuses = {"oahcom/a": {"status": "synced", "http_status": 200, "bytes": 4}}
+            for candidate in (link_dir, link_dir + "/"):
+                with self.assertRaisesRegex(ValueError, "symlink rejected"):
+                    srb._write_sync_status(candidate, valid_statuses)
+            self.assertFalse(os.path.exists(os.path.join(real_dir, srb.SYNC_STATUS_FILENAME)))
 
     def test_failed_status_write_removes_stale_status_file(self):
         import json
@@ -877,3 +900,66 @@ def test_write_sync_status_rejects_oversized_payload(tmp_path):
     with pytest.raises(ValueError, match="exceeds max size"):
         srb._write_sync_status(str(tmp_path), big)
     assert not (tmp_path / srb.SYNC_STATUS_FILENAME).exists()
+
+
+def test_invalid_duplicate_entry_does_not_overwrite_prior_synced_status(tmp_path):
+    import json
+    from unittest import mock
+
+    cfg_path = tmp_path / "cfg.json"
+    out_dir = tmp_path / "out"
+    cfg_path.write_text(
+        json.dumps({
+            "repositories": [
+                {"repository": "oahcom/a"},
+                {"repository": "oahcom/a", "optional": "yes"},
+            ]
+        }),
+        encoding="utf-8",
+    )
+    with mock.patch.object(srb, "_fetch_validated_text", return_value="# OK"):
+        res = srb.sync_all(config_path=str(cfg_path), output_dir=str(out_dir))
+
+    assert res["succeeded"] == ["oahcom/a"]
+    assert res["failed"] == ["oahcom/a:duplicate[1]"]
+    data = json.loads((out_dir / srb.SYNC_STATUS_FILENAME).read_text(encoding="utf-8"))
+    assert data["repositories"]["oahcom/a"]["status"] == "synced"
+    assert data["repositories"]["oahcom/a:duplicate[1]"]["status"] == "failed"
+    assert data["counts"]["synced"] == 1
+    assert data["counts"]["failed"] == 1
+
+
+def test_optional_404_skips_extra_files(tmp_path):
+    import json
+    import urllib.error
+    from unittest import mock
+
+    cfg_path = tmp_path / "cfg.json"
+    out_dir = tmp_path / "out"
+    cfg_path.write_text(
+        json.dumps({
+            "repositories": [
+                {
+                    "repository": "oahcom/opt-extra",
+                    "optional": True,
+                    "extra_files": [{"path": "docs/extra.md"}],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    fetched = []
+
+    def fake_fetch(url, **kwargs):
+        fetched.append(url)
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    with mock.patch.object(srb, "_fetch_validated_text", side_effect=fake_fetch):
+        res = srb.sync_all(config_path=str(cfg_path), output_dir=str(out_dir))
+
+    assert len(fetched) == 1
+    assert res["failed"] == []
+    assert res["skipped"] == ["oahcom/opt-extra"]
+    data = json.loads((out_dir / srb.SYNC_STATUS_FILENAME).read_text(encoding="utf-8"))
+    assert data["counts"]["optional_404"] == 1
+    assert data["counts"]["failed"] == 0

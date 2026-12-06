@@ -180,6 +180,11 @@ def _fetch_validated_text(
         except Exception as exc:
             if attempt + 1 >= attempts or not _is_retryable_fetch_error(exc):
                 raise
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
             delay = max(0.0, float(retry_backoff_seconds)) * (attempt + 1)
             if delay > 0:
                 sleep_fn(delay)
@@ -193,12 +198,22 @@ def _fetch_validated_text(
     return text
 
 
+def _normalize_dir_path(path: str) -> str:
+    if not isinstance(path, str) or not path:
+        raise ValueError("directory path must be a non-empty string")
+    stripped = path.rstrip("/")
+    return stripped if stripped else "/"
+
+
 def _atomic_write_bytes_in_dir(dir_path: str, dest_name: str, payload: bytes, *, prefix: str) -> None:
     """Atomically write bytes strictly relative to a pinned O_DIRECTORY|O_NOFOLLOW dir_fd."""
     if not dest_name or dest_name in (".", "..") or "/" in dest_name or "/" in prefix or chr(92) in dest_name or chr(92) in prefix:
         raise ValueError("dest_name and prefix must be plain filenames within dir_path")
-    os.makedirs(dir_path, mode=0o750, exist_ok=True)
-    dir_fd = os.open(dir_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+    norm_dir = _normalize_dir_path(dir_path)
+    if os.path.islink(norm_dir):
+        raise ValueError(f"symlink rejected at directory: {dir_path}")
+    os.makedirs(norm_dir, mode=0o750, exist_ok=True)
+    dir_fd = os.open(norm_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
     tmp_name = None
     open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
@@ -253,11 +268,11 @@ def _write_sync_status(output_dir: str, repo_statuses: Dict[str, Dict[str, Any]]
     """Atomically write machine-readable sync metadata (never includes tokens or prompt bodies)."""
     if not repo_statuses:
         raise ValueError("sync status requires at least one repository entry")
-    if os.path.islink(output_dir):
+    norm_dir = _normalize_dir_path(output_dir)
+    if os.path.islink(norm_dir):
         raise ValueError(f"symlink rejected at output_dir: {output_dir}")
-    os.makedirs(output_dir, mode=0o750, exist_ok=True)
-    base_real = os.path.realpath(output_dir)
-    dest = os.path.join(base_real, SYNC_STATUS_FILENAME)
+    os.makedirs(norm_dir, mode=0o750, exist_ok=True)
+    dest = os.path.join(norm_dir, SYNC_STATUS_FILENAME)
     if os.path.islink(dest):
         raise ValueError(f"symlink rejected at sync status path: {dest}")
     now = time.time()
@@ -276,7 +291,7 @@ def _write_sync_status(output_dir: str, repo_statuses: Dict[str, Dict[str, Any]]
     payload = (json.dumps(payload_obj, sort_keys=True, indent=2) + "\n").encode("utf-8")
     if len(payload) > MAX_SYNC_STATUS_BYTES:
         raise ValueError(f"sync status exceeds max size ({len(payload)} > {MAX_SYNC_STATUS_BYTES} bytes)")
-    _atomic_write_bytes_in_dir(base_real, SYNC_STATUS_FILENAME, payload, prefix=".sync-status.")
+    _atomic_write_bytes_in_dir(norm_dir, SYNC_STATUS_FILENAME, payload, prefix=".sync-status.")
 
 
 def _validate_explicit_dest(explicit_dest: Any) -> str:
@@ -394,24 +409,27 @@ def sync_all(
         if not isinstance(enabled, bool):
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
             _warn(f"invalid enabled flag for {label}: expected boolean", token=eff_token)
-            failed.append(label)
-            repo_statuses[label] = {"status": "failed", "http_status": None, "bytes": 0}
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         optional = entry.get("optional", False)
         if not isinstance(optional, bool):
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
             _warn(f"invalid optional flag for {label}: expected boolean", token=eff_token)
-            failed.append(label)
-            repo_statuses[label] = {"status": "failed", "http_status": None, "bytes": 0}
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
 
         parsed = validate_repository_name(raw_repo)
         if parsed is None:
             label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
             _warn(f"invalid repository name in config: {label!r}", token=eff_token)
-            failed.append(label)
-            repo_statuses[label] = {"status": "failed", "http_status": None, "bytes": 0}
+            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
+            failed.append(status_key)
+            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
             continue
         owner, repo = parsed
         repo_full = f"{owner}/{repo}"
@@ -446,6 +464,7 @@ def sync_all(
                 _info(f"optional repository unavailable (404), skipping {repo_full}", token=eff_token)
                 skipped.append(repo_full)
                 repo_statuses[repo_full] = {"status": "optional_404", "http_status": 404, "bytes": 0}
+                continue
             else:
                 _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=eff_token)
                 failed.append(repo_full)
@@ -511,14 +530,16 @@ def sync_all(
         _warn(f"failed to write {SYNC_STATUS_FILENAME}: {exc}", token=eff_token)
         failed.append(SYNC_STATUS_FILENAME)
         try:
-            c_fd = os.open(eff_output_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
-        except OSError:
+            clean_dir = _normalize_dir_path(eff_output_dir)
+            c_fd = os.open(clean_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        except (OSError, ValueError):
             c_fd = -1
         if c_fd >= 0:
             try:
                 st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=c_fd)
                 if stat.S_ISREG(st.st_mode):
                     os.unlink(SYNC_STATUS_FILENAME, dir_fd=c_fd)
+                    os.fsync(c_fd)
             except OSError:
                 pass
             finally:
