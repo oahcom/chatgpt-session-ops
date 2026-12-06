@@ -1,11 +1,22 @@
 [Unit]
-Description=Sync read-only AIMBA baseline digest atomically
+Description=Sync AIMBA baseline digest cache from read-only baseline-digest branch
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=ubuntu
+User=so-mcp
 Group=chatgpt-sender
 UMask=0027
+EnvironmentFile=-/etc/default/aimba-baseline-sync
+CacheDirectory=aimba-baseline-sync
+StateDirectory=aimba-baseline-sync
+Environment=XDG_CACHE_HOME=/var/cache/aimba-baseline-sync
+Environment=XDG_DATA_HOME=/var/lib/aimba-baseline-sync
+Environment=XDG_STATE_HOME=/var/lib/aimba-baseline-sync
 ExecStart=/usr/bin/python3 /srv/chatgpt-session-ops/scripts/sync_aimba_baseline.py
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/aimba
