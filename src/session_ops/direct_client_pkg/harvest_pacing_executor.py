@@ -95,6 +95,11 @@ class HarvestPacingExecutorMixin:
         strikes = self._get_harvest_rate_limit_strikes(account)
         return min(60.0, base * (2 ** min(strikes, 2)))
 
+    def _reset_harvest_clean_200_streak(self, account: str) -> None:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            self._harvest_account_clean_streaks[account] = 0
+
     def _record_harvest_rate_limit(
         self, account: str, retry_after: float | None = None
     ) -> tuple[float, float]:
@@ -125,6 +130,9 @@ class HarvestPacingExecutorMixin:
 
         # Clamp every running harvesting job for this account, irrespective
         # of whether it originated from session.send or session.create.
+        effective_interval = self._get_effective_harvest_min_interval_seconds(
+            account
+        )
         try:
             with self._db_lock, self._connect() as conn:
                 rows = conn.execute(
@@ -135,9 +143,6 @@ class HarvestPacingExecutorMixin:
                     (account,),
                 ).fetchall()
 
-                effective_interval = self._get_effective_harvest_min_interval_seconds(
-                    account
-                )
                 target_base = (
                     cooldown_until + self._jitter_fn(1.0, 3.0)
                 )

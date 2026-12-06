@@ -264,7 +264,6 @@ class ReconciliationEngineMixin:
             last_at = getattr(self, "_reconcile_prune_last_at", None)
             if last_at is not None and now_mono - last_at < 300.0:
                 return 0
-            self._reconcile_prune_last_at = now_mono
 
         try:
             retention_days = int(
@@ -278,26 +277,36 @@ class ReconciliationEngineMixin:
             datetime.now(timezone.utc) - timedelta(days=retention_days)
         ).isoformat(timespec="seconds").replace("+00:00", "Z")
 
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            cur = conn.execute(
-                """
-                DELETE FROM chatgpt_job_reconciliations
-                WHERE job_id IN (
-                    SELECT job_id
-                    FROM chatgpt_job_reconciliations
-                    WHERE state IN ('completed','outcome_unknown')
-                      AND updated_at < ?
-                    ORDER BY updated_at ASC, job_id ASC
-                    LIMIT 100
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                cur = conn.execute(
+                    """
+                    DELETE FROM chatgpt_job_reconciliations
+                    WHERE job_id IN (
+                        SELECT job_id
+                        FROM chatgpt_job_reconciliations
+                        WHERE state IN ('completed','outcome_unknown')
+                          AND updated_at < ?
+                        ORDER BY updated_at ASC, job_id ASC
+                        LIMIT 100
+                    )
+                    AND state IN ('completed','outcome_unknown')
+                    AND updated_at < ?
+                    """,
+                    (cutoff, cutoff),
                 )
-                AND state IN ('completed','outcome_unknown')
-                AND updated_at < ?
-                """,
-                (cutoff, cutoff),
+                deleted = cur.rowcount
+                conn.commit()
+        except sqlite3.Error as exc:
+            logger.warning(
+                "chatgpt_reconciliation_prune_failed exc=%s",
+                type(exc).__name__,
             )
-            deleted = cur.rowcount
-            conn.commit()
+            return 0
+
+        with lock:
+            self._reconcile_prune_last_at = time.monotonic()
         return max(0, int(deleted or 0))
 
     def _release_cooldown_deferred_reconciliation(

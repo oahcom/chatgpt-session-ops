@@ -498,8 +498,11 @@ class HarvestMemoryMixin:
                 )
                 with self._db_lock, self._connect() as conn:
                     conn.execute(
-                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=? AND status='running'",
-                        (next_ts, job_id),
+                        "UPDATE chatgpt_jobs SET harvest_after="
+                        "CASE WHEN harvest_after IS NOT NULL AND harvest_after > ? "
+                        "THEN harvest_after ELSE ? END "
+                        "WHERE job_id=? AND status='running'",
+                        (next_ts, next_ts, job_id),
                     )
                 logger.warning(
                     "chatgpt_harvest_rate_limited job_id=%s account=%s conv_id=%s cooldown=%.1fs",
@@ -591,6 +594,8 @@ class HarvestMemoryMixin:
                 self._record_harvest_incomplete_200(
                     account, rate_limit_gen
                 )
+            else:
+                self._reset_harvest_clean_200_streak(account)
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,
@@ -603,6 +608,7 @@ class HarvestMemoryMixin:
                     (attempts, next_ts, job_id),
                 )
         except Exception as exc:
+            self._reset_harvest_clean_200_streak(account)
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,

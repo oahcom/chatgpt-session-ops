@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import os
+import hashlib
 import sqlite3
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from tests.test_so_mcp_p2_speed import ClientTestCase
 from src.session_ops.direct_client_pkg.harvest_pacing_executor import (
@@ -59,6 +62,7 @@ class _P0Stub(HarvestPacingExecutorMixin, ReconciliationEngineMixin):
 class TestP0Harvest429AndReconcileSync(ClientTestCase):
     def setUp(self):
         super().setUp()
+        self.client = self.make_client(enable_async_harvest=False)
         self.stub_tmp = tempfile.TemporaryDirectory()
         self.stub_db = Path(self.stub_tmp.name) / "p0.sqlite3"
         self.stub = _P0Stub(str(self.stub_db))
@@ -101,6 +105,121 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
         return datetime.fromtimestamp(
             epoch, tz=timezone.utc
         ).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def _insert_live_harvest_job(self, job_id, *, created_at=None):
+        stamp = created_at or self._iso(time.time() - 30)
+        with self.client._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, conversation_id,
+                    requested_account, resolved_account, created_at,
+                    started_at, submitted_at, harvest_after,
+                    harvest_attempts, phase, outcome_unknown
+                ) VALUES (
+                    ?, 't1', 'p1', 'session.send',
+                    ?, 'running', ?, 'auto', 'acct1', ?,
+                    ?, ?, ?, 0, 'harvesting', 0
+                )
+                """,
+                (
+                    job_id,
+                    "key-" + job_id,
+                    "00000000-0000-4000-8000-000000000099",
+                    stamp,
+                    stamp,
+                    stamp,
+                    stamp,
+                ),
+            )
+            return conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+
+    def _fresh_live_harvest_row(self, job_id):
+        with self.client._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+
+    def _insert_create_reconcile_job(self, job_id):
+        attempt_id = "att_" + ("c" * 36)
+        now = self._iso(time.time() - 30)
+        prompt_path = self.runtime / (job_id + ".prompt")
+        prompt_path.write_text("submitted prompt", encoding="utf-8")
+        archive_path = self.runtime / (job_id + ".archive")
+        archive_bytes = b"verified archive"
+        archive_path.write_bytes(archive_bytes)
+        user_message_id = "00000000-0000-4000-8000-000000000001"
+
+        with self.client._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO chatgpt_jobs (
+                    job_id, tenant_id, principal_id, operation,
+                    idempotency_key, status, conversation_id,
+                    requested_account, resolved_account, prompt_path,
+                    created_at, started_at, submitted_at, phase,
+                    active_attempt_id
+                ) VALUES (
+                    ?, 't1', 'p1', 'session.create', ?,
+                    'running', NULL, 'auto', 'acct1', ?,
+                    ?, ?, ?, 'harvesting', ?
+                )
+                """,
+                (
+                    job_id,
+                    "key-" + job_id,
+                    str(prompt_path),
+                    now,
+                    now,
+                    now,
+                    None,
+                ),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_session_create_attempts"
+                "(attempt_id,job_id,created_at) VALUES(?,?,?)",
+                (attempt_id, job_id, now),
+            )
+            conn.execute(
+                """
+                UPDATE chatgpt_jobs
+                SET active_attempt_id=?
+                WHERE job_id=?
+                """,
+                (attempt_id, job_id),
+            )
+            conn.execute(
+                """
+                INSERT INTO chatgpt_session_create_receipts (
+                    attempt_id, job_id, tenant_id, principal_id,
+                    requested_account, account, state, user_message_id,
+                    submitted_at, http_status, created_at
+                ) VALUES (
+                    ?, ?, 't1', 'p1', 'auto', 'acct1',
+                    'SUBMITTED', ?, ?, 200, ?
+                )
+                """,
+                (attempt_id, job_id, user_message_id, now, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?",
+                (job_id,),
+            ).fetchone()
+
+        result = {
+            "account": "acct1",
+            "conversation_id": "00000000-0000-4000-8000-000000000099",
+            "archive_path": str(archive_path),
+            "archive_sha256": hashlib.sha256(archive_bytes).hexdigest(),
+            "archive_size": len(archive_bytes),
+            "response_chars": 0,
+        }
+        return row, prompt_path, result
 
     def test_backoff_windows_and_strike_multiplier(self):
         fn = HarvestPacingExecutorMixin._compute_harvest_backoff_seconds
@@ -349,6 +468,277 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
             remaining,
             {"old-pending", "recent-completed"},
         )
+
+    def test_harvest_one_429_does_not_shorten_its_staggered_slot(self):
+        self.client._harvest_account_min_interval_seconds = 8.0
+        self.client._jitter_fn = lambda low, _high: low
+        stamp = self._iso(time.time() - 30)
+        self._insert_live_harvest_job("a-stagger", created_at=stamp)
+        later_row = self._insert_live_harvest_job(
+            "b-stagger", created_at=stamp
+        )
+        api = SimpleNamespace(
+            account="acct1",
+            last_failure_retry_after=None,
+            live_tail_once=Mock(return_value=(None, "", 429, None)),
+        )
+
+        with patch.object(self.client._cli, "ChatGPTAPI", return_value=api):
+            self.client._harvest_one(later_row)
+
+        with self.client._connect() as conn:
+            rows = conn.execute(
+                "SELECT job_id,harvest_after FROM chatgpt_jobs "
+                "WHERE job_id IN ('a-stagger','b-stagger') "
+                "ORDER BY created_at,job_id"
+            ).fetchall()
+
+        first_epoch = datetime.fromisoformat(
+            rows[0]["harvest_after"].replace("Z", "+00:00")
+        ).timestamp()
+        later_epoch = datetime.fromisoformat(
+            rows[1]["harvest_after"].replace("Z", "+00:00")
+        ).timestamp()
+        self.assertGreaterEqual(later_epoch - first_epoch, 16.0)
+
+    def test_record_harvest_rate_limit_never_nests_rate_lock_under_db_lock(self):
+        state = {"db_held": False}
+
+        class _GuardedLock:
+            def __init__(self, lock, *, is_db=False):
+                self.lock = lock
+                self.is_db = is_db
+
+            def __enter__(self):
+                if not self.is_db:
+                    if state["db_held"]:
+                        raise AssertionError(
+                            "_harvest_rate_limit_lock acquired under _db_lock"
+                        )
+                self.lock.acquire()
+                if self.is_db:
+                    state["db_held"] = True
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                if self.is_db:
+                    state["db_held"] = False
+                self.lock.release()
+                return False
+
+        self.stub._db_lock = _GuardedLock(threading.RLock(), is_db=True)
+        self.stub._harvest_rate_limit_lock = _GuardedLock(
+            threading.RLock()
+        )
+
+        self.stub._record_harvest_rate_limit("acct-a")
+        self.assertFalse(state["db_held"])
+
+    def test_non_200_response_breaks_clean_200_streak(self):
+        self.client._ensure_harvest_rate_limit_state()
+        self.client._harvest_account_min_interval_seconds = 0.0
+        self.client._harvest_account_429_strikes["acct1"] = 1
+        self.client._harvest_account_429_generations["acct1"] = 1
+        self.client._harvest_account_last_429["acct1"] = time.time()
+        self.client._harvest_account_clean_streaks["acct1"] = 0
+        row = self._insert_live_harvest_job("job-clean-500")
+        api = SimpleNamespace(
+            account="acct1",
+            last_failure_retry_after=None,
+            live_tail_once=Mock(
+                side_effect=[
+                    (None, "{}", 200, None),
+                    (None, "{}", 500, None),
+                    (None, "{}", 200, None),
+                ]
+            ),
+        )
+
+        with patch.object(self.client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            self.client,
+            "_extract_completed_assistant_replies_with_times",
+            return_value=([], False),
+        ):
+            for _ in range(3):
+                self.client._harvest_one(
+                    self._fresh_live_harvest_row("job-clean-500")
+                )
+
+        self.assertEqual(
+            self.client._get_harvest_rate_limit_strikes("acct1"), 1
+        )
+        self.assertEqual(
+            self.client._harvest_account_clean_streaks["acct1"], 1
+        )
+
+    def test_transport_exception_breaks_clean_200_streak(self):
+        self.client._ensure_harvest_rate_limit_state()
+        self.client._harvest_account_min_interval_seconds = 0.0
+        self.client._harvest_account_429_strikes["acct1"] = 1
+        self.client._harvest_account_429_generations["acct1"] = 1
+        self.client._harvest_account_last_429["acct1"] = time.time()
+        self.client._harvest_account_clean_streaks["acct1"] = 0
+        self._insert_live_harvest_job("job-clean-timeout")
+        api = SimpleNamespace(
+            account="acct1",
+            last_failure_retry_after=None,
+            live_tail_once=Mock(
+                side_effect=[
+                    (None, "{}", 200, None),
+                    TimeoutError("upstream timed out"),
+                    (None, "{}", 200, None),
+                ]
+            ),
+        )
+
+        with patch.object(self.client._cli, "ChatGPTAPI", return_value=api), patch.object(
+            self.client,
+            "_extract_completed_assistant_replies_with_times",
+            return_value=([], False),
+        ):
+            for _ in range(3):
+                self.client._harvest_one(
+                    self._fresh_live_harvest_row("job-clean-timeout")
+                )
+
+        self.assertEqual(
+            self.client._get_harvest_rate_limit_strikes("acct1"), 1
+        )
+        self.assertEqual(
+            self.client._harvest_account_clean_streaks["acct1"], 1
+        )
+
+    def test_prune_sqlite_busy_does_not_abort_dispatch_or_advance_throttle(self):
+        original_connect = self.stub._connect
+        first = {"pending": True}
+
+        class _BusyOnceConnection:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __enter__(self):
+                self.conn.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self.conn.__exit__(exc_type, exc, tb)
+
+            def execute(self, sql, params=()):
+                if first["pending"] and sql.strip().upper() == "BEGIN IMMEDIATE":
+                    first["pending"] = False
+                    raise sqlite3.OperationalError("database is locked")
+                return self.conn.execute(sql, params)
+
+            def commit(self):
+                return self.conn.commit()
+
+        def connect_with_one_busy():
+            conn = original_connect()
+            if first["pending"]:
+                return _BusyOnceConnection(conn)
+            return conn
+
+        self.stub._connect = connect_with_one_busy
+        self.stub._get_harvest_executor = lambda: None
+        self.stub._reconcile_prune_last_at = None
+
+        self.assertEqual(self.stub._dispatch_due_reconciliations(), 0)
+        self.assertFalse(first["pending"])
+        self.assertIsNone(self.stub._reconcile_prune_last_at)
+
+    def test_session_create_strikes_clear_only_after_commit(self):
+        row, _prompt_path, result = self._insert_create_reconcile_job(
+            "job-create-commit"
+        )
+        api = SimpleNamespace(session=None)
+        clear_observed = []
+
+        def clear_after_commit(account, generation):
+            with self.client._connect() as conn:
+                saved = conn.execute(
+                    "SELECT status FROM chatgpt_jobs WHERE job_id=?",
+                    ("job-create-commit",),
+                ).fetchone()
+            clear_observed.append((account, generation, saved["status"]))
+            return True
+
+        with patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api
+        ), patch.object(
+            self.client._cli, "load_prompt_text", return_value="submitted prompt"
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", return_value=result
+        ), patch.object(
+            self.client,
+            "_clear_harvest_rate_limit_strikes",
+            side_effect=clear_after_commit,
+        ):
+            recovered = self.client._reconcile_session_create(row)
+
+        self.assertTrue(recovered["_terminalized"])
+        self.assertEqual(
+            clear_observed,
+            [("acct1", 0, "succeeded")],
+        )
+
+    def test_session_create_precommit_lease_failure_does_not_clear_strikes(self):
+        row, _prompt_path, result = self._insert_create_reconcile_job(
+            "job-create-lease-failure"
+        )
+        api = SimpleNamespace(session=None)
+        guard_results = iter((True, False))
+        lease_guard = lambda: next(guard_results)
+        clear = Mock()
+        record_incomplete = Mock()
+
+        with patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api
+        ), patch.object(
+            self.client._cli, "load_prompt_text", return_value="submitted prompt"
+        ), patch.object(
+            self.client._cli, "reconcile_session_create", return_value=result
+        ), patch.object(
+            self.client, "_clear_harvest_rate_limit_strikes", clear
+        ), patch.object(
+            self.client, "_record_harvest_incomplete_200", record_incomplete
+        ):
+            with self.assertRaises(Exception):
+                self.client._reconcile_session_create(
+                    row, lease_guard=lease_guard
+                )
+
+        clear.assert_not_called()
+        record_incomplete.assert_not_called()
+
+    def test_session_create_nonterminal_http_200_probe_records_incomplete(self):
+        row, _prompt_path, _result = self._insert_create_reconcile_job(
+            "job-create-incomplete-200"
+        )
+        api = SimpleNamespace(session=None)
+
+        class _Http200ProbeError(Exception):
+            status = 200
+
+        clear = Mock()
+        record_incomplete = Mock()
+        with patch.object(
+            self.client._cli, "ChatGPTAPI", return_value=api
+        ), patch.object(
+            self.client._cli, "load_prompt_text", return_value="submitted prompt"
+        ), patch.object(
+            self.client._cli,
+            "reconcile_session_create",
+            side_effect=_Http200ProbeError("probe did not terminalize"),
+        ), patch.object(
+            self.client, "_clear_harvest_rate_limit_strikes", clear
+        ), patch.object(
+            self.client, "_record_harvest_incomplete_200", record_incomplete
+        ):
+            with self.assertRaises(Exception):
+                self.client._reconcile_session_create(row)
+
+        clear.assert_not_called()
+        record_incomplete.assert_called_once_with("acct1", 0)
 
 
 if __name__ == "__main__":
