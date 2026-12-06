@@ -26,6 +26,9 @@
 - 必过校验：`python integration/cross_repo_contract/check_ma_contract_freshness.py`、`.github/workflows/ci.yml` 中的 `unit tests` 与 `cross-repository contract (pinned MA)`，以及 workflow 守卫防篡改检查。
 - 认证与凭据安全：`cookies.json` 与 `access_token.txt` 落盘权限 `0600`，`nologin` 匿名通道落盘前必须剔除 `*-session-token`/`authjs`/`next-auth`/`access_token` 登录态凭据。
 - 容错契约：401 封禁 6h 且不降级匿名兜底；403 补 cookie + 重算 PoW 重试一次，失败冷却 15min；429 冷却 180s，仅双登录账号均 429 才切匿名兜底；满员 413 走 `continue_full.py` 摘要续接。
+- 单文件硬基线：生产源码文件必须少于 1,000 行；达到 1,000 行即 CI 失败。按职责拆分为内聚的 400–800 行模块，并通过向后兼容的 facade re-exports 保持旧导入路径。
+- `so-mcp` 调用红线：`chatgpt.job.wait` 的 `timeout_seconds` 必须 `<= 40`，并使用 `wait_cursor` 轮询；遇到 429/`OUTCOME_UNKNOWN`，先检查 `session.list`/`work_item.activity.list`，不得反复创建 `session.create`，应复用同任务健康会话。
+- `so-mcp` 部署红线：仅允许 `sudo -n /usr/local/sbin/svc-deploy so-mcp`；不得原地修改 `so-mcp-worker` 或 `/srv/chatgpt-session-ops`。
 
 ## 4. 禁止事项
 
@@ -33,3 +36,5 @@
 - 严禁在 `chatgpt-session-ops` 中新增业务控制面数据库表、审批业务规则或本地熔断开关。
 - 严禁擅自改写、截断或润色上游传入的提示词正文与收割的完整回复。
 - 严禁在未同步更新 `MA_PINNED_SHA` 的情况下修改跨仓契约依赖。
+- 严禁部署 `so-mcp` 以外的服务；不得触碰 `so-mcp-worker` 或在 `/srv/chatgpt-session-ops` 原地改代码。
+- 严禁泄露、打印或写入任何 secrets、tokens、cookies 或私有凭据。
