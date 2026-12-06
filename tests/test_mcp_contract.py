@@ -703,6 +703,16 @@ class MCPContractTests(unittest.TestCase):
         self.assertIn("Reconnect and auth reload recovery", MCP_SERVER_INSTRUCTIONS)
         self.assertIn("work_item.activity.list", MCP_SERVER_INSTRUCTIONS)
         self.assertIn("chatgpt.session.list", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("ALL_TOOLS", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("very top of the prompt", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("read repository source, PR and CI state", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("remote node", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("only to the caller", MCP_SERVER_INSTRUCTIONS)
+        self.assertIn("manually transfer large files", MCP_SERVER_INSTRUCTIONS)
+        self.assertLess(len(MCP_SERVER_INSTRUCTIONS.encode("utf-8")), 20000)
+        self.assertIn("ALL_TOOLS", TOOL_DESCRIPTIONS["chatgpt.session.send"])
+        self.assertIn("very top of every prompt", TOOL_DESCRIPTIONS["chatgpt.session.send"])
+        self.assertIn("session orchestration MCP", TOOL_DESCRIPTIONS["chatgpt.session.send"])
 
     def test_stateless_create_and_send_require_explicit_idempotency_key(self):
         for name, arguments in (
