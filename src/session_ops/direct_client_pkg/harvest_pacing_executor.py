@@ -151,6 +151,13 @@ class HarvestPacingExecutorMixin:
                     dt = self._parse_iso_utc(row["cooldown_until"])
                     if dt is not None:
                         db_until = dt.timestamp()
+                        if db_until > mem_until and lock is not None and cooldowns is not None:
+                            with lock:
+                                if db_until > float(cooldowns.get(account, 0.0) or 0.0):
+                                    cooldowns[account] = db_until
+                                    generations = getattr(self, "_harvest_account_429_generations", None)
+                                    if generations is not None:
+                                        generations[account] = generations.get(account, 0) + 1
             except Exception as exc:
                 if "no such table" in str(exc).lower():
                     db_until = 0.0
@@ -230,8 +237,15 @@ class HarvestPacingExecutorMixin:
             if self._harvest_account_429_generations.get(account, 0) != expected_generation:
                 return False
             self._harvest_account_429_strikes.pop(account, None)
-            self._harvest_account_cooldowns.pop(account, None)
-        self._persist_account_cooldown(account, None)
+            prev_cooldown = self._harvest_account_cooldowns.pop(
+                account, None
+            )
+        self._persist_account_cooldown(
+            account,
+            None,
+            expected_cooldown_until=prev_cooldown,
+            expected_generation=expected_generation,
+        )
         return True
 
     @staticmethod

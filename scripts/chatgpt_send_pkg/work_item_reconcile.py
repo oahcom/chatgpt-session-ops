@@ -217,6 +217,7 @@ def reconcile_session_create(
     api, prompt_file, prompt_text, user_message_id, submitted_at,
     conversation_id=None, archive_key=None, *, retry_429=True,
     max_probe_seconds=None, candidate_pacing_seconds=0.0,
+    lease_guard=None,
 ):
     """GET-only reconciliation for an accepted session.create POST.
 
@@ -234,6 +235,15 @@ def reconcile_session_create(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
                 "session.create reconciliation probe deadline exceeded",
+                True,
+                status=0,
+            )
+
+    def _check_lease():
+        if lease_guard is not None and not lease_guard():
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "stale reconciliation fencing token",
                 True,
                 status=0,
             )
@@ -297,8 +307,10 @@ def reconcile_session_create(
         )
 
     def _retry_sleep(delay):
+        _check_lease()
         if deadline is None:
             time.sleep(delay)
+            _check_lease()
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -309,6 +321,7 @@ def reconcile_session_create(
                 status=0,
             )
         time.sleep(min(delay, remaining))
+        _check_lease()
         _check_deadline()
 
     if conversation_id:
@@ -319,7 +332,9 @@ def reconcile_session_create(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
             )
+        import inspect
         for retry_index in range(4):
+            _check_lease()
             _check_deadline()
             try:
                 api.last_failure_retry_after = None
@@ -332,7 +347,22 @@ def reconcile_session_create(
             }
             if deadline is not None:
                 list_kwargs["deadline_monotonic"] = deadline
+            if lease_guard is not None:
+                try:
+                    parameters = inspect.signature(
+                        api.list_conversations
+                    ).parameters.values()
+                    supports_guard = any(
+                        parameter.name == "lease_guard"
+                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                        for parameter in parameters
+                    )
+                except (TypeError, ValueError):
+                    supports_guard = False
+                if supports_guard:
+                    list_kwargs["lease_guard"] = lease_guard
             conversations, list_status, detail = api.list_conversations(**list_kwargs)
+            _check_lease()
             if (
                 list_status == 200
                 or not _is_retryable_get_status(list_status)
@@ -367,6 +397,7 @@ def reconcile_session_create(
     matches = []
     for candidate_index, item in enumerate(candidates):
         if candidate_index > 0:
+            _check_lease()
             if deadline is not None and time.monotonic() + pacing >= deadline:
                 raise WorkItemSubmitEvidenceError(
                     "OUTCOME_UNKNOWN",
@@ -376,13 +407,16 @@ def reconcile_session_create(
                 )
             if pacing > 0:
                 time.sleep(pacing)
+                _check_lease()
         _check_deadline()
+        _check_lease()
         candidate_id = item.get("id")
         try:
             validate_conversation_id(candidate_id)
         except Exception:
             continue
         for retry_index in range(4):
+            _check_lease()
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -413,6 +447,7 @@ def reconcile_session_create(
                 "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
                 **request_timeouts,
             )
+            _check_lease()
             if (
                 status == 200
                 or not _is_retryable_get_status(status)
@@ -459,7 +494,7 @@ def reconcile_session_create(
             or digest.get("sha256") != hashlib.sha256(reply.encode("utf-8")).hexdigest()
         ):
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create mapping does not contain a complete assistant reply", True
+                "OUTCOME_UNKNOWN", "session.create mapping does not contain a complete assistant reply", True, status=200
             )
         assistant_message_id = _verify_work_item_mapping(
             raw_body, user_message_id, prompt_text, digest, reply, candidate_id
@@ -476,16 +511,16 @@ def reconcile_session_create(
             or terminal[0].get("recipient") not in (None, "all")
         ):
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True
+                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
             )
         matches.append((candidate_id, reply))
         if len(matches) > 1:
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True
+                "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True, status=200
             )
     if len(matches) != 1:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True
+            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True, status=200
         )
     matched_conversation_id, matched_reply = matches[0]
     api._last_reply_text = matched_reply
@@ -493,7 +528,7 @@ def reconcile_session_create(
     archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply, archive_key=archive_key) if archive_key is not None else api.save_reply(matched_conversation_id, prompt_label, matched_reply)
     if not archive_path:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True
+            "OUTCOME_UNKNOWN", "verified session.create reply could not be archived", True, status=200
         )
     archive = _read_work_item_reply_archive(
         api, archive_path, matched_conversation_id, prompt_label, matched_reply

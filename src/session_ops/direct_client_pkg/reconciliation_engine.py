@@ -402,13 +402,13 @@ class ReconciliationEngineMixin:
                     "AND (lease_holder!=? OR lease_fencing_token!=?)",
                     (now_ts, account, lease.holder, lease.fencing_token),
                 )
-                rows = conn.execute(
-                    "SELECT r.*,j.operation FROM chatgpt_job_reconciliations r "
-                    "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
-                    "WHERE r.account_id=? AND r.state='pending' AND r.next_probe_at<=? "
-                    "AND j.status='running' ORDER BY r.next_probe_at,r.submitted_at LIMIT 8",
-                    (account, now_ts),
-                ).fetchall()
+                rows = select_fair_reconciliation_rows(
+                    conn,
+                    account,
+                    now_ts,
+                    limit=8,
+                    unknown_reserved=1,
+                )
                 for row in rows:
                     changed = conn.execute(
                         "UPDATE chatgpt_job_reconciliations SET state='leased',lease_holder=?,"
@@ -418,6 +418,9 @@ class ReconciliationEngineMixin:
                     if changed.rowcount == 1:
                         claimed.append(dict(row))
                 conn.commit()
+            # Release only the cross-process flock. The SQLite fencing lease
+            # remains alive and is renewed until lease.release() in finally.
+            lease.release_flock()
             account_cooling_down = self._get_harvest_cooldown_until(account) > time.time()
             for row in claimed:
                 if self._closed:
@@ -509,9 +512,16 @@ class ReconciliationEngineMixin:
         api = None
         try:
             if row["operation"] == "session.create":
+                # Reconcile probes are GET-only and fenced by the SQLite lease;
+                # intentionally skip the submit flock so concurrent POSTs never hit LockTimeout.
                 result = self._reconcile_session_create(
-                    job, lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
-                    reconcile_lease=lease, account_lock_held=True,
+                    job,
+                    conversation_id=job.get("conversation_id"),
+                    lease_guard=lambda: self._reconciliation_claim_valid(
+                        lease, job_id
+                    ),
+                    reconcile_lease=lease,
+                    skip_submit_lock=True,
                 )
                 if isinstance(result, dict) and result.get("_cooldown_deferred"):
                     self._release_cooldown_deferred_reconciliation(lease, row, job)
@@ -566,7 +576,7 @@ class ReconciliationEngineMixin:
                 raise SessionOpsError("OUTCOME_UNKNOWN", "accepted WorkItem checkpoint is incomplete")
             api = self._cli.ChatGPTAPI(account=context["account"])
             evidence = self._reconcile_work_item_submit_get(
-                api, context, job, account_lock_held=True,
+                api, context, job, skip_submit_lock=True,
                 lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
             )
             if not self._reconciliation_claim_valid(lease, job_id):
@@ -640,11 +650,15 @@ class ReconciliationEngineMixin:
 
     def _reschedule_reconciliation(self, lease, row: dict, error: str, *, attempts=None, error_status=None) -> None:
         attempts = int(row["probe_attempts"] or 0) + 1 if attempts is None else attempts
-        exponent = min(max(0, attempts - 1), 16)
-        delay = random.uniform(0.0, min(2.0 * (2 ** exponent), 120.0))
+        delay = reconciliation_retry_delay(
+            attempts,
+            error_status=error_status,
+            jitter_fn=self._jitter_fn,
+        )
         if error_status == 429:
             cooldown = self._get_harvest_cooldown_until(row["account_id"])
-            delay = max(delay, max(0.0, cooldown - time.time()))
+            cooldown_remaining = max(0.0, cooldown - time.time())
+            delay = max(delay, cooldown_remaining)
         next_probe = self._format_harvest_after(time.time() + delay)
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")

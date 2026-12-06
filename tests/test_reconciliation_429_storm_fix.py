@@ -446,5 +446,5 @@ class ReconciliationWorkerTests(ClientTestCase):
 
         kwargs = reconcile.call_args.kwargs
         self.assertIs(kwargs["retry_429"], False)
-        self.assertEqual(kwargs["candidate_pacing_seconds"], 0.25)
+        self.assertGreaterEqual(kwargs["candidate_pacing_seconds"], 4.5)
         self.assertNotIn("max_probe_seconds", kwargs)
