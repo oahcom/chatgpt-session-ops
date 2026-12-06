@@ -801,10 +801,14 @@ class SnapshotSessionsMixin:
         def cached_fallback():
             with self._connect() as conn:
                 row = conn.execute("SELECT * FROM chatgpt_conversation_snapshots WHERE conversation_id=? AND tenant_id=? AND principal_id=? AND account=?", (conversation_id, tenant_id, principal_id, owner["account"])).fetchone()
+                if not self._is_snapshot_fresh(conn, row, conversation_id=conversation_id, tenant_id=tenant_id, principal_id=principal_id, account=owner["account"]): return None
             try: messages = json.loads(row["messages_json"]) if row is not None else None
             except Exception: messages = None
             if not isinstance(messages, list): return None
-            return self._paginate_normalized_messages(conversation_id=conversation_id, raw_messages=messages, complete=bool(row["complete"]), after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id)
+            try: return self._paginate_normalized_messages(conversation_id=conversation_id, raw_messages=messages, complete=bool(row["complete"]), after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id)
+            except SessionOpsError as exc:
+                if exc.code == "INVALID_ARGUMENT": return None
+                raise
         if self.execution_mode == "gateway":
             with self._connect() as conn:
                 snap_row = conn.execute(

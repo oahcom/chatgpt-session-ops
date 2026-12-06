@@ -94,21 +94,43 @@ class Issue380SnapshotFallbackTests(ClientTestCase):
 
     def _seed_snapshot(self):
         with self.client._connect() as conn:
-            self.client._upsert_conversation_snapshot_in_conn(conn, conversation_id=CONV, tenant_id=TENANT, principal_id=PRINCIPAL, account="acct1", messages=[{"message_id": "cached-1", "role": "assistant", "content": "cached reply", "created_at": "2026-12-05T10:00:00Z"}], complete=True, source="issue_380_test")
+            self.client._upsert_conversation_snapshot_in_conn(conn, conversation_id=CONV, tenant_id=TENANT, principal_id=PRINCIPAL, account="acct1", messages=[{"message_id": "cached-1", "role": "assistant", "content": "cached reply", "created_at": "2026-12-05T10:00:00Z"}], complete=True, source="direct_read")
 
     def _failed_refresh(self):
         stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         with self.client._connect() as conn:
             conn.execute("INSERT INTO chatgpt_snapshot_refresh_requests(conversation_id, tenant_id, principal_id, account, status, request_gen, failed_gen, error_code, error_detail, retryable, requested_at, updated_at) VALUES(?,?,?,?, 'failed',1,1,'RESOURCE_EXHAUSTED','refresh admission denied',1,?,?)", (CONV, TENANT, PRINCIPAL, "acct1", stamp, stamp))
 
+    def _read_429(self, **kwargs):
+        self.client.execution_mode = "all"
+        self.client._active_accounts = Mock(return_value=["acct1"])
+        self.client._cli.ChatGPTAPI = Mock()
+        self.client._cli.ChatGPTAPI.return_value.live_tail_once.return_value = (None, None, 429, "rate limited")
+        self.client._cli.ChatGPTAPI.return_value.retry_after_seconds.return_value = 60
+        return self.client.read_session(principal_id=PRINCIPAL, tenant_id=TENANT, conversation_id=CONV, **kwargs)
+
+    def _assert_resource_exhausted(self, **kwargs):
+        with self.assertRaises(SessionOpsError) as raised:
+            self._read_429(**kwargs)
+        self.assertEqual(raised.exception.code, "RESOURCE_EXHAUSTED")
+        self.assertTrue(raised.exception.retryable)
+
+    def _insert_job(self, job_id, status, completed_at=None):
+        stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        with self.client._connect() as conn:
+            conn.execute("INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,created_at,completed_at) VALUES(?,?,?,?,?,?,?,?,?)", (job_id, TENANT, PRINCIPAL, "session.send", job_id, status, CONV, stamp, completed_at))
+
     def test_gateway_resource_exhausted_uses_cached_snapshot_and_preserves_error_without_cache(self):
         self.client.execution_mode = "gateway"
         self.client.worker_heartbeat_snapshot = Mock(return_value={"present": True, "stale": False})
-        self.client._enqueue_snapshot_refresh = Mock(return_value=1)
-        self._failed_refresh()
-        self._seed_snapshot()
+        def enqueue(**_kwargs):
+            self._failed_refresh()
+            self._seed_snapshot()
+            return 1
+        self.client._enqueue_snapshot_refresh = Mock(side_effect=enqueue)
         result = self.client.read_session(principal_id=PRINCIPAL, tenant_id=TENANT, conversation_id=CONV)
         self.assertEqual(result["messages"][0]["content"], "cached reply")
+        self.client._enqueue_snapshot_refresh = Mock(return_value=1)
         with self.client._connect() as conn:
             conn.execute("DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV,))
         with self.assertRaises(SessionOpsError) as raised:
@@ -117,20 +139,45 @@ class Issue380SnapshotFallbackTests(ClientTestCase):
         self.assertEqual(str(raised.exception), "refresh admission denied")
 
     def test_direct_http_429_uses_cached_snapshot_and_errors_without_cache(self):
-        self.client.execution_mode = "all"
-        self.client._active_accounts = Mock(return_value=["acct1"])
-        self.client._cli.ChatGPTAPI = Mock()
-        self.client._cli.ChatGPTAPI.return_value.live_tail_once.return_value = (None, None, 429, "rate limited")
-        self.client._cli.ChatGPTAPI.return_value.retry_after_seconds.return_value = 60
         self._seed_snapshot()
-        result = self.client.read_session(principal_id=PRINCIPAL, tenant_id=TENANT, conversation_id=CONV)
+        result = self._read_429()
         self.assertEqual(result["messages"][0]["content"], "cached reply")
         with self.client._connect() as conn:
             conn.execute("DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV,))
         with self.assertRaises(SessionOpsError) as raised:
-            self.client.read_session(principal_id=PRINCIPAL, tenant_id=TENANT, conversation_id=CONV)
+            self._read_429()
         self.assertEqual(raised.exception.code, "RESOURCE_EXHAUSTED")
+        self.assertTrue(raised.exception.retryable)
         self.assertIn("HTTP 429", str(raised.exception))
+
+    def test_429_rejects_snapshot_with_old_schema_version(self):
+        self._seed_snapshot()
+        with self.client._connect() as conn:
+            conn.execute("UPDATE chatgpt_conversation_snapshots SET schema_version=0 WHERE conversation_id=?", (CONV,))
+        self._assert_resource_exhausted()
+
+    def test_429_rejects_snapshot_predating_newer_succeeded_job(self):
+        self._seed_snapshot()
+        self._insert_job("job-380-newer", "succeeded", "2999-01-01T00:00:00Z")
+        self._assert_resource_exhausted()
+
+    def test_429_rejects_snapshot_with_queued_or_running_job(self):
+        for status in ("queued", "running"):
+            with self.subTest(status=status):
+                self._seed_snapshot()
+                self._insert_job("job-380-" + status, status)
+                self._assert_resource_exhausted()
+                with self.client._connect() as conn:
+                    conn.execute("DELETE FROM chatgpt_jobs WHERE conversation_id=?", (CONV,))
+                    conn.execute("DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV,))
+
+    def test_429_preserves_resource_exhausted_when_after_message_id_is_missing(self):
+        self._seed_snapshot()
+        self._assert_resource_exhausted(after_message_id="missing-message")
+
+    def test_429_preserves_resource_exhausted_when_message_id_is_missing(self):
+        self._seed_snapshot()
+        self._assert_resource_exhausted(message_id="missing-message")
 
 
 class Issue380HarvestDeferralTests(ClientTestCase):
