@@ -375,5 +375,53 @@ class DirectClientRepositoryBaselineTests(unittest.TestCase):
             self.assertEqual(send_prompt, "follow-up turn")
 
 
+class ShippedBaselineIronLawTests(unittest.TestCase):
+    def test_shipped_baselines_fit_load_and_contain_release_iron_laws(self):
+        root = Path(__file__).resolve().parents[1]
+        global_file = root / "config" / "global-baseline-prompt.md"
+        repo_file = root / ".ai" / "BASELINE_PROMPT.md"
+        global_text = global_file.read_text(encoding="utf-8")
+        repo_text = repo_file.read_text(encoding="utf-8")
+
+        for path in (global_file, repo_file):
+            self.assertLessEqual(
+                len(path.read_bytes()), baseline_prefix.DEFAULT_MAX_DIGEST_BYTES
+            )
+            self.assertLess(len(path.read_text(encoding="utf-8").splitlines()), 1000)
+
+        global_laws = (
+            "next-day `release/YYYY-MM-DD+1`",
+            "non-same-day `release/*` branch into `main`",
+            "`release/*` and A–I owner branches only with `sudo`/admin privileges",
+        )
+        repo_laws = (
+            "严禁提前创建或使用次日 `release/YYYY-MM-DD+1` 分支",
+            "严禁非当天 `release/*` 分支合入 `main`；旧 `release/*` 存在未解缺陷且必须合入时例外",
+            "`release/*` 与 A–I 主理人分支只能由 `sudo`/管理员特权创建；严禁普通 `ubuntu` 权限创建",
+        )
+        for law in global_laws:
+            self.assertIn(law, global_text)
+        for law in repo_laws:
+            self.assertIn(law, repo_text)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repo_dir = Path(temp_dir) / "oahcom" / "chatgpt-session-ops"
+            repo_dir.mkdir(parents=True)
+            synced_repo_file = repo_dir / "BASELINE_PROMPT.md"
+            synced_repo_file.write_text(repo_text, encoding="utf-8")
+            prefixed = baseline_prefix.prepend_baseline_digest(
+                "task body",
+                global_prompt_path=global_file,
+                repo_baselines_dir=repo_dir.parents[1],
+                repository="oahcom/chatgpt-session-ops",
+            )
+
+        self.assertTrue(prefixed.startswith(baseline_prefix.GLOBAL_MARKER))
+        self.assertIn(baseline_prefix.REPO_MARKER, prefixed)
+        for law in global_laws + repo_laws:
+            self.assertIn(law, prefixed)
+        self.assertTrue(prefixed.endswith("task body"))
+
+
 if __name__ == "__main__":
     unittest.main()
