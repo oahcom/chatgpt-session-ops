@@ -449,6 +449,10 @@ class ReconciliationEngineMixin:
         submitted = 0
         for item in accounts:
             account = item["account_id"]
+            with self._reconciliation_lease_contention_lock:
+                contention = self._reconciliation_lease_contention_backoff.get(account)
+                if contention is not None and time.monotonic() < contention[1]:
+                    continue
             with self._harvest_in_flight_lock:
                 if account in self._harvest_in_flight_accounts:
                     continue
@@ -484,11 +488,22 @@ class ReconciliationEngineMixin:
             self._connect, self.runtime_dir, account,
             lock_path=self._cli.account_submit_lock_path(account) + ".lock.flock",
         )
+        lease_contended = False
         try:
             if not lease.acquire():
+                lease_contended = True
+                with self._reconciliation_lease_contention_lock:
+                    previous = self._reconciliation_lease_contention_backoff.get(account)
+                    attempts = (previous[0] if previous is not None else 0) + 1
+                    delay = min(5.0, 0.5 * (2 ** min(attempts - 1, 4)))
+                    self._reconciliation_lease_contention_backoff[account] = (
+                        attempts, time.monotonic() + delay
+                    )
                 account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
                 logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
                 return
+            with self._reconciliation_lease_contention_lock:
+                self._reconciliation_lease_contention_backoff.pop(account, None)
             lease.start_renewal()
             now_ts = _now()
             claimed = []
@@ -541,7 +556,8 @@ class ReconciliationEngineMixin:
                 logger.exception("chatgpt_reconcile_lease_release_failed")
             with self._harvest_in_flight_lock:
                 self._harvest_in_flight_accounts.discard(account)
-            self._harvest_wakeup.set()
+            if not lease_contended:
+                self._harvest_wakeup.set()
 
     def _finalize_or_reschedule_reconciliation(
         self, lease, row, job, *, probe_started, error, status, error_type,

@@ -132,8 +132,10 @@ def _verify_work_item_mapping(
 
     user_matches = []
     assistant_matches = []
+    user_node_key = None
+    assistant_node_key = None
     assistant_parent_id = None
-    for order, node in enumerate(mapping.values()):
+    for order, (node_key, node) in enumerate(mapping.items()):
         if not isinstance(node, dict):
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "conversation mapping contains a malformed node", True
@@ -192,12 +194,14 @@ def _verify_work_item_mapping(
                     "OUTCOME_UNKNOWN", "submitted user message does not match the Attempt prompt", True
                 )
             user_matches.append((created, order))
+            user_node_key = node_key
         else:
             if _assistant_text(texts) != reply:
                 raise WorkItemSubmitEvidenceError(
                     "OUTCOME_UNKNOWN", "assistant message does not match the archived reply", True
                 )
             assistant_matches.append((created, order))
+            assistant_node_key = node_key
             assistant_parent_id = node.get("parent")
 
     if len(user_matches) != 1 or len(assistant_matches) != 1:
@@ -208,9 +212,60 @@ def _verify_work_item_mapping(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "assistant reply does not follow the submitted user message", True
         )
-    if assistant_parent_id != user_message_id:
+    visited = {assistant_node_key}
+    current_parent_id = assistant_parent_id
+    lineage_valid = False
+    for _ in range(len(mapping)):
+        # Preserve the direct-child form used by existing mappings and tests:
+        # the parent may be the message id even when its mapping key differs.
+        if current_parent_id in (user_message_id, user_node_key):
+            lineage_valid = True
+            break
+        if not isinstance(current_parent_id, str) or not current_parent_id:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage has a missing or malformed parent", True
+            )
+        if current_parent_id in visited:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a cycle", True
+            )
+        visited.add(current_parent_id)
+        parent_node = mapping.get(current_parent_id)
+        if not isinstance(parent_node, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a dangling parent", True
+            )
+        parent_message = parent_node.get("message")
+        if parent_message is not None:
+            if not isinstance(parent_message, dict):
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a malformed message", True
+                )
+            author = parent_message.get("author")
+            if not isinstance(author, dict):
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a malformed author", True
+                )
+            role = author.get("role")
+            if role == "user":
+                if (
+                    current_parent_id == user_node_key
+                    and parent_message.get("id") == user_message_id
+                ):
+                    lineage_valid = True
+                    break
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "assistant reply lineage crosses another user message", True
+                )
+            if role not in ("assistant", "tool", "system", "developer"):
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a disallowed role", True
+                )
+        current_parent_id = parent_node.get("parent")
+
+    if not lineage_valid:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "assistant reply is not a direct child of the submitted user message", True
+            "OUTCOME_UNKNOWN", "assistant reply lineage does not reach the exact submitted user message", True
         )
     return assistant_message_id
 def reconcile_session_create(
@@ -222,7 +277,8 @@ def reconcile_session_create(
     """GET-only reconciliation for an accepted session.create POST.
 
     A candidate is accepted only when its mapping contains the exact durable
-    user_message_id and exact prompt, plus one terminal direct-child assistant
+    user_message_id and exact prompt, plus one terminal assistant whose parent
+    lineage reaches that exact user message
     response. This function never issues a conversation POST.
     """
     deadline = (
