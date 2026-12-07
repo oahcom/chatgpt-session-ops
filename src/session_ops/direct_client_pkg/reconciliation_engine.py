@@ -5,6 +5,11 @@ from __future__ import annotations
 from .common import *  # noqa: F401,F403
 
 
+RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS = 32
+RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS = 60.0
+RECONCILIATION_LEASE_CONTENTION_MAX_INTERVAL_SECONDS = 5.0
+
+
 class ReconciliationEngineMixin:
     def _reconciliation_metrics_snapshot(self) -> dict:
         """Durable scheduler metrics, including the recent terminal-unknown count."""
@@ -449,6 +454,40 @@ class ReconciliationEngineMixin:
         submitted = 0
         for item in accounts:
             account = item["account_id"]
+            with self._reconciliation_lease_contention_lock:
+                contention = self._reconciliation_lease_contention_backoff.get(account)
+                if contention is not None:
+                    now_mono = time.monotonic()
+                    attempts, next_retry_at = contention[:2]
+                    started_at = contention[2] if len(contention) > 2 else None
+                    exhausted = (
+                        attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
+                        or (
+                            started_at is not None
+                            and now_mono - started_at >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
+                        )
+                    )
+                    if exhausted:
+                        self._reconciliation_lease_contention_backoff[account] = (
+                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
+                        )
+                        account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
+                        elapsed = (
+                            max(0.0, now_mono - started_at)
+                            if started_at is not None else 0.0
+                        )
+                        logger.error(
+                            "chatgpt_reconciliation_lease_contention_budget_exhausted "
+                            "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
+                            "entering %.1fs cooldown",
+                            account_hash,
+                            attempts,
+                            elapsed,
+                            RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
+                        )
+                        continue
+                    if now_mono < next_retry_at:
+                        continue
             with self._harvest_in_flight_lock:
                 if account in self._harvest_in_flight_accounts:
                     continue
@@ -484,11 +523,54 @@ class ReconciliationEngineMixin:
             self._connect, self.runtime_dir, account,
             lock_path=self._cli.account_submit_lock_path(account) + ".lock.flock",
         )
+        lease_contended = False
         try:
             if not lease.acquire():
+                lease_contended = True
+                with self._reconciliation_lease_contention_lock:
+                    previous = self._reconciliation_lease_contention_backoff.get(account)
+                    attempts = (previous[0] if previous is not None else 0) + 1
+                    now_mono = time.monotonic()
+                    started_at = (
+                        previous[2]
+                        if previous is not None and len(previous) > 2 and previous[2] is not None
+                        else now_mono
+                    )
+                    elapsed = max(0.0, now_mono - started_at)
+                    if (
+                        attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
+                        or elapsed >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
+                    ):
+                        self._reconciliation_lease_contention_backoff[account] = (
+                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
+                        )
+                        exhausted = True
+                    else:
+                        delay = min(
+                            RECONCILIATION_LEASE_CONTENTION_MAX_INTERVAL_SECONDS,
+                            0.5 * (2 ** min(attempts - 1, 4)),
+                            RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS - elapsed,
+                        )
+                        self._reconciliation_lease_contention_backoff[account] = (
+                            attempts, now_mono + delay, started_at
+                        )
+                        exhausted = False
                 account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
-                logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
+                if exhausted:
+                    logger.error(
+                        "chatgpt_reconciliation_lease_contention_budget_exhausted "
+                        "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
+                        "entering %.1fs cooldown",
+                        account_hash,
+                        attempts,
+                        elapsed,
+                        RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
+                    )
+                else:
+                    logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
                 return
+            with self._reconciliation_lease_contention_lock:
+                self._reconciliation_lease_contention_backoff.pop(account, None)
             lease.start_renewal()
             now_ts = _now()
             claimed = []
@@ -541,7 +623,8 @@ class ReconciliationEngineMixin:
                 logger.exception("chatgpt_reconcile_lease_release_failed")
             with self._harvest_in_flight_lock:
                 self._harvest_in_flight_accounts.discard(account)
-            self._harvest_wakeup.set()
+            if not lease_contended:
+                self._harvest_wakeup.set()
 
     def _finalize_or_reschedule_reconciliation(
         self, lease, row, job, *, probe_started, error, status, error_type,

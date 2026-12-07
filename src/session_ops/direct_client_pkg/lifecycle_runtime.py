@@ -106,6 +106,8 @@ class LifecycleRuntimeMixin:
         self._harvest_account_429_generations: dict[str, int] = {}
         self._harvest_in_flight_lock = threading.Lock()
         self._harvest_in_flight_accounts: set[str] = set()
+        self._reconciliation_lease_contention_lock = threading.Lock()
+        self._reconciliation_lease_contention_backoff: dict[str, tuple[int, float, float]] = {}
         self._snapshot_refresh_in_flight_conversations: set[str] = set()
         self._reconcile_metrics_log_lock = threading.Lock()
         self._reconcile_metrics_last_at: float | None = None

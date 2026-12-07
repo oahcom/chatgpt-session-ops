@@ -153,6 +153,17 @@ class OperationRunnerMixin:
             prompt_path=prompt_path,
         )
 
+    def _remote_send_outcome_unknown_error(self, exc):
+        remote_error = getattr(self._cli, "RemoteSendOutcomeUnknown", None)
+        if remote_error is None or not isinstance(exc, remote_error):
+            return None
+        return SessionOpsError(
+            "OUTCOME_UNKNOWN",
+            str(exc) or "ChatGPT send outcome is unknown; do not retry",
+            retryable=False,
+            status=getattr(exc, "status", None),
+        )
+
     def _run_session_create(
         self,
         row,
@@ -265,6 +276,9 @@ class OperationRunnerMixin:
                         if delay:
                             self._sleep_fn(delay)
             except Exception as exc:
+                outcome_error = self._remote_send_outcome_unknown_error(exc)
+                if outcome_error is not None:
+                    raise outcome_error from exc
                 if lock_timeout_cls is not None and isinstance(exc, lock_timeout_cls):
                     # Lock acquisition timed out before any POST could be submitted.
                     if self._pre_submit_retry_state_allows(
@@ -779,6 +793,9 @@ class OperationRunnerMixin:
                         api, conversation_id, prompt_path
                     )
                 except Exception as exc:
+                    outcome_error = self._remote_send_outcome_unknown_error(exc)
+                    if outcome_error is not None:
+                        raise outcome_error from exc
                     send_exception = exc
                     failure_status = getattr(api, "last_failure_status", None)
                     if failure_status is None:
