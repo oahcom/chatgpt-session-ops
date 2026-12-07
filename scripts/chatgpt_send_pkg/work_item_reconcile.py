@@ -236,31 +236,30 @@ def _verify_work_item_mapping(
                 "OUTCOME_UNKNOWN", "assistant reply lineage contains a dangling parent", True
             )
         parent_message = parent_node.get("message")
-        if parent_message is not None:
-            if not isinstance(parent_message, dict):
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a malformed message", True
-                )
-            author = parent_message.get("author")
-            if not isinstance(author, dict):
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a malformed author", True
-                )
-            role = author.get("role")
-            if role == "user":
-                if (
-                    current_parent_id == user_node_key
-                    and parent_message.get("id") == user_message_id
-                ):
-                    lineage_valid = True
-                    break
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "assistant reply lineage crosses another user message", True
-                )
-            if role not in ("assistant", "tool", "system", "developer"):
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "assistant reply lineage contains a disallowed role", True
-                )
+        if not isinstance(parent_message, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a missing or malformed message", True
+            )
+        author = parent_message.get("author")
+        if not isinstance(author, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a missing or malformed author", True
+            )
+        role = author.get("role")
+        if role == "user":
+            if (
+                current_parent_id == user_node_key
+                and parent_message.get("id") == user_message_id
+            ):
+                lineage_valid = True
+                break
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage crosses another user message", True
+            )
+        if role not in ("assistant", "tool", "system", "developer"):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a disallowed role", True
+            )
         current_parent_id = parent_node.get("parent")
 
     if not lineage_valid:

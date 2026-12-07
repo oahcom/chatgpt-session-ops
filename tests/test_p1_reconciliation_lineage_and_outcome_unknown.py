@@ -148,6 +148,34 @@ def test_work_item_mapping_rejects_malformed_intermediate_message():
     assert raised.value.code == "OUTCOME_UNKNOWN"
 
 
+@pytest.mark.parametrize("message_value", [None, pytest.param("absent", id="absent")])
+def test_work_item_mapping_rejects_missing_or_null_intermediate_message(message_value):
+    mapping = _lineage_mapping()
+    intermediate = {"parent": "user-node"}
+    if message_value != "absent":
+        intermediate["message"] = message_value
+    mapping["tool-node"] = intermediate
+    mapping["assistant-node"]["parent"] = "tool-node"
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as raised:
+        _verify(mapping)
+
+    assert raised.value.code == "OUTCOME_UNKNOWN"
+    assert raised.value.outcome_unknown is True
+
+
+@pytest.mark.parametrize("message", [{}, {"author": {}}, {"author": {"role": None}}])
+def test_work_item_mapping_rejects_missing_intermediate_author_or_role(message):
+    mapping = _lineage_mapping()
+    mapping["tool-node"] = {"parent": "user-node", "message": message}
+    mapping["assistant-node"]["parent"] = "tool-node"
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as raised:
+        _verify(mapping)
+
+    assert raised.value.code == "OUTCOME_UNKNOWN"
+
+
 def test_work_item_mapping_rejects_disallowed_intermediate_role():
     mapping = _lineage_mapping()
     mapping["tool-node"] = _intermediate("user-node", "unknown_role")
@@ -223,7 +251,7 @@ class TestReconciliationLeaseContention(ClientTestCase):
         ), patch.object(reconciliation_engine.time, "monotonic", return_value=100.0):
             client._run_reconciliation_account("acct1")
 
-        assert client._reconciliation_lease_contention_backoff["acct1"] == (1, 100.5)
+        assert client._reconciliation_lease_contention_backoff["acct1"] == (1, 100.5, 100.0)
         assert "acct1" not in client._harvest_in_flight_accounts
         wakeup.set.assert_not_called()
 
@@ -259,6 +287,46 @@ class TestReconciliationLeaseContention(ClientTestCase):
 
         assert "acct1" not in client._reconciliation_lease_contention_backoff
         wakeup.set.assert_called_once_with()
+
+    def test_repeated_contention_caps_interval_and_stops_at_cumulative_deadline(self):
+        client = self.make_client(execution_mode="gateway")
+        client._harvest_wakeup = Mock()
+
+        class ContendedLease:
+            def __init__(self, *_args, **_kwargs):
+                pass
+
+            def acquire(self):
+                return False
+
+            def release(self):
+                pass
+
+        times = [100.0, 100.5, 101.5, 103.5, 107.5, 112.5, 117.5, 122.5,
+                 127.5, 132.5, 137.5, 142.5, 147.5, 152.5, 157.5, 160.0]
+        observed_delays = []
+        with patch.object(
+            reconciliation_engine, "AccountReconcileLease", ContendedLease
+        ), patch.object(
+            reconciliation_engine.time, "monotonic", side_effect=times
+        ), self.assertLogs(
+            level="ERROR"
+        ) as captured:
+            for now in times:
+                client._run_reconciliation_account("acct1")
+                state = client._reconciliation_lease_contention_backoff["acct1"]
+                if state[1] != float("inf"):
+                    observed_delays.append(state[1] - now)
+
+        attempts, next_retry_at, started_at = client._reconciliation_lease_contention_backoff["acct1"]
+        assert attempts == len(times)
+        assert 5.0 in observed_delays
+        assert max(observed_delays) <= 5.0
+        assert started_at == 100.0
+        assert next_retry_at == float("inf")
+        output = "\n".join(captured.output)
+        assert "chatgpt_reconciliation_lease_contention_budget_exhausted" in output
+        assert "operator intervention required" in output
 
 
 class TestRemoteSendOutcomeUnknown(ClientTestCase):
@@ -364,3 +432,63 @@ class TestRemoteSendOutcomeUnknown(ClientTestCase):
         assert raised.value.code == "OUTCOME_UNKNOWN"
         assert raised.value.retryable is False
         assert raised.value.status == 503
+
+    def test_session_create_remote_unknown_is_durably_terminal(self):
+        client = self.make_client()
+        with patch.object(client._executor, "submit"), patch.object(
+            client, "_validate_create_account", return_value=("acct1",)
+        ):
+            job = client.enqueue(
+                principal_id="principal-p1",
+                tenant_id="tenant-p1",
+                operation="session.create",
+                arguments={"account": "acct1", "prompt": "ambiguous create"},
+                idempotency_key="p1-outcome-unknown-create-durable",
+            )
+
+        remote_error = client._cli.RemoteSendOutcomeUnknown(
+            "create POST outcome is unknown", status=503
+        )
+
+        def ambiguous_create(_prompt_path, **kwargs):
+            kwargs["work_item_context"]["before_post"](
+                "acct1", "00000000-0000-4000-8000-000000000103"
+            )
+            raise remote_error
+
+        with patch.object(
+            client, "_validate_create_account", return_value=("acct1",)
+        ), patch.object(
+            client, "_get_account_submit_lock", return_value=nullcontext()
+        ), patch.object(
+            client._cli, "load_rotation", return_value={"last": {}}
+        ), patch.object(
+            client._cli, "create_chat_rotating", side_effect=ambiguous_create
+        ), patch.object(client._cli, "ROTATION_PRIMARY", ()):
+            with self.assertLogs(
+                "src.session_ops.chatgpt_direct_client", level="WARNING"
+            ) as captured:
+                client._execute_job(job["job_id"])
+
+        with client._connect() as conn:
+            failed = conn.execute(
+                "SELECT status,phase,outcome_unknown,error_json,completed_at FROM chatgpt_jobs WHERE job_id=?",
+                (job["job_id"],),
+            ).fetchone()
+            receipt = conn.execute(
+                "SELECT state,http_status,user_message_id FROM chatgpt_session_create_receipts WHERE job_id=?",
+                (job["job_id"],),
+            ).fetchone()
+
+        assert failed["status"] == "failed"
+        assert failed["phase"] == "completed"
+        assert failed["completed_at"] is not None
+        assert failed["outcome_unknown"] == 1
+        assert json.loads(failed["error_json"]) == {
+            "code": "OUTCOME_UNKNOWN", "retryable": False
+        }
+        assert receipt["state"] == "OUTCOME_UNKNOWN"
+        assert receipt["user_message_id"] == "00000000-0000-4000-8000-000000000103"
+        output = "\n".join(captured.output)
+        assert "chatgpt_job_failed" in output
+        assert "chatgpt_job_crashed" not in output
