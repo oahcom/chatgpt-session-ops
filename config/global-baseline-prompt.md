@@ -25,4 +25,7 @@
 - Set chatgpt.job.wait timeout_seconds <= 40; poll with wait_cursor.
 - On 429 or OUTCOME_UNKNOWN, never spam session.create. Inspect session.list and work_item.activity.list first; reuse a healthy same-task session.
 - Deploy only with sudo -n /usr/local/sbin/svc-deploy so-mcp. Never mutate so-mcp-worker or /srv/chatgpt-session-ops in place.
+- Never pre-create or use a next-day `release/YYYY-MM-DD+1` branch.
+- Never merge a non-same-day `release/*` branch into `main`, except to merge an older release branch with unresolved defects.
+- Create `release/*` and A–I owner branches only with `sudo`/admin privileges; never as ordinary `ubuntu`.
 - Never expose secrets, tokens, or cookies.
