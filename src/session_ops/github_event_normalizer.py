@@ -10,11 +10,26 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from typing import Any, Callable, Mapping
+
+_MATCH_COUNT_RE = re.compile(r"github_work_item_match_count:([0-9]+)")
 
 
 class WebhookError(ValueError):
     """A GitHub webhook could not be safely normalized."""
+
+
+class WebhookConflict(WebhookError):
+    """A GitHub webhook collided with ambiguous or conflicting state."""
+
+
+class WebhookIgnored(Exception):
+    """A valid GitHub webhook is outside the target WorkItem routing scope."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 def verify_signature(secret: bytes, body: bytes, signature_header: str) -> None:
@@ -68,7 +83,11 @@ def _single_pull_request(
     values: Any,
     repository: Mapping[str, Any],
 ) -> Mapping[str, Any]:
-    if not isinstance(values, list) or len(values) != 1:
+    if not isinstance(values, list):
+        raise WebhookError("pull_requests must be a list")
+    if len(values) == 0:
+        raise WebhookIgnored("no_pull_request")
+    if len(values) != 1:
         raise WebhookError(
             "event must identify exactly one pull request for WorkItem routing"
         )
@@ -102,10 +121,16 @@ def normalize_github_webhook(
     if not callable(resolve_work_item):
         raise WebhookError("authoritative WorkItem resolver is required")
 
-    action = payload.get("action")
+    if event_name not in {"check_suite", "check_run", "pull_request_review"}:
+        raise WebhookError(f"unsupported GitHub webhook event: {event_name}")
+
     repository = payload.get("repository")
     if not isinstance(repository, Mapping):
         raise WebhookError("repository object is required")
+    repository_name = _required_text(
+        repository.get("full_name"), "repository.full_name"
+    )
+    action = _required_text(payload.get("action"), "action")
 
     provider_kind: str
     provider_id: int
@@ -114,13 +139,13 @@ def normalize_github_webhook(
     metadata: dict[str, Any]
 
     if event_name == "check_suite":
-        if action != "completed":
-            raise WebhookError("check_suite action must be completed")
         suite = payload.get("check_suite")
         if not isinstance(suite, Mapping):
             raise WebhookError("check_suite object is required")
         provider_kind = "check_suite"
         provider_id = _required_positive_int(suite.get("id"), "check_suite.id")
+        if action != "completed":
+            raise WebhookIgnored("non_target_action")
         prs = suite.get("pull_requests")
         pr = _single_pull_request(prs, repository)
         source_event_type = "check_suite.completed"
@@ -134,13 +159,13 @@ def normalize_github_webhook(
         }
 
     elif event_name == "check_run":
-        if action != "completed":
-            raise WebhookError("check_run action must be completed")
         check_run = payload.get("check_run")
         if not isinstance(check_run, Mapping):
             raise WebhookError("check_run object is required")
         provider_kind = "check_run"
         provider_id = _required_positive_int(check_run.get("id"), "check_run.id")
+        if action != "completed":
+            raise WebhookIgnored("non_target_action")
         prs = check_run.get("pull_requests")
         pr = _single_pull_request(prs, repository)
         source_event_type = "check_run.completed"
@@ -155,8 +180,6 @@ def normalize_github_webhook(
         }
 
     elif event_name == "pull_request_review":
-        if action != "submitted":
-            raise WebhookError("pull_request_review action must be submitted")
         review = payload.get("review")
         pull_request = payload.get("pull_request")
         if not isinstance(review, Mapping) or not isinstance(pull_request, Mapping):
@@ -164,6 +187,8 @@ def normalize_github_webhook(
         provider_kind = "pull_request_review"
         provider_id = _required_positive_int(review.get("id"), "review.id")
         _pull_request_identity(repository, pull_request)
+        if action != "submitted":
+            raise WebhookIgnored("non_target_action")
         source_event_type = "review.completed"
         normalized_event_type = "review.submitted"
         metadata = {
@@ -172,14 +197,20 @@ def normalize_github_webhook(
             "commit_id": _required_text(review.get("commit_id"), "review.commit_id"),
         }
 
-    else:
-        raise WebhookError(f"unsupported GitHub webhook event: {event_name}")
-
-    repository_name = _required_text(
-        repository.get("full_name"), "repository.full_name"
-    )
     pr_number = metadata["pull_request_number"]
-    work_item_id = resolve_work_item(repository_name, pr_number)
+    try:
+        work_item_id = resolve_work_item(repository_name, pr_number)
+    except ValueError as exc:
+        match = _MATCH_COUNT_RE.fullmatch(str(exc))
+        if match is not None:
+            match_count = int(match.group(1))
+            if match_count == 0:
+                raise WebhookIgnored("unbound_pull_request") from exc
+            if match_count > 1:
+                raise WebhookConflict(str(exc)) from exc
+        raise
+    if work_item_id is None:
+        raise WebhookIgnored("unbound_pull_request")
     work_item_id = _required_text(work_item_id, "resolved work_item_id")
 
     identity_action = "submitted" if provider_kind == "pull_request_review" else "completed"

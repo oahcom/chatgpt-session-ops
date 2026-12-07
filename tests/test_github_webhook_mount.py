@@ -200,7 +200,7 @@ class GitHubWebhookMountTests(unittest.TestCase):
         self.assertEqual(status, 202)
         self.assertEqual(
             json.loads(response_body),
-            {"status": "ignored"},
+            {"status": "ignored", "reason": "unsupported_event"},
         )
         self.assertEqual(self.inner_calls, [])
 

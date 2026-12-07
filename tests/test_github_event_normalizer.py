@@ -6,7 +6,9 @@ import json
 import unittest
 
 from src.session_ops.github_event_normalizer import (
+    WebhookConflict,
     WebhookError,
+    WebhookIgnored,
     normalize_github_webhook,
     parse_and_normalize_github_webhook,
     verify_signature,
@@ -139,8 +141,8 @@ class GitHubWebhookNormalizerTests(unittest.TestCase):
                 resolve_work_item=resolver,
             )
 
-    def test_non_terminal_action_rejected(self) -> None:
-        with self.assertRaises(WebhookError):
+    def test_non_terminal_action_ignored(self) -> None:
+        with self.assertRaises(WebhookIgnored) as ctx:
             normalize_github_webhook(
                 "check_suite",
                 {
@@ -151,6 +153,134 @@ class GitHubWebhookNormalizerTests(unittest.TestCase):
                 "delivery-requested",
                 resolve_work_item=resolver,
             )
+        self.assertEqual(ctx.exception.reason, "non_target_action")
+
+    def test_check_run_in_progress_and_review_edited_ignored(self) -> None:
+        with self.assertRaises(WebhookIgnored) as check_ctx:
+            normalize_github_webhook(
+                "check_run",
+                {
+                    "action": "in_progress",
+                    "repository": REPO,
+                    "check_run": {"id": 502, "conclusion": None, "pull_requests": []},
+                },
+                "delivery-in-progress",
+                resolve_work_item=resolver,
+            )
+        self.assertEqual(check_ctx.exception.reason, "non_target_action")
+
+        with self.assertRaises(WebhookIgnored) as review_ctx:
+            normalize_github_webhook(
+                "pull_request_review",
+                {
+                    "action": "edited",
+                    "repository": REPO,
+                    "pull_request": {"number": 129},
+                    "review": {"id": 700},
+                },
+                "delivery-review-edited",
+                resolve_work_item=resolver,
+            )
+        self.assertEqual(review_ctx.exception.reason, "non_target_action")
+
+    def test_empty_pull_requests_ignored(self) -> None:
+        with self.assertRaises(WebhookIgnored) as ctx:
+            normalize_github_webhook(
+                "check_run",
+                {
+                    "action": "completed",
+                    "repository": REPO,
+                    "check_run": {
+                        "id": 503,
+                        "head_sha": "b" * 40,
+                        "conclusion": "success",
+                        "name": "ci",
+                        "pull_requests": [],
+                    },
+                },
+                "delivery-no-pr",
+                resolve_work_item=resolver,
+            )
+        self.assertEqual(ctx.exception.reason, "no_pull_request")
+
+    def test_unbound_pr_zero_match_or_none_ignored(self) -> None:
+        payload = {
+            "action": "completed",
+            "repository": REPO,
+            "check_suite": {
+                "id": 504,
+                "head_sha": "a" * 40,
+                "conclusion": "success",
+                "pull_requests": [{"number": 130}],
+            },
+        }
+        with self.assertRaises(WebhookIgnored) as zero_ctx:
+            normalize_github_webhook(
+                "check_suite",
+                payload,
+                "delivery-zero",
+                resolve_work_item=lambda _r, _n: (_ for _ in ()).throw(
+                    ValueError("github_work_item_match_count:0")
+                ),
+            )
+        self.assertEqual(zero_ctx.exception.reason, "unbound_pull_request")
+
+        with self.assertRaises(WebhookIgnored) as none_ctx:
+            normalize_github_webhook(
+                "check_suite",
+                payload,
+                "delivery-none",
+                resolve_work_item=lambda _r, _n: None,
+            )
+        self.assertEqual(none_ctx.exception.reason, "unbound_pull_request")
+
+    def test_ambiguous_pr_raises_webhook_conflict(self) -> None:
+        payload = {
+            "action": "completed",
+            "repository": REPO,
+            "check_suite": {
+                "id": 505,
+                "head_sha": "a" * 40,
+                "conclusion": "success",
+                "pull_requests": [{"number": 130}],
+            },
+        }
+        with self.assertRaises(WebhookConflict):
+            normalize_github_webhook(
+                "check_suite",
+                payload,
+                "delivery-conflict",
+                resolve_work_item=lambda _r, _n: (_ for _ in ()).throw(
+                    ValueError("github_work_item_match_count:2")
+                ),
+            )
+
+    def test_missing_or_invalid_action_still_raises_webhook_error(self) -> None:
+        for bad_action in (None, "", "   ", 123):
+            with self.subTest(action=bad_action):
+                with self.assertRaises(WebhookError):
+                    normalize_github_webhook(
+                        "check_run",
+                        {"action": bad_action, "repository": REPO},
+                        "delivery-bad-action",
+                        resolve_work_item=resolver,
+                    )
+
+    def test_non_target_action_with_malformed_envelope_raises_webhook_error(self) -> None:
+        cases = [
+            ("check_run", {"action": "created", "repository": REPO}),
+            ("check_suite", {"action": "requested", "repository": REPO, "check_suite": {"id": True}}),
+            ("pull_request_review", {"action": "edited", "repository": REPO, "review": {"id": 1}}),
+        ]
+        for event_name, payload in cases:
+            with self.subTest(event=event_name):
+                with self.assertRaises(WebhookError):
+                    normalize_github_webhook(
+                        event_name,
+                        payload,
+                        "delivery-bad-envelope",
+                        resolve_work_item=resolver,
+                    )
 
     def test_parse_verify_and_normalize(self) -> None:
         secret = b"webhook-secret"

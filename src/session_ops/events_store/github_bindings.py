@@ -18,6 +18,7 @@ import uuid
 import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
+from src.session_ops.github_event_normalizer import WebhookConflict
 from src.session_ops.authority import (
     AuthorityError,
     InvalidTransition,
@@ -599,17 +600,17 @@ class _EventsGitHubBindingsMixin:
             db.execute("BEGIN IMMEDIATE")
             owner_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'").fetchone()
             if owner_table is None:
-                raise ValueError("WorkItem ownership authority is unavailable")
+                raise WebhookConflict("WorkItem ownership authority is unavailable")
             owners = db.execute("SELECT tenant_id,owner_principal_id FROM work_item_owners WHERE work_item_id=?", (work_item_id,)).fetchall()
             if len(owners) != 1:
-                raise ValueError("WorkItem owner is missing or ambiguous")
+                raise WebhookConflict("WorkItem owner is missing or ambiguous")
             tenant_id, principal_id = owners[0]["tenant_id"], owners[0]["owner_principal_id"]
             existing = db.execute("SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?", (event_key,)).fetchone()
             expected = (event_id, tenant_id, principal_id, event_type, canonical)
             if existing is not None:
                 actual = tuple(existing[k] for k in ("event_id", "tenant_id", "principal_id", "name", "data_json"))
                 if actual != expected:
-                    raise ValueError("github_event_integrity_conflict")
+                    raise WebhookConflict("github_event_integrity_conflict")
             else:
                 db.execute("INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
                            (event_id, event_key, tenant_id, principal_id, event_type, canonical, now))
