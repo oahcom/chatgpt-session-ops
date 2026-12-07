@@ -202,15 +202,9 @@ def normalize_github_webhook(
         work_item_id = resolve_work_item(repository_name, pr_number)
     except ValueError as exc:
         match = _MATCH_COUNT_RE.fullmatch(str(exc))
-        if match is not None:
-            match_count = int(match.group(1))
-            if match_count == 0:
-                raise WebhookIgnored("unbound_pull_request") from exc
-            if match_count > 1:
-                raise WebhookConflict(str(exc)) from exc
+        if match is not None and int(match.group(1)) > 1:
+            raise WebhookConflict(str(exc)) from exc
         raise
-    if work_item_id is None:
-        raise WebhookIgnored("unbound_pull_request")
     work_item_id = _required_text(work_item_id, "resolved work_item_id")
 
     identity_action = "submitted" if provider_kind == "pull_request_review" else "completed"

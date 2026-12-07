@@ -196,14 +196,24 @@ def _suite_payload(suite_id: int = 504, pr: int = 130) -> dict:
         ("check_run", {"action": "in_progress", "repository": REPO, "check_run": {"id": 502, "conclusion": None, "pull_requests": []}}, resolver, "non_target_action"),
         ("pull_request_review", {"action": "edited", "repository": REPO, "pull_request": {"number": 129}, "review": {"id": 700}}, resolver, "non_target_action"),
         ("check_run", {"action": "completed", "repository": REPO, "check_run": {"id": 503, "head_sha": "b" * 40, "conclusion": "success", "name": "ci", "pull_requests": []}}, resolver, "no_pull_request"),
-        ("check_suite", _suite_payload(504), lambda _r, _n: _raise_val("github_work_item_match_count:0"), "unbound_pull_request"),
-        ("check_suite", _suite_payload(504), lambda _r, _n: None, "unbound_pull_request"),
     ],
 )
 def test_ignored_webhooks(event_name: str, payload: dict, res, expected_reason: str) -> None:
     with pytest.raises(WebhookIgnored) as exc_info:
         normalize_github_webhook(event_name, payload, "delivery-ignored", resolve_work_item=res)
     assert exc_info.value.reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("res", "exc_type"),
+    [
+        (lambda _r, _n: _raise_val("github_work_item_match_count:0"), ValueError),
+        (lambda _r, _n: None, WebhookError),
+    ],
+)
+def test_unbound_pr_is_not_ignored(res, exc_type) -> None:
+    with pytest.raises(exc_type):
+        normalize_github_webhook("check_suite", _suite_payload(504), "delivery-unbound", resolve_work_item=res)
 
 
 def test_ambiguous_pr_raises_webhook_conflict() -> None:
