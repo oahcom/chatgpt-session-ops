@@ -5,7 +5,9 @@ import json
 from typing import Any
 
 from src.session_ops.github_event_normalizer import (
+    WebhookConflict,
     WebhookError,
+    WebhookIgnored,
     normalize_github_webhook,
     verify_signature,
 )
@@ -64,9 +66,14 @@ class GitHubWebhookIngress:
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", str(exc))
             await self._respond(send, 401, {"error": "signature_rejected"})
             return
+        if not isinstance(event_name, str) or not event_name.strip():
+            reason = "X-GitHub-Event is required"
+            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
+            return
         if event_name not in SUPPORTED_EVENTS:
             self.events_store.audit_github_webhook(delivery_id, event_name, "ignored", "unsupported_event")
-            await self._respond(send, 202, {"status": "ignored"})
+            await self._respond(send, 202, {"status": "ignored", "reason": "unsupported_event"})
             return
         try:
             payload = json.loads(bytes(body).decode("utf-8"))
@@ -77,6 +84,15 @@ class GitHubWebhookIngress:
                 resolve_work_item=self.events_store.resolve_github_work_item,
             )
             created = self.events_store.publish_github_event(normalized)
+        except WebhookIgnored as exc:
+            self.events_store.audit_github_webhook(delivery_id, event_name, "ignored", exc.reason)
+            await self._respond(send, 202, {"status": "ignored", "reason": exc.reason})
+            return
+        except WebhookConflict as exc:
+            reason = str(exc)
+            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            await self._respond(send, 409, {"error": "webhook_rejected", "reason": reason[:160]})
+            return
         except (WebhookError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
             reason = str(exc)
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)

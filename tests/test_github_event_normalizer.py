@@ -5,8 +5,12 @@ import hmac
 import json
 import unittest
 
+import pytest
+
 from src.session_ops.github_event_normalizer import (
+    WebhookConflict,
     WebhookError,
+    WebhookIgnored,
     normalize_github_webhook,
     parse_and_normalize_github_webhook,
     verify_signature,
@@ -139,19 +143,6 @@ class GitHubWebhookNormalizerTests(unittest.TestCase):
                 resolve_work_item=resolver,
             )
 
-    def test_non_terminal_action_rejected(self) -> None:
-        with self.assertRaises(WebhookError):
-            normalize_github_webhook(
-                "check_suite",
-                {
-                    "action": "requested",
-                    "repository": REPO,
-                    "check_suite": {"id": 501},
-                },
-                "delivery-requested",
-                resolve_work_item=resolver,
-            )
-
     def test_parse_verify_and_normalize(self) -> None:
         secret = b"webhook-secret"
         payload = {
@@ -184,6 +175,72 @@ class GitHubWebhookNormalizerTests(unittest.TestCase):
                 "delivery-unsupported",
                 resolve_work_item=resolver,
             )
+
+
+def _raise_val(msg: str):
+    raise ValueError(msg)
+
+
+def _suite_payload(suite_id: int = 504, pr: int = 130) -> dict:
+    return {
+        "action": "completed",
+        "repository": REPO,
+        "check_suite": {"id": suite_id, "head_sha": "a" * 40, "conclusion": "success", "pull_requests": [{"number": pr}]},
+    }
+
+
+@pytest.mark.parametrize(
+    ("event_name", "payload", "res", "expected_reason"),
+    [
+        ("check_suite", {"action": "requested", "repository": REPO, "check_suite": {"id": 501}}, resolver, "non_target_action"),
+        ("check_run", {"action": "in_progress", "repository": REPO, "check_run": {"id": 502, "conclusion": None, "pull_requests": []}}, resolver, "non_target_action"),
+        ("pull_request_review", {"action": "edited", "repository": REPO, "pull_request": {"number": 129}, "review": {"id": 700}}, resolver, "non_target_action"),
+        ("check_run", {"action": "completed", "repository": REPO, "check_run": {"id": 503, "head_sha": "b" * 40, "conclusion": "success", "name": "ci", "pull_requests": []}}, resolver, "no_pull_request"),
+    ],
+)
+def test_ignored_webhooks(event_name: str, payload: dict, res, expected_reason: str) -> None:
+    with pytest.raises(WebhookIgnored) as exc_info:
+        normalize_github_webhook(event_name, payload, "delivery-ignored", resolve_work_item=res)
+    assert exc_info.value.reason == expected_reason
+
+
+@pytest.mark.parametrize(
+    ("res", "exc_type"),
+    [
+        (lambda _r, _n: _raise_val("github_work_item_match_count:0"), ValueError),
+        (lambda _r, _n: None, WebhookError),
+    ],
+)
+def test_unbound_pr_is_not_ignored(res, exc_type) -> None:
+    with pytest.raises(exc_type):
+        normalize_github_webhook("check_suite", _suite_payload(504), "delivery-unbound", resolve_work_item=res)
+
+
+def test_ambiguous_pr_raises_webhook_conflict() -> None:
+    with pytest.raises(WebhookConflict):
+        normalize_github_webhook(
+            "check_suite",
+            _suite_payload(505),
+            "delivery-conflict",
+            resolve_work_item=lambda _r, _n: _raise_val("github_work_item_match_count:2"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("event_name", "payload"),
+    [
+        ("check_run", {"action": None, "repository": REPO}),
+        ("check_run", {"action": "", "repository": REPO}),
+        ("check_run", {"action": "   ", "repository": REPO}),
+        ("check_run", {"action": 123, "repository": REPO}),
+        ("check_run", {"action": "created", "repository": REPO}),
+        ("check_suite", {"action": "requested", "repository": REPO, "check_suite": {"id": True}}),
+        ("pull_request_review", {"action": "edited", "repository": REPO, "review": {"id": 1}}),
+    ],
+)
+def test_invalid_action_or_malformed_envelope_raises_webhook_error(event_name: str, payload: dict) -> None:
+    with pytest.raises(WebhookError):
+        normalize_github_webhook(event_name, payload, "delivery-bad", resolve_work_item=resolver)
 
 
 if __name__ == "__main__":

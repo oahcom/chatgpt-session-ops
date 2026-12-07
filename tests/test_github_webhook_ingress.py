@@ -2,10 +2,16 @@ import asyncio
 import hashlib
 import hmac
 import json
+import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
+import pytest
+
 from src.session_ops.github_webhook_ingress import GitHubWebhookIngress
+from src.session_ops.mcp_events import MCPEventsStore
 
 
 SECRET = b"test-secret"
@@ -79,8 +85,14 @@ class GitHubWebhookIngressTests(unittest.TestCase):
 
     def test_202_ignored_event(self):
         status, body = self.request(event="issues")
-        self.assertEqual((status, body), (202, {"status": "ignored"}))
+        self.assertEqual(
+            (status, body),
+            (202, {"status": "ignored", "reason": "unsupported_event"}),
+        )
         self.store.publish_github_event.assert_not_called()
+        self.store.audit_github_webhook.assert_called_once_with(
+            "delivery-1", "issues", "ignored", "unsupported_event"
+        )
 
     def test_202_accepted(self):
         status, body = self.request()
@@ -102,12 +114,140 @@ class GitHubWebhookIngressTests(unittest.TestCase):
         status, _ = self.request()
         self.assertEqual(status, 409)
 
-    def test_422_zero_matches(self):
-        self.store.resolve_github_work_item.side_effect = ValueError(
-            "github_work_item_match_count:0"
+def _mock_ingress(resolve_ret="work-item-7", resolve_err=None):
+    store = mock.Mock()
+    if resolve_err is not None:
+        store.resolve_github_work_item.side_effect = resolve_err
+    else:
+        store.resolve_github_work_item.return_value = resolve_ret
+    store.publish_github_event.return_value = True
+    return store, GitHubWebhookIngress(store, SECRET)
+
+
+def _post(ingress, *, event="check_suite", body=BODY, delivery="delivery-1", headers=None):
+    sig = hmac.new(SECRET, body, hashlib.sha256).hexdigest()
+    hdrs = [
+        *(([(b"x-github-event", event.encode())] if event is not None else []) if headers is None else headers),
+        (b"x-github-delivery", delivery.encode()),
+        (b"x-hub-signature-256", b"sha256=" + sig.encode()),
+    ]
+    scope = {"type": "http", "method": "POST", "path": "/webhooks/github", "headers": hdrs}
+    msgs = []
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(m):
+        msgs.append(m)
+
+    asyncio.run(ingress(scope, receive, send))
+    start = next(m for m in msgs if m["type"] == "http.response.start")
+    resp = json.loads(next(m for m in msgs if m["type"] == "http.response.body")["body"])
+    return start["status"], resp
+
+
+def _payload(data: dict) -> bytes:
+    return json.dumps(data).encode()
+
+
+_REPO = {"full_name": "oahcom/chatgpt-session-ops"}
+
+
+@pytest.mark.parametrize(
+    ("event_name", "raw_body", "reason"),
+    [
+        ("issues", BODY, "unsupported_event"),
+        ("check_run", _payload({"action": "created", "repository": _REPO, "check_run": {"id": 201, "conclusion": None, "pull_requests": []}}), "non_target_action"),
+        ("check_run", _payload({"action": "in_progress", "repository": _REPO, "check_run": {"id": 202, "conclusion": None, "pull_requests": []}}), "non_target_action"),
+        ("check_suite", _payload({"action": "requested", "repository": _REPO, "check_suite": {"id": 203, "pull_requests": []}}), "non_target_action"),
+        ("pull_request_review", _payload({"action": "edited", "repository": _REPO, "pull_request": {"number": 7}, "review": {"id": 204}}), "non_target_action"),
+        ("check_run", _payload({"action": "completed", "repository": _REPO, "check_run": {"id": 301, "head_sha": "a" * 40, "conclusion": "success", "name": "ci", "pull_requests": []}}), "no_pull_request"),
+        ("check_suite", _payload({"action": "completed", "repository": _REPO, "check_suite": {"id": 301, "head_sha": "a" * 40, "conclusion": "success", "name": "ci", "pull_requests": []}}), "no_pull_request"),
+    ],
+)
+def test_202_ignored_webhooks(event_name, raw_body, reason):
+    store, ingress = _mock_ingress()
+    status, body = _post(ingress, event=event_name, body=raw_body)
+    assert (status, body) == (202, {"status": "ignored", "reason": reason})
+    store.publish_github_event.assert_not_called()
+    store.audit_github_webhook.assert_called_once_with("delivery-1", event_name, "ignored", reason)
+
+
+def test_409_ambiguous_work_item_match_count():
+    store, ingress = _mock_ingress(resolve_err=ValueError("github_work_item_match_count:2"))
+    status, body = _post(ingress)
+    assert status == 409
+    assert body["error"] == "webhook_rejected"
+    store.audit_github_webhook.assert_called_once_with(
+        "delivery-1", "check_suite", "rejected", "github_work_item_match_count:2"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw_body", "resolve_ret", "resolve_err", "headers"),
+    [
+        (b"{not-json", "work-item-7", None, None),
+        (b"[1,2,3]", "work-item-7", None, None),
+        (_payload({"repository": {"full_name": "o/r"}}), "work-item-7", None, None),
+        (_payload({"action": "created", "repository": {}}), "work-item-7", None, None),
+        (_payload({"action": "completed", "repository": {"full_name": "o/r"}, "check_suite": {"id": 1, "pull_requests": "bad"}}), "work-item-7", None, None),
+        (_payload({"action": "completed", "repository": {"full_name": "o/r"}, "check_suite": {"id": 1, "head_sha": "a" * 40, "conclusion": "success", "pull_requests": [{"number": 1}, {"number": 2}]}}), "work-item-7", None, None),
+        (BODY, "   ", None, None),
+        (BODY, None, None, None),
+        (BODY, "work-item-7", ValueError("github_work_item_match_count:0"), None),
+        (BODY, "work-item-7", None, []),
+        (BODY, "work-item-7", None, [(b"x-github-event", b"   ")]),
+    ],
+)
+def test_422_rejected_webhooks(raw_body, resolve_ret, resolve_err, headers):
+    store, ingress = _mock_ingress(resolve_ret=resolve_ret, resolve_err=resolve_err)
+    status, body = _post(ingress, body=raw_body, headers=headers)
+    assert status == 422
+    assert body["error"] == "webhook_rejected"
+    store.publish_github_event.assert_not_called()
+    store.audit_github_webhook.assert_called_once()
+    assert store.audit_github_webhook.call_args.args[2] == "rejected"
+
+
+def test_sqlite_store_audits_rejected_and_conflict():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "events.sqlite3"
+        ingress = GitHubWebhookIngress(MCPEventsStore(str(db_path), encryption_key=b"k" * 32), SECRET)
+        assert _post(ingress, delivery="del-unbound") == (
+            422,
+            {"error": "webhook_rejected", "reason": "github_work_item_match_count:0"},
         )
-        status, _ = self.request()
-        self.assertEqual(status, 422)
+
+        def _sql(stmts):
+            with sqlite3.connect(db_path) as conn:
+                for sql, params in stmts:
+                    conn.execute(sql, params)
+                conn.commit()
+
+        _sql([
+            ("DROP INDEX IF EXISTS ux_github_pr_binding_one_work_item", ()),
+            ("INSERT INTO github_work_item_pr_bindings VALUES(?,?,?,?)", ("oahcom/ai-memory-adapter", 7, "wi_11111111-1111-4111-8111-111111111111", 1.0)),
+            ("INSERT INTO github_work_item_pr_bindings VALUES(?,?,?,?)", ("oahcom/ai-memory-adapter", 7, "wi_22222222-2222-4222-8222-222222222222", 2.0)),
+        ])
+        assert _post(ingress, delivery="del-conflict")[0] == 409
+
+        _sql([
+            ("DELETE FROM github_work_item_pr_bindings", ()),
+            ("INSERT INTO github_work_item_pr_bindings VALUES(?,?,?,?)", ("oahcom/ai-memory-adapter", 7, "wi_33333333-3333-4333-8333-333333333333", 3.0)),
+        ])
+        assert _post(ingress, delivery="del-owner-missing")[0] == 409
+
+        _sql([("CREATE TABLE work_item_owners (work_item_id TEXT NOT NULL, tenant_id TEXT NOT NULL, owner_principal_id TEXT NOT NULL)", ())])
+        assert _post(ingress, delivery="del-owner-row-missing")[0] == 409
+
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute("SELECT delivery_id, event_name, outcome, reason FROM github_webhook_audit ORDER BY created_at").fetchall()
+        assert rows == [
+            ("del-unbound", "check_suite", "rejected", "github_work_item_match_count:0"),
+            ("del-conflict", "check_suite", "rejected", "github_work_item_match_count:2"),
+            ("del-owner-missing", "check_suite", "rejected", "WorkItem ownership authority is unavailable"),
+            ("del-owner-row-missing", "check_suite", "rejected", "WorkItem owner is missing or ambiguous"),
+        ]
 
 
 if __name__ == "__main__":
