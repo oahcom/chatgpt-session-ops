@@ -462,31 +462,29 @@ class ReconciliationEngineMixin:
                     started_at = contention[2] if len(contention) > 2 else None
                     exhausted = (
                         attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
-                        or next_retry_at == float("inf")
                         or (
                             started_at is not None
                             and now_mono - started_at >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
                         )
                     )
                     if exhausted:
-                        newly_exhausted = next_retry_at != float("inf")
                         self._reconciliation_lease_contention_backoff[account] = (
-                            attempts, float("inf"), started_at
+                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
                         )
-                        if newly_exhausted:
-                            account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
-                            elapsed = (
-                                max(0.0, now_mono - started_at)
-                                if started_at is not None else 0.0
-                            )
-                            logger.error(
-                                "chatgpt_reconciliation_lease_contention_budget_exhausted "
-                                "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
-                                "automatic retries stopped; operator intervention required",
-                                account_hash,
-                                attempts,
-                                elapsed,
-                            )
+                        account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
+                        elapsed = (
+                            max(0.0, now_mono - started_at)
+                            if started_at is not None else 0.0
+                        )
+                        logger.error(
+                            "chatgpt_reconciliation_lease_contention_budget_exhausted "
+                            "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
+                            "entering %.1fs cooldown",
+                            account_hash,
+                            attempts,
+                            elapsed,
+                            RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
+                        )
                         continue
                     if now_mono < next_retry_at:
                         continue
@@ -544,7 +542,7 @@ class ReconciliationEngineMixin:
                         or elapsed >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
                     ):
                         self._reconciliation_lease_contention_backoff[account] = (
-                            attempts, float("inf"), started_at
+                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
                         )
                         exhausted = True
                     else:
@@ -562,10 +560,11 @@ class ReconciliationEngineMixin:
                     logger.error(
                         "chatgpt_reconciliation_lease_contention_budget_exhausted "
                         "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
-                        "automatic retries stopped; operator intervention required",
+                        "entering %.1fs cooldown",
                         account_hash,
                         attempts,
                         elapsed,
+                        RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
                     )
                 else:
                     logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)

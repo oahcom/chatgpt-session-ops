@@ -104,8 +104,7 @@ class TestReconciliationLeaseContention(ClientTestCase):
         client._harvest_wakeup = Mock()
         return client
 
-    def test_dispatch_skips_account_until_contention_backoff_expires(self):
-        client = self._gw_client()
+    def _dispatch_setup(self, client):
         executor = SimpleNamespace(submit=Mock())
         conn = MagicMock()
         conn.__enter__.return_value.execute.return_value.fetchall.return_value = [{"account_id": "acct1"}]
@@ -113,6 +112,11 @@ class TestReconciliationLeaseContention(ClientTestCase):
         client._reconciliation_metrics_snapshot = lambda: {}
         client._maybe_log_reconciliation_metrics = lambda _m: None
         client._connect, client._get_harvest_executor = (lambda: conn), (lambda: executor)
+        return executor
+
+    def test_dispatch_skips_account_until_contention_backoff_expires(self):
+        client = self._gw_client()
+        executor = self._dispatch_setup(client)
         client._reconciliation_lease_contention_backoff["acct1"] = (1, 10.5)
         for now, expected in ((10.0, 0), (10.6, 1)):
             with patch.object(re_eng.time, "monotonic", return_value=now):
@@ -136,7 +140,7 @@ class TestReconciliationLeaseContention(ClientTestCase):
         assert "acct1" not in client._reconciliation_lease_contention_backoff
         client._harvest_wakeup.set.assert_called_once_with()
 
-    def test_repeated_contention_caps_interval_and_stops_at_cumulative_deadline(self):
+    def test_repeated_contention_caps_interval_and_recovers_after_cooldown(self):
         client = self._gw_client()
         times = [100.0, 100.5, 101.5, 103.5, *[107.5 + 5 * i for i in range(11)], 160.0]
         delays = []
@@ -144,15 +148,22 @@ class TestReconciliationLeaseContention(ClientTestCase):
         with _apply_patches((re_eng, "AccountReconcileLease", {"new": _fake_lease_cls(False)}), (re_eng.time, "monotonic", {"side_effect": times})), self.assertLogs(level="ERROR") as captured:
             for now in times:
                 client._run_reconciliation_account("acct1")
-                if bk["acct1"][1] != float("inf"):
+                if bk["acct1"][0] > 0:
                     delays.append(bk["acct1"][1] - now)
-        attempts, next_retry_at, started_at = bk["acct1"]
-        assert attempts == len(times)
         assert 5.0 in delays and max(delays) <= 5.0
-        assert started_at == 100.0 and next_retry_at == float("inf")
+        assert bk["acct1"] == (0, 220.0, None)
         out = "\n".join(captured.output)
         assert "chatgpt_reconciliation_lease_contention_budget_exhausted" in out
-        assert "operator intervention required" in out
+        assert f"attempts={len(times)}" in out and "entering 60.0s cooldown" in out
+        executor = self._dispatch_setup(client)
+        for now, expected in ((219.9, 0), (220.0, 1)):
+            with patch.object(re_eng.time, "monotonic", return_value=now):
+                assert client._dispatch_due_reconciliations() == expected
+        executor.submit.assert_called_once_with(client._run_reconciliation_account, "acct1")
+        with patch.object(re_eng, "AccountReconcileLease", _fake_lease_cls(True)):
+            client._run_reconciliation_account("acct1")
+        assert "acct1" not in bk
+        client._harvest_wakeup.set.assert_called_once_with()
 
 
 class TestRemoteSendOutcomeUnknown(ClientTestCase):
