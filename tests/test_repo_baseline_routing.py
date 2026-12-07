@@ -390,9 +390,9 @@ class ShippedBaselineIronLawTests(unittest.TestCase):
             self.assertLess(len(path.read_text(encoding="utf-8").splitlines()), 1000)
 
         global_laws = (
-            "next-day `release/YYYY-MM-DD+1`",
-            "non-same-day `release/*` branch into `main`",
-            "`release/*` and A–I owner branches only with `sudo`/admin privileges",
+            "Never pre-create or use a next-day `release/YYYY-MM-DD+1` branch.",
+            "Never merge a non-same-day `release/*` branch into `main`, except to merge an older release branch with unresolved defects.",
+            "Create `release/*` and A–I owner branches only with `sudo`/admin privileges; never as ordinary `ubuntu`.",
         )
         repo_laws = (
             "严禁提前创建或使用次日 `release/YYYY-MM-DD+1` 分支",
