@@ -476,12 +476,43 @@ class JobQueueRecoveryMixin:
 
         dispatched = 0
         with self._connect() as conn:
+            submitting_rows = conn.execute(
+                """
+                SELECT DISTINCT COALESCE(NULLIF(j.resolved_account, ''), NULLIF(o.account, ''), NULLIF(j.requested_account, '')) AS acct
+                FROM chatgpt_jobs j
+                LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
+                WHERE j.status = 'running' AND j.phase = 'submitting'
+                """
+            ).fetchall()
+            submitting_accounts = {
+                r["acct"] for r in submitting_rows
+                if r["acct"] and r["acct"] != "auto"
+            }
             rows = conn.execute(
                 """
-                SELECT job_id
-                FROM chatgpt_jobs
-                WHERE status = 'queued'
-                ORDER BY created_at, job_id
+                SELECT j.job_id, j.requested_account, o.account AS owner_account
+                FROM chatgpt_jobs j
+                LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
+                WHERE j.status = 'queued'
+                  AND COALESCE(
+                        NULLIF(o.account, ''),
+                        CASE
+                            WHEN j.requested_account IS NOT NULL
+                             AND j.requested_account NOT IN ('', 'auto')
+                            THEN j.requested_account
+                            ELSE NULL
+                        END,
+                        ''
+                      ) NOT IN (
+                        SELECT DISTINCT COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, ''))
+                        FROM chatgpt_jobs s
+                        LEFT JOIN chatgpt_session_owners so ON so.conversation_id = s.conversation_id
+                        WHERE s.status = 'running'
+                          AND s.phase = 'submitting'
+                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) IS NOT NULL
+                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) NOT IN ('', 'auto')
+                      )
+                ORDER BY j.created_at, j.job_id
                 LIMIT 50
                 """
             ).fetchall()
@@ -491,11 +522,20 @@ class JobQueueRecoveryMixin:
                 break
 
             job_id = row["job_id"]
+            acct = row["owner_account"] or (
+                row["requested_account"]
+                if row["requested_account"] not in (None, "", "auto")
+                else None
+            )
+            if acct and acct in submitting_accounts:
+                continue
             with self._active_job_workers_lock:
                 if job_id in self._active_job_workers:
                     continue
 
             if self._dispatch_queued_work_item_job(job_id):
                 dispatched += 1
+                if acct:
+                    submitting_accounts.add(acct)
 
         return dispatched
