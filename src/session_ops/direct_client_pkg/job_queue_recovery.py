@@ -494,6 +494,24 @@ class JobQueueRecoveryMixin:
                 FROM chatgpt_jobs j
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
                 WHERE j.status = 'queued'
+                  AND COALESCE(
+                        o.account,
+                        CASE
+                            WHEN j.requested_account IS NOT NULL
+                             AND j.requested_account NOT IN ('', 'auto')
+                            THEN j.requested_account
+                            ELSE NULL
+                        END,
+                        ''
+                      ) NOT IN (
+                        SELECT DISTINCT COALESCE(s.resolved_account, so.account, s.requested_account)
+                        FROM chatgpt_jobs s
+                        LEFT JOIN chatgpt_session_owners so ON so.conversation_id = s.conversation_id
+                        WHERE s.status = 'running'
+                          AND s.phase = 'submitting'
+                          AND COALESCE(s.resolved_account, so.account, s.requested_account) IS NOT NULL
+                          AND COALESCE(s.resolved_account, so.account, s.requested_account) NOT IN ('', 'auto')
+                      )
                 ORDER BY j.created_at, j.job_id
                 LIMIT 50
                 """

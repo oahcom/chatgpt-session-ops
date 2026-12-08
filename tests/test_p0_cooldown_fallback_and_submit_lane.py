@@ -116,6 +116,7 @@ def test_harvest_clamp_orders_by_attempts_and_grants_probe_floor(tmp_path: Path)
 
 def test_dispatch_queued_jobs_enforces_per_account_submit_lane(tmp_path: Path):
     client = _make_client(tmp_path)
+    client.execution_mode = 'worker'
     try:
         now_ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         client._store_owner("conv-lane-1", "t1", "p1", "acct1")
@@ -135,5 +136,41 @@ def test_dispatch_queued_jobs_enforces_per_account_submit_lane(tmp_path: Path):
             dispatched = client._dispatch_queued_jobs()
             assert dispatched == 0
             mock_disp.assert_not_called()
+    finally:
+        client.stop()
+
+
+def test_dispatch_queued_jobs_does_not_starve_other_accounts_beyond_50_rows(tmp_path: Path):
+    client = _make_client(tmp_path)
+    client.execution_mode = 'worker'
+    try:
+        base_dt = datetime.now(timezone.utc)
+        client._store_owner("conv-busy", "t1", "p1", "acct1")
+        client._store_owner("conv-idle", "t1", "p1", "acct2")
+        with client._db_lock, client._connect() as conn:
+            t0 = base_dt.isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,status,phase,requested_account,resolved_account,conversation_id,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("cgj_busy_sub", "t1", "p1", "session.send", "running", "submitting", "auto", "acct1", "conv-busy", "idem-busy", t0),
+            )
+            for idx in range(55):
+                ts = (base_dt + timedelta(milliseconds=idx + 1)).isoformat().replace("+00:00", "Z")
+                conn.execute(
+                    "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,status,phase,requested_account,conversation_id,idempotency_key,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (f"cgj_q_busy_{idx}", "t1", "p1", "session.send", "queued", "queued", "auto", "conv-busy", f"idem-qb-{idx}", ts),
+                )
+            ts_idle = (base_dt + timedelta(seconds=10)).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,status,phase,requested_account,conversation_id,idempotency_key,created_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                ("cgj_q_idle", "t1", "p1", "session.send", "queued", "queued", "auto", "conv-idle", "idem-qi", ts_idle),
+            )
+        dispatched_ids = []
+        with patch.object(client, "_dispatch_queued_work_item_job", side_effect=lambda jid: dispatched_ids.append(jid) or True):
+            dispatched = client._dispatch_queued_jobs()
+            assert dispatched == 1
+            assert dispatched_ids == ["cgj_q_idle"]
     finally:
         client.stop()

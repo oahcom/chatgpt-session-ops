@@ -328,7 +328,7 @@ class HarvestMemoryMixin:
             max_seconds = 1800.0
         max_seconds = max(1.0, max_seconds)
         row_keys = row.keys() if hasattr(row, "keys") else ()
-        actual_attempts = int(row["harvest_attempts"] or 0)
+        actual_attempts = int(row["harvest_attempts"] or 0) if "harvest_attempts" in row_keys else 0
         rate_limit_deferrals = (
             int(row["rate_limit_deferrals"] or 0)
             if "rate_limit_deferrals" in row_keys else 0

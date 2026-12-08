@@ -216,8 +216,8 @@ class OperationRunnerMixin:
                         # For auto, rotate the candidate priority without
                         # changing the durable attempt identity or allowed set.
                         base_pool = active
+                        now_epoch = time.time()
                         if requested == "auto" and active:
-                            now_epoch = time.time()
                             non_cooled = [
                                 acct for acct in active
                                 if self._get_harvest_cooldown_until(acct) <= now_epoch
@@ -229,7 +229,7 @@ class OperationRunnerMixin:
                                     retryable=True,
                                 )
                             base_pool = non_cooled
-                        elif requested != "auto" and self._get_harvest_cooldown_until(requested) > time.time():
+                        elif requested != "auto" and self._get_harvest_cooldown_until(requested) > now_epoch:
                             raise SessionOpsError(
                                 "RESOURCE_EXHAUSTED",
                                 "requested account is rate limited and cooling down",
