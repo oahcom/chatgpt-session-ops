@@ -11,7 +11,7 @@ from src.session_ops.chatgpt_direct_client import (
     CHATGPT_SNAPSHOT_MAX_TOTAL_BYTES,
     CHATGPT_SNAPSHOT_TTL_DAYS,
 )
-from src.session_ops.direct_client_pkg.snapshot_sessions import logger as snapshot_logger
+from src.session_ops.direct_client_pkg.snapshot_session_storage import logger as snapshot_logger
 from tests.test_so_mcp_p2_speed import ClientTestCase
 
 
@@ -166,7 +166,7 @@ class TestSnapshotRetentionEviction(ClientTestCase):
         self.assertIn(fresh_conv, remaining)
 
         # Second call evicts 0 rows and emits no eviction info log
-        with patch("src.session_ops.direct_client_pkg.snapshot_sessions.logger.info") as mock_info:
+        with patch("src.session_ops.direct_client_pkg.snapshot_session_storage.logger.info") as mock_info:
             self.assertEqual(worker._evict_stale_snapshots(), 0)
             mock_info.assert_not_called()
 

@@ -122,6 +122,7 @@ src/session_ops/direct_client_pkg/lifecycle_runtime.py
 src/session_ops/direct_client_pkg/operation_runner.py
 src/session_ops/direct_client_pkg/reconciliation_engine.py
 src/session_ops/direct_client_pkg/session_create_reconciliation.py
+src/session_ops/direct_client_pkg/snapshot_session_storage.py
 src/session_ops/direct_client_pkg/snapshot_sessions.py
 src/session_ops/direct_client_pkg/work_item_intents_evidence.py
 src/session_ops/direct_client_pkg/work_item_submit.py
