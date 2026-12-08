@@ -18,7 +18,6 @@ import uuid
 import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from src.session_ops.github_event_normalizer import WebhookConflict
 from src.session_ops.authority import (
     AuthorityError,
     InvalidTransition,
@@ -50,6 +49,7 @@ from src.session_ops.events_store.transport_types import (
     _post_public_https,
     _KEY_CHECK_CONTEXT,
     CallbackEndpointError,
+    EventStoreConflictError,
     EventStoreError,
     assert_terminal_version_monotonic,
     MAX_EVENT_BYTES,
@@ -228,10 +228,17 @@ class _EventsGitHubBindingsMixin:
             "acknowledged_count": acknowledged,
             "idempotent_replay": False,
         }
-    def cleanup_expired(self, *, retention_seconds: int = 30 * 24 * 60 * 60) -> dict[str, int]:
+    def cleanup_expired(
+        self,
+        *,
+        retention_seconds: int = 30 * 24 * 60 * 60,
+        batch_limit: int = 1000,
+    ) -> dict[str, int]:
         """Expire subscriptions and prune terminal delivery history safely."""
         if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or not 86400 <= retention_seconds <= 365 * 24 * 60 * 60:
             raise ValueError("retention_seconds must be in 1..365 days")
+        if isinstance(batch_limit, bool) or not isinstance(batch_limit, int) or not 1 <= batch_limit <= 10000:
+            raise ValueError("batch_limit must be in 1..10000")
         now = int(self.clock())
         cutoff = now - retention_seconds
         with self._db() as db:
@@ -253,15 +260,28 @@ class _EventsGitHubBindingsMixin:
             # Delete old terminal fan-out rows first to satisfy the event FK.
             deleted_deliveries = db.execute(
                 """DELETE FROM event_deliveries
-                   WHERE status IN ('delivered','failed')
-                     AND event_id IN (SELECT event_id FROM event_outbox WHERE created_at<?)""",
-                (cutoff,),
+                   WHERE rowid IN (
+                       SELECT d.rowid
+                       FROM event_deliveries d
+                       JOIN event_outbox e ON e.event_id=d.event_id
+                       WHERE d.status IN ('delivered','failed')
+                         AND e.created_at<?
+                       ORDER BY e.created_at, d.event_id, d.subscription_id
+                       LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_events = db.execute(
-                """DELETE FROM event_outbox AS e
-                   WHERE e.created_at<?
-                     AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)""",
-                (cutoff,),
+                """DELETE FROM event_outbox
+                   WHERE event_id IN (
+                       SELECT e.event_id
+                       FROM event_outbox e
+                       WHERE e.created_at<?
+                         AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)
+                       ORDER BY e.created_at, e.event_id
+                       LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_subscriptions = db.execute(
                 """DELETE FROM event_subscriptions AS s
@@ -575,8 +595,13 @@ class _EventsGitHubBindingsMixin:
         with self._db() as db:
             rows = db.execute("SELECT work_item_id FROM github_work_item_pr_bindings WHERE repository_full_name=? AND pull_request_number=? ORDER BY work_item_id",
                               (repository_full_name, pull_request_number)).fetchall()
-        if len(rows) != 1:
-            raise ValueError("github_work_item_match_count:%d" % len(rows))
+        if len(rows) == 0:
+            raise ValueError("github_work_item_match_count:0")
+        if len(rows) > 1:
+            raise EventStoreConflictError(
+                "ambiguous_work_item",
+                "github_work_item_match_count:%d" % len(rows),
+            )
         return str(rows[0]["work_item_id"])
 
     def audit_github_webhook(self, delivery_id: str | None, event_name: str | None, outcome: str, reason: str) -> None:
@@ -600,17 +625,26 @@ class _EventsGitHubBindingsMixin:
             db.execute("BEGIN IMMEDIATE")
             owner_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'").fetchone()
             if owner_table is None:
-                raise WebhookConflict("WorkItem ownership authority is unavailable")
+                raise EventStoreConflictError(
+                    "ownership_conflict",
+                    "WorkItem ownership authority is unavailable",
+                )
             owners = db.execute("SELECT tenant_id,owner_principal_id FROM work_item_owners WHERE work_item_id=?", (work_item_id,)).fetchall()
             if len(owners) != 1:
-                raise WebhookConflict("WorkItem owner is missing or ambiguous")
+                raise EventStoreConflictError(
+                    "ownership_conflict",
+                    "WorkItem owner is missing or ambiguous",
+                )
             tenant_id, principal_id = owners[0]["tenant_id"], owners[0]["owner_principal_id"]
             existing = db.execute("SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?", (event_key,)).fetchone()
             expected = (event_id, tenant_id, principal_id, event_type, canonical)
             if existing is not None:
                 actual = tuple(existing[k] for k in ("event_id", "tenant_id", "principal_id", "name", "data_json"))
                 if actual != expected:
-                    raise WebhookConflict("github_event_integrity_conflict")
+                    raise EventStoreConflictError(
+                        "integrity_conflict",
+                        "github_event_integrity_conflict",
+                    )
             else:
                 db.execute("INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
                            (event_id, event_key, tenant_id, principal_id, event_type, canonical, now))

@@ -22,6 +22,7 @@ MEMORY_STDIO_ENV = "SO_MCP_MEMORY_STDIO"
 PRINCIPAL_DIRECTORY_ENV = "SO_MCP_PRINCIPAL_DIRECTORY"
 EVENTS_KEY_FILE_ENV = "SO_MCP_EVENTS_KEY_FILE"
 EVENTS_DB_ENV = "SO_MCP_EVENTS_DB"
+EVENTS_RETENTION_SECONDS_ENV = "SO_MCP_EVENTS_RETENTION_SECONDS"
 UVICORN_KEEP_ALIVE_ENV = "SO_MCP_UVICORN_KEEP_ALIVE_SEC"
 DEFAULT_UVICORN_KEEP_ALIVE_SEC = 75
 STATELESS_HTTP_ENV = "SO_MCP_STATELESS_HTTP"
@@ -343,6 +344,24 @@ def load_stateless_http() -> bool:
     )
 
 
+def load_events_retention_seconds() -> Optional[int]:
+    """Parse optional SO_MCP_EVENTS_RETENTION_SECONDS (1..365 days; unset -> None)."""
+    raw = os.environ.get(EVENTS_RETENTION_SECONDS_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(
+            EVENTS_RETENTION_SECONDS_ENV + " must be an integer"
+        ) from exc
+    if not 86400 <= value <= 365 * 24 * 60 * 60:
+        raise RuntimeError(
+            EVENTS_RETENTION_SECONDS_ENV + " must be between 86400 and 31536000"
+        )
+    return value
+
+
 def _validate_https_url(name: str, value: str, *, require_path: bool) -> str:
     """Validate an absolute HTTPS URL without silently rewriting its value."""
     try:
@@ -484,6 +503,10 @@ def load_config() -> dict[str, Any]:
     principal_directory = load_principal_directory()
     if principal_directory is not None:
         config["principal_directory"] = principal_directory
+
+    events_retention_seconds = load_events_retention_seconds()
+    if events_retention_seconds is not None:
+        config["events_retention_seconds"] = events_retention_seconds
 
     return config
 

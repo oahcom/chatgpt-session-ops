@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from typing import Any
 
+from src.session_ops.events_store.transport_types import EventStoreConflictError
 from src.session_ops.github_event_normalizer import (
     WebhookConflict,
     WebhookError,
@@ -12,8 +15,30 @@ from src.session_ops.github_event_normalizer import (
     verify_signature,
 )
 
+logger = logging.getLogger(__name__)
 MAX_GITHUB_WEBHOOK_BYTES = 256 * 1024
 SUPPORTED_EVENTS = {"check_suite", "check_run", "pull_request_review"}
+_SAFE_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]")
+_ALLOWED_CONFLICT_CATEGORIES = frozenset({
+    "ambiguous_work_item",
+    "ownership_conflict",
+    "integrity_conflict",
+})
+
+
+def _sanitize_log_token(value: Any, *, max_len: int = 64) -> str:
+    if not isinstance(value, str):
+        return "<missing>"
+    cleaned = _SAFE_LOG_TOKEN_RE.sub("_", value.strip())[:max_len]
+    return cleaned or "<missing>"
+
+
+def _classify_422_category(exc: Exception) -> str:
+    if isinstance(exc, (UnicodeError, json.JSONDecodeError)):
+        return "invalid_json"
+    if isinstance(exc, ValueError) and str(exc) == "github_work_item_match_count:0":
+        return "unbound_pull_request"
+    return "invalid_payload"
 
 
 class GitHubWebhookIngress:
@@ -35,6 +60,18 @@ class GitHubWebhookIngress:
             (b"cache-control", b"no-store"),
         ]})
         await send({"type": "http.response.body", "body": raw})
+
+    @staticmethod
+    def _log_rejected(
+        *, status: int, category: str, event_name: Any, delivery_id: Any
+    ) -> None:
+        logger.warning(
+            "github_webhook_rejected status=%d category=%s event_name=%s delivery_id=%s",
+            status,
+            category,
+            _sanitize_log_token(event_name),
+            _sanitize_log_token(delivery_id),
+        )
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("path") != self.path:
@@ -63,11 +100,23 @@ class GitHubWebhookIngress:
             # This is deliberately the first content-dependent operation.
             verify_signature(self.secret, bytes(body), headers.get("x-hub-signature-256", ""))
         except WebhookError as exc:
+            self._log_rejected(
+                status=401,
+                category="signature_rejected",
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", str(exc))
             await self._respond(send, 401, {"error": "signature_rejected"})
             return
         if not isinstance(event_name, str) or not event_name.strip():
             reason = "X-GitHub-Event is required"
+            self._log_rejected(
+                status=422,
+                category="missing_event_header",
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
             return
@@ -88,16 +137,37 @@ class GitHubWebhookIngress:
             self.events_store.audit_github_webhook(delivery_id, event_name, "ignored", exc.reason)
             await self._respond(send, 202, {"status": "ignored", "reason": exc.reason})
             return
-        except WebhookConflict as exc:
+        except (EventStoreConflictError, WebhookConflict) as exc:
             reason = str(exc)
+            raw_category = (
+                exc.category
+                if isinstance(exc, EventStoreConflictError)
+                else "ambiguous_work_item"
+            )
+            category = (
+                raw_category
+                if raw_category in _ALLOWED_CONFLICT_CATEGORIES
+                else "integrity_conflict"
+            )
+            self._log_rejected(
+                status=409,
+                category=category,
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 409, {"error": "webhook_rejected", "reason": reason[:160]})
             return
         except (WebhookError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
             reason = str(exc)
+            self._log_rejected(
+                status=422,
+                category=_classify_422_category(exc),
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
             self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
-            status = 409 if "integrity_conflict" in reason else 422
-            await self._respond(send, status, {"error": "webhook_rejected", "reason": reason[:160]})
+            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason[:160]})
             return
         self.events_store.audit_github_webhook(delivery_id, event_name, "accepted", "published" if created else "idempotent_replay")
         await self._respond(send, 202, {"status": "accepted" if created else "duplicate"})

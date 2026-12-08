@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from src.session_ops.events_store.transport_types import EventStoreConflictError
 from src.session_ops.github_webhook_ingress import GitHubWebhookIngress
 from src.session_ops.mcp_events import MCPEventsStore
 
@@ -108,11 +109,18 @@ class GitHubWebhookIngressTests(unittest.TestCase):
         self.assertEqual((status, body), (202, {"status": "duplicate"}))
 
     def test_409_integrity_conflict(self):
+        self.store.publish_github_event.side_effect = EventStoreConflictError(
+            "integrity_conflict", "github_event_integrity_conflict"
+        )
+        status, _ = self.request()
+        self.assertEqual(status, 409)
+
+    def test_plain_value_error_not_promoted_to_409(self):
         self.store.publish_github_event.side_effect = ValueError(
             "github_event_integrity_conflict"
         )
         status, _ = self.request()
-        self.assertEqual(status, 409)
+        self.assertEqual(status, 422)
 
 def _mock_ingress(resolve_ret="work-item-7", resolve_err=None):
     store = mock.Mock()
@@ -248,6 +256,93 @@ def test_sqlite_store_audits_rejected_and_conflict():
             ("del-owner-missing", "check_suite", "rejected", "WorkItem ownership authority is unavailable"),
             ("del-owner-row-missing", "check_suite", "rejected", "WorkItem owner is missing or ambiguous"),
         ]
+
+
+def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
+    secret_marker = b"super-secret-body-token-xyz"
+    raw_body = json.dumps({
+        "action": "completed",
+        "repository": {"full_name": "oahcom/ai-memory-adapter"},
+        "check_suite": {
+            "id": 101,
+            "head_sha": "a" * 40,
+            "conclusion": "success",
+            "pull_requests": [{"number": 7}],
+            "note": secret_marker.decode(),
+        },
+    }).encode()
+    bad_delivery = "del-1\r\nFAKE=1 " + ("x" * 80)
+    bad_event = "check_suite\nINJECT"
+
+    cases = [
+        ("unbound", 422, "unbound_pull_request", raw_body, "check_suite", bad_delivery, None, ValueError("github_work_item_match_count:0"), None),
+        ("missing_event", 422, "missing_event_header", raw_body, None, "del-miss", [], None, None),
+        ("bad_json", 422, "invalid_json", b"{not-json", "check_suite", "del-json", None, None, None),
+        ("bad_payload", 422, "invalid_payload", _payload({"repository": {"full_name": "o/r"}}), "check_suite", "del-bad", None, None, None),
+        ("ambiguous", 409, "ambiguous_work_item", raw_body, "check_suite", "del-amb", None, EventStoreConflictError("ambiguous_work_item", "github_work_item_match_count:2"), None),
+        ("ownership", 409, "ownership_conflict", raw_body, "check_suite", "del-own", None, None, EventStoreConflictError("ownership_conflict", "WorkItem owner is missing or ambiguous")),
+        ("integrity", 409, "integrity_conflict", raw_body, "check_suite", "del-int", None, None, EventStoreConflictError("integrity_conflict", "github_event_integrity_conflict")),
+    ]
+    for _name, expected_status, expected_cat, body, evt, delivery, hdrs, res_err, pub_err in cases:
+        caplog.clear()
+        store, ingress = _mock_ingress(resolve_err=res_err)
+        if pub_err is not None:
+            store.publish_github_event.side_effect = pub_err
+        with caplog.at_level("WARNING", logger="src.session_ops.github_webhook_ingress"):
+            status, _ = _post(ingress, event=evt, body=body, delivery=delivery, headers=hdrs)
+        assert status == expected_status
+        assert len(caplog.records) == 1
+        msg = caplog.records[0].getMessage()
+        assert f"status={expected_status}" in msg
+        assert f"category={expected_cat}" in msg
+        assert "\n" not in msg and "\r" not in msg
+        assert secret_marker.decode() not in msg
+        assert SECRET.decode() not in msg
+        if delivery == bad_delivery:
+            delivery_part = msg.split("delivery_id=", 1)[1]
+            assert len(delivery_part) == 64
+
+    # 401 signature rejection logs before audit and never leaks signature/secret.
+    caplog.clear()
+    store, ingress = _mock_ingress()
+    store.audit_github_webhook.side_effect = RuntimeError("db unavailable")
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/webhooks/github",
+        "headers": [
+            (b"x-github-event", bad_event.encode()),
+            (b"x-github-delivery", b"del-401"),
+            (b"x-hub-signature-256", b"sha256=" + b"f" * 64),
+        ],
+    }
+    async def receive():
+        return {"type": "http.request", "body": raw_body, "more_body": False}
+    async def send(_m):
+        pass
+    with caplog.at_level("WARNING", logger="src.session_ops.github_webhook_ingress"):
+        with pytest.raises(RuntimeError, match="db unavailable"):
+            asyncio.run(ingress(scope, receive, send))
+    assert len(caplog.records) == 1
+    msg = caplog.records[0].getMessage()
+    assert "status=401 category=signature_rejected" in msg
+    assert "event_name=check_suite_INJECT" in msg
+    assert "f" * 64 not in msg
+    assert secret_marker.decode() not in msg
+
+    # 202 ignored does not emit WARNING.
+    caplog.clear()
+    store, ingress = _mock_ingress()
+    with caplog.at_level("WARNING", logger="src.session_ops.github_webhook_ingress"):
+        status, _ = _post(ingress, event="issues", body=BODY)
+    assert status == 202
+    assert caplog.records == []
+
+
+def test_events_store_has_no_reverse_import_of_webhook_normalizer():
+    src_path = Path(__file__).resolve().parents[1] / "src" / "session_ops" / "events_store" / "github_bindings.py"
+    text = src_path.read_text(encoding="utf-8")
+    assert "github_event_normalizer" not in text
 
 
 if __name__ == "__main__":
