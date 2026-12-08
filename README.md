@@ -1,3 +1,8 @@
+> [!CAUTION]
+> **发布列车合入红线（所有维护者与 AI 编程代理必读）**：本仓 `main` 由 `cso-release-train`（每日 22:30 CST 两域自动审查与合入部署）独占锁定，**严禁手动解锁 `main` 或直接 `gh pr merge`**。
+> PR 仅需满足 `base=main`、必需 CI 全绿、无阻断标签、diff `<= 28,672` 字节（28 KB）且生产单文件 `< 1,000` 行，即自动登车合入。
+> 详见 GitHub Actions `Merge via Release Train Only (cso-release-train)` 检查提示。
+
 # chatgpt-session-ops
 
 > ChatGPT 会话操控与生命周期管理：API 直连投递 + PoW 绕过 + SSE 收割 + CDP 满员续接 + 匿名通道留存。
