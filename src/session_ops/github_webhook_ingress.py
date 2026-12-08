@@ -48,15 +48,19 @@ _ALLOWED_CONFLICT_CATEGORIES = frozenset({
 
 
 def _safe_log_delivery_id(value: Any) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         return "missing"
     return value if _DELIVERY_UUID_RE.fullmatch(value) else "invalid_delivery_id"
 
 
 def _safe_log_event_name(value: Any) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         return "missing"
     return value if value in KNOWN_GITHUB_EVENTS else "unrecognized_event"
+
+
+def _safe_audit_header(value: Any, sanitized: str) -> str | None:
+    return None if value is None or (isinstance(value, str) and not value.strip()) else sanitized
 
 
 def _classify_422_category(exc: Exception) -> str:
@@ -133,8 +137,8 @@ class GitHubWebhookIngress:
                 delivery_id=delivery_id,
             )
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "rejected",
                 str(exc),
             )
@@ -149,8 +153,8 @@ class GitHubWebhookIngress:
                 delivery_id=delivery_id,
             )
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "rejected",
                 reason,
             )
@@ -158,8 +162,8 @@ class GitHubWebhookIngress:
             return
         if event_name not in SUPPORTED_EVENTS:
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "ignored",
                 "unsupported_event",
             )
@@ -176,8 +180,8 @@ class GitHubWebhookIngress:
             created = self.events_store.publish_github_event(normalized)
         except WebhookIgnored as exc:
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "ignored",
                 exc.reason,
             )
@@ -202,8 +206,8 @@ class GitHubWebhookIngress:
                 delivery_id=delivery_id,
             )
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "rejected",
                 reason,
             )
@@ -218,16 +222,16 @@ class GitHubWebhookIngress:
                 delivery_id=delivery_id,
             )
             self.events_store.audit_github_webhook(
-                _safe_log_delivery_id(delivery_id),
-                _safe_log_event_name(event_name),
+                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
                 "rejected",
                 reason,
             )
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason[:160]})
             return
         self.events_store.audit_github_webhook(
-            _safe_log_delivery_id(delivery_id),
-            _safe_log_event_name(event_name),
+            _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
+            _safe_audit_header(event_name, _safe_log_event_name(event_name)),
             "accepted",
             "published" if created else "idempotent_replay",
         )
