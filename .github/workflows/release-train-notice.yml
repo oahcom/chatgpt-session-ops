@@ -1,0 +1,110 @@
+name: Release Train Notice
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: release-train-notice-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  release-train-notice:
+    name: Merge via Release Train Only (cso-release-train)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check PR diff budget and upsert sticky notice
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DIFF_LIMIT: "28672"
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+          limit = int(os.environ["DIFF_LIMIT"])
+          marker = "<!-- cso-release-train-notice -->"
+
+          diff_proc = subprocess.run(
+              ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff", f"repos/{repo}/pulls/{pr_number}"],
+              capture_output=True,
+          )
+          if diff_proc.returncode == 0:
+              diff_bytes = len(diff_proc.stdout)
+              if diff_bytes <= limit:
+                  size_line = f"- **PR Diff 体积**：`{diff_bytes}` / `{limit}` 字节（28 KB）— **符合自动登车上限**"
+              else:
+                  size_line = (
+                      f"- **PR Diff 体积**：`{diff_bytes}` / `{limit}` 字节（28 KB）— "
+                      "**超限，列车将自动标记 `train-needs-manual-split`，请先拆分 PR**"
+                  )
+          else:
+              size_line = f"- **PR Diff 体积**：暂无法获取（退出码 `{diff_proc.returncode}`），上限 `{limit}` 字节（28 KB）"
+
+          body = "\n".join([
+              marker,
+              "### 🚂 发布列车合入须知（`cso-release-train`）",
+              "",
+              "- **独占合入通道**：本仓 `main` 由 `cso-release-train`（每日 **22:30 CST** 自动运行，两域审查+合入部署）独占锁定，**严禁手动解锁 `main` 或直接执行 `gh pr merge`**。",
+              size_line,
+              "- **登车条件**：`base=main`、全部必需 CI 检查全绿、无 `train-needs-manual-split` 等阻断标签、PR diff `<= 28,672` 字节（28 KB），且修改的生产单文件严格 `< 1,000` 行。",
+          ])
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(body + "\n")
+
+          list_proc = subprocess.run(
+              ["gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues/{pr_number}/comments"],
+              capture_output=True,
+              text=True,
+          )
+          if list_proc.returncode != 0:
+              print(f"::notice::Skipping PR comment (unable to list comments: {list_proc.stderr.strip()})")
+              sys.exit(0)
+
+          existing_id = None
+          existing_body = None
+          try:
+              pages = json.loads(list_proc.stdout or "[]")
+          except json.JSONDecodeError:
+              pages = []
+          comments = [c for page in pages for c in (page if isinstance(page, list) else [])]
+          for item in comments:
+              if not isinstance(item, dict):
+                  continue
+              author = (item.get("user") or {}).get("login")
+              if author == "github-actions[bot]" and marker in str(item.get("body") or ""):
+                  existing_id = item.get("id")
+                  existing_body = item.get("body")
+                  break
+
+          if existing_id is not None and existing_body == body:
+              print("Sticky release-train notice is already up to date.")
+              sys.exit(0)
+
+          payload = json.dumps({"body": body})
+          if existing_id is not None:
+              cmd = ["gh", "api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "--input", "-"]
+          else:
+              cmd = ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr_number}/comments", "--input", "-"]
+
+          upsert = subprocess.run(cmd, input=payload, capture_output=True, text=True)
+          if upsert.returncode != 0:
+              print(f"::notice::Non-fatal: unable to upsert PR comment (e.g. fork PR): {upsert.stderr.strip()}")
+              sys.exit(0)
+          print("Upserted sticky release-train notice comment.")
+          PY
