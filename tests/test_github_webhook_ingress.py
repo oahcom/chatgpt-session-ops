@@ -305,15 +305,23 @@ def test_sqlite_audit_persists_only_sanitized_untrusted_headers():
 
         with sqlite3.connect(db_path) as conn:
             rows = conn.execute(
-                "SELECT delivery_id,event_name,outcome FROM github_webhook_audit ORDER BY created_at"
+                "SELECT delivery_id,event_name,outcome,reason FROM github_webhook_audit ORDER BY created_at"
             ).fetchall()
-        assert rows == [
+        assert [row[:3] for row in rows] == [
             ("invalid_delivery_id", "unrecognized_event", "rejected"),
             ("invalid_delivery_id", "check_suite", "rejected"),
         ]
+        assert rows[0][3] == "webhook signature mismatch"
+        assert rows[1][3].startswith("Expecting property name")
         serialized = repr(rows)
-        assert delivery_token not in serialized
-        assert event_token not in serialized
+        for token_marker in (delivery_token, event_token):
+            assert token_marker not in serialized
+        assert all(
+            token_marker not in str(value)
+            for row in rows
+            for value in row
+            for token_marker in (delivery_token, event_token)
+        )
 
 
 def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
