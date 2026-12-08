@@ -172,29 +172,7 @@ class _EventsDeliveryWakeupMixin:
             validate_conversation_id(session_id)
         except (TypeError, ValueError):
             return None
-        root = Path(__file__).resolve().parents[2]
-        script = root / "scripts" / "chatgpt_send.py"
-        command = [sys.executable, str(script), "--account", hop["account"], "--tail", session_id]
-        try:
-            completed = runner(command, cwd=str(root), text=True, capture_output=True,
-                               timeout=90, check=False)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if completed.returncode != 0:
-            return None
-        output = completed.stdout or ""
-        if isinstance(output, bytes):
-            output = output.decode("utf-8", "replace")
-        decoder = json.JSONDecoder()
-        candidate = None
-        for match in re.finditer(r"\{", output):
-            try:
-                value, _end = decoder.raw_decode(output[match.start():])
-            except (ValueError, json.JSONDecodeError):
-                continue
-            if isinstance(value, dict) and set(value) == wakeup.RECEIPT_FIELDS:
-                candidate = value
-                break
+        candidate = self._extract_wakeup_tail_candidate(hop, session_id, wakeup=wakeup, runner=runner)
         if candidate is None:
             return None
         try:
@@ -231,6 +209,33 @@ class _EventsDeliveryWakeupMixin:
                 db.execute("UPDATE event_deliveries SET status='delivered',last_status=200,next_attempt_at=0,lease_until=NULL,lease_token=NULL WHERE event_id=? AND subscription_id=?", (inflight["event_id"], inflight["subscription_id"]))
             db.commit()
         return dict(receipt)
+
+    @staticmethod
+    def _extract_wakeup_tail_candidate(
+        hop: Mapping[str, Any], session_id: str, *, wakeup: Any, runner=subprocess.run
+    ) -> dict[str, Any] | None:
+        root = Path(__file__).resolve().parents[2]
+        script = root / "scripts" / "chatgpt_send.py"
+        command = [sys.executable, str(script), "--account", hop["account"], "--tail", session_id]
+        try:
+            completed = runner(command, cwd=str(root), text=True, capture_output=True,
+                               timeout=90, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0:
+            return None
+        output = completed.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", "replace")
+        decoder = json.JSONDecoder()
+        for match in re.finditer(r"\{", output):
+            try:
+                value, _end = decoder.raw_decode(output[match.start():])
+            except (ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(value, dict) and set(value) == wakeup.RECEIPT_FIELDS:
+                return value
+        return None
 
     def _deliver_session_wakeup(
         self, row: Mapping[str, Any], event_data: Mapping[str, Any]
@@ -460,9 +465,11 @@ class _EventsDeliveryWakeupMixin:
             if hop["dispatch_state"] == "DISPATCHING":
                 db.execute("UPDATE so_wakeup_hops SET dispatch_state='OUTCOME_UNKNOWN', updated_at=? WHERE hop_id=?", (now, hop_id))
                 db.execute("UPDATE session_wakeup_inflight SET state='uncertain', updated_at=? WHERE wakeup_id=?", (now, wakeup_id))
+                db.commit()
                 return False
             if int(hop["attempt_count"]) >= wakeup.MAX_ATTEMPTS:
                 db.execute("UPDATE so_wakeup_hops SET dispatch_state='FAILED_FINAL', updated_at=? WHERE hop_id=?", (now, hop_id))
+                db.commit()
                 return False
             if self._is_wakeup_quota_blocked(db, work_item_id, hop_id):
                 self._defer_wakeup_hop(db, row, created_new_hop=created_new_hop, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id, now=now)
@@ -633,17 +640,23 @@ class _EventsDeliveryWakeupMixin:
             raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
         now = int(self.clock())
+        claimed = self._claim_pending_deliveries(now, limit)
+        delivered = 0
+        for row in claimed:
+            event_data = json.loads(row["data_json"])
+            if row["target_kind"] == "session":
+                if self._deliver_session_wakeup(row, event_data):
+                    delivered += 1
+                continue
+            status, should_finalize = self._send_webhook_callback(row, event_data, authorize=authorize)
+            if should_finalize and self._finalize_webhook_delivery(row, status):
+                delivered += 1
+        return delivered
+
+    def _claim_pending_deliveries(self, now: int, limit: int) -> list[dict[str, Any]]:
         claimed: list[dict[str, Any]] = []
         with self._db() as db:
             db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
-                       last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='sending' AND lease_until<=?""",
-                (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
-            )
             db.execute(
                 """UPDATE event_deliveries
                    SET status='failed', last_status=599,
@@ -729,118 +742,98 @@ class _EventsDeliveryWakeupMixin:
                     item["attempts"] = attempts
                     item["lease_token"] = token
                     claimed.append(item)
+        return claimed
 
-        delivered = 0
-        for row in claimed:
-            event_data = json.loads(row["data_json"])
-            if row["target_kind"] == "session":
-                if self._deliver_session_wakeup(row, event_data):
-                    delivered += 1
-                continue
-
-            status = 599
-            # The ChatGPT-provided callback URL routes this event to the
-            # subscribed Work chat. Payload fields are data, never routing.
-            event = {
-                "eventId": row["event_id"], "name": row["name"],
-                "timestamp": datetime.fromtimestamp(row["created_at"], timezone.utc).isoformat().replace("+00:00", "Z"),
-                "data": event_data, "cursor": None,
-            }
-            body = _canonical_json(event).encode("utf-8")
-            if len(body) > MAX_EVENT_BYTES:
-                status = 413
-            else:
-                try:
-                    if authorize is not None and authorize(
-                        tenant_id=row["tenant_id"], principal_id=row["principal_id"],
-                        event_name=row["name"],
-                        job_id=event["data"].get("job_id"),
-                        work_item_id=event["data"].get("work_item_id"),
-                        event_data=event["data"],
-                    ) is not True:
-                        raise PermissionError("event resource is no longer accessible")
-                    current_time = int(self.clock())
-                    with self._db() as db:
-                        # Validate and renew in one conditional write. A
-                        # SELECT followed by UPDATE leaves a race where a
-                        # second worker can reclaim the expired lease between
-                        # those statements while this worker still proceeds
-                        # to external callback I/O using its stale snapshot.
-                        renewed = db.execute(
-                            """UPDATE event_deliveries SET lease_until=?
-                               WHERE event_id=? AND subscription_id=? AND generation=?
-                                 AND status='sending' AND lease_token=? AND lease_until>?
-                                 AND EXISTS (
-                                     SELECT 1 FROM event_subscriptions s
-                                      WHERE s.id=event_deliveries.subscription_id
-                                        AND s.active=1 AND s.generation=event_deliveries.generation
-                                        AND (s.expires_at IS NULL OR s.expires_at>?)
-                                 )""",
-                            (current_time + DELIVERY_LEASE_SECONDS, row["event_id"],
-                             row["subscription_id"], row["generation"], row["lease_token"],
-                             current_time, current_time),
-                        )
-                        valid = renewed.rowcount == 1
-                    if not valid:
-                        # If this exact lease is still ours but the subscription
-                        # expired during authorization, terminalize it. A lease
-                        # stolen or invalidated by another lifecycle is untouched.
-                        with self._db() as db:
-                            db.execute(
-                                """UPDATE event_deliveries SET status='failed', last_status=410,
-                                          lease_until=NULL, lease_token=NULL
-                                   WHERE event_id=? AND subscription_id=? AND generation=?
-                                     AND status='sending' AND lease_token=?
-                                     AND EXISTS (SELECT 1 FROM event_subscriptions s
-                                                 WHERE s.id=? AND s.active=1
-                                                   AND s.generation=? AND s.expires_at<=?)""",
-                                (row["event_id"], row["subscription_id"], row["generation"],
-                                 row["lease_token"], row["subscription_id"], row["generation"], current_time),
-                            )
-                        continue
-                    try:
-                        secret = self._decrypt_secret(row["subscription_id"], row["secret_enc"])
-                        previous = None
-                        if row["secret_prev_enc"] is not None and row["secret_prev_until"] is not None and row["secret_prev_until"] > current_time:
-                            previous = self._decrypt_secret(row["subscription_id"], row["secret_prev_enc"])
-                    except (InvalidTag, ValueError, UnicodeDecodeError):
-                        self._increment_metric("secret_decryption_failures")
-                        raise
-                    headers = _signed_headers(row["subscription_id"], secret, row["event_id"], body, previous_secret=previous)
-                    status, _ = self._post_with_metrics(row["callback_url"], body, headers)
-                except PermissionError:
-                    status = 403
-                except Exception:
-                    status = 599
-
-            retryable = status not in (403, 410, 413) and (status == 599 or status in (408, 429) or status >= 500)
-            attempts = int(row["attempts"])
-            state = "delivered" if 200 <= status < 300 else (
-                "pending" if retryable and attempts < MAX_DELIVERY_ATTEMPTS else "failed"
+    def _renew_webhook_lease_or_expire(self, row: Mapping[str, Any], current_time: int) -> bool:
+        with self._db() as db:
+            renewed = db.execute(
+                "UPDATE event_deliveries SET lease_until=? "
+                "WHERE event_id=? AND subscription_id=? AND generation=? "
+                "AND status='sending' AND lease_token=? AND lease_until>? "
+                "AND EXISTS (SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id "
+                "AND s.active=1 AND s.generation=event_deliveries.generation "
+                "AND (s.expires_at IS NULL OR s.expires_at>?))",
+                (current_time + DELIVERY_LEASE_SECONDS, row["event_id"],
+                 row["subscription_id"], row["generation"], row["lease_token"],
+                 current_time, current_time),
             )
-            failure_time = int(self.clock())
-            next_attempt = failure_time + min(3600, 2 ** attempts) if state == "pending" else 0
-            with self._db() as db:
-                updated = db.execute(
-                    """UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?,
-                              lease_until=NULL, lease_token=NULL
-                       WHERE event_id=? AND subscription_id=? AND generation=?
-                         AND status='sending' AND lease_token=?""",
-                    (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
+            if renewed.rowcount == 1:
+                return True
+        with self._db() as db:
+            db.execute(
+                "UPDATE event_deliveries SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL "
+                "WHERE event_id=? AND subscription_id=? AND generation=? AND status='sending' AND lease_token=? "
+                "AND EXISTS (SELECT 1 FROM event_subscriptions s WHERE s.id=? AND s.active=1 "
+                "AND s.generation=? AND s.expires_at<=?)",
+                (row["event_id"], row["subscription_id"], row["generation"],
+                 row["lease_token"], row["subscription_id"], row["generation"], current_time),
+            )
+        return False
+
+    def _decrypt_webhook_secrets(self, row: Mapping[str, Any], current_time: int) -> tuple[str, str | None]:
+        try:
+            secret = self._decrypt_secret(row["subscription_id"], row["secret_enc"])
+            previous = None
+            if row["secret_prev_enc"] is not None and row["secret_prev_until"] is not None and row["secret_prev_until"] > current_time:
+                previous = self._decrypt_secret(row["subscription_id"], row["secret_prev_enc"])
+            return secret, previous
+        except (InvalidTag, ValueError, UnicodeDecodeError):
+            self._increment_metric("secret_decryption_failures")
+            raise
+
+    def _send_webhook_callback(
+        self, row: Mapping[str, Any], event_data: Mapping[str, Any], *, authorize: Any
+    ) -> tuple[int, bool]:
+        event = {
+            "eventId": row["event_id"], "name": row["name"],
+            "timestamp": datetime.fromtimestamp(row["created_at"], timezone.utc).isoformat().replace("+00:00", "Z"),
+            "data": event_data, "cursor": None,
+        }
+        body = _canonical_json(event).encode("utf-8")
+        if len(body) > MAX_EVENT_BYTES:
+            return 413, True
+        try:
+            if authorize is not None and authorize(
+                tenant_id=row["tenant_id"], principal_id=row["principal_id"], event_name=row["name"],
+                job_id=event["data"].get("job_id"), work_item_id=event["data"].get("work_item_id"),
+                event_data=event["data"],
+            ) is not True:
+                raise PermissionError("event resource is no longer accessible")
+            current_time = int(self.clock())
+            if not self._renew_webhook_lease_or_expire(row, current_time):
+                return 599, False
+            secret, previous = self._decrypt_webhook_secrets(row, current_time)
+            headers = _signed_headers(row["subscription_id"], secret, row["event_id"], body, previous_secret=previous)
+            status, _ = self._post_with_metrics(row["callback_url"], body, headers)
+            return status, True
+        except PermissionError:
+            return 403, True
+        except Exception:
+            return 599, True
+
+    def _finalize_webhook_delivery(self, row: Mapping[str, Any], status: int) -> bool:
+        retryable = status not in (403, 410, 413) and (status == 599 or status in (408, 429) or status >= 500)
+        attempts = int(row["attempts"])
+        state = "delivered" if 200 <= status < 300 else (
+            "pending" if retryable and attempts < MAX_DELIVERY_ATTEMPTS else "failed"
+        )
+        failure_time = int(self.clock())
+        next_attempt = failure_time + min(3600, 2 ** attempts) if state == "pending" else 0
+        with self._db() as db:
+            updated = db.execute(
+                "UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?, lease_until=NULL, lease_token=NULL "
+                "WHERE event_id=? AND subscription_id=? AND generation=? AND status='sending' AND lease_token=?",
+                (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
+            )
+            if status == 410 and updated.rowcount == 1:
+                invalidated = db.execute(
+                    "UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id=? AND active=1 AND generation=?",
+                    (row["subscription_id"], row["generation"]),
                 )
-                if status == 410 and updated.rowcount == 1:
-                    invalidated = db.execute(
-                        """UPDATE event_subscriptions SET active=0, generation=generation+1
-                           WHERE id=? AND active=1 AND generation=?""",
+                if invalidated.rowcount == 1:
+                    db.execute(
+                        "UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410, lease_until=NULL, lease_token=NULL "
+                        "WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')",
                         (row["subscription_id"], row["generation"]),
                     )
-                    if invalidated.rowcount == 1:
-                        db.execute(
-                            """UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410,
-                                      lease_until=NULL, lease_token=NULL
-                               WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')""",
-                            (row["subscription_id"], row["generation"]),
-                        )
-            if state == "delivered":
-                delivered += 1
-        return delivered
+        return state == "delivered"

@@ -610,6 +610,35 @@ class SessionDeliveryTests(unittest.TestCase):
             with self.assertRaisesRegex(sqlite3.IntegrityError, "identity/checkpoint"):
                 db.execute("UPDATE so_wakeup_hops SET work_item_id='wi-replaced' WHERE hop_id=?", (hop["hop_id"],))
 
+    def test_expired_sending_lease_preserves_inflight_session_states_without_replay(self):
+        self.subscription_id = self._subscribe()
+        for inflight_state in ("sending", "uncertain", "accepted"):
+            with self.subTest(inflight_state=inflight_state):
+                ev_id = f"evt-expired-{inflight_state}"
+                self._event(ev_id, f"wi-expired-{inflight_state}")
+                with self.store._db() as db:
+                    db.execute(
+                        "UPDATE event_deliveries SET status='sending', attempts=1, lease_until=?, lease_token='tok-keep' "
+                        "WHERE event_id=? AND subscription_id=?",
+                        (self.now[0] - 10, ev_id, self.subscription_id),
+                    )
+                    db.execute(
+                        "INSERT INTO session_wakeup_inflight (event_id, subscription_id, wakeup_id, state, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        (ev_id, self.subscription_id, f"wk-{inflight_state}", inflight_state, self.now[0] - 20, self.now[0] - 10),
+                    )
+                calls = []
+                with patch.object(wakeup, "send_session_wakeup", self._fake_success(calls)):
+                    self.store._deliver_pending_locked()
+                self.assertEqual(calls, [])
+                with self.store._db() as db:
+                    row = db.execute(
+                        "SELECT status, lease_token FROM event_deliveries WHERE event_id=? AND subscription_id=?",
+                        (ev_id, self.subscription_id),
+                    ).fetchone()
+                self.assertEqual(row["status"], "sending")
+                self.assertEqual(row["lease_token"], "tok-keep")
+
 
 if __name__ == "__main__":
     unittest.main()
