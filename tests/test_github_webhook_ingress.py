@@ -92,7 +92,7 @@ class GitHubWebhookIngressTests(unittest.TestCase):
         )
         self.store.publish_github_event.assert_not_called()
         self.store.audit_github_webhook.assert_called_once_with(
-            "delivery-1", "issues", "ignored", "unsupported_event"
+            "invalid_delivery_id", "issues", "ignored", "unsupported_event"
         )
 
     def test_202_accepted(self):
@@ -178,7 +178,7 @@ def test_202_ignored_webhooks(event_name, raw_body, reason):
     status, body = _post(ingress, event=event_name, body=raw_body)
     assert (status, body) == (202, {"status": "ignored", "reason": reason})
     store.publish_github_event.assert_not_called()
-    store.audit_github_webhook.assert_called_once_with("delivery-1", event_name, "ignored", reason)
+    store.audit_github_webhook.assert_called_once_with("invalid_delivery_id", event_name, "ignored", reason)
 
 
 def test_409_ambiguous_work_item_match_count():
@@ -187,7 +187,7 @@ def test_409_ambiguous_work_item_match_count():
     assert status == 409
     assert body["error"] == "webhook_rejected"
     store.audit_github_webhook.assert_called_once_with(
-        "delivery-1", "check_suite", "rejected", "github_work_item_match_count:2"
+        "invalid_delivery_id", "check_suite", "rejected", "github_work_item_match_count:2"
     )
 
 
@@ -251,11 +251,69 @@ def test_sqlite_store_audits_rejected_and_conflict():
         with sqlite3.connect(db_path) as conn:
             rows = conn.execute("SELECT delivery_id, event_name, outcome, reason FROM github_webhook_audit ORDER BY created_at").fetchall()
         assert rows == [
-            ("del-unbound", "check_suite", "rejected", "github_work_item_match_count:0"),
-            ("del-conflict", "check_suite", "rejected", "github_work_item_match_count:2"),
-            ("del-owner-missing", "check_suite", "rejected", "WorkItem ownership authority is unavailable"),
-            ("del-owner-row-missing", "check_suite", "rejected", "WorkItem owner is missing or ambiguous"),
+            ("invalid_delivery_id", "check_suite", "rejected", "github_work_item_match_count:0"),
+            ("invalid_delivery_id", "check_suite", "rejected", "github_work_item_match_count:2"),
+            ("invalid_delivery_id", "check_suite", "rejected", "WorkItem ownership authority is unavailable"),
+            ("invalid_delivery_id", "check_suite", "rejected", "WorkItem owner is missing or ambiguous"),
         ]
+
+
+def test_sqlite_audit_persists_only_sanitized_untrusted_headers():
+    delivery_token = "ghs_token_style_delivery_sqlite_secret_123"
+    event_token = "ghs_token_style_event_sqlite_secret_456"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db_path = Path(tmpdir) / "audit-sanitization.sqlite3"
+        store = MCPEventsStore(str(db_path), encryption_key=b"k" * 32)
+        ingress = GitHubWebhookIngress(store, SECRET)
+
+        async def send_request(*, event, delivery, signature):
+            scope = {"type": "http", "method": "POST", "path": "/webhooks/github", "headers": [
+                (b"x-github-event", event.encode()),
+                (b"x-github-delivery", delivery.encode()),
+                (b"x-hub-signature-256", signature.encode()),
+            ]}
+            sent = []
+            async def receive():
+                return {"type": "http.request", "body": BODY, "more_body": False}
+            async def send(message):
+                sent.append(message)
+            await ingress(scope, receive, send)
+            return next(m["status"] for m in sent if m["type"] == "http.response.start")
+
+        # 401: both untrusted header values are token-like and must be masked.
+        assert asyncio.run(send_request(
+            event=event_token, delivery=delivery_token, signature="sha256=" + "f" * 64,
+        )) == 401
+
+        # 422: recognized event reaches payload validation; delivery remains masked.
+        invalid_body = b"{not-json"
+        signature_422 = "sha256=" + hmac.new(SECRET, invalid_body, hashlib.sha256).hexdigest()
+        async def send_422():
+            scope = {"type": "http", "method": "POST", "path": "/webhooks/github", "headers": [
+                (b"x-github-event", b"check_suite"),
+                (b"x-github-delivery", delivery_token.encode()),
+                (b"x-hub-signature-256", signature_422.encode()),
+            ]}
+            sent = []
+            async def receive():
+                return {"type": "http.request", "body": invalid_body, "more_body": False}
+            async def send(message):
+                sent.append(message)
+            await ingress(scope, receive, send)
+            return next(m["status"] for m in sent if m["type"] == "http.response.start")
+        assert asyncio.run(send_422()) == 422
+
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT delivery_id,event_name,outcome FROM github_webhook_audit ORDER BY created_at"
+            ).fetchall()
+        assert rows == [
+            ("invalid_delivery_id", "unrecognized_event", "rejected"),
+            ("invalid_delivery_id", "check_suite", "rejected"),
+        ]
+        serialized = repr(rows)
+        assert delivery_token not in serialized
+        assert event_token not in serialized
 
 
 def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
@@ -358,8 +416,22 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
             {"status": "ignored", "reason": "unsupported_event"},
         )
         store.publish_github_event.assert_not_called()
+        expected_event_name = (
+            event_name
+            if event_name in {
+                "deployment_protection_rule",
+                "deployment_review",
+                "custom_property_values",
+                "projects_v2_item",
+                "projects_v2_status_update",
+            }
+            else "unrecognized_event"
+        )
         store.audit_github_webhook.assert_called_once_with(
-            bad_delivery, event_name, "ignored", "unsupported_event"
+            "invalid_delivery_id",
+            expected_event_name,
+            "ignored",
+            "unsupported_event",
         )
         assert caplog.records == []
         assert bad_delivery not in " ".join(r.getMessage() for r in caplog.records)
