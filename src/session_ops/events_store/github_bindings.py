@@ -242,19 +242,31 @@ class _EventsGitHubBindingsMixin:
         now = int(self.clock())
         cutoff = now - retention_seconds
         with self._db() as db:
+            # Serialize the candidate read with subscription renewals. A renewal
+            # committed before this lock is acquired must never be expired here.
+            db.execute("BEGIN IMMEDIATE")
             expired = db.execute(
-                "SELECT id FROM event_subscriptions WHERE active=1 AND expires_at IS NOT NULL AND expires_at<=?",
-                (now,),
+                "SELECT id FROM event_subscriptions "
+                "WHERE active=1 AND expires_at IS NOT NULL AND expires_at<=? "
+                "ORDER BY expires_at, id LIMIT ?",
+                (now, batch_limit),
             ).fetchall()
-            expired_ids = [row["id"] for row in expired]
+            candidate_ids = [row["id"] for row in expired]
+            expired_ids: list[str] = []
+            for subscription_id in candidate_ids:
+                changed = db.execute(
+                    "UPDATE event_subscriptions "
+                    "SET active=0, generation=generation+1 "
+                    "WHERE id=? AND active=1 AND expires_at IS NOT NULL AND expires_at<=?",
+                    (subscription_id, now),
+                ).rowcount
+                if changed:
+                    expired_ids.append(subscription_id)
             if expired_ids:
                 placeholders = ",".join("?" for _ in expired_ids)
                 db.execute(
-                    f"UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id IN ({placeholders})",
-                    expired_ids,
-                )
-                db.execute(
-                    f"UPDATE event_deliveries SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL WHERE subscription_id IN ({placeholders}) AND status IN ('pending','sending')",
+                    f"UPDATE event_deliveries SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL "
+                    f"WHERE subscription_id IN ({placeholders}) AND status IN ('pending','sending')",
                     expired_ids,
                 )
             # Delete old terminal fan-out rows first to satisfy the event FK.

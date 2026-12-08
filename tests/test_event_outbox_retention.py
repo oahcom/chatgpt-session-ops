@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -145,6 +146,68 @@ class EventOutboxRetentionTests(unittest.TestCase):
             {("evt_pending", "pending"), ("evt_sending", "sending")},
         )
         self.assertEqual(len(active_subs), 1)
+
+    def test_concurrent_subscription_renewal_is_not_expired_or_failed(self) -> None:
+        expires_at = int(self.now[0]) - 1
+        with self.store._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "INSERT INTO event_subscriptions("
+                "id,tenant_id,principal_id,name,arguments_json,callback_url,secret_enc,expires_at,active,generation,created_at"
+                ") VALUES(?,?,?,?,?,?,?,?,1,1,?)",
+                (
+                    "sub_renewed", "tenant-a", "issuer:user-a", "chatgpt.job.completed",
+                    "{}", "https://events.example.test/renewed",
+                    self.store._encrypt_secret("sub_renewed", "whsec_" + "R" * 32),
+                    expires_at, int(self.now[0]),
+                ),
+            )
+            _insert_outbox(db, "evt_renewed", int(self.now[0]) - 10)
+            db.execute(
+                "INSERT INTO event_deliveries(event_id,subscription_id,status,generation) "
+                "VALUES('evt_renewed','sub_renewed','pending',1)"
+            )
+
+        # Hold the SQLite writer lock while cleanup starts. Commit a renewal
+        # before releasing it; cleanup must then observe the renewed expiry.
+        renewal_conn = sqlite3.connect(self.db_path, timeout=10.0)
+        renewal_conn.execute("BEGIN IMMEDIATE")
+        started = threading.Event()
+        results: list[dict[str, int]] = []
+        errors: list[BaseException] = []
+
+        def run_cleanup() -> None:
+            started.set()
+            try:
+                results.append(self.store.cleanup_expired())
+            except BaseException as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=run_cleanup)
+        worker.start()
+        self.assertTrue(started.wait(2))
+        renewal_conn.execute(
+            "UPDATE event_subscriptions SET expires_at=?, active=1 WHERE id='sub_renewed'",
+            (int(self.now[0]) + 86400,),
+        )
+        renewal_conn.commit()
+        renewal_conn.close()
+        worker.join(10)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["expired_subscriptions"], 0)
+
+        with sqlite3.connect(self.db_path) as conn:
+            subscription = conn.execute(
+                "SELECT active, expires_at FROM event_subscriptions WHERE id='sub_renewed'"
+            ).fetchone()
+            delivery = conn.execute(
+                "SELECT status, lease_until, lease_token FROM event_deliveries "
+                "WHERE event_id='evt_renewed' AND subscription_id='sub_renewed'"
+            ).fetchone()
+        self.assertEqual(subscription, (1, int(self.now[0]) + 86400))
+        self.assertEqual(delivery, ("pending", None, None))
 
     def test_dispatcher_retention_forwarding_and_info_logging(self) -> None:
         with self.assertRaises(ValueError):
