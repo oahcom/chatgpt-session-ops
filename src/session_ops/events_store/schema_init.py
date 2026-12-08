@@ -428,6 +428,10 @@ class _EventsSchemaInitMixin:
                 "ON event_outbox(name, event_id)"
             )
             db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_outbox_created_at "
+                "ON event_outbox(created_at)"
+            )
+            db.execute(
                 "CREATE TRIGGER IF NOT EXISTS trg_event_outbox_event_key_required "
                 "BEFORE INSERT ON event_outbox WHEN NEW.event_key IS NULL OR NEW.event_key='' "
                 "BEGIN SELECT RAISE(ABORT, 'event_outbox.event_key is required'); END"

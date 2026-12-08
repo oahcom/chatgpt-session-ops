@@ -228,10 +228,17 @@ class _EventsGitHubBindingsMixin:
             "acknowledged_count": acknowledged,
             "idempotent_replay": False,
         }
-    def cleanup_expired(self, *, retention_seconds: int = 30 * 24 * 60 * 60) -> dict[str, int]:
+    def cleanup_expired(
+        self,
+        *,
+        retention_seconds: int = 30 * 24 * 60 * 60,
+        batch_limit: int = 1000,
+    ) -> dict[str, int]:
         """Expire subscriptions and prune terminal delivery history safely."""
         if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or not 86400 <= retention_seconds <= 365 * 24 * 60 * 60:
             raise ValueError("retention_seconds must be in 1..365 days")
+        if isinstance(batch_limit, bool) or not isinstance(batch_limit, int) or not 1 <= batch_limit <= 10000:
+            raise ValueError("batch_limit must be in 1..10000")
         now = int(self.clock())
         cutoff = now - retention_seconds
         with self._db() as db:
@@ -253,15 +260,28 @@ class _EventsGitHubBindingsMixin:
             # Delete old terminal fan-out rows first to satisfy the event FK.
             deleted_deliveries = db.execute(
                 """DELETE FROM event_deliveries
-                   WHERE status IN ('delivered','failed')
-                     AND event_id IN (SELECT event_id FROM event_outbox WHERE created_at<?)""",
-                (cutoff,),
+                   WHERE rowid IN (
+                       SELECT d.rowid
+                       FROM event_deliveries d
+                       JOIN event_outbox e ON e.event_id=d.event_id
+                       WHERE d.status IN ('delivered','failed')
+                         AND e.created_at<?
+                       ORDER BY e.created_at, d.event_id, d.subscription_id
+                       LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_events = db.execute(
-                """DELETE FROM event_outbox AS e
-                   WHERE e.created_at<?
-                     AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)""",
-                (cutoff,),
+                """DELETE FROM event_outbox
+                   WHERE event_id IN (
+                       SELECT e.event_id
+                       FROM event_outbox e
+                       WHERE e.created_at<?
+                         AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)
+                       ORDER BY e.created_at, e.event_id
+                       LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_subscriptions = db.execute(
                 """DELETE FROM event_subscriptions AS s
