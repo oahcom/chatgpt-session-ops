@@ -19,17 +19,20 @@ logger = logging.getLogger(__name__)
 MAX_GITHUB_WEBHOOK_BYTES = 256 * 1024
 SUPPORTED_EVENTS = {"check_suite", "check_run", "pull_request_review"}
 KNOWN_GITHUB_EVENTS = frozenset({
-    "branch_protection_rule", "check_run", "check_suite", "commit_comment",
-    "create", "delete", "deployment", "deployment_status", "discussion",
-    "discussion_comment", "fork", "gollum", "installation",
+    "branch_protection_rule", "check_run", "check_suite", "code_scanning_alert",
+    "commit_comment", "create", "delete", "dependabot_alert", "deploy_key",
+    "deployment", "deployment_status", "discussion", "discussion_comment",
+    "fork", "github_app_authorization", "gollum", "installation",
     "installation_repositories", "issue_comment", "issues", "label",
-    "marketplace_purchase", "member", "membership", "milestone",
-    "org_block", "organization", "page_build", "ping", "project",
+    "marketplace_purchase", "member", "membership", "merge_group", "milestone",
+    "org_block", "organization", "package", "page_build", "ping", "project",
     "project_card", "project_column", "public", "pull_request",
-    "pull_request_review", "pull_request_review_comment", "push", "release",
-    "repository", "repository_dispatch", "repository_import", "star",
-    "status", "team", "team_add", "watch", "workflow_dispatch",
-    "workflow_job", "workflow_run",
+    "pull_request_review", "pull_request_review_comment", "pull_request_review_thread",
+    "push", "registry_package", "release", "repository", "repository_advisory",
+    "repository_dispatch", "repository_import", "repository_vulnerability_alert",
+    "secret_scanning_alert", "secret_scanning_alert_location", "security_advisory",
+    "sponsorship", "star", "status", "team", "team_add", "watch",
+    "workflow_dispatch", "workflow_job", "workflow_run",
 })
 _DELIVERY_UUID_RE = re.compile(
     r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
