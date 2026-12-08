@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -647,6 +648,39 @@ class RedactionTests(unittest.TestCase):
 
 
 class MCPEventsFaultDrillIntegrationTests(unittest.TestCase):
+    def test_health_snapshot_and_readonly_db_have_no_filesystem_security_side_effects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, _db_path = self._new_store(directory)
+            with (
+                mock.patch(
+                    "src.session_ops.events_store.schema_init.prepare_private_sqlite_path"
+                ) as prepare_path,
+                mock.patch(
+                    "src.session_ops.events_store.schema_init.secure_sqlite_artifacts"
+                ) as secure_artifacts,
+                mock.patch("os.chmod") as chmod,
+            ):
+                store.health_snapshot()
+                with store._readonly_db() as db:
+                    self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+
+            prepare_path.assert_not_called()
+            chmod.assert_not_called()
+            secure_artifacts.assert_not_called()
+
+    def test_readonly_db_does_not_create_a_missing_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing_db = os.path.join(directory, "not-created-by-readonly.sqlite3")
+            store = MCPEventsStore.__new__(MCPEventsStore)
+            store.database = missing_db
+            store._metrics_lock = threading.Lock()
+            store._process_metrics = {"sqlite_busy_errors": 0}
+
+            with self.assertRaises(sqlite3.OperationalError):
+                with store._readonly_db():
+                    self.fail("a missing database must not be created by a read-only open")
+            self.assertFalse(os.path.exists(missing_db))
+
     def test_real_store_dispatcher_health_served_over_loopback_readyz(self):
         with tempfile.TemporaryDirectory() as directory:
             store, db_path = self._new_store(directory)

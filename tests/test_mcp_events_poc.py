@@ -500,39 +500,6 @@ class MCPEventsStoreTests(unittest.TestCase):
         self.assertNotIn("job-health", serialized)
         self.assertNotIn("callback_url", serialized)
         self.assertNotIn(self.delivery["url"], serialized)
-
-    def test_health_snapshot_and_readonly_db_have_no_filesystem_security_side_effects(self):
-        # The fixture has already initialized the DB. A health probe must only
-        # open it read-only; path preparation and chmod belong to write paths.
-        with (
-            patch(
-                "src.session_ops.events_store.schema_init.prepare_private_sqlite_path"
-            ) as prepare_path,
-            patch(
-                "src.session_ops.events_store.schema_init.secure_sqlite_artifacts"
-            ) as secure_artifacts,
-            patch("os.chmod") as chmod,
-        ):
-            self.store.health_snapshot()
-            with self.store._readonly_db() as db:
-                self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
-
-        prepare_path.assert_not_called()
-        chmod.assert_not_called()
-        secure_artifacts.assert_not_called()
-
-    def test_readonly_db_does_not_create_a_missing_database(self):
-        missing_db = os.path.join(self.tmp.name, "not-created-by-readonly.sqlite3")
-        store = MCPEventsStore.__new__(MCPEventsStore)
-        store.database = missing_db
-        store._metrics_lock = threading.Lock()
-        store._process_metrics = {"sqlite_busy_errors": 0}
-
-        with self.assertRaises(sqlite3.OperationalError):
-            with store._readonly_db():
-                self.fail("a missing database must not be created by a read-only open")
-        self.assertFalse(os.path.exists(missing_db))
-
     def test_events_list_cursor_is_identity_and_filter_bound(self):
         first = self._insert_job_event_fixture(
             "tenant-a", "issuer:user-a", "job-events-page-a", "A",
