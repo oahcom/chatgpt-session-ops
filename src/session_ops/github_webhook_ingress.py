@@ -132,7 +132,12 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", str(exc))
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "rejected",
+                str(exc),
+            )
             await self._respond(send, 401, {"error": "signature_rejected"})
             return
         if not isinstance(event_name, str) or not event_name.strip():
@@ -143,11 +148,21 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "rejected",
+                reason,
+            )
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
             return
         if event_name not in SUPPORTED_EVENTS:
-            self.events_store.audit_github_webhook(delivery_id, event_name, "ignored", "unsupported_event")
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "ignored",
+                "unsupported_event",
+            )
             await self._respond(send, 202, {"status": "ignored", "reason": "unsupported_event"})
             return
         try:
@@ -160,7 +175,12 @@ class GitHubWebhookIngress:
             )
             created = self.events_store.publish_github_event(normalized)
         except WebhookIgnored as exc:
-            self.events_store.audit_github_webhook(delivery_id, event_name, "ignored", exc.reason)
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "ignored",
+                exc.reason,
+            )
             await self._respond(send, 202, {"status": "ignored", "reason": exc.reason})
             return
         except (EventStoreConflictError, WebhookConflict) as exc:
@@ -181,7 +201,12 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "rejected",
+                reason,
+            )
             await self._respond(send, 409, {"error": "webhook_rejected", "reason": reason[:160]})
             return
         except (WebhookError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
@@ -192,8 +217,18 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            self.events_store.audit_github_webhook(
+                _safe_log_delivery_id(delivery_id),
+                _safe_log_event_name(event_name),
+                "rejected",
+                reason,
+            )
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason[:160]})
             return
-        self.events_store.audit_github_webhook(delivery_id, event_name, "accepted", "published" if created else "idempotent_replay")
+        self.events_store.audit_github_webhook(
+            _safe_log_delivery_id(delivery_id),
+            _safe_log_event_name(event_name),
+            "accepted",
+            "published" if created else "idempotent_replay",
+        )
         await self._respond(send, 202, {"status": "accepted" if created else "duplicate"})
