@@ -29,6 +29,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
+from urllib.parse import quote
 from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
 from src.session_ops.mcp_auth import (
     _PinnedHTTPSHandler,
@@ -710,8 +711,11 @@ class _EventsSchemaInitMixin:
 
     @contextmanager
     def _readonly_db(self):
-        prepare_private_sqlite_path(self.database)
-        db = sqlite3.connect(self.database, timeout=10.0)
+        # Read paths must not create directories, tighten file permissions, or
+        # create a missing database. Initialization and writes own those
+        # filesystem responsibilities through __init__/_connect/_db.
+        database_uri = "file:%s?mode=ro" % quote(self.database, safe="/")
+        db = sqlite3.connect(database_uri, timeout=10.0, uri=True)
         try:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA busy_timeout=10000")
