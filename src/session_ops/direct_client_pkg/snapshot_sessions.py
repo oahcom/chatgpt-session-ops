@@ -551,8 +551,8 @@ class SnapshotSessionsMixin:
                             err_detail = "conversation read returned no mapping"
                             err_retryable = True
                         else:
-                            self._clear_harvest_rate_limit_strikes(account, rate_limit_gen)
                             snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
+                            self._record_harvest_incomplete_200(account, rate_limit_gen)
         except SessionOpsError as exc:
             err_code = exc.code
             err_detail = str(exc)
