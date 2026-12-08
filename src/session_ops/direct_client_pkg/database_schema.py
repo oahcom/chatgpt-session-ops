@@ -46,6 +46,8 @@ class DatabaseSchemaMixin:
                     source_job_id TEXT,
                     captured_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS idx_chatgpt_snapshots_captured_at
+                    ON chatgpt_conversation_snapshots(captured_at ASC);
                 CREATE TABLE IF NOT EXISTS chatgpt_snapshot_refresh_requests (
                     conversation_id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
