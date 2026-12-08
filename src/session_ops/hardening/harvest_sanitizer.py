@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 DISPLAY_JSX_TAGS: tuple[str, ...] = (
-    "badge", "box", "row", "col", "column", "divider", "button", "grid",
-    "title", "subtitle", "card", "stack", "chip", "pill", "icon", "tag",
+    "badge", "box", "row", "col", "column", "divider", "grid",
+    "subtitle", "card", "stack", "chip", "pill", "icon", "tag",
 )
 
 _TOOL_JSON_KEYS: frozenset[str] = frozenset({
@@ -24,10 +24,14 @@ _TOOL_JSON_KEYS: frozenset[str] = frozenset({
 _JSX_TAG_RE = re.compile(
     rf"</?(?:{'|'.join(DISPLAY_JSX_TAGS)})(?:\s+[^<>]*?)?\s*/?>", re.IGNORECASE
 )
+_DISPLAY_BUTTON_PAIR_RE = re.compile(
+    r"<button\s+(?=[^<>]*(?:type=[\"\']primary[\"\']|variant=))[^<>]*>(.*?)</button\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _MULTI_BLANK_RE = re.compile(r"\n{3,}")
-_INLINE_SPACE_RE = re.compile(r"(?<=\S)[ \t]{2,}")
+_INLINE_SPACE_RE = re.compile(r"(?<=\S)[ \t]{2,}(?=\S)")
 _POST_CODE_SPACE_RE = re.compile(r"^[ \t]{2,}")
 _BLANK_WS_LINE_RE = re.compile(r"(?m)^[ \t]+$")
 
@@ -147,7 +151,9 @@ def _split_fenced_blocks(text: str) -> list[tuple[bool, str]]:
 
 def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, int]:
     """Strip JSX tags and collapse inline repeated spaces without flattening line indents."""
-    cleaned, count = _JSX_TAG_RE.subn("", segment)
+    cleaned, button_pairs = _DISPLAY_BUTTON_PAIR_RE.subn(lambda match: match.group(1), segment)
+    cleaned, count = _JSX_TAG_RE.subn("", cleaned)
+    count += button_pairs * 2
     cleaned = _INLINE_SPACE_RE.sub(" ", cleaned)
     if after_inline_code and cleaned and cleaned[0] in (" ", "\t"):
         cleaned = _POST_CODE_SPACE_RE.sub(" ", cleaned)

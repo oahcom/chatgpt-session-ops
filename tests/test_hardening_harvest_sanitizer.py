@@ -37,7 +37,7 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(decision.raw_text, raw_reply)
         self.assertEqual(decision.raw_sha256, expected_sha)
         self.assertEqual(compute_reply_sha256(raw_reply), expected_sha)
-        self.assertEqual(decision.display_text, "Release Gate\nPASS All checks green.")
+        self.assertEqual(decision.display_text, "<title>Release Gate</title>\nPASS All checks green.")
         self.assertNotEqual(
             hashlib.sha256((decision.display_text or "").encode("utf-8")).hexdigest(),
             decision.raw_sha256,
@@ -138,8 +138,8 @@ class TestHarvestSanitizer(unittest.TestCase):
             "```tsx\n<box><badge>keep-unclosed</badge></box>"
         )
         cleaned, count = strip_display_jsx_tags(raw)
-        self.assertGreaterEqual(count, 10)
-        self.assertNotIn("<title>", cleaned)
+        self.assertGreaterEqual(count, 8)
+        self.assertIn("<title>Release Gate</title>", cleaned)
         self.assertNotIn("<divider", cleaned)
         self.assertIn("    - Nested item with OK spaces", cleaned)
         self.assertIn("        - Deeply indented", cleaned)
@@ -147,6 +147,23 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertIn("<box><badge>keep-tilde</badge></box>", cleaned)
         self.assertIn("<box><badge>keep-nested-4bt</badge></box>", cleaned)
         self.assertIn("<box><badge>keep-unclosed</badge></box>", cleaned)
+
+    def test_technical_html_xml_tags_and_markdown_hard_breaks_are_preserved(self) -> None:
+        technical = (
+            "XML element: <title>Invoice</title>\n"
+            "HTML control: <button type=\"submit\">Save</button>\n"
+            "Display control: <button type=\"primary\">Continue</button>"
+        )
+        cleaned, count = strip_display_jsx_tags(technical)
+        self.assertIn("<title>Invoice</title>", cleaned)
+        self.assertIn('<button type="submit">Save</button>', cleaned)
+        self.assertNotIn('<button type="primary">', cleaned)
+        self.assertIn("Continue", cleaned)
+        self.assertEqual(count, 2)
+
+        hard_break = "First line  \nSecond   line with    redundant spaces"
+        normalized, _ = strip_display_jsx_tags(hard_break)
+        self.assertEqual(normalized, "First line  \nSecond line with redundant spaces")
 
     def test_empty_after_jsx_strip_and_lone_surrogate_fail_closed(self) -> None:
         raw_only_jsx = "<box><divider /></box>"

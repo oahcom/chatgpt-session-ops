@@ -9,7 +9,7 @@ import re
 import sqlite3
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 DEFAULT_JOBS_TABLE = "chatgpt_jobs"
@@ -164,8 +164,17 @@ class ReceiptVerificationResult:
 class SessionWriteGuard:
     """Enforces single-in-flight write exclusion per (tenant_id, conversation_id) on chatgpt_jobs."""
 
-    def __init__(self, table_name: str = DEFAULT_JOBS_TABLE) -> None:
+    def __init__(
+        self, table_name: str = DEFAULT_JOBS_TABLE, *, stale_lease_seconds: int = 900
+    ) -> None:
         self.table_name = _validate_table_name(table_name)
+        if (
+            isinstance(stale_lease_seconds, bool)
+            or not isinstance(stale_lease_seconds, int)
+            or stale_lease_seconds <= 0
+        ):
+            raise ValueError("stale_lease_seconds must be a positive integer")
+        self.stale_lease_seconds = stale_lease_seconds
 
     def acquire_send(
         self,
@@ -258,6 +267,56 @@ class SessionWriteGuard:
                     )
                 return _decision(
                     True, decision_job_id=existing_job_id, prompt_sha256=existing_prompt_hash, idempotent_replay=True
+                )
+
+            # A queued job leases from created_at; a running job leases from
+            # started_at (falling back to created_at for legacy/null values).
+            # Recovery is performed under this BEGIN IMMEDIATE transaction, and
+            # every transition is fenced by both active status and terminal_version.
+            lease_cutoff = utc_now_iso(
+                (now if now is not None else datetime.now(timezone.utc))
+                - timedelta(seconds=self.stale_lease_seconds)
+            )
+            lease_cutoff_dt = datetime.strptime(lease_cutoff, "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc
+            )
+            active_rows = conn.execute(
+                f"SELECT job_id, terminal_version, COALESCE(started_at, created_at) AS lease_at "
+                f"FROM {table} WHERE tenant_id = ? AND conversation_id = ? "
+                f"AND status IN ({_ACTIVE_PLACEHOLDERS}) ORDER BY created_at ASC, job_id ASC",
+                (tenant_id, conversation_id, *ACTIVE_JOB_STATUSES),
+            ).fetchall()
+            for active in active_rows:
+                lease_at = active[2]
+                # Malformed/missing timestamps fail closed: they remain active.
+                if not isinstance(lease_at, str):
+                    continue
+                try:
+                    lease_at_dt = datetime.strptime(lease_at, "%Y-%m-%dT%H:%M:%SZ").replace(
+                        tzinfo=timezone.utc
+                    )
+                except ValueError:
+                    continue
+                if lease_at_dt > lease_cutoff_dt:
+                    continue
+                conn.execute(
+                    f"UPDATE {table} SET status = 'failed', completed_at = ?, "
+                    "error_json = ?, outcome_unknown = 0, terminal_version = terminal_version + 1 "
+                    f"WHERE job_id = ? AND tenant_id = ? AND conversation_id = ? "
+                    f"AND status IN ({_ACTIVE_PLACEHOLDERS}) AND terminal_version = ? "
+                    "AND COALESCE(started_at, created_at) <= ?",
+                    (
+                        timestamp,
+                        _dumps_json_strict(
+                            {
+                                "error_code": "STALE_JOB_LEASE_EXPIRED",
+                                "receipt_durable": False,
+                                "outcome_unknown": False,
+                            }
+                        ),
+                        active[0], tenant_id, conversation_id,
+                        *ACTIVE_JOB_STATUSES, int(active[1]), lease_cutoff,
+                    ),
                 )
 
             active_rows = conn.execute(
@@ -363,8 +422,8 @@ class TurnReceiptVerifier:
         assistant_text = msg.get("display_text") if "display_text" in msg else (msg.get("content") or "")
         raw_sha = msg.get("raw_sha256")
         raw_txt = msg.get("raw_text")
-        raw_sha_val = raw_sha if isinstance(raw_sha, str) and raw_sha else None
-        raw_txt_val = raw_txt if isinstance(raw_txt, str) else None
+        raw_sha_val = raw_sha if raw_sha is not None else None
+        raw_txt_val = raw_txt if raw_txt is not None else None
         for idx in range(last_assistant_idx - 1, -1, -1):
             if (harvested_turns[idx].get("role") or "").strip().lower() == "user":
                 return harvested_turns[idx].get("content") or "", assistant_text, raw_sha_val, raw_txt_val
@@ -455,15 +514,29 @@ class TurnReceiptVerifier:
 
             fail_code: str | None = None
             result_json = ""
-            if expected_hash is None:
+            if raw_sha256 is not None and (
+                not isinstance(raw_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", raw_sha256)
+            ):
+                fail_code = "RAW_SHA256_INVALID"
+            elif raw_text is not None and not isinstance(raw_text, str):
+                fail_code = "RAW_TEXT_INVALID"
+            elif raw_sha256 is not None and raw_text is not None:
+                try:
+                    computed_raw_hash = hashlib.sha256(_encode_utf8_strict(raw_text)).hexdigest()
+                except _LoneSurrogateError:
+                    fail_code = "INVALID_UTF8_SURROGATE"
+                else:
+                    if computed_raw_hash != raw_sha256:
+                        fail_code = "RAW_SHA256_MISMATCH"
+            if fail_code is None and expected_hash is None:
                 fail_code = "MISSING_PROMPT_SHA256"
-            elif user_surrogate_invalid:
+            elif fail_code is None and user_surrogate_invalid:
                 fail_code = "INVALID_UTF8_SURROGATE"
-            elif user_text is None or observed_hash != expected_hash:
+            elif fail_code is None and (user_text is None or observed_hash != expected_hash):
                 fail_code = "TURN_MISMATCH"
-            elif assistant_text is None or not assistant_text.strip():
+            elif fail_code is None and (assistant_text is None or not assistant_text.strip()):
                 fail_code = "MISSING_ASSISTANT_REPLY"
-            else:
+            elif fail_code is None:
                 result_payload: dict[str, Any] = {
                     "receipt_durable": True,
                     "reply_text": assistant_text,

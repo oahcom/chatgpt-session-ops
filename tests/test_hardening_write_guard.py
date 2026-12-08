@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from src.session_ops.hardening.write_guard import (
@@ -193,6 +195,123 @@ class TestSessionWriteGuardAndReceiptVerifier(unittest.TestCase):
             )
         finally:
             conn.close()
+
+    def test_stale_lease_recovery_and_late_worker_fencing(self) -> None:
+        guard = SessionWriteGuard(stale_lease_seconds=60)
+        base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        conn = open_test_sqlite(self.db_path)
+        try:
+            self.assertTrue(guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-live", "job-live",
+                "Prompt", "idem-live", now=base,
+            ).ok)
+            busy = guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-live", "job-live-2",
+                "Prompt 2", "idem-live-2", now=base + timedelta(seconds=59),
+            )
+            self.assertFalse(busy.ok)
+            self.assertEqual(busy.error_code, "SESSION_BUSY")
+
+            # A stale queued lease is atomically failed before the replacement send.
+            recovered = guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-live", "job-new",
+                "Prompt 3", "idem-new", now=base + timedelta(seconds=61),
+            )
+            self.assertTrue(recovered.ok)
+            old = conn.execute(
+                "SELECT status, terminal_version, error_json FROM chatgpt_jobs WHERE job_id = 'job-live'"
+            ).fetchone()
+            self.assertEqual((old["status"], old["terminal_version"]), ("failed", 1))
+            self.assertEqual(json.loads(old["error_json"])["error_code"], "STALE_JOB_LEASE_EXPIRED")
+
+            # Running leases use started_at rather than the older created_at.
+            self.assertTrue(guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-running", "job-running",
+                "Running prompt", "idem-running", now=base,
+            ).ok)
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status = 'running', started_at = ? WHERE job_id = 'job-running'",
+                ((base + timedelta(seconds=50)).strftime("%Y-%m-%dT%H:%M:%SZ"),),
+            )
+            running_busy = guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-running", "job-running-2",
+                "Running prompt 2", "idem-running-2", now=base + timedelta(seconds=109),
+            )
+            self.assertEqual(running_busy.error_code, "SESSION_BUSY")
+            running_recovered = guard.acquire_send(
+                conn, "tenant-lease", DEFAULT_PRINCIPAL, "conv-running", "job-running-3",
+                "Running prompt 3", "idem-running-3", now=base + timedelta(seconds=111),
+            )
+            self.assertTrue(running_recovered.ok)
+
+            # Both a late successful receipt and a late timeout callback are fenced.
+            late = self.verifier.verify_and_commit_receipt(
+                conn, "tenant-lease", "conv-live", "job-live",
+                [
+                    {"role": "user", "content": "Prompt"},
+                    {"role": "assistant", "content": "Late reply"},
+                ], now=base + timedelta(seconds=62),
+            )
+            self.assertFalse(late.ok)
+            self.assertEqual(late.error_code, "JOB_ALREADY_TERMINAL")
+            self.assertFalse(guard.mark_job_failed(conn, "job-live", "LATE_TIMEOUT", tenant_id="tenant-lease"))
+            final = conn.execute(
+                "SELECT status, terminal_version FROM chatgpt_jobs WHERE job_id = 'job-live'"
+            ).fetchone()
+            self.assertEqual((final["status"], final["terminal_version"]), ("failed", 1))
+        finally:
+            conn.close()
+
+    def test_concurrent_stale_lease_recovery_admits_at_most_one_send(self) -> None:
+        guard = SessionWriteGuard(stale_lease_seconds=30)
+        base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+        seed = open_test_sqlite(self.db_path)
+        try:
+            self.assertTrue(guard.acquire_send(
+                seed, "tenant-race-lease", DEFAULT_PRINCIPAL, "conv-race-lease",
+                "job-stale", "Prompt", "idem-stale", now=base,
+            ).ok)
+        finally:
+            seed.close()
+
+        barrier = threading.Barrier(6)
+        results: list[bool] = []
+        lock = threading.Lock()
+
+        def worker(index: int) -> None:
+            conn = open_test_sqlite(self.db_path)
+            try:
+                barrier.wait()
+                decision = guard.acquire_send(
+                    conn, "tenant-race-lease", DEFAULT_PRINCIPAL, "conv-race-lease",
+                    f"job-race-{index}", "Prompt", f"idem-race-{index}",
+                    now=base + timedelta(seconds=60),
+                )
+                with lock:
+                    results.append(decision.ok)
+            finally:
+                conn.close()
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sum(results), 1, results)
+        check = open_test_sqlite(self.db_path)
+        try:
+            active = check.execute(
+                "SELECT COUNT(*) FROM chatgpt_jobs WHERE tenant_id = ? AND conversation_id = ? "
+                "AND status IN ('queued', 'running')",
+                ("tenant-race-lease", "conv-race-lease"),
+            ).fetchone()[0]
+            self.assertEqual(active, 1)
+            stale = check.execute(
+                "SELECT status, terminal_version FROM chatgpt_jobs WHERE job_id = 'job-stale'"
+            ).fetchone()
+            self.assertEqual((stale["status"], stale["terminal_version"]), ("failed", 1))
+        finally:
+            check.close()
 
     def test_rejects_second_send_on_queued_or_running_and_isolates_tenants(self) -> None:
         conn = open_test_sqlite(self.db_path)
@@ -921,7 +1040,7 @@ class TestSessionWriteGuardAndReceiptVerifier(unittest.TestCase):
                         "role": "assistant",
                         "display_text": "Clean reply",
                         "raw_text": "<badge>Clean</badge> reply",
-                        "raw_sha256": "a" * 64,
+                        "raw_sha256": hashlib.sha256(b"<badge>Clean</badge> reply").hexdigest(),
                     },
                 ],
             )
@@ -931,8 +1050,55 @@ class TestSessionWriteGuardAndReceiptVerifier(unittest.TestCase):
             ).fetchone()
             parsed_dv1 = json.loads(row_dv1["result_json"])
             self.assertEqual(parsed_dv1["reply_text"], "Clean reply")
-            self.assertEqual(parsed_dv1["raw_sha256"], "a" * 64)
+            self.assertEqual(parsed_dv1["raw_sha256"], hashlib.sha256(b"<badge>Clean</badge> reply").hexdigest())
             self.assertEqual(parsed_dv1["raw_text"], "<badge>Clean</badge> reply")
+
+            # P1-2: a syntactically valid but incorrect digest fails closed.
+            self.assertTrue(self.guard.acquire_send(
+                conn, DEFAULT_TENANT, DEFAULT_PRINCIPAL, "conv-dv-mismatch", "job-dv-mismatch",
+                "Digest prompt", "idem-dv-mismatch",
+            ).ok)
+            mismatch = self.verifier.verify_and_commit_receipt(
+                conn, DEFAULT_TENANT, "conv-dv-mismatch", "job-dv-mismatch",
+                [
+                    {"role": "user", "content": "Digest prompt"},
+                    {"role": "assistant", "display_text": "Reply", "raw_text": "raw reply", "raw_sha256": "0" * 64},
+                ],
+            )
+            self.assertFalse(mismatch.ok)
+            self.assertEqual(mismatch.error_code, "RAW_SHA256_MISMATCH")
+
+            # P1-2: malformed digests (including an explicitly empty value) fail closed.
+            for suffix, bad_digest in (("format", "not-a-sha"), ("empty", ""), ("type", 123)):
+                conv = f"conv-dv-{suffix}"
+                job = f"job-dv-{suffix}"
+                self.assertTrue(self.guard.acquire_send(
+                    conn, DEFAULT_TENANT, DEFAULT_PRINCIPAL, conv, job,
+                    "Digest prompt", f"idem-dv-{suffix}",
+                ).ok)
+                malformed = self.verifier.verify_and_commit_receipt(
+                    conn, DEFAULT_TENANT, conv, job,
+                    [
+                        {"role": "user", "content": "Digest prompt"},
+                        {"role": "assistant", "display_text": "Reply", "raw_sha256": bad_digest},
+                    ],
+                )
+                self.assertFalse(malformed.ok)
+                self.assertEqual(malformed.error_code, "RAW_SHA256_INVALID")
+
+            # Missing dual-view metadata remains optional for legacy harvested turns.
+            self.assertTrue(self.guard.acquire_send(
+                conn, DEFAULT_TENANT, DEFAULT_PRINCIPAL, "conv-dv-missing", "job-dv-missing",
+                "No raw metadata", "idem-dv-missing",
+            ).ok)
+            missing = self.verifier.verify_and_commit_receipt(
+                conn, DEFAULT_TENANT, "conv-dv-missing", "job-dv-missing",
+                [
+                    {"role": "user", "content": "No raw metadata"},
+                    {"role": "assistant", "display_text": "Legacy reply"},
+                ],
+            )
+            self.assertTrue(missing.ok)
 
             # P2-3: raw_sha256 without raw_text
             self.assertTrue(
