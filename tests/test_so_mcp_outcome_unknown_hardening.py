@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from scripts import chatgpt_send
 from scripts.chatgpt_send import WorkItemSubmitEvidenceError
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from src.session_ops.direct_client_pkg.common import SessionOpsError
 from tests.test_so_mcp_p2_speed import ClientTestCase
 
 
@@ -545,7 +546,10 @@ class TestHarvest429Hardening(ClientTestCase):
 
         self.client._harvest_one(row)
 
-        self.assertNotIn("acct1", self.client._harvest_account_429_strikes)
+        # Issue #420: harvest completion uses gradual strike decay (_record_harvest_incomplete_200),
+        # never instantly resetting multi-strike accounts to 0 on a single 200.
+        self.assertEqual(self.client._harvest_account_429_strikes["acct1"], 3)
+        self.assertEqual(self.client._harvest_account_clean_streaks["acct1"], 1)
         self.assertEqual(self.saved_job()["status"], "succeeded")
 
     def test_stale_http_200_does_not_clear_newer_429_strike(self):
@@ -781,13 +785,17 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         return api, result
 
     def test_session_send_skips_pre_post_tail_during_account_cooldown(self):
-        api, result = self.run_session_send(
-            cooldown_until=time.time() + 120.0,
-            history_status=200,
-        )
+        # Issue #420: _run_session_send enforces unified per-account harvest cooldown admission
+        # and fails fast with retryable RESOURCE_EXHAUSTED before constructing ChatGPTAPI.
+        with self.assertRaises(SessionOpsError) as ctx:
+            self.run_session_send(
+                cooldown_until=time.time() + 120.0,
+                history_status=200,
+            )
 
-        api.live_tail_once.assert_not_called()
-        self.assertTrue(result["_harvest_pending"])
+        self.assertEqual(ctx.exception.code, "RESOURCE_EXHAUSTED")
+        self.assertTrue(ctx.exception.retryable)
+        self.client._cli.ChatGPTAPI.assert_not_called()
 
     def test_session_send_records_cooldown_when_pre_post_tail_returns_429(self):
         self.insert_running_job()

@@ -168,7 +168,7 @@ class HarvestPacingExecutorMixin:
                         )
 
                 reconcile_target = self._format_harvest_after(
-                    cooldown_until + self._jitter_fn(1.0, 3.0)
+                    target_base + effective_interval + self._jitter_fn(1.0, 3.0)
                 )
                 reconcile_target_epoch = datetime.fromisoformat(
                     reconcile_target.replace("Z", "+00:00")

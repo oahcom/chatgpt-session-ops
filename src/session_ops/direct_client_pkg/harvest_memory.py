@@ -579,7 +579,7 @@ class HarvestMemoryMixin:
                                 captured_at=term_at,
                             )
                     if cur.rowcount == 1:
-                        self._clear_harvest_rate_limit_strikes(
+                        self._record_harvest_incomplete_200(
                             account, rate_limit_gen
                         )
                         self._notify_events_dispatcher()

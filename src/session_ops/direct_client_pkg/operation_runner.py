@@ -404,11 +404,22 @@ class OperationRunnerMixin:
                             exc_info=True,
                         )
                 try:
+                    now_ts = _now()
+                    next_probe_ts = now_ts
+                    if account and getattr(self, "_db_lock", None) is not None:
+                        cooldown_until = self._get_harvest_cooldown_until(account)
+                        if cooldown_until > time.time():
+                            stagger = self._get_effective_harvest_min_interval_seconds(
+                                account
+                            )
+                            next_probe_ts = self._format_harvest_after(
+                                cooldown_until + stagger + self._jitter_fn(1.0, 3.0)
+                            )
                     with self._db_lock, self._connect() as conn:
                         conn.execute(
                             "UPDATE chatgpt_job_reconciliations SET next_probe_at=?, updated_at=? "
                             "WHERE job_id=? AND state='pending'",
-                            (_now(), _now(), job_id),
+                            (next_probe_ts, now_ts, job_id),
                         )
                 except Exception:
                     logger.debug("chatgpt_create_reconcile_probe_reset_skipped job_id=%s", job_id, exc_info=True)
@@ -724,7 +735,10 @@ class OperationRunnerMixin:
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         rotation = self._load_rotation_state()
-        if self._cli.is_unavailable(rotation, account):
+        if self._cli.is_unavailable(rotation, account) or (
+            getattr(self, "_db_lock", None) is not None
+            and self._get_harvest_cooldown_until(account) > time.time()
+        ):
             raise SessionOpsError(
                 "RESOURCE_EXHAUSTED",
                 "recorded session account is rate limited and cooling down; "
