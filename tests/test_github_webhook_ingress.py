@@ -276,9 +276,7 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
 
     cases = [
         ("unbound", 422, "unbound_pull_request", raw_body, "check_suite", bad_delivery, None, ValueError("github_work_item_match_count:0"), None),
-        ("unrecognized_event", 422, "unrecognized_event_header", raw_body, bad_event, bad_delivery, None, None, None),
-        ("missing_event", 422, "missing_event_header", raw_body, None, "del-miss", [], None, None),
-        ("bad_json", 422, "invalid_json", b"{not-json", "check_suite", "del-json", None, None, None),
+        ("missing_event", 422, "missing_event_header", raw_body, None, bad_delivery, [], None, None),        ("bad_json", 422, "invalid_json", b"{not-json", "check_suite", "del-json", None, None, None),
         ("bad_payload", 422, "invalid_payload", _payload({"repository": {"full_name": "o/r"}}), "check_suite", "del-bad", None, None, None),
         ("ambiguous", 409, "ambiguous_work_item", raw_body, "check_suite", "del-amb", None, EventStoreConflictError("ambiguous_work_item", "github_work_item_match_count:2"), None),
         ("ownership", 409, "ownership_conflict", raw_body, "check_suite", "del-own", None, None, EventStoreConflictError("ownership_conflict", "WorkItem owner is missing or ambiguous")),
@@ -303,6 +301,8 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
             assert "delivery_id=invalid_delivery_id" in msg
         assert bad_delivery not in msg
         assert bad_event not in msg
+        if expected_status == 422 and delivery == bad_delivery:
+            assert "event_name=check_suite" in msg or "event_name=missing" in msg
 
     # 401 signature rejection logs before audit and never leaks signature/secret.
     caplog.clear()
@@ -334,13 +334,36 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
     assert "f" * 64 not in msg
     assert secret_marker.decode() not in msg
 
-    # 202 ignored does not emit WARNING.
-    caplog.clear()
-    store, ingress = _mock_ingress()
-    with caplog.at_level("WARNING", logger="src.session_ops.github_webhook_ingress"):
-        status, _ = _post(ingress, event="issues", body=BODY)
-    assert status == 202
-    assert caplog.records == []
+    # The logging allowlist must not control HTTP routing. Known but currently
+    # unsupported GitHub events and future event names retain 202 ignored.
+    for event_name in (
+        "deployment_protection_rule",
+        "deployment_review",
+        "custom_property_values",
+        "projects_v2_item",
+        "projects_v2_status_update",
+        "future_github_event_token_secret_123",
+    ):
+        caplog.clear()
+        store, ingress = _mock_ingress()
+        with caplog.at_level("WARNING", logger="src.session_ops.github_webhook_ingress"):
+            status, response = _post(
+                ingress,
+                event=event_name,
+                delivery=bad_delivery,
+                body=BODY,
+            )
+        assert (status, response) == (
+            202,
+            {"status": "ignored", "reason": "unsupported_event"},
+        )
+        store.publish_github_event.assert_not_called()
+        store.audit_github_webhook.assert_called_once_with(
+            bad_delivery, event_name, "ignored", "unsupported_event"
+        )
+        assert caplog.records == []
+        assert bad_delivery not in " ".join(r.getMessage() for r in caplog.records)
+        assert event_name not in " ".join(r.getMessage() for r in caplog.records)
 
 
 def test_events_store_has_no_reverse_import_of_webhook_normalizer():
