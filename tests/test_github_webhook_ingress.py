@@ -271,11 +271,12 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
             "note": secret_marker.decode(),
         },
     }).encode()
-    bad_delivery = "del-1\r\nFAKE=1 " + ("x" * 80)
-    bad_event = "check_suite\nINJECT"
+    bad_delivery = "ghs_token_style_delivery_secret_123456789"
+    bad_event = "ghs_token_style_event_secret_987654321"
 
     cases = [
         ("unbound", 422, "unbound_pull_request", raw_body, "check_suite", bad_delivery, None, ValueError("github_work_item_match_count:0"), None),
+        ("unrecognized_event", 422, "unrecognized_event_header", raw_body, bad_event, bad_delivery, None, None, None),
         ("missing_event", 422, "missing_event_header", raw_body, None, "del-miss", [], None, None),
         ("bad_json", 422, "invalid_json", b"{not-json", "check_suite", "del-json", None, None, None),
         ("bad_payload", 422, "invalid_payload", _payload({"repository": {"full_name": "o/r"}}), "check_suite", "del-bad", None, None, None),
@@ -299,8 +300,9 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
         assert secret_marker.decode() not in msg
         assert SECRET.decode() not in msg
         if delivery == bad_delivery:
-            delivery_part = msg.split("delivery_id=", 1)[1]
-            assert len(delivery_part) == 64
+            assert "delivery_id=invalid_delivery_id" in msg
+        assert bad_delivery not in msg
+        assert bad_event not in msg
 
     # 401 signature rejection logs before audit and never leaks signature/secret.
     caplog.clear()
@@ -312,7 +314,7 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
         "path": "/webhooks/github",
         "headers": [
             (b"x-github-event", bad_event.encode()),
-            (b"x-github-delivery", b"del-401"),
+            (b"x-github-delivery", bad_delivery.encode()),
             (b"x-hub-signature-256", b"sha256=" + b"f" * 64),
         ],
     }
@@ -326,7 +328,9 @@ def test_rejected_webhooks_emit_sanitized_structured_warning(caplog):
     assert len(caplog.records) == 1
     msg = caplog.records[0].getMessage()
     assert "status=401 category=signature_rejected" in msg
-    assert "event_name=check_suite_INJECT" in msg
+    assert "event_name=unrecognized_event" in msg
+    assert "delivery_id=invalid_delivery_id" in msg
+    assert bad_event not in msg and bad_delivery not in msg
     assert "f" * 64 not in msg
     assert secret_marker.decode() not in msg
 

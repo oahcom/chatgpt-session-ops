@@ -18,7 +18,23 @@ from src.session_ops.github_event_normalizer import (
 logger = logging.getLogger(__name__)
 MAX_GITHUB_WEBHOOK_BYTES = 256 * 1024
 SUPPORTED_EVENTS = {"check_suite", "check_run", "pull_request_review"}
-_SAFE_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.-]")
+KNOWN_GITHUB_EVENTS = frozenset({
+    "branch_protection_rule", "check_run", "check_suite", "commit_comment",
+    "create", "delete", "deployment", "deployment_status", "discussion",
+    "discussion_comment", "fork", "gollum", "installation",
+    "installation_repositories", "issue_comment", "issues", "label",
+    "marketplace_purchase", "member", "membership", "milestone",
+    "org_block", "organization", "page_build", "ping", "project",
+    "project_card", "project_column", "public", "pull_request",
+    "pull_request_review", "pull_request_review_comment", "push", "release",
+    "repository", "repository_dispatch", "repository_import", "star",
+    "status", "team", "team_add", "watch", "workflow_dispatch",
+    "workflow_job", "workflow_run",
+})
+_DELIVERY_UUID_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 _ALLOWED_CONFLICT_CATEGORIES = frozenset({
     "ambiguous_work_item",
     "ownership_conflict",
@@ -26,11 +42,16 @@ _ALLOWED_CONFLICT_CATEGORIES = frozenset({
 })
 
 
-def _sanitize_log_token(value: Any, *, max_len: int = 64) -> str:
-    if not isinstance(value, str):
-        return "<missing>"
-    cleaned = _SAFE_LOG_TOKEN_RE.sub("_", value.strip())[:max_len]
-    return cleaned or "<missing>"
+def _safe_log_delivery_id(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return "missing"
+    return value if _DELIVERY_UUID_RE.fullmatch(value) else "invalid_delivery_id"
+
+
+def _safe_log_event_name(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return "missing"
+    return value if value in KNOWN_GITHUB_EVENTS else "unrecognized_event"
 
 
 def _classify_422_category(exc: Exception) -> str:
@@ -69,8 +90,8 @@ class GitHubWebhookIngress:
             "github_webhook_rejected status=%d category=%s event_name=%s delivery_id=%s",
             status,
             category,
-            _sanitize_log_token(event_name),
-            _sanitize_log_token(delivery_id),
+            _safe_log_event_name(event_name),
+            _safe_log_delivery_id(delivery_id),
         )
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -114,6 +135,17 @@ class GitHubWebhookIngress:
             self._log_rejected(
                 status=422,
                 category="missing_event_header",
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
+            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
+            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
+            return
+        if event_name not in KNOWN_GITHUB_EVENTS:
+            reason = "X-GitHub-Event is unrecognized"
+            self._log_rejected(
+                status=422,
+                category="unrecognized_event_header",
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
