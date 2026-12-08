@@ -168,6 +168,14 @@ class EventStoreError(Exception):
         super().__init__(message)
 
 
+class EventStoreConflictError(EventStoreError, ValueError):
+    """A storage-layer conflict carrying a bounded diagnostic category."""
+
+    def __init__(self, category: str, message: str) -> None:
+        self.category = category
+        super().__init__("CONFLICT", message)
+
+
 def assert_terminal_version_monotonic(
     previous: int,
     current: int,
