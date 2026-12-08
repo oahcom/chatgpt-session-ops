@@ -495,7 +495,7 @@ class JobQueueRecoveryMixin:
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
                 WHERE j.status = 'queued'
                   AND COALESCE(
-                        o.account,
+                        NULLIF(o.account, ''),
                         CASE
                             WHEN j.requested_account IS NOT NULL
                              AND j.requested_account NOT IN ('', 'auto')

@@ -223,13 +223,19 @@ class OperationRunnerMixin:
                                 if self._get_harvest_cooldown_until(acct) <= now_epoch
                             ]
                             if not non_cooled:
-                                raise SessionOpsError(
-                                    "RESOURCE_EXHAUSTED",
-                                    "all active accounts are currently cooling down",
-                                    retryable=True,
-                                )
-                            base_pool = non_cooled
-                        elif requested != "auto" and self._get_harvest_cooldown_until(requested) > now_epoch:
+                                if getattr(self, "_db_lock", None) is not None:
+                                    raise SessionOpsError(
+                                        "RESOURCE_EXHAUSTED",
+                                        "all active accounts are currently cooling down",
+                                        retryable=True,
+                                    )
+                            else:
+                                base_pool = non_cooled
+                        elif (
+                            requested != "auto"
+                            and getattr(self, "_db_lock", None) is not None
+                            and self._get_harvest_cooldown_until(requested) > now_epoch
+                        ):
                             raise SessionOpsError(
                                 "RESOURCE_EXHAUSTED",
                                 "requested account is rate limited and cooling down",
