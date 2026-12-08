@@ -21,12 +21,14 @@ SUPPORTED_EVENTS = {"check_suite", "check_run", "pull_request_review"}
 KNOWN_GITHUB_EVENTS = frozenset({
     "branch_protection_rule", "check_run", "check_suite", "code_scanning_alert",
     "commit_comment", "create", "delete", "dependabot_alert", "deploy_key",
-    "deployment", "deployment_status", "discussion", "discussion_comment",
+    "deployment", "deployment_protection_rule", "deployment_review", "deployment_status",
+    "discussion", "discussion_comment", "custom_property_values",
     "fork", "github_app_authorization", "gollum", "installation",
     "installation_repositories", "issue_comment", "issues", "label",
     "marketplace_purchase", "member", "membership", "merge_group", "milestone",
     "org_block", "organization", "package", "page_build", "ping", "project",
-    "project_card", "project_column", "public", "pull_request",
+    "project_card", "project_column", "projects_v2_item", "projects_v2_status_update",
+    "public", "pull_request",
     "pull_request_review", "pull_request_review_comment", "pull_request_review_thread",
     "push", "registry_package", "release", "repository", "repository_advisory",
     "repository_dispatch", "repository_import", "repository_vulnerability_alert",
@@ -138,17 +140,6 @@ class GitHubWebhookIngress:
             self._log_rejected(
                 status=422,
                 category="missing_event_header",
-                event_name=event_name,
-                delivery_id=delivery_id,
-            )
-            self.events_store.audit_github_webhook(delivery_id, event_name, "rejected", reason)
-            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
-            return
-        if event_name not in KNOWN_GITHUB_EVENTS:
-            reason = "X-GitHub-Event is unrecognized"
-            self._log_rejected(
-                status=422,
-                category="unrecognized_event_header",
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
