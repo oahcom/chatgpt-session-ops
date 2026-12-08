@@ -158,29 +158,20 @@ class SnapshotSessionsMixin:
         if self.execution_mode == "gateway" or self._closed:
             return 0
         try:
-            ttl_days = max(
-                1,
-                int(os.getenv("SO_MCP_SNAPSHOT_TTL_DAYS", str(CHATGPT_SNAPSHOT_TTL_DAYS))),
-            )
+            ttl_days = max(1, int(os.getenv("SO_MCP_SNAPSHOT_TTL_DAYS", str(CHATGPT_SNAPSHOT_TTL_DAYS))))
         except (TypeError, ValueError):
             ttl_days = CHATGPT_SNAPSHOT_TTL_DAYS
         try:
             max_total_bytes = max(
                 1024 * 1024,
-                int(
-                    os.getenv(
-                        "SO_MCP_SNAPSHOT_MAX_TOTAL_BYTES",
-                        str(CHATGPT_SNAPSHOT_MAX_TOTAL_BYTES),
-                    )
-                ),
+                int(os.getenv("SO_MCP_SNAPSHOT_MAX_TOTAL_BYTES", str(CHATGPT_SNAPSHOT_MAX_TOTAL_BYTES))),
             )
         except (TypeError, ValueError):
             max_total_bytes = CHATGPT_SNAPSHOT_MAX_TOTAL_BYTES
-        cutoff_ts = (
-            datetime.now(timezone.utc) - timedelta(days=ttl_days)
-        ).isoformat(timespec="seconds").replace("+00:00", "Z")
+        cutoff_ts = (datetime.now(timezone.utc) - timedelta(days=ttl_days)).isoformat(timespec="seconds").replace("+00:00", "Z")
         evicted = 0
         with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             has_table = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_conversation_snapshots'"
             ).fetchone()
@@ -188,30 +179,28 @@ class SnapshotSessionsMixin:
                 return 0
             # 1. TTL-based eviction excluding conversations with active jobs or refresh requests.
             ttl_rows = conn.execute(
-                """SELECT s.conversation_id
+                """SELECT s.conversation_id, s.captured_at
                    FROM chatgpt_conversation_snapshots s
                    WHERE s.captured_at < ?
                      AND NOT EXISTS (
                          SELECT 1 FROM chatgpt_jobs j
-                         WHERE j.conversation_id = s.conversation_id
-                           AND j.status IN ('queued', 'running')
+                         WHERE j.conversation_id = s.conversation_id AND j.status IN ('queued', 'running')
                      )
                      AND NOT EXISTS (
                          SELECT 1 FROM chatgpt_snapshot_refresh_requests r
-                         WHERE r.conversation_id = s.conversation_id
-                           AND r.status IN ('pending', 'running')
+                         WHERE r.conversation_id = s.conversation_id AND r.status IN ('pending', 'running')
                      )
                    ORDER BY s.captured_at ASC
                    LIMIT ?""",
                 (cutoff_ts, max_rows),
             ).fetchall()
             if ttl_rows:
-                ids = [(r["conversation_id"],) for r in ttl_rows]
-                conn.executemany(
-                    "DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=? AND captured_at < ?",
-                    [(cid, cutoff_ts) for (cid,) in ids],
+                cur = conn.executemany(
+                    "DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=? AND captured_at=?",
+                    [(r["conversation_id"], r["captured_at"]) for r in ttl_rows],
                 )
-                evicted += len(ids)
+                if cur.rowcount and cur.rowcount > 0:
+                    evicted += int(cur.rowcount)
             # 2. Total storage budget eviction (oldest captured_at first, bounded batch).
             total_bytes = conn.execute(
                 "SELECT COALESCE(SUM(LENGTH(CAST(messages_json AS BLOB))), 0) FROM chatgpt_conversation_snapshots"
@@ -219,17 +208,15 @@ class SnapshotSessionsMixin:
             if int(total_bytes or 0) > max_total_bytes and evicted < max_rows:
                 remaining_budget = max_rows - evicted
                 candidates = conn.execute(
-                    """SELECT s.conversation_id, LENGTH(CAST(s.messages_json AS BLOB)) AS sz
+                    """SELECT s.conversation_id, s.captured_at, LENGTH(CAST(s.messages_json AS BLOB)) AS sz
                        FROM chatgpt_conversation_snapshots s
                        WHERE NOT EXISTS (
                            SELECT 1 FROM chatgpt_jobs j
-                           WHERE j.conversation_id = s.conversation_id
-                             AND j.status IN ('queued', 'running')
+                           WHERE j.conversation_id = s.conversation_id AND j.status IN ('queued', 'running')
                        )
                        AND NOT EXISTS (
                            SELECT 1 FROM chatgpt_snapshot_refresh_requests r
-                           WHERE r.conversation_id = s.conversation_id
-                             AND r.status IN ('pending', 'running')
+                           WHERE r.conversation_id = s.conversation_id AND r.status IN ('pending', 'running')
                        )
                        ORDER BY s.captured_at ASC
                        LIMIT ?""",
@@ -240,14 +227,17 @@ class SnapshotSessionsMixin:
                 for cand in candidates:
                     if running_total <= max_total_bytes:
                         break
-                    to_delete.append((cand["conversation_id"],))
+                    to_delete.append((cand["conversation_id"], cand["captured_at"]))
                     running_total -= int(cand["sz"] or 0)
                 if to_delete:
-                    conn.executemany(
-                        "DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
+                    cur = conn.executemany(
+                        "DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=? AND captured_at=?",
                         to_delete,
                     )
-                    evicted += len(to_delete)
+                    if cur.rowcount and cur.rowcount > 0:
+                        evicted += int(cur.rowcount)
+        if evicted > 0:
+            logger.info("chatgpt_snapshot_evicted rows=%d ttl_days=%d max_total_bytes=%d", evicted, ttl_days, max_total_bytes)
         return evicted
 
     def _is_snapshot_fresh(
