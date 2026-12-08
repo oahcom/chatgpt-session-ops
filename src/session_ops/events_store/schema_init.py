@@ -273,6 +273,10 @@ class _EventsSchemaInitMixin:
                 "ON event_deliveries(ack_idempotency_key) "
                 "WHERE ack_idempotency_key IS NOT NULL"
             )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_deliveries_status_event "
+                "ON event_deliveries(status, event_id)"
+            )
             key_metadata = db.execute(
                 "SELECT key_check FROM event_key_metadata WHERE singleton=1"
             ).fetchone()
@@ -417,6 +421,10 @@ class _EventsSchemaInitMixin:
             db.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS uq_event_outbox_event_key "
                 "ON event_outbox(event_key)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_outbox_name_event_id "
+                "ON event_outbox(name, event_id)"
             )
             db.execute(
                 "CREATE TRIGGER IF NOT EXISTS trg_event_outbox_event_key_required "
@@ -700,6 +708,24 @@ class _EventsSchemaInitMixin:
             finally:
                 db.close()
 
+    @contextmanager
+    def _readonly_db(self):
+        prepare_private_sqlite_path(self.database)
+        db = sqlite3.connect(self.database, timeout=10.0)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA query_only=ON")
+            yield db
+        except Exception as exc:
+            if isinstance(exc, sqlite3.OperationalError) and (
+                "locked" in str(exc).lower() or "busy" in str(exc).lower()
+            ):
+                self._increment_metric("sqlite_busy_errors")
+            raise
+        finally:
+            db.close()
+
     def _increment_metric(self, name: str, amount: int = 1) -> None:
         with self._metrics_lock:
             self._process_metrics[name] = self._process_metrics.get(name, 0) + amount
@@ -733,11 +759,23 @@ class _EventsSchemaInitMixin:
     def health_snapshot(self) -> dict[str, Any]:
         """Return bounded aggregate health data; never expose IDs, URLs, or payloads."""
         now = float(self.clock())
-        with self._db() as db:
-            delivery_rows = db.execute(
-                "SELECT status, count(*) AS count FROM event_deliveries GROUP BY status"
-            ).fetchall()
-            delivery_counts = {row["status"]: int(row["count"]) for row in delivery_rows}
+        with self._readonly_db() as db:
+            delivery_row = db.execute(
+                """SELECT
+                     COALESCE(SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END), 0) AS pending,
+                     COALESCE(SUM(CASE WHEN status='sending' THEN 1 ELSE 0 END), 0) AS sending,
+                     COALESCE(SUM(CASE WHEN status='delivered' THEN 1 ELSE 0 END), 0) AS delivered,
+                     COALESCE(SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END), 0) AS failed,
+                     COALESCE(SUM(attempts), 0) AS attempts,
+                     COALESCE(SUM(CASE WHEN status='failed' AND attempts>=? THEN 1 ELSE 0 END), 0) AS retry_exhausted,
+                     COALESCE(SUM(CASE WHEN last_status BETWEEN 200 AND 299 THEN 1 ELSE 0 END), 0) AS status_2xx,
+                     COALESCE(SUM(CASE WHEN last_status BETWEEN 300 AND 399 THEN 1 ELSE 0 END), 0) AS status_3xx,
+                     COALESCE(SUM(CASE WHEN last_status BETWEEN 400 AND 499 THEN 1 ELSE 0 END), 0) AS status_4xx,
+                     COALESCE(SUM(CASE WHEN last_status BETWEEN 500 AND 599 THEN 1 ELSE 0 END), 0) AS status_5xx,
+                     COALESCE(SUM(CASE WHEN last_status IS NOT NULL AND (last_status < 200 OR last_status > 599) THEN 1 ELSE 0 END), 0) AS status_other
+                   FROM event_deliveries""",
+                (MAX_DELIVERY_ATTEMPTS,),
+            ).fetchone()
             subscription_row = db.execute(
                 """SELECT
                      SUM(CASE WHEN active=1 AND (expires_at IS NULL OR expires_at>?) THEN 1 ELSE 0 END) AS active,
@@ -751,23 +789,6 @@ class _EventsSchemaInitMixin:
                    FROM event_deliveries d JOIN event_outbox e ON e.event_id=d.event_id
                    WHERE d.status IN ('pending','sending')"""
             ).fetchone()
-            attempts = db.execute(
-                "SELECT COALESCE(SUM(attempts), 0) FROM event_deliveries"
-            ).fetchone()[0]
-            exhausted = db.execute(
-                "SELECT count(*) FROM event_deliveries WHERE status='failed' AND attempts>=?",
-                (MAX_DELIVERY_ATTEMPTS,),
-            ).fetchone()[0]
-            last_status_rows = db.execute(
-                """SELECT CASE
-                     WHEN last_status BETWEEN 200 AND 299 THEN '2xx'
-                     WHEN last_status BETWEEN 300 AND 399 THEN '3xx'
-                     WHEN last_status BETWEEN 400 AND 499 THEN '4xx'
-                     WHEN last_status BETWEEN 500 AND 599 THEN '5xx'
-                     ELSE 'other' END AS status_class, count(*) AS count
-                   FROM event_deliveries WHERE last_status IS NOT NULL
-                   GROUP BY status_class"""
-            ).fetchall()
             outbox_count = int(db.execute("SELECT count(*) FROM event_outbox").fetchone()[0])
             events_without_subscribers = int(
                 db.execute(
@@ -790,23 +811,33 @@ class _EventsSchemaInitMixin:
         with self._metrics_lock:
             process_metrics = dict(self._process_metrics)
         oldest = oldest_row["oldest"]
+        failed_count = int(delivery_row["failed"])
+        last_status_class = {
+            label: int(delivery_row[col])
+            for label, col in (
+                ("2xx", "status_2xx"),
+                ("3xx", "status_3xx"),
+                ("4xx", "status_4xx"),
+                ("5xx", "status_5xx"),
+                ("other", "status_other"),
+            )
+            if int(delivery_row[col]) > 0
+        }
         return {
             "outbox": {
                 "events": outbox_count,
                 "events_without_subscribers": events_without_subscribers,
-                "pending": delivery_counts.get("pending", 0),
-                "sending": delivery_counts.get("sending", 0),
-                "delivered": delivery_counts.get("delivered", 0),
-                "failed": delivery_counts.get("failed", 0),
-                "dead_letter": delivery_counts.get("failed", 0),
-                "retry_exhausted": int(exhausted),
-                "attempts": int(attempts),
+                "pending": int(delivery_row["pending"]),
+                "sending": int(delivery_row["sending"]),
+                "delivered": int(delivery_row["delivered"]),
+                "failed": failed_count,
+                "dead_letter": failed_count,
+                "retry_exhausted": int(delivery_row["retry_exhausted"]),
+                "attempts": int(delivery_row["attempts"]),
                 "oldest_pending_age_seconds": (
                     max(0, int(now - float(oldest))) if oldest is not None else 0
                 ),
-                "last_status_class": {
-                    row["status_class"]: int(row["count"]) for row in last_status_rows
-                },
+                "last_status_class": last_status_class,
             },
             "subscriptions": {
                 "active": int(subscription_row["active"] or 0),

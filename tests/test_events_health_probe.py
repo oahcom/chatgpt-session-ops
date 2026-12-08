@@ -776,6 +776,125 @@ class MCPEventsFaultDrillIntegrationTests(unittest.TestCase):
                 "event_deliveries",
             }.issubset(names))
 
+    def test_health_snapshot_indexes_and_covering_query_plans(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store, _db_path = self._new_store(directory)
+            with store._readonly_db() as db:
+                indexes = {
+                    row["name"]
+                    for row in db.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    ).fetchall()
+                }
+                self.assertIn("idx_event_outbox_name_event_id", indexes)
+                self.assertIn("idx_event_deliveries_status_event", indexes)
+
+                unsub_plan = [
+                    row["detail"]
+                    for row in db.execute(
+                        """EXPLAIN QUERY PLAN
+                           SELECT count(*) FROM event_outbox e
+                           WHERE e.name='chatgpt.job.completed'
+                             AND NOT EXISTS (
+                                 SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id
+                             )"""
+                    ).fetchall()
+                ]
+                self.assertTrue(
+                    any("USING COVERING INDEX idx_event_outbox_name_event_id" in line for line in unsub_plan),
+                    f"unexpected unsubscribed plan: {unsub_plan}",
+                )
+                self.assertFalse(
+                    any(line.startswith("SCAN e") or "SCAN event_outbox" in line for line in unsub_plan),
+                    f"full table scan detected in unsubscribed plan: {unsub_plan}",
+                )
+
+                oldest_plan = [
+                    row["detail"]
+                    for row in db.execute(
+                        """EXPLAIN QUERY PLAN
+                           SELECT MIN(e.created_at) AS oldest
+                           FROM event_deliveries d JOIN event_outbox e ON e.event_id=d.event_id
+                           WHERE d.status IN ('pending','sending')"""
+                    ).fetchall()
+                ]
+                self.assertTrue(
+                    any("USING COVERING INDEX idx_event_deliveries_status_event" in line for line in oldest_plan),
+                    f"unexpected oldest_pending plan: {oldest_plan}",
+                )
+
+    def test_health_snapshot_empty_and_mixed_state_aggregates(self):
+        now = 1_700_000_500.0
+        with tempfile.TemporaryDirectory() as directory:
+            db_path = os.path.join(directory, "snapshot-agg.sqlite3")
+            store = MCPEventsStore(
+                db_path,
+                encryption_key=b"E" * 32,
+                clock=lambda: now,
+                post_json=lambda *_args: (204, b""),
+            )
+            empty = store.health_snapshot()["outbox"]
+            self.assertEqual(empty["events"], 0)
+            self.assertEqual(empty["events_without_subscribers"], 0)
+            self.assertEqual(empty["pending"], 0)
+            self.assertEqual(empty["sending"], 0)
+            self.assertEqual(empty["delivered"], 0)
+            self.assertEqual(empty["failed"], 0)
+            self.assertEqual(empty["dead_letter"], 0)
+            self.assertEqual(empty["retry_exhausted"], 0)
+            self.assertEqual(empty["attempts"], 0)
+            self.assertEqual(empty["oldest_pending_age_seconds"], 0)
+            self.assertEqual(empty["last_status_class"], {})
+
+            with store._db() as db:
+                db.execute(
+                    """INSERT INTO event_subscriptions
+                       (id, tenant_id, principal_id, name, arguments_json, callback_url,
+                        secret_enc, active, created_at)
+                       VALUES ('sub1', 't1', 'p1', 'chatgpt.job.completed', '{}',
+                               'https://example.invalid/cb', X'00', 1, 1700000000)"""
+                )
+                outbox_rows = [
+                    ("e1", "k1", "t1", "p1", "chatgpt.job.completed", "{}", now - 90.0),
+                    ("e2", "k2", "t1", "p1", "chatgpt.job.completed", "{}", now - 40.0),
+                    ("e3", "k3", "t1", "p1", "chatgpt.job.completed", "{}", now - 30.0),
+                    ("e4", "k4", "t1", "p1", "chatgpt.job.completed", "{}", now - 20.0),
+                    ("e5", "k5", "t1", "p1", "chatgpt.job.completed", "{}", now - 10.0),
+                    ("e6", "k6", "t1", "p1", "chatgpt.job.completed", "{}", now - 5.0),
+                    ("e7", "k7", "t1", "p1", "other.event", "{}", now - 5.0),
+                ]
+                db.executemany(
+                    "INSERT INTO event_outbox (event_id, event_key, tenant_id, principal_id, name, data_json, created_at) VALUES (?,?,?,?,?,?,?)",
+                    outbox_rows,
+                )
+                delivery_rows = [
+                    ("e1", "sub1", "pending", 1, 0, None),
+                    ("e2", "sub1", "sending", 2, 0, 503),
+                    ("e3", "sub1", "delivered", 1, 0, 200),
+                    ("e4", "sub1", "failed", MAX_DELIVERY_ATTEMPTS, 0, 429),
+                    ("e5", "sub1", "failed", 1, 0, 199),
+                ]
+                db.executemany(
+                    "INSERT INTO event_deliveries (event_id, subscription_id, status, attempts, next_attempt_at, last_status) VALUES (?,?,?,?,?,?)",
+                    delivery_rows,
+                )
+
+            with mock.patch("src.session_ops.events_store.schema_init.secure_sqlite_artifacts") as sec_mock:
+                mixed = store.health_snapshot()["outbox"]
+                sec_mock.assert_not_called()
+
+            self.assertEqual(mixed["events"], 7)
+            self.assertEqual(mixed["events_without_subscribers"], 1)
+            self.assertEqual(mixed["pending"], 1)
+            self.assertEqual(mixed["sending"], 1)
+            self.assertEqual(mixed["delivered"], 1)
+            self.assertEqual(mixed["failed"], 2)
+            self.assertEqual(mixed["dead_letter"], 2)
+            self.assertEqual(mixed["retry_exhausted"], 1)
+            self.assertEqual(mixed["attempts"], 1 + 2 + 1 + MAX_DELIVERY_ATTEMPTS + 1)
+            self.assertEqual(mixed["oldest_pending_age_seconds"], 90)
+            self.assertEqual(mixed["last_status_class"], {"2xx": 1, "4xx": 1, "5xx": 1, "other": 1})
+
     @staticmethod
     def _new_store(directory: str):
         db_path = os.path.join(directory, "fault-drill.sqlite3")
