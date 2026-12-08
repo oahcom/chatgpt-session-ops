@@ -352,6 +352,26 @@ class SessionCreateReconciliationMixin:
                         "WHERE job_id=? AND status='running' AND active_attempt_id=?",
                         (result["conversation_id"], account, json.dumps(result), term_at, job_id, attempt_id),
                     )
+                    if job_update.rowcount == 1:
+                        reply_text = result.get("reply")
+                        if isinstance(reply_text, str) and reply_text:
+                            self._upsert_conversation_snapshot_in_conn(
+                                conn,
+                                conversation_id=result["conversation_id"],
+                                tenant_id=current_job["tenant_id"],
+                                principal_id=current_job["principal_id"],
+                                account=account,
+                                messages=[{
+                                    "message_id": result.get("assistant_message_id") or f"reconcile-{job_id}",
+                                    "role": "assistant",
+                                    "content": reply_text,
+                                    "created_at": term_at,
+                                }],
+                                complete=True,
+                                source="session_create_reconcile",
+                                source_job_id=job_id,
+                                captured_at=term_at,
+                            )
                     if job_update.rowcount != 1:
                         already = conn.execute("SELECT status,conversation_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
                         if not already or already["status"] != "succeeded" or already["conversation_id"] != result["conversation_id"]:
@@ -374,7 +394,7 @@ class SessionCreateReconciliationMixin:
                     conn.execute("COMMIT")
 
                 if rate_limit_gen is not None:
-                    self._clear_harvest_rate_limit_strikes(
+                    self._record_harvest_incomplete_200(
                         account, rate_limit_gen
                     )
                 result["_terminalized"] = True

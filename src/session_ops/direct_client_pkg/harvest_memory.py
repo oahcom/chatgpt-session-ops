@@ -327,7 +327,21 @@ class HarvestMemoryMixin:
         except (TypeError, ValueError):
             max_seconds = 1800.0
         max_seconds = max(1.0, max_seconds)
-        if attempts > max_attempts or elapsed_seconds >= max_seconds:
+        row_keys = row.keys() if hasattr(row, "keys") else ()
+        actual_attempts = int(row["harvest_attempts"] or 0)
+        rate_limit_deferrals = (
+            int(row["rate_limit_deferrals"] or 0)
+            if "rate_limit_deferrals" in row_keys else 0
+        )
+        hard_max_seconds = max_seconds * 1.5
+        probe_floor_grace = (
+            rate_limit_deferrals > 0
+            and actual_attempts < 5
+            and elapsed_seconds < hard_max_seconds
+        )
+        if attempts > max_attempts or (
+            elapsed_seconds >= max_seconds and not probe_floor_grace
+        ):
             if is_session_create:
                 self._record_job_failure_with_busy_retry(
                     job_id,
@@ -579,7 +593,7 @@ class HarvestMemoryMixin:
                                 captured_at=term_at,
                             )
                     if cur.rowcount == 1:
-                        self._clear_harvest_rate_limit_strikes(
+                        self._record_harvest_incomplete_200(
                             account, rate_limit_gen
                         )
                         self._notify_events_dispatcher()

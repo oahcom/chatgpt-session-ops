@@ -222,8 +222,19 @@ class OperationRunnerMixin:
                                 acct for acct in active
                                 if self._get_harvest_cooldown_until(acct) <= now_epoch
                             ]
-                            if non_cooled:
-                                base_pool = non_cooled
+                            if not non_cooled:
+                                raise SessionOpsError(
+                                    "RESOURCE_EXHAUSTED",
+                                    "all active accounts are currently cooling down",
+                                    retryable=True,
+                                )
+                            base_pool = non_cooled
+                        elif requested != "auto" and self._get_harvest_cooldown_until(requested) > time.time():
+                            raise SessionOpsError(
+                                "RESOURCE_EXHAUSTED",
+                                "requested account is rate limited and cooling down",
+                                retryable=True,
+                            )
                         candidate_pool = base_pool
                         if requested == "auto" and base_pool and retry_number:
                             offset = retry_number % len(base_pool)
@@ -707,7 +718,9 @@ class OperationRunnerMixin:
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         rotation = self._load_rotation_state()
-        if self._cli.is_unavailable(rotation, account):
+        if self._cli.is_unavailable(rotation, account) or (
+            self._get_harvest_cooldown_until(account) > time.time()
+        ):
             raise SessionOpsError(
                 "RESOURCE_EXHAUSTED",
                 "recorded session account is rate limited and cooling down; "

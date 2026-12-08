@@ -139,7 +139,7 @@ class HarvestPacingExecutorMixin:
                     "SELECT job_id, harvest_after FROM chatgpt_jobs "
                     "WHERE status='running' AND resolved_account=? "
                     "AND phase='harvesting' "
-                    "ORDER BY created_at ASC, job_id ASC",
+                    "ORDER BY COALESCE(harvest_attempts, 0) ASC, COALESCE(harvest_after, created_at) ASC, job_id ASC",
                     (account,),
                 ).fetchall()
 
