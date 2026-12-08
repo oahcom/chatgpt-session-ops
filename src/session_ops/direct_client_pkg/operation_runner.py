@@ -718,9 +718,7 @@ class OperationRunnerMixin:
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         rotation = self._load_rotation_state()
-        if self._cli.is_unavailable(rotation, account) or (
-            self._get_harvest_cooldown_until(account) > time.time()
-        ):
+        if self._cli.is_unavailable(rotation, account):
             raise SessionOpsError(
                 "RESOURCE_EXHAUSTED",
                 "recorded session account is rate limited and cooling down; "

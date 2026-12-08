@@ -478,7 +478,7 @@ class JobQueueRecoveryMixin:
         with self._connect() as conn:
             submitting_rows = conn.execute(
                 """
-                SELECT DISTINCT COALESCE(j.resolved_account, o.account, j.requested_account) AS acct
+                SELECT DISTINCT COALESCE(NULLIF(j.resolved_account, ''), NULLIF(o.account, ''), NULLIF(j.requested_account, '')) AS acct
                 FROM chatgpt_jobs j
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
                 WHERE j.status = 'running' AND j.phase = 'submitting'
@@ -504,13 +504,13 @@ class JobQueueRecoveryMixin:
                         END,
                         ''
                       ) NOT IN (
-                        SELECT DISTINCT COALESCE(s.resolved_account, so.account, s.requested_account)
+                        SELECT DISTINCT COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, ''))
                         FROM chatgpt_jobs s
                         LEFT JOIN chatgpt_session_owners so ON so.conversation_id = s.conversation_id
                         WHERE s.status = 'running'
                           AND s.phase = 'submitting'
-                          AND COALESCE(s.resolved_account, so.account, s.requested_account) IS NOT NULL
-                          AND COALESCE(s.resolved_account, so.account, s.requested_account) NOT IN ('', 'auto')
+                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) IS NOT NULL
+                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) NOT IN ('', 'auto')
                       )
                 ORDER BY j.created_at, j.job_id
                 LIMIT 50

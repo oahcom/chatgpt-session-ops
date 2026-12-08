@@ -367,7 +367,7 @@ class SessionCreateReconciliationMixin:
                                     "content": reply_text,
                                     "created_at": term_at,
                                 }],
-                                complete=True,
+                                complete=False,
                                 source="session_create_reconcile",
                                 source_job_id=job_id,
                                 captured_at=term_at,
@@ -394,7 +394,7 @@ class SessionCreateReconciliationMixin:
                     conn.execute("COMMIT")
 
                 if rate_limit_gen is not None:
-                    self._record_harvest_incomplete_200(
+                    self._clear_harvest_rate_limit_strikes(
                         account, rate_limit_gen
                     )
                 result["_terminalized"] = True
