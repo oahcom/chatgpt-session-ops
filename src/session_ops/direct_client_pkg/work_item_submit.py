@@ -24,10 +24,22 @@ class WorkItemSubmitMixin:
                             "OUTCOME_UNKNOWN",
                             "accepted WorkItem checkpoint is incomplete; refusing another POST",
                         )
+                    if self._get_harvest_cooldown_until(context["account"]) > time.time():
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            "accepted WorkItem POST is awaiting reconciliation; Harvest GET cooldown is active and no resend is permitted",
+                            retryable=False,
+                        )
                     evidence = self._reconcile_work_item_submit_get(
                         api, context, row
                     )
                 else:
+                    if self._get_submit_cooldown_until(context["account"]) > time.time():
+                        raise SessionOpsError(
+                            "RESOURCE_EXHAUSTED",
+                            "pinned account is in submit cooldown; conversation POST was not attempted",
+                            retryable=True,
+                        )
                     # Allocate the stable message identity before invoking the
                     # callback. Modern CLI passes it to before_post(user_id);
                     # legacy/test adapters may invoke before_post() without an
@@ -77,12 +89,24 @@ class WorkItemSubmitMixin:
                         context["submitted_at"] = accepted["submitted_at"]
                         context["http_status"] = accepted["http_status"]
                         # Collector-error recovery is another GET-only entrypoint.
+                        if self._get_harvest_cooldown_until(context["account"]) > time.time():
+                            raise SessionOpsError(
+                                "OUTCOME_UNKNOWN",
+                                "accepted WorkItem POST is awaiting reconciliation; Harvest GET cooldown is active and no resend is permitted",
+                                retryable=False,
+                            )
                         evidence = self._reconcile_work_item_submit_get(
                             api, context, row
                         )
                 if isinstance(evidence, dict) and evidence.get("_reconcile_pending"):
                     return evidence
             except Exception as exc:
+                if (
+                    isinstance(exc, SessionOpsError)
+                    and context["submitted_at"] is None
+                    and exc.code == "RESOURCE_EXHAUSTED"
+                ):
+                    raise
                 if getattr(exc, "status", None) == 401:
                     self._mark_account_auth_unavailable(
                         context["account"],
@@ -146,11 +170,12 @@ class WorkItemSubmitMixin:
                     cooldown_persisted = self._cooldown_bound_account_after_429(
                         context["account"],
                         cooldown_seconds=cooldown_seconds,
+                        scope="submit",
                     )
                     detail = (
                         "WorkItem HTTP 429; pinned account cooldown recorded"
                         if cooldown_persisted
-                        else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
+                        else "WorkItem HTTP 429; submit cooldown is active in this process but durable persistence failed"
                     )
                     if code == "NOT_SUBMITTED":
                         raise SessionOpsError(
