@@ -99,6 +99,20 @@ class EventOutboxRetentionTests(unittest.TestCase):
     def test_concurrent_subscribe_and_cleanup_orderings(self) -> None:
         auth = SimpleNamespace(principal=SimpleNamespace(tenant_id="t1", principal_id="u1"))
         req = {"name": "chatgpt.job.completed", "arguments": {}, "delivery": {"mode": "webhook", "url": "https://events.example.test/cb", "secret": "whsec_" + "B" * 32}, "ttlMs": 3600_000}
+        def race(first, second, pause_sql: str) -> None:
+            entered, release, done, orig = threading.Event(), threading.Event(), threading.Event(), self.store._connect
+            def hook():
+                c = orig()
+                if not entered.is_set():
+                    c.set_trace_callback(lambda s: (entered.set(), release.wait(5)) if pause_sql in s and not entered.is_set() else None)
+                return c
+            t1 = threading.Thread(target=first)
+            t2 = threading.Thread(target=lambda: (second(), done.set()))
+            with patch.object(self.store, "_connect", side_effect=hook):
+                t1.start(); self.assertTrue(entered.wait(2))
+                t2.start(); self.assertFalse(done.wait(0.15))
+                release.set(); t1.join(10); t2.join(10)
+            self.assertTrue(done.is_set())
         with patch.object(self.store, "_verify_callback", return_value=None):
             sid = self.store.subscribe(auth, req)["id"]
             with self.store._db() as db:
@@ -106,30 +120,15 @@ class EventOutboxRetentionTests(unittest.TestCase):
                 db.execute("UPDATE event_subscriptions SET expires_at=? WHERE id=?", (int(self.now[0]) - 1, sid))
                 for i in range(2):
                     _ev(db, f"er{i}", int(self.now[0]) - 10 + i); _dl(db, f"er{i}", sid, "pending")
-            hold = sqlite3.connect(self.db_path, timeout=10.0)
-            hold.execute("BEGIN IMMEDIATE")
-            got, orig = threading.Event(), self.store._connect
-            def trk():
-                c = orig(); got.set(); return c
-            w = threading.Thread(target=lambda: self.store.subscribe(auth, req))
-            with patch.object(self.store, "_connect", side_effect=trk):
-                w.start(); self.assertTrue(got.wait(2))
-            hold.execute("UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id=?", (sid,))
-            hold.execute("UPDATE event_deliveries SET status='failed', last_status=410 WHERE event_id='er0'")
-            hold.commit(); hold.close(); w.join(10)
+            race(lambda: self.store.cleanup_expired(batch_limit=1), lambda: self.store.subscribe(auth, req), "SET active=0, generation=generation+1")
             self.assertEqual(self._q("SELECT active, generation FROM event_subscriptions WHERE id=?", (sid,))[0], (1, 2))
             self.assertEqual(self._q("SELECT count(*) FROM event_deliveries WHERE subscription_id=? AND status='failed' AND last_status=410", (sid,))[0][0], 2)
             with self.store._db() as db:
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("UPDATE event_subscriptions SET expires_at=? WHERE id=?", (int(self.now[0]) - 1, sid))
                 _ev(db, "erf", int(self.now[0]) - 5); _dl(db, "erf", sid, "pending")
-            hold = sqlite3.connect(self.db_path, timeout=10.0)
-            hold.execute("BEGIN IMMEDIATE"); got.clear(); out: list[dict[str, int]] = []
-            w = threading.Thread(target=lambda: out.append(self.store.cleanup_expired()))
-            with patch.object(self.store, "_connect", side_effect=trk):
-                w.start(); self.assertTrue(got.wait(2))
-            hold.execute("UPDATE event_subscriptions SET expires_at=?, active=1 WHERE id=?", (int(self.now[0]) + 3600, sid))
-            hold.commit(); hold.close(); w.join(10)
+            out: list[dict[str, int]] = []
+            race(lambda: self.store.subscribe(auth, req), lambda: out.append(self.store.cleanup_expired()), "INSERT INTO event_subscriptions")
             self.assertEqual(out[0]["expired_subscriptions"], 0)
             self.assertEqual(self._q("SELECT active, generation FROM event_subscriptions WHERE id=?", (sid,))[0], (1, 2))
             self.assertEqual(self._q("SELECT status FROM event_deliveries WHERE event_id='erf'")[0][0], "pending")
