@@ -278,6 +278,13 @@ class _EventsSchemaInitMixin:
                 "CREATE INDEX IF NOT EXISTS idx_event_deliveries_status_event "
                 "ON event_deliveries(status, event_id)"
             )
+            for ddl in (
+                "CREATE INDEX IF NOT EXISTS idx_event_deliveries_sub_status ON event_deliveries(subscription_id, status)",
+                "CREATE INDEX IF NOT EXISTS idx_event_subscriptions_active_expiry ON event_subscriptions(active, expires_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_event_subscriptions_active_created ON event_subscriptions(active, created_at, id)",
+                "CREATE INDEX IF NOT EXISTS idx_callback_verifications_verified_until ON callback_verifications(verified_until)",
+            ):
+                db.execute(ddl)
             key_metadata = db.execute(
                 "SELECT key_check FROM event_key_metadata WHERE singleton=1"
             ).fetchone()
@@ -426,6 +433,10 @@ class _EventsSchemaInitMixin:
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_event_outbox_name_event_id "
                 "ON event_outbox(name, event_id)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_outbox_created_at "
+                "ON event_outbox(created_at)"
             )
             db.execute(
                 "CREATE TRIGGER IF NOT EXISTS trg_event_outbox_event_key_required "

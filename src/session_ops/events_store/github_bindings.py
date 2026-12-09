@@ -228,51 +228,89 @@ class _EventsGitHubBindingsMixin:
             "acknowledged_count": acknowledged,
             "idempotent_replay": False,
         }
-    def cleanup_expired(self, *, retention_seconds: int = 30 * 24 * 60 * 60) -> dict[str, int]:
+    def cleanup_expired(
+        self,
+        *,
+        retention_seconds: int = 30 * 24 * 60 * 60,
+        batch_limit: int = 1000,
+    ) -> dict[str, int]:
         """Expire subscriptions and prune terminal delivery history safely."""
         if isinstance(retention_seconds, bool) or not isinstance(retention_seconds, int) or not 86400 <= retention_seconds <= 365 * 24 * 60 * 60:
             raise ValueError("retention_seconds must be in 1..365 days")
+        if isinstance(batch_limit, bool) or not isinstance(batch_limit, int) or not 1 <= batch_limit <= 10000:
+            raise ValueError("batch_limit must be in 1..10000")
         now = int(self.clock())
         cutoff = now - retention_seconds
-        with self._db() as db:
+        with self._delivery_lock.unsubscribe(), self._db() as db:
+            # Serialize the candidate read with subscription renewals. A renewal
+            # committed before this lock is acquired must never be expired here.
+            db.execute("BEGIN IMMEDIATE")
             expired = db.execute(
-                "SELECT id FROM event_subscriptions WHERE active=1 AND expires_at IS NOT NULL AND expires_at<=?",
-                (now,),
+                "SELECT id FROM event_subscriptions "
+                "WHERE active=1 AND expires_at IS NOT NULL AND expires_at<=? "
+                "ORDER BY expires_at, id LIMIT ?",
+                (now, batch_limit),
             ).fetchall()
-            expired_ids = [row["id"] for row in expired]
-            if expired_ids:
-                placeholders = ",".join("?" for _ in expired_ids)
-                db.execute(
-                    f"UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id IN ({placeholders})",
-                    expired_ids,
-                )
-                db.execute(
-                    f"UPDATE event_deliveries SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL WHERE subscription_id IN ({placeholders}) AND status IN ('pending','sending')",
-                    expired_ids,
-                )
+            candidate_ids = [row["id"] for row in expired]
+            expired_ids: list[str] = []
+            for subscription_id in candidate_ids:
+                changed = db.execute(
+                    "UPDATE event_subscriptions "
+                    "SET active=0, generation=generation+1 "
+                    "WHERE id=? AND active=1 AND expires_at IS NOT NULL AND expires_at<=?",
+                    (subscription_id, now),
+                ).rowcount
+                if changed:
+                    expired_ids.append(subscription_id)
+            # Fail pending/sending deliveries for expired subscriptions in bounded batches.
+            db.execute(
+                """UPDATE event_deliveries
+                   SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL
+                   WHERE rowid IN (
+                       SELECT d.rowid FROM event_subscriptions s
+                       CROSS JOIN event_deliveries d ON d.subscription_id=s.id
+                       WHERE s.active=0 AND s.expires_at IS NOT NULL AND s.expires_at<=?
+                         AND d.status IN ('pending','sending') LIMIT ?
+                   )""",
+                (now, batch_limit),
+            )
             # Delete old terminal fan-out rows first to satisfy the event FK.
+            # Drive from event_outbox(created_at) to avoid temp B-tree sorting.
             deleted_deliveries = db.execute(
                 """DELETE FROM event_deliveries
-                   WHERE status IN ('delivered','failed')
-                     AND event_id IN (SELECT event_id FROM event_outbox WHERE created_at<?)""",
-                (cutoff,),
+                   WHERE rowid IN (
+                       SELECT d.rowid FROM event_outbox e
+                       CROSS JOIN event_deliveries d ON d.event_id=e.event_id
+                       WHERE e.created_at<? AND d.status IN ('delivered','failed')
+                       ORDER BY e.created_at LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_events = db.execute(
-                """DELETE FROM event_outbox AS e
-                   WHERE e.created_at<?
-                     AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)""",
-                (cutoff,),
+                """DELETE FROM event_outbox
+                   WHERE event_id IN (
+                       SELECT e.event_id FROM event_outbox e
+                       WHERE e.created_at<? AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)
+                       ORDER BY e.created_at LIMIT ?
+                   )""",
+                (cutoff, batch_limit),
             ).rowcount
             deleted_subscriptions = db.execute(
-                """DELETE FROM event_subscriptions AS s
-                   WHERE ((s.expires_at IS NOT NULL AND s.expires_at<=?)
-                       OR (s.active=0 AND s.created_at<?))
-                     AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.subscription_id=s.id)""",
-                (now, cutoff),
+                """DELETE FROM event_subscriptions
+                   WHERE id IN (
+                       SELECT s.id FROM event_subscriptions s
+                       WHERE s.active=0 AND ((s.expires_at IS NOT NULL AND s.expires_at<=?) OR s.created_at<?)
+                         AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.subscription_id=s.id)
+                       LIMIT ?
+                   )""",
+                (now, cutoff, batch_limit),
             ).rowcount
             deleted_verifications = db.execute(
-                "DELETE FROM callback_verifications WHERE verified_until<=?",
-                (now,),
+                """DELETE FROM callback_verifications
+                   WHERE rowid IN (
+                       SELECT rowid FROM callback_verifications WHERE verified_until<=? LIMIT ?
+                   )""",
+                (now, batch_limit),
             ).rowcount
         return {
             "expired_subscriptions": len(expired_ids),

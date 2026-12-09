@@ -21,6 +21,7 @@ class MCPEventDispatcher:
         poll_seconds: float = 5.0,
         delivery_batch_size: int = 32,
         cleanup_interval_seconds: float = 3600,
+        retention_seconds: int | None = None,
         consumer: Any = None,
         reconciler: Any = None,
         reconcile_interval_seconds: float | None = None,
@@ -35,6 +36,12 @@ class MCPEventDispatcher:
             raise ValueError("delivery_batch_size must be in 1..128")
         if not 60 <= float(cleanup_interval_seconds) <= 86400:
             raise ValueError("cleanup_interval_seconds must be in 60..86400")
+        if retention_seconds is not None and (
+            isinstance(retention_seconds, bool)
+            or not isinstance(retention_seconds, int)
+            or not 86400 <= retention_seconds <= 365 * 24 * 60 * 60
+        ):
+            raise ValueError("retention_seconds must be in 1..365 days")
         if reconcile_interval_seconds is None:
             reconcile_interval_seconds = cleanup_interval_seconds
         if not 60 <= float(reconcile_interval_seconds) <= 86400:
@@ -47,6 +54,7 @@ class MCPEventDispatcher:
         self.poll_seconds = float(poll_seconds)
         self.delivery_batch_size = delivery_batch_size
         self.cleanup_interval_seconds = float(cleanup_interval_seconds)
+        self.retention_seconds = retention_seconds
         self.reconcile_interval_seconds = float(reconcile_interval_seconds)
         self._stop_event: threading.Event | None = None
         self._thread: threading.Thread | None = None
@@ -175,7 +183,22 @@ class MCPEventDispatcher:
                         with self._operation_lock:
                             if stop_event.is_set():
                                 break
-                            self.events_store.cleanup_expired()
+                            if self.retention_seconds is None:
+                                cleanup_stats = self.events_store.cleanup_expired()
+                            else:
+                                cleanup_stats = self.events_store.cleanup_expired(
+                                    retention_seconds=self.retention_seconds
+                                )
+                        if isinstance(cleanup_stats, dict):
+                            counts = tuple(
+                                int(cleanup_stats.get(k, 0) or 0)
+                                for k in ("expired_subscriptions", "deleted_deliveries", "deleted_events", "deleted_subscriptions", "deleted_verifications")
+                            )
+                            if any(counts):
+                                logging.info(
+                                    "MCP event retention cleanup: expired_subscriptions=%d deleted_deliveries=%d deleted_events=%d deleted_subscriptions=%d deleted_verifications=%d",
+                                    *counts,
+                                )
                     except Exception as exc:
                         had_error = True
                         self._record_error(exc)

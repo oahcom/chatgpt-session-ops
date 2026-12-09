@@ -280,6 +280,7 @@ def create_application(
         dispatcher = MCPEventDispatcher(
             events_store,
             authorize=authorize_event,
+            retention_seconds=config.get("events_retention_seconds"),
             consumer=consumer,
             reconciler=reconciler,
         )
@@ -446,6 +447,7 @@ def run_worker(
         dispatcher = MCPEventDispatcher(
             events_store,
             authorize=authorize_event,
+            retention_seconds=config.get("events_retention_seconds"),
             consumer=consumer,
             reconciler=event_reconciler,
         )
