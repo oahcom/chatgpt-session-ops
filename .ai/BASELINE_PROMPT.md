@@ -3,7 +3,7 @@
 - Repository: `oahcom/chatgpt-session-ops`
 - Default Branch: `main` (CI runs on all pushed branches and PRs)
 - Stack: Python 3.11+ stdlib (`scripts/`, `src/`, `tools/`, `tests/`, `deploy/`); optional CDP helper
-- Baseline Date: `2026-12-07`
+- Baseline Date: `2026-12-08`
 - Authority Sources: `README.md`, `SKILL.md`, `.github/workflows/ci.yml`, `integration/cross_repo_contract/check_ma_contract_freshness.py`
 
 ## 1. 定位与边界
@@ -26,13 +26,13 @@
 
 ## 3. 审查与验收红线
 
+- 原设计意图先行：查 bug/设计/改代码/审查前，必先通读受影响模块、调用方、测试与契约/历史，理解原设计意图、边界契约与容错/鉴权守卫；严禁表象补丁、误删守卫或静默改语义，演进意图须明示影响与回滚。
 - Python 3.11+；核心路径仅用标准库（`extract_auth.py` / `continue_full.py` 的 `cdp` 为可选外部依赖，CI 用 import shim 验证）。
 - 必过：`python integration/cross_repo_contract/check_ma_contract_freshness.py`、CI 的 `unit tests`、`cross-repository contract (pinned MA)` 和 workflow 守卫防篡改检查。
 - 认证与凭据安全：`cookies.json` 与 `access_token.txt` 落盘权限 `0600`，`nologin` 匿名通道落盘前必须剔除 `*-session-token`/`authjs`/`next-auth`/`access_token` 登录态凭据。
 - 容错契约：401 封禁 6h、不降级匿名；403 补 cookie 并重算 PoW 重试一次，失败冷却 15min；429 冷却 180s，仅双登录账号均 429 才切匿名；满员 413 用 `continue_full.py` 摘要续接。
 - 单文件硬基线：生产源码必须少于 1,000 行，达到即 CI 失败；按职责拆为内聚的 400–800 行模块，以向后兼容 facade re-exports 保持旧导入路径。
 - `so-mcp` 调用红线：`chatgpt.job.wait` 的 `timeout_seconds` 必须 `<= 40` 并用 `wait_cursor` 轮询；遇 429/`OUTCOME_UNKNOWN`，先查 `session.list`/`work_item.activity.list`，不得反复 `session.create`，应复用同任务健康会话。
-- 部署红线：仅按第 2 节命令部署。
 
 ## 4. 禁止事项
 
@@ -40,5 +40,4 @@
 - 严禁在 `chatgpt-session-ops` 中新增业务控制面数据库表、审批业务规则或本地熔断开关。
 - 严禁擅自改写、截断或润色上游传入的提示词正文与收割的完整回复。
 - 严禁在未同步更新 `MA_PINNED_SHA` 的情况下修改跨仓契约依赖。
-- 严禁直接修改 `so-mcp-worker`，或在 `/srv/chatgpt-session-ops` 下原地编辑代码；生产部署仅按第 2 节规定通过 `svc-deploy` 执行。
 - 严禁泄露、打印或写入任何 secrets、tokens、cookies 或私有凭据。
