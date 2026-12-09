@@ -126,6 +126,10 @@ class HarvestPacingExecutorMixin:
 
             cooldown_seconds += self._jitter_fn(0.0, 5.0)
             cooldown_until = time.time() + cooldown_seconds
+            prev_mem = float(
+                self._harvest_account_cooldowns.get(account, 0.0) or 0.0
+            )
+            cooldown_until = max(cooldown_until, prev_mem)
             self._harvest_account_cooldowns[account] = cooldown_until
 
         # Clamp every running harvesting job for this account, irrespective
@@ -133,20 +137,48 @@ class HarvestPacingExecutorMixin:
         effective_interval = self._get_effective_harvest_min_interval_seconds(
             account
         )
+        effective_cooldown = cooldown_until
         try:
             with self._db_lock, self._connect() as conn:
+                try:
+                    cd_row = conn.execute(
+                        "SELECT cooldown_until FROM chatgpt_account_cooldowns "
+                        "WHERE account=?",
+                        (account,),
+                    ).fetchone()
+                    if cd_row is not None and cd_row["cooldown_until"]:
+                        dt = self._parse_iso_utc(cd_row["cooldown_until"])
+                        if dt is not None:
+                            effective_cooldown = max(
+                                effective_cooldown, dt.timestamp()
+                            )
+                except Exception:
+                    pass
+
+                job_cols = {
+                    col["name"]
+                    for col in conn.execute(
+                        "PRAGMA table_info(chatgpt_jobs)"
+                    ).fetchall()
+                }
+                order_expr = (
+                    "COALESCE(submitted_at, created_at) ASC, created_at ASC, job_id ASC"
+                    if "submitted_at" in job_cols
+                    else "created_at ASC, job_id ASC"
+                )
                 rows = conn.execute(
                     "SELECT job_id, harvest_after FROM chatgpt_jobs "
                     "WHERE status='running' AND resolved_account=? "
                     "AND phase='harvesting' "
-                    "ORDER BY COALESCE(harvest_after, created_at) ASC, job_id ASC",
+                    f"ORDER BY {order_expr}",
                     (account,),
                 ).fetchall()
 
                 target_base = (
-                    cooldown_until + self._jitter_fn(1.0, 3.0)
+                    effective_cooldown + self._jitter_fn(1.0, 3.0)
                 )
                 first_foreground_target: float | None = None
+                reorder_multi = len(rows) > 1
                 for idx, row in enumerate(rows):
                     target_epoch = target_base + idx * effective_interval
                     target = self._format_harvest_after(target_epoch)
@@ -160,13 +192,17 @@ class HarvestPacingExecutorMixin:
                         )
                     except (TypeError, ValueError, AttributeError):
                         current_epoch = 0.0
-                    effective_deadline = max(current_epoch, target_epoch)
+                    effective_deadline = (
+                        target_epoch
+                        if reorder_multi
+                        else max(current_epoch, target_epoch)
+                    )
                     if (
                         first_foreground_target is None
                         or effective_deadline < first_foreground_target
                     ):
                         first_foreground_target = effective_deadline
-                    if current_epoch < target_epoch:
+                    if reorder_multi or current_epoch < target_epoch:
                         conn.execute(
                             "UPDATE chatgpt_jobs SET harvest_after=? "
                             "WHERE job_id=? AND status='running' "
@@ -215,8 +251,18 @@ class HarvestPacingExecutorMixin:
                 account,
             )
 
-        self._persist_account_cooldown(account, cooldown_until)
-        return cooldown_until, cooldown_seconds
+        if effective_cooldown > cooldown_until:
+            with self._harvest_rate_limit_lock:
+                cur_mem = float(
+                    self._harvest_account_cooldowns.get(account, 0.0) or 0.0
+                )
+                if effective_cooldown > cur_mem:
+                    self._harvest_account_cooldowns[account] = (
+                        effective_cooldown
+                    )
+
+        self._persist_account_cooldown(account, effective_cooldown)
+        return effective_cooldown, cooldown_seconds
 
     def _record_harvest_incomplete_200(
         self, account: str, expected_generation: int
