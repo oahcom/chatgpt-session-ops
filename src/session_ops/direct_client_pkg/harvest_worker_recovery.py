@@ -344,7 +344,7 @@ class HarvestWorkerRecoveryMixin:
         *,
         stale_after_seconds: float = CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS,
     ) -> dict[str, Any]:
-        with self._connect() as conn:
+        with self._connect_readonly() as conn:
             row = conn.execute(
                 """
                 SELECT worker_role, pid, loop_seq, updated_at

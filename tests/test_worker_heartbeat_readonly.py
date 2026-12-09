@@ -1,0 +1,285 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from src.session_ops.deployment_asgi import DeploymentASGI
+
+
+class _NoopASGI:
+    async def __call__(self, scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"{}"})
+
+
+def _call_readyz(app: DeploymentASGI) -> tuple[int, dict]:
+    sent: list[dict] = []
+
+    async def _run():
+        async def _receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(message):
+            sent.append(message)
+
+        await app(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/readyz",
+                "query_string": b"require_worker=1",
+                "headers": [],
+            },
+            _receive,
+            _send,
+        )
+
+    asyncio.run(_run())
+    status = next(m["status"] for m in sent if m["type"] == "http.response.start")
+    body = b"".join(
+        m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+    )
+    return status, json.loads(body.decode("utf-8"))
+
+
+class WorkerHeartbeatReadonlyTests(unittest.TestCase):
+    def setUp(self):
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.root = Path(self._tmpdir.name)
+        self.db_path = self.root / "so_mcp.sqlite3"
+        self.accounts_dir = self.root / "accounts"
+        self.accounts_dir.mkdir(mode=0o700)
+        self.runtime_dir = self.root / "runtime"
+        self.runtime_dir.mkdir(mode=0o700)
+
+    def _make_client(self, *, execution_mode: str = "gateway") -> ChatGPTDirectClient:
+        client = ChatGPTDirectClient(
+            self.db_path,
+            repository_root=self.root,
+            accounts_dir=self.accounts_dir,
+            runtime_dir=self.runtime_dir,
+            execution_mode=execution_mode,
+            enable_async_harvest=False,
+        )
+        self.addCleanup(client.stop)
+        return client
+
+    def test_connect_readonly_enforces_query_only_and_no_filesystem_side_effects(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+
+        with (
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.prepare_private_sqlite_path"
+            ) as prepare_path,
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.secure_sqlite_artifacts"
+            ) as secure_artifacts,
+            mock.patch("os.chmod") as chmod,
+        ):
+            snapshot = gateway.worker_heartbeat_snapshot()
+            self.assertTrue(snapshot["present"])
+            self.assertFalse(snapshot["stale"])
+
+            with gateway._connect_readonly() as conn:
+                self.assertEqual(conn.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 500)
+                with self.assertRaises(sqlite3.OperationalError):
+                    conn.execute(
+                        "DELETE FROM chatgpt_worker_heartbeat WHERE worker_role = 'worker'"
+                    )
+
+        prepare_path.assert_not_called()
+        secure_artifacts.assert_not_called()
+        chmod.assert_not_called()
+
+    def test_connect_readonly_rejects_invalid_timeout_values(self):
+        gateway = self._make_client(execution_mode="gateway")
+        for invalid in (True, False, 0, -0.1, 1.5, float("nan"), float("inf"), "0.5"):
+            with self.subTest(timeout_seconds=invalid):
+                with self.assertRaises(ValueError):
+                    with gateway._connect_readonly(timeout_seconds=invalid):  # type: ignore[arg-type]
+                        pass
+
+    def test_worker_heartbeat_snapshot_missing_db_fails_closed_without_creating_files(self):
+        missing_db = self.root / "subdir #1" / "missing db?.sqlite3"
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.database_path = missing_db
+
+        with (
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.prepare_private_sqlite_path"
+            ) as prepare_path,
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.secure_sqlite_artifacts"
+            ) as secure_artifacts,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                client.worker_heartbeat_snapshot()
+
+        prepare_path.assert_not_called()
+        secure_artifacts.assert_not_called()
+        self.assertFalse(missing_db.exists())
+        self.assertFalse(missing_db.parent.exists())
+        self.assertFalse(Path(f"{missing_db}-wal").exists())
+        self.assertFalse(Path(f"{missing_db}-shm").exists())
+
+    def test_worker_heartbeat_snapshot_uninitialized_db_fails_closed(self):
+        empty_db = self.root / "uninitialized.sqlite3"
+        with sqlite3.connect(str(empty_db)) as conn:
+            conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.database_path = empty_db
+
+        with self.assertRaises(sqlite3.OperationalError):
+            client.worker_heartbeat_snapshot()
+
+    def test_worker_heartbeat_snapshot_bounded_return_under_exclusive_lock(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+
+        # Switch this test DB to DELETE journal mode so a real BEGIN EXCLUSIVE
+        # write transaction blocks concurrent readers deterministically across SQLite builds.
+        with sqlite3.connect(str(self.db_path), isolation_level=None) as setup_conn:
+            mode = setup_conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "delete")
+
+        before_files = sorted(p.name for p in self.root.iterdir())
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+        holder_errors: list[BaseException] = []
+
+        def _hold_exclusive_lock():
+            conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=5.0)
+            try:
+                conn.execute("BEGIN EXCLUSIVE")
+                conn.execute(
+                    "UPDATE chatgpt_worker_heartbeat SET loop_seq = loop_seq + 1"
+                )
+                lock_acquired.set()
+                release_lock.wait(timeout=10.0)
+            except BaseException as exc:
+                holder_errors.append(exc)
+                lock_acquired.set()
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                conn.close()
+
+        holder = threading.Thread(target=_hold_exclusive_lock, daemon=True)
+        holder.start()
+        try:
+            self.assertTrue(lock_acquired.wait(timeout=5.0))
+            self.assertEqual(holder_errors, [])
+
+            started = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                gateway.worker_heartbeat_snapshot()
+            elapsed = time.monotonic() - started
+
+            self.assertRegex(str(ctx.exception).lower(), r"locked|busy")
+            self.assertGreaterEqual(elapsed, 0.35)
+            self.assertLess(elapsed, 2.5)
+
+            app = DeploymentASGI(
+                _NoopASGI(),
+                issuer="https://issuer.example/realms/test",
+                audience="so-mcp",
+                readiness_snapshot=lambda: {
+                    "role": "gateway",
+                    "worker": gateway.worker_heartbeat_snapshot(),
+                },
+            )
+            readyz_started = time.monotonic()
+            status, body = _call_readyz(app)
+            readyz_elapsed = time.monotonic() - readyz_started
+
+            self.assertEqual(status, 503)
+            self.assertEqual(body["status"], "degraded")
+            self.assertEqual(body["events"]["snapshot"], "unavailable")
+            self.assertLess(readyz_elapsed, 2.5)
+        finally:
+            release_lock.set()
+            holder.join(timeout=5.0)
+
+        after_files = sorted(p.name for p in self.root.iterdir())
+        self.assertEqual(before_files, after_files)
+        # Once the exclusive lock is released, the heartbeat snapshot recovers immediately.
+        recovered = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(recovered["present"])
+        self.assertFalse(recovered["stale"])
+
+    def test_worker_heartbeat_snapshot_succeeds_concurrently_with_wal_writer(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+
+        with sqlite3.connect(str(self.db_path), isolation_level=None) as setup_conn:
+            mode = setup_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            self.assertEqual(str(mode).lower(), "wal")
+
+        writer_started = threading.Event()
+        release_writer = threading.Event()
+        writer_errors: list[BaseException] = []
+
+        def _hold_wal_write_txn():
+            conn = sqlite3.connect(str(self.db_path), isolation_level=None, timeout=5.0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE chatgpt_worker_heartbeat SET loop_seq = loop_seq + 100"
+                )
+                writer_started.set()
+                release_writer.wait(timeout=10.0)
+            except BaseException as exc:
+                writer_errors.append(exc)
+                writer_started.set()
+            finally:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                conn.close()
+
+        writer = threading.Thread(target=_hold_wal_write_txn, daemon=True)
+        writer.start()
+        try:
+            self.assertTrue(writer_started.wait(timeout=5.0))
+            self.assertEqual(writer_errors, [])
+
+            started = time.monotonic()
+            snapshot = gateway.worker_heartbeat_snapshot()
+            elapsed = time.monotonic() - started
+
+            self.assertTrue(snapshot["present"])
+            self.assertFalse(snapshot["stale"])
+            self.assertEqual(snapshot["loop_seq"], 1)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            release_writer.set()
+            writer.join(timeout=5.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
