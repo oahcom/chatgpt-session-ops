@@ -278,6 +278,10 @@ class _EventsSchemaInitMixin:
                 "CREATE INDEX IF NOT EXISTS idx_event_deliveries_status_event "
                 "ON event_deliveries(status, event_id)"
             )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_event_deliveries_sub_status "
+                "ON event_deliveries(subscription_id, status)"
+            )
             key_metadata = db.execute(
                 "SELECT key_check FROM event_key_metadata WHERE singleton=1"
             ).fetchone()
