@@ -276,7 +276,8 @@ class HarvestMemoryMixin:
         conversation_id = row["conversation_id"]
         account = row["resolved_account"]
         is_session_create = row["operation"] == "session.create"
-        attempts = int(row["harvest_attempts"] or 0) + 1
+        prior_attempts = int(row["harvest_attempts"] or 0)
+        attempts = prior_attempts + 1
         elapsed_seconds = self._harvest_elapsed_seconds(row)
         if (not account) or (not is_session_create and not conversation_id):
             if is_session_create:
@@ -326,41 +327,19 @@ class HarvestMemoryMixin:
             )
         except (TypeError, ValueError):
             max_seconds = 1800.0
+        if not math.isfinite(max_seconds):
+            max_seconds = 1800.0
         max_seconds = max(1.0, max_seconds)
-        if attempts > max_attempts or elapsed_seconds >= max_seconds:
-            if is_session_create:
-                self._record_job_failure_with_busy_retry(
-                    job_id,
-                    "OUTCOME_UNKNOWN",
-                    unknown=True,
-                    attempt_id=row["active_attempt_id"],
-                )
-                self._notify_events_dispatcher()
-            else:
-                with self._db_lock, self._connect() as conn:
-                    term_at = _now()
-                    cur = conn.execute(
-                        "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
-                        (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
-                    )
-                if cur.rowcount == 1:
-                    if not is_session_create:
-                        with self._connect() as attempt_conn:
-                            attempt = attempt_conn.execute(
-                                "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
-                            ).fetchone()
-                        if attempt and attempt["state"] == "SUBMITTED":
-                            self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
-                    self._notify_events_dispatcher()
-            self._notify_job_waiters()
-            logger.warning(
-                "chatgpt_harvest_timeout job_id=%s account=%s "
-                "conv_id=%s attempts=%d elapsed_seconds=%.1f",
-                job_id, account, conversation_id, attempts, elapsed_seconds,
-            )
+        hard_max_seconds = max_seconds + min(max_seconds, 600.0)
+        soft_deadline_exceeded = elapsed_seconds >= max_seconds
+        if attempts > max_attempts or elapsed_seconds >= hard_max_seconds:
+            self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
             return
         cooldown_until = self._get_harvest_cooldown_until(account)
         if cooldown_until > time.time():
+            if soft_deadline_exceeded and (prior_attempts > 0 or is_session_create):
+                self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
+                return
             next_ts = self._format_harvest_after(
                 cooldown_until + self._jitter_fn(0.5, 3.0)
             )
@@ -372,6 +351,9 @@ class HarvestMemoryMixin:
             return
         pacing_until = self._get_harvest_pacing_until(account)
         if pacing_until > time.time():
+            if soft_deadline_exceeded and (prior_attempts > 0 or is_session_create):
+                self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
+                return
             next_ts = self._format_harvest_after(
                 pacing_until + self._jitter_fn(0.2, 1.0)
             )
@@ -386,6 +368,9 @@ class HarvestMemoryMixin:
             )
             return
         if is_session_create:
+            if soft_deadline_exceeded:
+                self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
+                return
             self._harvest_session_create_one(row, attempts, elapsed_seconds)
             # Re-read after the worker returns: a concurrent 429 observer may
             # have extended cooldown while this attempt was finalizing its retry.
@@ -466,6 +451,9 @@ class HarvestMemoryMixin:
                 return
 
             if deferred_cooldown_until is not None:
+                if soft_deadline_exceeded and prior_attempts > 0:
+                    self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
+                    return
                 next_ts = self._format_harvest_after(
                     deferred_cooldown_until + self._jitter_fn(0.5, 3.0)
                 )
@@ -477,6 +465,9 @@ class HarvestMemoryMixin:
                 return
 
             if deferred_pacing_until is not None:
+                if soft_deadline_exceeded and prior_attempts > 0:
+                    self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
+                    return
                 next_ts = self._format_harvest_after(
                     deferred_pacing_until + self._jitter_fn(0.2, 1.0)
                 )
@@ -493,6 +484,19 @@ class HarvestMemoryMixin:
 
             if rate_limit_result is not None:
                 cooldown_until, cooldown_seconds = rate_limit_result
+                if soft_deadline_exceeded:
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET rate_limit_deferrals=COALESCE(rate_limit_deferrals, 0) + 1 "
+                            "WHERE job_id=? AND status='running'",
+                            (job_id,),
+                        )
+                    logger.warning(
+                        "chatgpt_harvest_rate_limited job_id=%s account=%s conv_id=%s cooldown=%.1fs",
+                        job_id, account, conversation_id, cooldown_seconds,
+                    )
+                    self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
+                    return
                 next_ts = self._format_harvest_after(
                     cooldown_until + self._jitter_fn(0.5, 3.0)
                 )
@@ -596,6 +600,9 @@ class HarvestMemoryMixin:
                 )
             else:
                 self._reset_harvest_clean_200_streak(account)
+            if soft_deadline_exceeded:
+                self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
+                return
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,
@@ -609,6 +616,10 @@ class HarvestMemoryMixin:
                 )
         except Exception as exc:
             self._reset_harvest_clean_200_streak(account)
+            if soft_deadline_exceeded:
+                logger.warning("chatgpt_harvest_retry job_id=%s account=%s conv_id=%s attempts=%d exc=%s", job_id, account, conversation_id, attempts, type(exc).__name__)
+                self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
+                return
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,
@@ -622,6 +633,54 @@ class HarvestMemoryMixin:
                     (attempts, next_ts, job_id),
                 )
             logger.warning("chatgpt_harvest_retry job_id=%s account=%s conv_id=%s attempts=%d exc=%s", job_id, account, conversation_id, attempts, type(exc).__name__)
+
+    def _terminate_harvest_timeout(
+        self,
+        row: Any,
+        *,
+        attempts: int,
+        elapsed_seconds: float,
+        record_attempt: bool = False,
+    ) -> None:
+        job_id = row["job_id"]
+        conversation_id = row["conversation_id"]
+        account = row["resolved_account"]
+        is_session_create = row["operation"] == "session.create"
+        if is_session_create:
+            self._record_job_failure_with_busy_retry(
+                job_id,
+                "OUTCOME_UNKNOWN",
+                unknown=True,
+                attempt_id=row["active_attempt_id"],
+            )
+            self._notify_events_dispatcher()
+        else:
+            with self._db_lock, self._connect() as conn:
+                term_at = _now()
+                if record_attempt:
+                    cur = conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
+                        (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, attempts, job_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
+                        (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
+                    )
+            if cur.rowcount == 1:
+                with self._connect() as attempt_conn:
+                    attempt = attempt_conn.execute(
+                        "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (job_id,)
+                    ).fetchone()
+                if attempt and attempt["state"] == "SUBMITTED":
+                    self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
+                self._notify_events_dispatcher()
+        self._notify_job_waiters()
+        logger.warning(
+            "chatgpt_harvest_timeout job_id=%s account=%s "
+            "conv_id=%s attempts=%d elapsed_seconds=%.1f",
+            job_id, account, conversation_id, attempts, elapsed_seconds,
+        )
 
     def _harvest_session_create_one(
         self, row: Any, attempts: int, elapsed_seconds: float

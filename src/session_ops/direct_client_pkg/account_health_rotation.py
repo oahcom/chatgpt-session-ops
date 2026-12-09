@@ -185,7 +185,13 @@ class AccountHealthRotationMixin:
                            account, cooldown_until, updated_at
                        ) VALUES(?, ?, ?)
                        ON CONFLICT(account) DO UPDATE SET
-                           cooldown_until = excluded.cooldown_until,
+                           cooldown_until = CASE
+                               WHEN NULLIF(chatgpt_account_cooldowns.cooldown_until, '') IS NOT NULL
+                                AND excluded.cooldown_until IS NOT NULL
+                                AND chatgpt_account_cooldowns.cooldown_until > excluded.cooldown_until
+                               THEN chatgpt_account_cooldowns.cooldown_until
+                               ELSE excluded.cooldown_until
+                           END,
                            updated_at = excluded.updated_at""",
                     (account, cooldown_ts, now_ts),
                 )

@@ -52,7 +52,7 @@ def test_snapshot_refresh_200_uses_gradual_strike_decay(tmp_path: Path):
         client.stop()
 
 
-def test_harvest_clamp_rotates_by_harvest_after_fairness(tmp_path: Path):
+def test_harvest_clamp_orders_oldest_job_first_edf(tmp_path: Path):
     client = _make_client(tmp_path)
     try:
         now_dt = datetime.now(timezone.utc)
@@ -72,7 +72,9 @@ def test_harvest_clamp_rotates_by_harvest_after_fairness(tmp_path: Path):
         with client._connect() as conn:
             head = conn.execute("SELECT harvest_after FROM chatgpt_jobs WHERE job_id='cgj_head'").fetchone()
             starved = conn.execute("SELECT harvest_after FROM chatgpt_jobs WHERE job_id='cgj_starved'").fetchone()
-            assert starved["harvest_after"] <= head["harvest_after"]
+            # EDF fairness: the older job (t_old) must be scheduled ahead of the
+            # newer job (t_new) after 429 cooldown even if its prior backoff was later.
+            assert head["harvest_after"] < starved["harvest_after"]
     finally:
         client.stop()
 
