@@ -20,6 +20,7 @@ class HarvestPacingExecutorMixin:
                 "_harvest_account_clean_streaks",
                 "_harvest_account_last_429",
                 "_harvest_account_last_get",
+                "_submit_account_cooldowns",
             ):
                 if getattr(self, name, None) is None:
                     setattr(self, name, {})
@@ -311,6 +312,20 @@ class HarvestPacingExecutorMixin:
                 expected_generation=expected_generation,
             )
         return True
+
+    def _record_submit_rate_limit(
+        self, account: str, cooldown_until: float
+    ) -> None:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            prev = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+            if cooldown_until > prev:
+                self._submit_account_cooldowns[account] = float(cooldown_until)
+
+    def _get_submit_cooldown_until(self, account: str) -> float:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            return float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()

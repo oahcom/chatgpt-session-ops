@@ -126,12 +126,32 @@ def discover_configured_accounts(root=None):
         ) from exc
     found.extend(a for a in candidates if _account_credentials_valid(a, root))
     return found
+def _env_disabled_accounts():
+    """Parse operator-disabled accounts from env; fail closed on malformed entries."""
+    disabled = set()
+    for env_key in ("SO_MCP_DISABLED_ACCOUNTS", "CHATGPT_DISABLED_ACCOUNTS"):
+        raw = os.environ.get(env_key, "")
+        if not raw or not raw.strip():
+            continue
+        for token in re.split(r"[\s,]+", raw.strip()):
+            if not token:
+                continue
+            if token != "nologin" and not _is_account_identity(token):
+                raise ValueError(
+                    "%s contains invalid account identity: %r" % (env_key, token)
+                )
+            disabled.add(token)
+    return frozenset(disabled)
 def _rotation_primary(primary_pool=None):
+    env_disabled = _env_disabled_accounts()
     discovered = discover_configured_accounts()
     configured = ROTATION_PRIMARY if primary_pool is None else primary_pool
     if configured is None:
-        return discovered
-    allowed = [a for a in configured if _is_account_identity(a)]
+        return [a for a in discovered if a not in env_disabled]
+    allowed = [
+        a for a in configured
+        if _is_account_identity(a) and a not in env_disabled
+    ]
     matched = [a for a in discovered if a in set(allowed)]
     if matched or primary_pool is None:
         return matched

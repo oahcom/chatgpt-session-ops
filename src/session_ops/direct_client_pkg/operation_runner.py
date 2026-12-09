@@ -218,11 +218,11 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            non_cooled = [
+                            non_submit_cooled = [
                                 acct for acct in active
-                                if self._get_harvest_cooldown_until(acct) <= now_epoch
+                                if self._get_submit_cooldown_until(acct) <= now_epoch
                             ]
-                            if not non_cooled:
+                            if not non_submit_cooled:
                                 if getattr(self, "_db_lock", None) is not None:
                                     raise SessionOpsError(
                                         "RESOURCE_EXHAUSTED",
@@ -230,11 +230,18 @@ class OperationRunnerMixin:
                                         retryable=True,
                                     )
                             else:
-                                base_pool = non_cooled
+                                non_harvest_cooled = [
+                                    acct for acct in non_submit_cooled
+                                    if self._get_harvest_cooldown_until(acct) <= now_epoch
+                                ]
+                                # Prefer accounts not in harvest GET cooldown,
+                                # but fall back to non-submit-cooled accounts
+                                # rather than deadlocking session.create.
+                                base_pool = non_harvest_cooled or non_submit_cooled
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
-                            and self._get_harvest_cooldown_until(requested) > now_epoch
+                            and self._get_submit_cooldown_until(requested) > now_epoch
                         ):
                             raise SessionOpsError(
                                 "RESOURCE_EXHAUSTED",
@@ -736,9 +743,13 @@ class OperationRunnerMixin:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted() -> None:
             rotation = self._load_rotation_state()
-            if self._cli.is_unavailable(rotation, account) or (
-                getattr(self, "_db_lock", None) is not None
-                and self._get_harvest_cooldown_until(account) > time.time()
+            emergency_unavailable = getattr(
+                self, "_emergency_unavailable_accounts", ()
+            )
+            if (
+                self._cli.is_unavailable(rotation, account)
+                or account in emergency_unavailable
+                or self._get_submit_cooldown_until(account) > time.time()
             ):
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
