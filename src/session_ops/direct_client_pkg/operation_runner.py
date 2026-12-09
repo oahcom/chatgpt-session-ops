@@ -200,6 +200,9 @@ class OperationRunnerMixin:
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
                             ),
+                            "on_rate_limited": lambda account, seconds: self._cooldown_bound_account_after_429(
+                                account, cooldown_seconds=seconds, scope="submit"
+                            ),
                             "return_after_submitted": True,
                             "defer_sse_drain": True,
                         },
@@ -330,12 +333,19 @@ class OperationRunnerMixin:
                         "conversation POST was not submitted",
                         cooldown_seconds=cooldown_seconds,
                     )
+                if failure.get("stage") == "requirements" and failure.get("submitted") is False:
+                    detail = (
+                        "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                        "submit cooldown persistence failed, affected account quarantined, "
+                        "and this job will not retry automatically"
+                    )
+                else:
+                    detail = (
+                        "ChatGPT session.create returned HTTP 429; submit cooldown persistence "
+                        "failed, affected account quarantined, and this job will not retry automatically"
+                    )
                 raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
-                    "ChatGPT requirements returned HTTP 429 before conversation POST; "
-                    "cooldown persistence failed, affected account quarantined, "
-                    "and this job will not retry automatically",
-                    retryable=False,
+                    "RESOURCE_EXHAUSTED", detail, retryable=False
                 )
             if exit_code == 4:
                 raise SessionOpsError(

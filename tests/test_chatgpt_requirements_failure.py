@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import pytest
 from unittest import mock
 
 from scripts import chatgpt_send as sender
+from tests.test_chatgpt_direct_client import make_client
 
 
 class RequirementsFailureAPI:
@@ -605,7 +607,7 @@ def test_attempt_create_stops_when_429_cooldown_persistence_fails():
             mock.patch.object(sender, "mutate_rotation", side_effect=OSError("disk unavailable")):
         status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
 
-    assert status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED"
+    assert status == "COOLDOWN_PERSISTENCE_FAILED"
     assert conv is None
     assert attempts[0]["stage"] == "requirements"
     assert attempts[0]["submitted"] is False
@@ -632,7 +634,7 @@ def test_create_rotation_stops_on_429_cooldown_persistence_failure():
             mock.patch.object(sender, "is_unavailable", return_value=False), \
             mock.patch.object(
                 sender, "_attempt_create",
-                return_value=("PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None),
+                return_value=("COOLDOWN_PERSISTENCE_FAILED", None),
             ) as attempt:
         code = sender.create_chat_rotating("prompt.md", account="auto")
     assert code == 5
@@ -722,3 +724,72 @@ def test_extract_conversation_id_from_sse_parses_first_frame():
     sse = 'data: {"conversation_id": "6B13E573-4530-83EC-B44C-F10798153BCD", "message": {}}\n\n'
     assert sender._extract_conversation_id_from_sse(sse) == "6b13e573-4530-83ec-b44c-f10798153bcd"
     assert sender._extract_conversation_id_from_sse("") is None
+
+
+@pytest.mark.parametrize(
+    ("failure_stage", "submitted"),
+    (("requirements", False), ("conversation", True)),
+)
+def test_work_item_create_429_callback_persists_submit_lane_without_rotation_quarantine(
+    tmp_path, failure_stage, submitted,
+):
+    client = make_client(tmp_path / "direct-client")
+    api = RequirementsFailureAPI(429, "rate limited", retry_after=75)
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+
+    def fake_send_prompt(*args, **kwargs):
+        api.last_failure_stage = failure_stage
+        api.last_failure_submitted = submitted
+        return 429, None, None
+
+    def fake_mutate(fn):
+        fn(state)
+        return state
+
+    try:
+        with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+                mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt), \
+                mock.patch.object(sender, "mutate_rotation", side_effect=fake_mutate):
+            status, conv = sender._attempt_create(
+                state, "acct1", "prompt.md", attempts,
+                work_item_context={
+                    "on_rate_limited": lambda account, seconds: client._cooldown_bound_account_after_429(
+                        account, cooldown_seconds=seconds, scope="submit"
+                    )
+                },
+            )
+        assert (status, conv) == (429, None)
+        assert attempts[0]["cooldown_persisted"] is True
+        assert state["unavailable"] == {}
+        assert client._get_submit_cooldown_until("acct1") > 0
+        assert client._get_harvest_cooldown_until("acct1") <= 0
+        with client._connect() as conn:
+            assert conn.execute(
+                "SELECT 1 FROM chatgpt_submit_account_cooldowns WHERE account='acct1'"
+            ).fetchone() is not None
+            assert conn.execute(
+                "SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'"
+            ).fetchone() is None
+    finally:
+        client.stop()
+
+
+def test_explicit_cli_429_helper_persists_submit_cooldown(tmp_path):
+    database = tmp_path / "cli-work-item.sqlite3"
+
+    class Store:
+        def _connect(self):
+            return sqlite3.connect(database)
+
+    assert sender._persist_cli_submit_cooldown(Store(), "acct1", 75) is True
+    assert sender._persist_cli_submit_cooldown(database, "acct2", 75) is True
+    with sqlite3.connect(database) as conn:
+        row = conn.execute(
+            "SELECT cooldown_until FROM chatgpt_submit_account_cooldowns WHERE account='acct1'"
+        ).fetchone()
+        path_row = conn.execute(
+            "SELECT cooldown_until FROM chatgpt_submit_account_cooldowns WHERE account='acct2'"
+        ).fetchone()
+    assert row is not None and row[0]
+    assert path_row is not None and path_row[0]

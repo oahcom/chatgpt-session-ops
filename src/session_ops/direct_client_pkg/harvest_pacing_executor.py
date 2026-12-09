@@ -102,8 +102,9 @@ class HarvestPacingExecutorMixin:
             self._harvest_account_clean_streaks[account] = 0
 
     def _record_harvest_rate_limit(
-        self, account: str, retry_after: float | None = None
-    ) -> tuple[float, float]:
+        self, account: str, retry_after: float | None = None, *,
+        return_persisted: bool = False,
+    ) -> tuple[float, float] | tuple[float, float, bool]:
         self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
             strikes = self._harvest_account_429_strikes.get(account, 0) + 1
@@ -262,7 +263,15 @@ class HarvestPacingExecutorMixin:
                         effective_cooldown
                     )
 
-        self._persist_account_cooldown(account, effective_cooldown)
+        persisted = self._persist_account_cooldown(account, effective_cooldown)
+        if not persisted and callable(getattr(self, "_quarantine_account", None)):
+            self._quarantine_account(
+                account,
+                "harvest 429 cooldown persistence failed",
+                cooldown_seconds=cooldown_seconds,
+            )
+        if return_persisted:
+            return effective_cooldown, cooldown_seconds, persisted
         return effective_cooldown, cooldown_seconds
 
     def _record_harvest_incomplete_200(

@@ -2234,7 +2234,7 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     client.stop()
 
 
-def test_work_item_submit_429_persistence_failure_does_not_quarantine_or_touch_rotation(
+def test_work_item_submit_429_persistence_failure_quarantines_without_rotation_mutation(
     tmp_path, monkeypatch,
 ):
     client, _, _, _ = make_runtime(tmp_path)
@@ -2253,10 +2253,12 @@ def test_work_item_submit_429_persistence_failure_does_not_quarantine_or_touch_r
         assert client._cooldown_bound_account_after_429(
             "acct1", cooldown_seconds=75, scope="submit"
         ) is False
-        assert quarantines == []
+        assert len(quarantines) == 1
+        assert quarantines[0][0] == "acct1"
+        assert "submit 429 cooldown persistence failed" in quarantines[0][1]
         assert mutations == []
         assert client._get_submit_cooldown_until("acct1") > time.time()
-        assert "acct1" not in client._emergency_unavailable_accounts
+        assert quarantines[0][2]["cooldown_seconds"] == 75.0
     finally:
         client.stop()
 
@@ -3302,6 +3304,10 @@ def test_reconciliation_get_429_persists_bounded_retry_after_on_original_pinned_
         assert "acct2" not in rotation["unavailable"]
         assert restarted._get_harvest_cooldown_until("acct1") > time.time()
         assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+        with restarted._connect() as conn:
+            assert conn.execute(
+                "SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'"
+            ).fetchone() is not None
         restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
         with db_connection(restarted._connect()) as conn:
             job = conn.execute(
@@ -3320,7 +3326,7 @@ def test_reconciliation_get_429_persists_bounded_retry_after_on_original_pinned_
         restarted.stop()
 
 
-def test_reconciliation_get_429_persistence_failure_does_not_quarantine_or_poison_submit(
+def test_reconciliation_get_429_persistence_failure_quarantines_without_submit_cooldown(
     tmp_path, monkeypatch,
 ):
     restarted, intent, row = make_restarted_accepted_submit(tmp_path, monkeypatch)
@@ -3347,7 +3353,12 @@ def test_reconciliation_get_429_persistence_failure_does_not_quarantine_or_poiso
 
     api = FakeAPI()
     monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
-    monkeypatch.setattr(restarted, "_persist_account_cooldown", lambda *_args, **_kwargs: None)
+    with restarted._connect() as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_harvest_cooldown_insert
+            BEFORE INSERT ON chatgpt_account_cooldowns
+            BEGIN SELECT RAISE(ABORT, 'injected harvest cooldown write failure'); END
+        """)
     monkeypatch.setattr(
         restarted._cli, "execute_work_item_submit",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("accepted reconciliation must not POST")),
@@ -3356,11 +3367,12 @@ def test_reconciliation_get_429_persistence_failure_does_not_quarantine_or_poiso
     try:
         with pytest.raises(SessionOpsError) as exc:
             restarted._run_work_item_submit(row)
-        assert exc.value.code == "OUTCOME_UNKNOWN"
+        assert exc.value.code == "COOLDOWN_PERSISTENCE_FAILED"
         assert calls == ["GET"]
-        assert restarted._account_health("acct1")[0] == "active"
+        assert restarted._account_health("acct1")[0] == "cooldown_persistence_failed"
         assert restarted._get_harvest_cooldown_until("acct1") > time.time()
         assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+        assert "acct1" not in restarted._active_accounts()
         restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
         with db_connection(restarted._connect()) as conn:
             job = conn.execute(
@@ -3372,7 +3384,7 @@ def test_reconciliation_get_429_persistence_failure_does_not_quarantine_or_poiso
                 (intent["job_id"],),
             ).fetchone()
         assert job["status"] == "failed" and job["outcome_unknown"] == 1
-        assert json.loads(job["error_json"])["code"] == "OUTCOME_UNKNOWN"
+        assert json.loads(job["error_json"])["code"] == "COOLDOWN_PERSISTENCE_FAILED"
         assert receipt["state"] == "OUTCOME_UNKNOWN"
         assert receipt["submitted_at"] and receipt["http_status"] == 200
     finally:

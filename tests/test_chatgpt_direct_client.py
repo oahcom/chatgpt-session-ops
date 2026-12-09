@@ -1690,7 +1690,7 @@ def test_read_session_429_persists_retry_after_for_pinned_account(tmp_path):
     assert "acct1" in client._active_accounts()
 
 
-def test_read_session_429_does_not_pollute_submit_or_rotation_state(tmp_path):
+def test_read_session_429_sqlite_persistence_failure_quarantines_across_restart(tmp_path):
     client = make_client(tmp_path)
     client._store_owner("conv-rate-persist-failure", "tenant-a", "principal-a", "acct1")
 
@@ -1703,6 +1703,13 @@ def test_read_session_429_does_not_pollute_submit_or_rotation_state(tmp_path):
         def live_tail_once(self, conversation_id, timeout):
             return None, None, 429, "rate limited"
 
+    with client._connect() as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_harvest_cooldown_insert
+            BEFORE INSERT ON chatgpt_account_cooldowns
+            BEGIN SELECT RAISE(ABORT, 'injected harvest cooldown write failure'); END
+        """)
+
     with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()):
         with pytest.raises(SessionOpsError) as caught:
             client.read_session(
@@ -1711,10 +1718,35 @@ def test_read_session_429_does_not_pollute_submit_or_rotation_state(tmp_path):
             )
 
     assert caught.value.code == "RESOURCE_EXHAUSTED"
-    assert caught.value.retryable is True
+    assert caught.value.retryable is False
     assert client._get_harvest_cooldown_until("acct1") >= time.time() + 30
     assert client._get_submit_cooldown_until("acct1") <= time.time()
     assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
+    assert "acct1" not in client._active_accounts()
+    with client._connect() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'"
+        ).fetchone() is None
+        health = conn.execute(
+            "SELECT state FROM chatgpt_account_health WHERE account='acct1'"
+        ).fetchone()
+    assert health["state"] == "cooldown_persistence_failed"
+    database_path = client.database_path
+    repository_root = client.repository_root
+    accounts_dir = client.accounts_dir
+    runtime_dir = client.runtime_dir
+    client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+        assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+    finally:
+        restarted.stop()
+
 
 
 def test_read_session_preserves_upstream_failure_categories(tmp_path):
@@ -2349,19 +2381,14 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
         return 429, None, None
 
     try:
-        def persist_in_memory_only(account, cooldown_until):
-            client._ensure_harvest_rate_limit_state()
-            with client._harvest_rate_limit_lock:
-                client._submit_account_cooldowns[account] = max(
-                    client._submit_account_cooldowns.get(account, 0.0),
-                    cooldown_until,
-                )
-            return False
-
+        with client._connect() as conn:
+            conn.execute("""
+                CREATE TRIGGER fail_submit_cooldown_insert
+                BEFORE INSERT ON chatgpt_submit_account_cooldowns
+                BEGIN SELECT RAISE(ABORT, 'injected submit cooldown write failure'); END
+            """)
         with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
             client._cli, "send_prompt", side_effect=fake_send
-        ), patch.object(
-            client, "_record_submit_rate_limit", side_effect=persist_in_memory_only
         ):
             first = client.enqueue(
                 principal_id="principal-a", tenant_id="tenant-a",
@@ -2388,31 +2415,44 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
             assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
             assert client._get_submit_cooldown_until("acct1") > time.time()
             assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
-            blocked = client.enqueue(
-                principal_id="principal-a", tenant_id="tenant-a",
-                operation="session.send",
-                arguments={
-                    "conversation_id": "c429-persist-failure",
-                    "prompt": "must not send while submit cooldown is active",
-                    "account": "auto",
-                },
-                idempotency_key="known-429-after-persist-failure",
-            )
-            deadline = time.time() + 2
-            while time.time() < deadline:
-                blocked_result = client.get_job(
+            assert "acct1" not in client._active_accounts()
+            with client._connect() as conn:
+                assert conn.execute(
+                    "SELECT 1 FROM chatgpt_submit_account_cooldowns WHERE account='acct1'"
+                ).fetchone() is None
+                health = conn.execute(
+                    "SELECT state FROM chatgpt_account_health WHERE account='acct1'"
+                ).fetchone()
+            assert health["state"] == "cooldown_persistence_failed"
+            with pytest.raises(SessionOpsError) as blocked:
+                client.enqueue(
                     principal_id="principal-a", tenant_id="tenant-a",
-                    job_id=blocked["job_id"],
+                    operation="session.send",
+                    arguments={
+                        "conversation_id": "c429-persist-failure",
+                        "prompt": "must not send while account is quarantined",
+                        "account": "auto",
+                    },
+                    idempotency_key="known-429-after-persist-failure",
                 )
-                if blocked_result["status"] in ("succeeded", "failed"):
-                    break
-                time.sleep(0.01)
-            assert blocked_result["status"] == "failed"
-            assert blocked_result["error"]["code"] == "RESOURCE_EXHAUSTED"
+            assert blocked.value.code == "RESOURCE_EXHAUSTED"
             assert len(send_calls) == 1
-            assert "acct1" in client._active_accounts()
+            database_path = client.database_path
+            repository_root = client.repository_root
+            accounts_dir = client.accounts_dir
+            runtime_dir = client.runtime_dir
     finally:
         client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+        assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+    finally:
+        restarted.stop()
 
 
 

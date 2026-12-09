@@ -90,23 +90,32 @@ class AccountHealthRotationMixin:
             cooldown = float(self._cli.COOLDOWN_429)
         cooldown = max(5.0, min(cooldown, 3600.0))
         if scope == "submit":
-            # POST submit throttling is durable but cannot mutate Harvest GET
-            # cooldowns, rotation.unavailable, or emergency account quarantine.
-            return self._record_submit_rate_limit(
+            # Keep the ordinary 429 lane isolated. If its durable write fails,
+            # quarantine is the fail-closed exception to that lane isolation.
+            persisted = self._record_submit_rate_limit(
                 account, time.time() + cooldown
             )
+            if not persisted:
+                self._quarantine_account(
+                    account,
+                    "submit 429 cooldown persistence failed",
+                    cooldown_seconds=cooldown,
+                )
+            return persisted
         # GET throttling belongs exclusively to the harvest pacing state and
         # chatgpt_account_cooldowns table. It must not affect POST admission.
-        self._record_harvest_rate_limit(account, retry_after=cooldown)
-        return True
+        _until, _backoff, persisted = self._record_harvest_rate_limit(
+            account, retry_after=cooldown, return_persisted=True
+        )
+        return persisted
 
     def _persist_account_cooldown(
         self, account: str, cooldown_until_epoch: float | None,
         *, expected_cooldown_until: float | None = None,
         expected_generation: int | None = None,
-    ) -> None:
+    ) -> bool:
         if not account:
-            return
+            return False
         clearing = cooldown_until_epoch is None
         cooldown_ts = (
             self._format_harvest_after(cooldown_until_epoch)
@@ -123,7 +132,7 @@ class AccountHealthRotationMixin:
                         != expected_generation
                         or self._harvest_account_cooldowns.get(account) is not None
                     ):
-                        return
+                        return True
             with self._db_lock, self._connect() as conn:
                 if clearing:
                     if expected_cooldown_until is not None:
@@ -156,7 +165,7 @@ class AccountHealthRotationMixin:
                                WHERE account=?""",
                             (now_ts, account),
                         )
-                    return
+                    return True
                 conn.execute(
                     """INSERT INTO chatgpt_account_cooldowns(
                            account, cooldown_until, updated_at
@@ -172,12 +181,14 @@ class AccountHealthRotationMixin:
                            updated_at = excluded.updated_at""",
                     (account, cooldown_ts, now_ts),
                 )
+            return True
         except Exception:
             logger.warning(
                 "chatgpt_account_cooldown_persist_failed account=%s",
                 account,
                 exc_info=True,
             )
+            return False
 
     def _read_account_cooldown_remaining_seconds(
         self, account: str | None, *, worker_stale: bool

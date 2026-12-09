@@ -1,6 +1,55 @@
 # Generated Wave 6 implementation module.
 # Executed in the compatibility facade's shared globals.
 
+import sqlite3
+
+def _persist_cli_submit_cooldown(store, account, cooldown_seconds):
+    """Persist explicit CLI 429 cooldown in the shared submit-only namespace."""
+    if store is None or not account:
+        return False
+    deadline = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ",
+        time.gmtime(time.time() + max(5.0, min(float(cooldown_seconds), 3600.0))),
+    )
+    try:
+        conn = (
+            store._connect()
+            if callable(getattr(store, "_connect", None))
+            else sqlite3.connect(os.fspath(store))
+        )
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns (
+                    account TEXT PRIMARY KEY,
+                    cooldown_until TEXT,
+                    updated_at TEXT NOT NULL
+                )
+            """)
+            conn.execute("""
+                INSERT INTO chatgpt_submit_account_cooldowns(
+                    account, cooldown_until, updated_at
+                ) VALUES(?, ?, ?)
+                ON CONFLICT(account) DO UPDATE SET
+                    cooldown_until=CASE
+                        WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL
+                          OR chatgpt_submit_account_cooldowns.cooldown_until < excluded.cooldown_until
+                        THEN excluded.cooldown_until
+                        ELSE chatgpt_submit_account_cooldowns.cooldown_until
+                    END,
+                    updated_at=excluded.updated_at
+            """, (account, deadline, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+    except Exception as exc:
+        print(
+            "CRITICAL: explicit CLI HTTP 429 submit cooldown persistence failed: %s" % type(exc).__name__,
+            file=sys.stderr, flush=True,
+        )
+        return False
+
+
 def main():
     """CLI 入口：投递超时是**进程级**配置，跑完必须还原。
 
@@ -411,9 +460,25 @@ def _main_impl():
                 rotation_account = normalize_account_identity(account)
                 print("WARN: %s 返回 429；已记录冷却，显式账户不会自动切换" % rotation_account,
                       flush=True)
-                def mark(s):
-                    mark_unavailable(s, rotation_account, "HTTP 429 限速冷却", COOLDOWN_429)
-                mutate_rotation(mark)
+                cli_database = os.environ.get("SO_MCP_DB")
+                cooldown_store = work_item_store or (
+                    cli_database if cli_database and cli_database != ":memory:" else None
+                )
+                if cooldown_store is not None:
+                    if not _persist_cli_submit_cooldown(
+                        cooldown_store, rotation_account, COOLDOWN_429
+                    ):
+                        # Durable submit state failed: retain the legacy
+                        # rotation quarantine as the fail-closed fallback.
+                        def mark(s):
+                            mark_unavailable(s, rotation_account, "HTTP 429 submit cooldown persistence failed", COOLDOWN_429)
+                        mutate_rotation(mark)
+                else:
+                    # Without a configured direct-client DB, preserve the
+                    # standalone CLI's existing fail-closed rotation record.
+                    def mark(s):
+                        mark_unavailable(s, rotation_account, "HTTP 429 限速冷却", COOLDOWN_429)
+                    mutate_rotation(mark)
                 return 1
             return _send_exit_code(status, conv)
         # 默认：动态发现有效 acctN 均分轮转；WorkItem 调用禁用匿名兜底
