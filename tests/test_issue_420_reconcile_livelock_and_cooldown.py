@@ -127,7 +127,14 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
 
     def test_run_session_send_rechecks_cooldown_under_account_lock(self) -> None:
         pp = self._write_prompt("send_race.txt")
-        a_in, rel_a, calls, errs = threading.Event(), threading.Event(), [], {}
+        a_in, b_wait, rel_a, calls, errs = threading.Event(), threading.Event(), threading.Event(), [], {}
+        real_lock, n_enter = self.client._get_account_submit_lock("acct1"), [0]
+        class _Barrier:
+            def __enter__(self):
+                n_enter[0] += 1
+                if n_enter[0] == 2: b_wait.set()
+                return real_lock.__enter__()
+            def __exit__(self, *a): return real_lock.__exit__(*a)
 
         class _API:
             def __init__(self, account: str):
@@ -147,12 +154,13 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
             except SessionOpsError as exc:
                 errs[cid] = exc
 
-        with patch.object(self.client, "_owner", return_value={"account": "acct1"}),              patch.object(self.client, "_active_accounts", return_value=["acct1"]),              patch.object(self.client, "_load_rotation_state", return_value={}),              patch.object(self.client._cli, "is_unavailable", return_value=False),              patch.object(self.client._cli, "ChatGPTAPI", side_effect=_API),              patch.object(self.client._cli, "send_prompt", side_effect=_send),              patch.object(self.client, "_is_known_not_submitted", return_value=True),              patch.object(self.client, "_set_session_send_attempt_state"),              patch.object(self.client._cli, "mutate_rotation", return_value={"unavailable": {"acct1": {"reason": "HTTP 429 限速冷却"}}}):
+        with patch.object(self.client, "_owner", return_value={"account": "acct1"}),              patch.object(self.client, "_active_accounts", return_value=["acct1"]),              patch.object(self.client, "_load_rotation_state", return_value={}),              patch.object(self.client._cli, "is_unavailable", return_value=False),              patch.object(self.client, "_get_account_submit_lock", return_value=_Barrier()), \
+             patch.object(self.client._cli, "ChatGPTAPI", side_effect=_API),              patch.object(self.client._cli, "send_prompt", side_effect=_send),              patch.object(self.client, "_is_known_not_submitted", return_value=True),              patch.object(self.client, "_set_session_send_attempt_state"),              patch.object(self.client._cli, "mutate_rotation", return_value={"unavailable": {"acct1": {"reason": "HTTP 429 限速冷却"}}}):
             ta, tb = threading.Thread(target=_worker, args=("conv-a",)), threading.Thread(target=_worker, args=("conv-b",))
             ta.start()
             self.assertTrue(a_in.wait(5.0))
             tb.start()
-            time.sleep(0.1)
+            self.assertTrue(b_wait.wait(5.0))
             rel_a.set()
             ta.join(5.0)
             tb.join(5.0)
