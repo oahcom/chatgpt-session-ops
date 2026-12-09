@@ -389,3 +389,94 @@ def test_concurrent_account_proxy_isolation(monkeypatch):
 
     assert results == list(accounts.values())
     assert len(set(results)) == 10
+
+
+@pytest.mark.parametrize("mode", ["unavailable", "disabled"])
+def test_pool_fixed_acct_mapping_no_drift_when_acct2_inactive(monkeypatch, mode):
+    all_accounts = [f"acct{i}" for i in range(1, 13)]
+    kwargs = {"unavailable": ["acct2"]} if mode == "unavailable" else {"disabled": ["acct2"]}
+    _pool_accounts(monkeypatch, all_accounts, **kwargs)
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+
+    assert m.resolve_proxy_info(account="acct1")["url"] == "http://127.0.0.1:7901"
+    assert m.resolve_proxy_info(account="acct2")["source"] != "env:CHATGPT_PROXY_PORT_POOL"
+    for i in range(3, 13):
+        info = m.resolve_proxy_info(account=f"acct{i}")
+        assert info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+        assert info["url"] == f"http://127.0.0.1:{7900 + i}"
+
+
+def test_pool_failover_prefers_reserve_slots_before_other_accounts(monkeypatch):
+    all_accounts = [f"acct{i}" for i in range(1, 13)]
+    _pool_accounts(monkeypatch, all_accounts)
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+
+    m._proxy_mark_cooldown("http://127.0.0.1:7910", reason="test cooldown")
+    reserve_urls = {f"http://127.0.0.1:{p}" for p in range(7913, 7917)}
+
+    acct10_info = m.resolve_proxy_info(account="acct10")
+    acct11_info = m.resolve_proxy_info(account="acct11")
+    assert acct10_info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+    assert acct10_info["url"] in reserve_urls
+    assert acct10_info["url"] != "http://127.0.0.1:7911"
+    assert acct11_info["url"] == "http://127.0.0.1:7911"
+
+    # Second cooled account should also land in reserve slots without colliding with acct10.
+    m._proxy_mark_cooldown("http://127.0.0.1:7911", reason="test cooldown 2")
+    acct11_failover = m.resolve_proxy_info(account="acct11")
+    assert acct11_failover["url"] in reserve_urls
+    assert acct11_failover["url"] != acct10_info["url"]
+
+
+def test_pool_failover_prefers_reserve_slots_on_tcp_down(monkeypatch):
+    all_accounts = [f"acct{i}" for i in range(1, 13)]
+    _pool_accounts(monkeypatch, all_accounts)
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: port != 7910)
+
+    reserve_urls = {f"http://127.0.0.1:{p}" for p in range(7913, 7917)}
+    acct10_info = m.resolve_proxy_info(account="acct10")
+    assert acct10_info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+    assert acct10_info["url"] in reserve_urls
+    assert m.resolve_proxy_info(account="acct11")["url"] == "http://127.0.0.1:7911"
+
+
+def test_pool_failover_reuses_other_ports_when_all_reserves_cooled(monkeypatch):
+    all_accounts = [f"acct{i}" for i in range(1, 13)]
+    _pool_accounts(monkeypatch, all_accounts)
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+
+    for port in (7910, 7913, 7914, 7915, 7916):
+        m._proxy_mark_cooldown(f"http://127.0.0.1:{port}", reason="test cooldown")
+
+    acct10_info = m.resolve_proxy_info(account="acct10")
+    acct11_info = m.resolve_proxy_info(account="acct11")
+    assert acct10_info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+    assert acct10_info["url"] == "http://127.0.0.1:7911"
+    assert acct11_info["url"] == "http://127.0.0.1:7911"
+
+
+def test_pool_failover_reuses_other_ports_when_all_reserves_tcp_down(monkeypatch):
+    all_accounts = [f"acct{i}" for i in range(1, 13)]
+    _pool_accounts(monkeypatch, all_accounts)
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    down_ports = {7910, 7913, 7914, 7915, 7916}
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: port not in down_ports)
+
+    acct10_info = m.resolve_proxy_info(account="acct10")
+    assert acct10_info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+    assert acct10_info["url"] == "http://127.0.0.1:7911"
+
+
+def test_pool_non_acctn_account_remains_compatible(monkeypatch):
+    _pool_accounts(monkeypatch, ["acct1", "nologin"])
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7903")
+    monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
+
+    assert m.resolve_proxy_info(account="acct1")["url"] == "http://127.0.0.1:7901"
+    info = m.resolve_proxy_info(account="nologin")
+    assert info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+    assert info["url"] == "http://127.0.0.1:7902"

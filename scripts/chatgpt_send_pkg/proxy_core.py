@@ -284,6 +284,17 @@ def _usable_pool_ports(scheme, host, ports, refresh=False):
         if alive and _proxy_cooldown_remaining(url) <= 0:
             usable.append(url)
     return usable
+_POOL_ACCOUNT_NUM_RE = re.compile(r"^acct(\d+)$")
+def _account_pool_primary_index(account, known_accounts, port_count):
+    match = (
+        _POOL_ACCOUNT_NUM_RE.fullmatch(account)
+        if isinstance(account, str) else None
+    )
+    if match:
+        num = int(match.group(1))
+        if num >= 1:
+            return (num - 1) % port_count
+    return known_accounts.index(account) % port_count
 def _resolve_account_pool_proxy_info(refresh=False, account=None):
     raw = os.environ.get("CHATGPT_PROXY_PORT_POOL")
     if not raw:
@@ -303,11 +314,12 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
         return None
     try:
         state = load_rotation()
-        accounts = sorted(
-            set(_rotation_primary()) - set(_as_seq(state.get("operator_disabled", []))),
-            key=_account_sort_key,
-        )
-        accounts = [a for a in accounts if not is_unavailable(state, a)]
+        known_accounts = sorted(set(_rotation_primary()), key=_account_sort_key)
+        disabled = set(_as_seq(state.get("operator_disabled", [])))
+        accounts = [
+            a for a in known_accounts
+            if a not in disabled and not is_unavailable(state, a)
+        ]
     except Exception:
         return None
     if account not in accounts:
@@ -315,14 +327,37 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
     usable = _usable_pool_ports(scheme, host, ports, refresh=refresh)
     if not usable:
         return None
-    index = accounts.index(account)
+    port_count = len(ports)
+    primary_index = _account_pool_primary_index(
+        account, known_accounts, port_count
+    )
+    occupied_indices = {
+        _account_pool_primary_index(known, known_accounts, port_count)
+        for known in known_accounts
+    }
+    reserve_indices = [
+        idx for idx in range(port_count) if idx not in occupied_indices
+    ]
+    candidate_indices = [primary_index]
+    if reserve_indices:
+        reserve_start = primary_index % len(reserve_indices)
+        candidate_indices.extend(
+            reserve_indices[(reserve_start + offset) % len(reserve_indices)]
+            for offset in range(len(reserve_indices))
+        )
+    seen_indices = set(candidate_indices)
+    for offset in range(1, port_count):
+        idx = (primary_index + offset) % port_count
+        if idx not in seen_indices:
+            candidate_indices.append(idx)
+            seen_indices.add(idx)
     usable_set = set(usable)
     netloc = "[%s]" % host if ":" in host else host
     url = next(
         (
-            "%s://%s:%d" % (scheme, netloc, ports[(index + offset) % len(ports)])
-            for offset in range(len(ports))
-            if "%s://%s:%d" % (scheme, netloc, ports[(index + offset) % len(ports)]) in usable_set
+            "%s://%s:%d" % (scheme, netloc, ports[idx])
+            for idx in candidate_indices
+            if "%s://%s:%d" % (scheme, netloc, ports[idx]) in usable_set
         ),
         None,
     )
