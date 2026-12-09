@@ -269,10 +269,9 @@ class SessionWriteGuard:
                     True, decision_job_id=existing_job_id, prompt_sha256=existing_prompt_hash, idempotent_replay=True
                 )
 
-            # A queued job leases from created_at; a running job leases from
-            # started_at (falling back to created_at for legacy/null values).
-            # Recovery is performed under this BEGIN IMMEDIATE transaction, and
-            # every transition is fenced by both active status and terminal_version.
+            # Queued leases use created_at (outcome_unknown=0 on expiry);
+            # running leases use COALESCE(started_at, created_at) and MUST set
+            # outcome_unknown=1 because upstream dispatch may have occurred.
             lease_cutoff = utc_now_iso(
                 (now if now is not None else datetime.now(timezone.utc))
                 - timedelta(seconds=self.stale_lease_seconds)
@@ -281,14 +280,16 @@ class SessionWriteGuard:
                 tzinfo=timezone.utc
             )
             active_rows = conn.execute(
-                f"SELECT job_id, terminal_version, COALESCE(started_at, created_at) AS lease_at "
+                f"SELECT job_id, status, terminal_version, COALESCE(started_at, created_at) AS lease_at "
                 f"FROM {table} WHERE tenant_id = ? AND conversation_id = ? "
                 f"AND status IN ({_ACTIVE_PLACEHOLDERS}) ORDER BY created_at ASC, job_id ASC",
                 (tenant_id, conversation_id, *ACTIVE_JOB_STATUSES),
             ).fetchall()
+            recovered_any = False
+            recovered_running = False
             for active in active_rows:
-                lease_at = active[2]
-                # Malformed/missing timestamps fail closed: they remain active.
+                job_status = str(active[1])
+                lease_at = active[3]
                 if not isinstance(lease_at, str):
                     continue
                 try:
@@ -299,11 +300,12 @@ class SessionWriteGuard:
                     continue
                 if lease_at_dt > lease_cutoff_dt:
                     continue
-                conn.execute(
+                is_running = job_status == "running"
+                cur = conn.execute(
                     f"UPDATE {table} SET status = 'failed', completed_at = ?, "
-                    "error_json = ?, outcome_unknown = 0, terminal_version = terminal_version + 1 "
-                    f"WHERE job_id = ? AND tenant_id = ? AND conversation_id = ? "
-                    f"AND status IN ({_ACTIVE_PLACEHOLDERS}) AND terminal_version = ? "
+                    "error_json = ?, outcome_unknown = ?, terminal_version = terminal_version + 1 "
+                    "WHERE job_id = ? AND tenant_id = ? AND conversation_id = ? "
+                    "AND status = ? AND terminal_version = ? "
                     "AND COALESCE(started_at, created_at) <= ?",
                     (
                         timestamp,
@@ -311,13 +313,27 @@ class SessionWriteGuard:
                             {
                                 "error_code": "STALE_JOB_LEASE_EXPIRED",
                                 "receipt_durable": False,
-                                "outcome_unknown": False,
+                                "outcome_unknown": is_running,
                             }
                         ),
+                        1 if is_running else 0,
                         active[0], tenant_id, conversation_id,
-                        *ACTIVE_JOB_STATUSES, int(active[1]), lease_cutoff,
+                        job_status, int(active[2]), lease_cutoff,
                     ),
                 )
+                if cur.rowcount > 0:
+                    recovered_any = True
+                    if is_running:
+                        recovered_running = True
+
+            if recovered_running:
+                unknown_rows = conn.execute(
+                    f"SELECT job_id FROM {table} WHERE tenant_id = ? AND conversation_id = ? "
+                    "AND status = 'failed' AND outcome_unknown = 1 ORDER BY created_at ASC, job_id ASC",
+                    (tenant_id, conversation_id),
+                ).fetchall()
+                unknown_ids = tuple(str(row[0]) for row in unknown_rows)
+                has_unknown = bool(unknown_ids)
 
             active_rows = conn.execute(
                 f"SELECT job_id FROM {table} WHERE tenant_id = ? AND conversation_id = ? "
@@ -325,13 +341,13 @@ class SessionWriteGuard:
                 (tenant_id, conversation_id, *ACTIVE_JOB_STATUSES),
             ).fetchall()
             if active_rows:
-                conn.execute("ROLLBACK")
+                conn.execute("COMMIT" if recovered_any else "ROLLBACK")
                 return _decision(
                     False, "SESSION_BUSY", retryable=True, active_ids=tuple(str(row[0]) for row in active_rows)
                 )
 
             if block_on_outcome_unknown and has_unknown:
-                conn.execute("ROLLBACK")
+                conn.execute("COMMIT" if recovered_any else "ROLLBACK")
                 return _decision(False, "OUTCOME_UNKNOWN_BLOCKED")
 
             conn.execute(
@@ -357,14 +373,14 @@ class SessionWriteGuard:
         job_id: str,
         error_code: str,
         *,
-        tenant_id: str | None = None,
+        tenant_id: str,
         outcome_unknown: bool = False,
         error_details: Mapping[str, Any] | None = None,
         now: datetime | None = None,
     ) -> bool:
-        """Transition a non-terminal ('queued'/'running') job to failed and bump terminal_version."""
-        if not isinstance(job_id, str) or not job_id.strip() or not isinstance(error_code, str) or not error_code.strip():
-            raise ValueError("job_id and error_code must be non-empty strings")
+        """Transition a tenant-scoped active ('queued'/'running') job to failed and bump terminal_version."""
+        if any(not isinstance(v, str) or not v.strip() for v in (tenant_id, job_id, error_code)):
+            raise ValueError("tenant_id, job_id, and error_code must be non-empty strings")
 
         timestamp = utc_now_iso(now)
         error_payload: dict[str, Any] = dict(error_details) if error_details is not None else {}
@@ -372,19 +388,13 @@ class SessionWriteGuard:
         error_json = _dumps_error_json_safe(error_payload)
         unknown_flag = 1 if outcome_unknown else 0
 
-        tenant_clause = "AND tenant_id = ? " if tenant_id is not None else ""
-        params: list[Any] = [timestamp, error_json, unknown_flag, job_id]
-        if tenant_id is not None:
-            params.append(tenant_id)
-        params.extend(ACTIVE_JOB_STATUSES)
-
         _begin_immediate(conn)
         try:
             cur = conn.execute(
                 f"UPDATE {self.table_name} SET status = 'failed', completed_at = ?, error_json = ?, "
                 "outcome_unknown = ?, terminal_version = terminal_version + 1 "
-                f"WHERE job_id = ? {tenant_clause}AND status IN ({_ACTIVE_PLACEHOLDERS})",
-                tuple(params),
+                f"WHERE job_id = ? AND tenant_id = ? AND status IN ({_ACTIVE_PLACEHOLDERS})",
+                (timestamp, error_json, unknown_flag, job_id, tenant_id, *ACTIVE_JOB_STATUSES),
             )
             updated = cur.rowcount > 0
             conn.execute("COMMIT")
