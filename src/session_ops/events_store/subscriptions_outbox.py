@@ -261,6 +261,7 @@ class _EventsSubscriptionsOutboxMixin:
         generation = 1
         refreshed = False
         with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
             existing = db.execute(
                 "SELECT secret_enc, secret_prev_enc, secret_prev_until, active, generation FROM event_subscriptions WHERE id=?",
                 (subscription_id,),
