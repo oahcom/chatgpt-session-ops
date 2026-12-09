@@ -350,7 +350,9 @@ class AccountHealthRotationMixin:
             and not self._cli.is_unavailable(rotation, account)
         )
 
-    def _validate_create_account(self, requested_account: str) -> tuple[str, ...]:
+    def _validate_create_account(
+        self, requested_account: str, *, check_submit_cooldown: bool = True
+    ) -> tuple[str, ...]:
         """Fail before enqueue when a pinned account is unhealthy or unavailable."""
         active = self._active_accounts()
         if requested_account == "auto":
@@ -376,8 +378,16 @@ class AccountHealthRotationMixin:
                 if reason:
                     detail += f": {reason}"
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
-        if requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
-            raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested_account} is in submit cooldown", retryable=True)
+        if (
+            check_submit_cooldown
+            and requested_account != "auto"
+            and self._get_submit_cooldown_until(requested_account) > time.time()
+        ):
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                f"account {requested_account} is in submit cooldown",
+                retryable=True,
+            )
         return active
 
     def _is_account_admissible(self, account: str) -> bool:

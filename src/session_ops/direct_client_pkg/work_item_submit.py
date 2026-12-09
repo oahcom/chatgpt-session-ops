@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from .common import *  # noqa: F401,F403
 
 
@@ -448,10 +450,14 @@ class WorkItemSubmitMixin:
         """Run accepted WorkItem GET reconciliation; skips submit flock when fenced by reconcile lease."""
         account = context["account"]
         with (nullcontext() if (skip_submit_lock or account_lock_held) else self._get_account_submit_lock(account)):
-            # Accepted work is pinned to its original account. This check
-            # preserves operator-disable and cooldown behavior immediately
-            # before the read-only remote reconciliation.
-            self._validate_create_account(account)
+            # Accepted work is pinned to its original account. Preserve
+            # operator-disable and health checks before read-only GET
+            # reconciliation without letting POST submit cooldown block GET.
+            validate_fn = self._validate_create_account
+            if "check_submit_cooldown" in inspect.signature(validate_fn).parameters:
+                validate_fn(account, check_submit_cooldown=False)
+            else:
+                validate_fn(account)
             if lease_guard is not None and not lease_guard():
                 raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before WorkItem GET")
             return self._cli.reconcile_work_item_submit(

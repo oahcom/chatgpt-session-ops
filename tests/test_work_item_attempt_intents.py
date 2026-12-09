@@ -3368,6 +3368,7 @@ def test_reconciliation_get_429_persistence_failure_quarantines_without_submit_c
         with pytest.raises(SessionOpsError) as exc:
             restarted._run_work_item_submit(row)
         assert exc.value.code == "COOLDOWN_PERSISTENCE_FAILED"
+        assert exc.value.retryable is False
         assert calls == ["GET"]
         assert restarted._account_health("acct1")[0] == "cooldown_persistence_failed"
         assert restarted._get_harvest_cooldown_until("acct1") > time.time()
@@ -3384,9 +3385,51 @@ def test_reconciliation_get_429_persistence_failure_quarantines_without_submit_c
                 (intent["job_id"],),
             ).fetchone()
         assert job["status"] == "failed" and job["outcome_unknown"] == 1
-        assert json.loads(job["error_json"])["code"] == "COOLDOWN_PERSISTENCE_FAILED"
+        error_payload = json.loads(job["error_json"])
+        assert error_payload["code"] == "COOLDOWN_PERSISTENCE_FAILED"
+        assert error_payload["retryable"] is False
         assert receipt["state"] == "OUTCOME_UNKNOWN"
         assert receipt["submitted_at"] and receipt["http_status"] == 200
+    finally:
+        restarted.stop()
+
+
+def test_accepted_reconciliation_get_succeeds_during_active_submit_cooldown(
+    tmp_path, monkeypatch,
+):
+    restarted, intent, row = make_restarted_accepted_submit(tmp_path, monkeypatch)
+    calls = []
+
+    class FakeSession:
+        def close(self):
+            pass
+
+    api = SimpleNamespace(session=FakeSession(), account="acct1")
+    monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
+    monkeypatch.setattr(
+        restarted._cli,
+        "execute_work_item_submit",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("accepted reconciliation must not POST")
+        ),
+    )
+
+    def fake_reconcile(*_args):
+        calls.append("GET")
+        return {"_reconcile_pending": True}
+
+    monkeypatch.setattr(
+        restarted._cli, "reconcile_work_item_submit", fake_reconcile, raising=False
+    )
+    try:
+        assert restarted._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=75, scope="submit"
+        ) is True
+        assert restarted._get_submit_cooldown_until("acct1") > time.time()
+        assert restarted._get_harvest_cooldown_until("acct1") <= time.time()
+        result = restarted._run_work_item_submit(row)
+        assert result == {"_reconcile_pending": True}
+        assert calls == ["GET"]
     finally:
         restarted.stop()
 _QUEUE_SCHEMA_COLUMNS = {
