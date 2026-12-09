@@ -190,21 +190,14 @@ class MCPEventDispatcher:
                                     retention_seconds=self.retention_seconds
                                 )
                         if isinstance(cleanup_stats, dict):
-                            expired_subs = int(cleanup_stats.get("expired_subscriptions", 0) or 0)
-                            deleted_del = int(cleanup_stats.get("deleted_deliveries", 0) or 0)
-                            deleted_ev = int(cleanup_stats.get("deleted_events", 0) or 0)
-                            deleted_subs = int(cleanup_stats.get("deleted_subscriptions", 0) or 0)
-                            deleted_ver = int(cleanup_stats.get("deleted_verifications", 0) or 0)
-                            if any((expired_subs, deleted_del, deleted_ev, deleted_subs, deleted_ver)):
+                            counts = tuple(
+                                int(cleanup_stats.get(k, 0) or 0)
+                                for k in ("expired_subscriptions", "deleted_deliveries", "deleted_events", "deleted_subscriptions", "deleted_verifications")
+                            )
+                            if any(counts):
                                 logging.info(
-                                    "MCP event retention cleanup: expired_subscriptions=%d "
-                                    "deleted_deliveries=%d deleted_events=%d "
-                                    "deleted_subscriptions=%d deleted_verifications=%d",
-                                    expired_subs,
-                                    deleted_del,
-                                    deleted_ev,
-                                    deleted_subs,
-                                    deleted_ver,
+                                    "MCP event retention cleanup: expired_subscriptions=%d deleted_deliveries=%d deleted_events=%d deleted_subscriptions=%d deleted_verifications=%d",
+                                    *counts,
                                 )
                     except Exception as exc:
                         had_error = True

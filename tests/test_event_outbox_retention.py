@@ -33,6 +33,10 @@ def _insert_sub(db: sqlite3.Connection, store: MCPEventsStore, sid: str, expires
     )
 
 
+def _insert_del(db: sqlite3.Connection, eid: str, sid: str, status: str, tok: str | None = None) -> None:
+    db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation,lease_token) VALUES(?,?,?,1,?)", (eid, sid, status, tok))
+
+
 class EventOutboxRetentionTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -46,34 +50,46 @@ class EventOutboxRetentionTests(unittest.TestCase):
     def test_indexes_and_bounded_query_plans(self) -> None:
         with sqlite3.connect(self.db_path) as conn:
             indexes = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
-            del_plan = " ".join(r[3] for r in conn.execute(
-                "EXPLAIN QUERY PLAN DELETE FROM event_deliveries WHERE rowid IN ("
-                "SELECT d.rowid FROM event_outbox e CROSS JOIN event_deliveries d ON d.event_id=e.event_id "
-                "WHERE e.created_at<? AND d.status IN ('delivered','failed') ORDER BY e.created_at LIMIT ?)", (1000, 100),
-            ))
-            ev_plan = " ".join(r[3] for r in conn.execute(
-                "EXPLAIN QUERY PLAN DELETE FROM event_outbox WHERE event_id IN ("
-                "SELECT e.event_id FROM event_outbox e WHERE e.created_at<? "
-                "AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id) ORDER BY e.created_at LIMIT ?)", (1000, 100),
-            ))
-            exp_plan = " ".join(r[3] for r in conn.execute(
-                "EXPLAIN QUERY PLAN UPDATE event_deliveries SET status='failed', last_status=410 WHERE rowid IN ("
-                "SELECT d.rowid FROM event_subscriptions s CROSS JOIN event_deliveries d ON d.subscription_id=s.id "
-                "WHERE s.active=0 AND s.expires_at IS NOT NULL AND s.expires_at<=? AND d.status IN ('pending','sending') LIMIT ?)", (1000, 100),
-            ))
-        self.assertIn("idx_event_outbox_created_at", indexes)
-        self.assertIn("idx_event_deliveries_sub_status", indexes)
-        self.assertIn("idx_event_outbox_created_at", del_plan)
-        self.assertNotIn("TEMP B-TREE", del_plan)
-        self.assertIn("idx_event_outbox_created_at", ev_plan)
-        self.assertNotIn("TEMP B-TREE", ev_plan)
-        self.assertIn("idx_event_deliveries_sub_status", exp_plan)
+            plans = [
+                (("idx_event_subscriptions_active_expiry",), "SELECT id FROM event_subscriptions WHERE active=1 AND expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at, id LIMIT ?", (1000, 100)),
+                (("idx_event_subscriptions_active_expiry", "idx_event_deliveries_sub_status"), "UPDATE event_deliveries SET status='failed', last_status=410 WHERE rowid IN (SELECT d.rowid FROM event_subscriptions s CROSS JOIN event_deliveries d ON d.subscription_id=s.id WHERE s.active=0 AND s.expires_at IS NOT NULL AND s.expires_at<=? AND d.status IN ('pending','sending') LIMIT ?)", (1000, 100)),
+                (("idx_event_outbox_created_at",), "DELETE FROM event_deliveries WHERE rowid IN (SELECT d.rowid FROM event_outbox e CROSS JOIN event_deliveries d ON d.event_id=e.event_id WHERE e.created_at<? AND d.status IN ('delivered','failed') ORDER BY e.created_at LIMIT ?)", (1000, 100)),
+                (("idx_event_outbox_created_at",), "DELETE FROM event_outbox WHERE event_id IN (SELECT e.event_id FROM event_outbox e WHERE e.created_at<? AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id) ORDER BY e.created_at LIMIT ?)", (1000, 100)),
+                (("idx_event_subscriptions_active_expiry", "idx_event_subscriptions_active_created"), "DELETE FROM event_subscriptions WHERE id IN (SELECT s.id FROM event_subscriptions s WHERE s.active=0 AND ((s.expires_at IS NOT NULL AND s.expires_at<=?) OR s.created_at<?) AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.subscription_id=s.id) LIMIT ?)", (1000, 500, 100)),
+                (("idx_callback_verifications_verified_until",), "DELETE FROM callback_verifications WHERE rowid IN (SELECT rowid FROM callback_verifications WHERE verified_until<=? LIMIT ?)", (1000, 100)),
+            ]
+            for expected_idxs, sql, params in plans:
+                plan = " ".join(r[3] for r in conn.execute("EXPLAIN QUERY PLAN " + sql, params))
+                for idx in expected_idxs:
+                    self.assertIn(idx, indexes)
+                    self.assertIn(idx, plan)
+                self.assertNotIn("SCAN ", plan)
+                self.assertNotIn("TEMP B-TREE", plan)
         MCPEventsStore(self.db_path, encryption_key=b"k" * 32, clock=lambda: self.now[0])
+
+    def test_cleanup_waits_for_inflight_delivery_barrier(self) -> None:
+        exp = int(self.now[0]) - 10
+        with self.store._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            _insert_sub(db, self.store, "sub_inflight", exp, exp - 100)
+            _insert_outbox(db, "evt_inflight", exp - 50)
+            _insert_del(db, "evt_inflight", "sub_inflight", "sending", "tok1")
+        done = threading.Event()
+        with self.store._delivery_lock.delivery():
+            worker = threading.Thread(target=lambda: (self.store.cleanup_expired(), done.set()))
+            worker.start()
+            self.assertFalse(done.wait(0.15))
+            with self.store._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE event_deliveries SET status='delivered', lease_token=NULL WHERE event_id='evt_inflight'")
+        worker.join(5)
+        self.assertTrue(done.is_set())
+        with sqlite3.connect(self.db_path) as conn:
+            self.assertEqual(conn.execute("SELECT status, last_status FROM event_deliveries WHERE event_id='evt_inflight'").fetchone(), ("delivered", None))
 
     def test_batch_limit_validation(self) -> None:
         for bad in (0, -1, 10001, True, False, "10"):
-            with self.assertRaises(ValueError):
-                self.store.cleanup_expired(batch_limit=bad)  # type: ignore[arg-type]
+            self.assertRaises(ValueError, self.store.cleanup_expired, batch_limit=bad)  # type: ignore[arg-type]
 
     def test_bounded_batch_cleanup_preserves_pending_and_active_invariants(self) -> None:
         old_ts, fresh_ts = self.now[0] - 40 * 86400, self.now[0] - 60
@@ -84,11 +100,11 @@ class EventOutboxRetentionTests(unittest.TestCase):
                 _insert_outbox(db, f"evt_{idx}", old_ts + idx)
             for eid, st, off in (("evt_pending", "pending", 10), ("evt_sending", "sending", 11)):
                 _insert_outbox(db, eid, old_ts + off)
-                db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES(?,'sub_active',?,1)", (eid, st))
+                _insert_del(db, eid, "sub_active", st)
             for idx in range(3):
                 eid = f"evt_term_{idx}"
                 _insert_outbox(db, eid, old_ts + 20 + idx)
-                db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES(?,'sub_active','delivered',1)", (eid,))
+                _insert_del(db, eid, "sub_active", "delivered")
             _insert_outbox(db, "evt_fresh", fresh_ts)
 
         res1 = self.store.cleanup_expired(retention_seconds=30 * 86400, batch_limit=2)
@@ -111,7 +127,7 @@ class EventOutboxRetentionTests(unittest.TestCase):
             db.execute("BEGIN IMMEDIATE")
             _insert_sub(db, self.store, "sub_renewed", expires_at, int(self.now[0]))
             _insert_outbox(db, "evt_renewed", int(self.now[0]) - 10)
-            db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES('evt_renewed','sub_renewed','pending',1)")
+            _insert_del(db, "evt_renewed", "sub_renewed", "pending")
 
         renewal_conn = sqlite3.connect(self.db_path, timeout=10.0)
         renewal_conn.execute("BEGIN IMMEDIATE")
@@ -150,7 +166,7 @@ class EventOutboxRetentionTests(unittest.TestCase):
             _insert_sub(db, self.store, "sub_exp", expires_at, expires_at - 100)
             for idx in range(5):
                 _insert_outbox(db, f"evt_exp_{idx}", expires_at - 50 + idx)
-                db.execute("INSERT INTO event_deliveries(event_id,subscription_id,status,generation) VALUES(?,'sub_exp','pending',1)", (f"evt_exp_{idx}",))
+                _insert_del(db, f"evt_exp_{idx}", "sub_exp", "pending")
         self.assertEqual(self.store.cleanup_expired(batch_limit=2)["expired_subscriptions"], 1)
         with sqlite3.connect(self.db_path) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM event_deliveries WHERE status='failed' AND last_status=410").fetchone()[0], 2)
@@ -163,8 +179,7 @@ class EventOutboxRetentionTests(unittest.TestCase):
 
     def test_dispatcher_retention_forwarding_and_info_logging(self) -> None:
         for bad in (60, True):
-            with self.assertRaises(ValueError):
-                MCPEventDispatcher(self.store, retention_seconds=bad)  # type: ignore[arg-type]
+            self.assertRaises(ValueError, MCPEventDispatcher, self.store, retention_seconds=bad)  # type: ignore[arg-type]
 
         class OneLoopStop:
             n = 0
@@ -175,11 +190,9 @@ class EventOutboxRetentionTests(unittest.TestCase):
         class RecordingStore:
             def __init__(self, stats):
                 self.calls, self.stats = [], stats
-            def cleanup_expired(self, **kwargs):
-                self.calls.append(kwargs)
-                return self.stats
-            def deliver_pending(self, *, limit, authorize=None):
-                return 0
+            def cleanup_expired(self, **kw):
+                self.calls.append(kw); return self.stats
+            def deliver_pending(self, *, limit, authorize=None): return 0
 
         store_pos = RecordingStore({"expired_subscriptions": 1, "deleted_deliveries": 2, "deleted_events": 3, "deleted_subscriptions": 0, "deleted_verifications": 4})
         disp = MCPEventDispatcher(store_pos, poll_seconds=0.05, retention_seconds=7 * 86400)
@@ -193,10 +206,8 @@ class EventOutboxRetentionTests(unittest.TestCase):
         class LegacyFakeStore:
             called = 0
             def cleanup_expired(self):
-                self.called += 1
-                return {"expired_subscriptions": 0, "deleted_deliveries": 0, "deleted_events": 0, "deleted_subscriptions": 0, "deleted_verifications": 0}
-            def deliver_pending(self, *, limit, authorize=None):
-                return 0
+                self.called += 1; return {}
+            def deliver_pending(self, *, limit, authorize=None): return 0
 
         legacy = LegacyFakeStore()
         with patch("src.session_ops.mcp_event_dispatcher.logging.info") as log_info:
@@ -214,9 +225,4 @@ class EventOutboxRetentionTests(unittest.TestCase):
             self.assertEqual(load_config()["events_retention_seconds"], 604800)
         for bad in ("abc", "86399", "31536001", "-1"):
             with patch.dict(os.environ, {**base, EVENTS_RETENTION_SECONDS_ENV: bad}, clear=True):
-                with self.assertRaises(RuntimeError):
-                    load_events_retention_seconds()
-
-
-if __name__ == "__main__":
-    unittest.main()
+                self.assertRaises(RuntimeError, load_events_retention_seconds)

@@ -241,7 +241,7 @@ class _EventsGitHubBindingsMixin:
             raise ValueError("batch_limit must be in 1..10000")
         now = int(self.clock())
         cutoff = now - retention_seconds
-        with self._db() as db:
+        with self._delivery_lock.unsubscribe(), self._db() as db:
             # Serialize the candidate read with subscription renewals. A renewal
             # committed before this lock is acquired must never be expired here.
             db.execute("BEGIN IMMEDIATE")
@@ -267,14 +267,10 @@ class _EventsGitHubBindingsMixin:
                 """UPDATE event_deliveries
                    SET status='failed', last_status=410, lease_until=NULL, lease_token=NULL
                    WHERE rowid IN (
-                       SELECT d.rowid
-                       FROM event_subscriptions s
+                       SELECT d.rowid FROM event_subscriptions s
                        CROSS JOIN event_deliveries d ON d.subscription_id=s.id
-                       WHERE s.active=0
-                         AND s.expires_at IS NOT NULL
-                         AND s.expires_at<=?
-                         AND d.status IN ('pending','sending')
-                       LIMIT ?
+                       WHERE s.active=0 AND s.expires_at IS NOT NULL AND s.expires_at<=?
+                         AND d.status IN ('pending','sending') LIMIT ?
                    )""",
                 (now, batch_limit),
             )
@@ -283,35 +279,27 @@ class _EventsGitHubBindingsMixin:
             deleted_deliveries = db.execute(
                 """DELETE FROM event_deliveries
                    WHERE rowid IN (
-                       SELECT d.rowid
-                       FROM event_outbox e
+                       SELECT d.rowid FROM event_outbox e
                        CROSS JOIN event_deliveries d ON d.event_id=e.event_id
-                       WHERE e.created_at<?
-                         AND d.status IN ('delivered','failed')
-                       ORDER BY e.created_at
-                       LIMIT ?
+                       WHERE e.created_at<? AND d.status IN ('delivered','failed')
+                       ORDER BY e.created_at LIMIT ?
                    )""",
                 (cutoff, batch_limit),
             ).rowcount
             deleted_events = db.execute(
                 """DELETE FROM event_outbox
                    WHERE event_id IN (
-                       SELECT e.event_id
-                       FROM event_outbox e
-                       WHERE e.created_at<?
-                         AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)
-                       ORDER BY e.created_at
-                       LIMIT ?
+                       SELECT e.event_id FROM event_outbox e
+                       WHERE e.created_at<? AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.event_id=e.event_id)
+                       ORDER BY e.created_at LIMIT ?
                    )""",
                 (cutoff, batch_limit),
             ).rowcount
             deleted_subscriptions = db.execute(
                 """DELETE FROM event_subscriptions
                    WHERE id IN (
-                       SELECT s.id
-                       FROM event_subscriptions s
-                       WHERE ((s.expires_at IS NOT NULL AND s.expires_at<=?)
-                           OR (s.active=0 AND s.created_at<?))
+                       SELECT s.id FROM event_subscriptions s
+                       WHERE s.active=0 AND ((s.expires_at IS NOT NULL AND s.expires_at<=?) OR s.created_at<?)
                          AND NOT EXISTS (SELECT 1 FROM event_deliveries d WHERE d.subscription_id=s.id)
                        LIMIT ?
                    )""",
