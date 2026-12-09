@@ -200,6 +200,9 @@ class OperationRunnerMixin:
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
                             ),
+                            "on_rate_limited": lambda account, seconds: self._cooldown_bound_account_after_429(
+                                account, cooldown_seconds=seconds, scope="submit"
+                            ),
                             "return_after_submitted": True,
                             "defer_sse_drain": True,
                         },
@@ -218,11 +221,11 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            non_cooled = [
+                            non_submit_cooled = [
                                 acct for acct in active
-                                if self._get_harvest_cooldown_until(acct) <= now_epoch
+                                if self._get_submit_cooldown_until(acct) <= now_epoch
                             ]
-                            if not non_cooled:
+                            if not non_submit_cooled:
                                 if getattr(self, "_db_lock", None) is not None:
                                     raise SessionOpsError(
                                         "RESOURCE_EXHAUSTED",
@@ -230,11 +233,18 @@ class OperationRunnerMixin:
                                         retryable=True,
                                     )
                             else:
-                                base_pool = non_cooled
+                                non_harvest_cooled = [
+                                    acct for acct in non_submit_cooled
+                                    if self._get_harvest_cooldown_until(acct) <= now_epoch
+                                ]
+                                # Prefer accounts not in harvest GET cooldown,
+                                # but fall back to non-submit-cooled accounts
+                                # rather than deadlocking session.create.
+                                base_pool = non_harvest_cooled or non_submit_cooled
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
-                            and self._get_harvest_cooldown_until(requested) > now_epoch
+                            and self._get_submit_cooldown_until(requested) > now_epoch
                         ):
                             raise SessionOpsError(
                                 "RESOURCE_EXHAUSTED",
@@ -323,12 +333,19 @@ class OperationRunnerMixin:
                         "conversation POST was not submitted",
                         cooldown_seconds=cooldown_seconds,
                     )
+                if failure.get("stage") == "requirements" and failure.get("submitted") is False:
+                    detail = (
+                        "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                        "submit cooldown persistence failed, affected account quarantined, "
+                        "and this job will not retry automatically"
+                    )
+                else:
+                    detail = (
+                        "ChatGPT session.create returned HTTP 429; submit cooldown persistence "
+                        "failed, affected account quarantined, and this job will not retry automatically"
+                    )
                 raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
-                    "ChatGPT requirements returned HTTP 429 before conversation POST; "
-                    "cooldown persistence failed, affected account quarantined, "
-                    "and this job will not retry automatically",
-                    retryable=False,
+                    "RESOURCE_EXHAUSTED", detail, retryable=False
                 )
             if exit_code == 4:
                 raise SessionOpsError(
@@ -736,9 +753,13 @@ class OperationRunnerMixin:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted() -> None:
             rotation = self._load_rotation_state()
-            if self._cli.is_unavailable(rotation, account) or (
-                getattr(self, "_db_lock", None) is not None
-                and self._get_harvest_cooldown_until(account) > time.time()
+            emergency_unavailable = getattr(
+                self, "_emergency_unavailable_accounts", ()
+            )
+            if (
+                self._cli.is_unavailable(rotation, account)
+                or account in emergency_unavailable
+                or self._get_submit_cooldown_until(account) > time.time()
             ):
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
@@ -751,12 +772,13 @@ class OperationRunnerMixin:
             cooldown_persisted = self._cooldown_bound_account_after_429(
                 account,
                 cooldown_seconds=getattr(api, "last_failure_retry_after", None),
+                scope="submit",
             )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
-                else "upstream rejected send with HTTP 429; account quarantined "
-                     "because cooldown persistence failed"
+                else "upstream rejected send with HTTP 429; submit cooldown is active "
+                     "in this process but durable persistence failed"
             )
             err = SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
             if cause is not None:

@@ -786,7 +786,7 @@ class ReconciliationEngineMixin:
             if status == 429:
                 retry_after = getattr(api, "last_failure_retry_after", None) if api is not None else None
                 self._cooldown_bound_account_after_429(
-                    row["account_id"], cooldown_seconds=retry_after
+                    row["account_id"], cooldown_seconds=retry_after, scope="harvest"
                 )
             self._finalize_or_reschedule_reconciliation(
                 lease, row, job,
