@@ -510,7 +510,11 @@ class LifecycleRuntimeMixin:
                     )
                 try:
                     shm_fd = os.open(
-                        shm_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        shm_path,
+                        os.O_RDONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0)
+                        | getattr(os, "O_CLOEXEC", 0),
                     )
                 except OSError as exc:
                     raise sqlite3.OperationalError(

@@ -195,6 +195,16 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         os.symlink(decoy, f"{copied_db}-shm")
         with self.assertRaises(sqlite3.OperationalError):
             client.worker_heartbeat_snapshot()
+        os.unlink(f"{copied_db}-shm")
+
+        # A FIFO at the -shm path must fail closed promptly (never block on open).
+        if hasattr(os, "mkfifo"):
+            os.mkfifo(f"{copied_db}-shm", 0o600)
+            started = time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError):
+                client.worker_heartbeat_snapshot()
+            elapsed = time.monotonic() - started
+            self.assertLess(elapsed, 0.5)
 
     def test_worker_heartbeat_snapshot_bounded_return_under_exclusive_lock(self):
         worker = self._make_client(execution_mode="worker")
