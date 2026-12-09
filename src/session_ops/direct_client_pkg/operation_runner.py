@@ -762,12 +762,13 @@ class OperationRunnerMixin:
             cooldown_persisted = self._cooldown_bound_account_after_429(
                 account,
                 cooldown_seconds=getattr(api, "last_failure_retry_after", None),
+                scope="submit",
             )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
-                else "upstream rejected send with HTTP 429; account quarantined "
-                     "because cooldown persistence failed"
+                else "upstream rejected send with HTTP 429; submit cooldown is active "
+                     "in this process but durable persistence failed"
             )
             err = SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
             if cause is not None:
