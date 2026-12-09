@@ -164,3 +164,75 @@ class TestTrack1DirectClientAdmission(ClientTestCase):
                 )
             self.assertEqual(ctx.exception.code, "RESOURCE_EXHAUSTED")
             self.assertTrue(ctx.exception.retryable)
+
+    def test_submit_and_harvest_429_cooldowns_are_isolated(self) -> None:
+        harvest_until, _ = self.client._record_harvest_rate_limit(
+            "acct1", retry_after=90.0
+        )
+        self.assertGreater(harvest_until, time.time())
+        self.assertLessEqual(self.client._get_submit_cooldown_until("acct1"), time.time())
+
+        submit_until = time.time() + 120.0
+        self.assertTrue(self.client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=120.0, scope="submit"
+        ))
+        self.assertGreaterEqual(self.client._get_submit_cooldown_until("acct1"), submit_until - 1.0)
+        self.assertGreaterEqual(self.client._get_harvest_cooldown_until("acct1"), harvest_until)
+
+        with self.client._connect() as conn:
+            harvest_row = conn.execute(
+                "SELECT cooldown_until FROM chatgpt_account_cooldowns WHERE account=?",
+                ("acct1",),
+            ).fetchone()
+            submit_row = conn.execute(
+                "SELECT cooldown_until FROM chatgpt_submit_account_cooldowns WHERE account=?",
+                ("acct1",),
+            ).fetchone()
+        self.assertIsNotNone(harvest_row)
+        self.assertIsNotNone(submit_row)
+        self.assertFalse(self.client._cli.is_unavailable(
+            self.client._load_rotation_state(), "acct1"
+        ))
+        self.assertNotIn("acct1", self.client._emergency_unavailable_accounts)
+
+    def test_session_create_auto_skips_submit_cooldown_and_restores_expired_account(self) -> None:
+        pp = self._pp("auto-submit-cooldown.txt")
+        seen_pools: list[list[str]] = []
+
+        def _fake_create(_p, **kw):
+            pool = list(kw.get("primary_pool") or self.client._cli.ROTATION_PRIMARY or [])
+            seen_pools.append(pool)
+            kw["result_out"].update({
+                "terminal_cause": "RECONCILE_PENDING",
+                "account": pool[0],
+                "conversation_id": None,
+                "outcomes": {},
+            })
+            return 0
+
+        future = time.time() + 120.0
+        self.assertTrue(self.client._record_submit_rate_limit("acct7", future))
+        with patch.object(self.client, "_active_accounts", return_value=["acct7", "acct8"]), \
+             patch.object(self.client._cli, "create_chat_rotating", side_effect=_fake_create):
+            result = self.client._run_session_create(
+                {"job_id": "j-auto-submit-cool", "active_attempt_id": None},
+                tenant_id="t1", principal_id="p1", requested="auto", prompt_path=pp,
+            )
+            self.assertTrue(result["_reconcile_pending"])
+            self.assertEqual(seen_pools[-1], ["acct8"])
+
+            # Simulate natural expiry in both process and durable state.
+            expired = self.client._format_harvest_after(time.time() - 1.0)
+            with self.client._harvest_rate_limit_lock:
+                self.client._submit_account_cooldowns["acct7"] = time.time() - 1.0
+            with self.client._db_lock, self.client._connect() as conn:
+                conn.execute(
+                    "UPDATE chatgpt_submit_account_cooldowns SET cooldown_until=? WHERE account=?",
+                    (expired, "acct7"),
+                )
+            result = self.client._run_session_create(
+                {"job_id": "j-auto-submit-expired", "active_attempt_id": None},
+                tenant_id="t1", principal_id="p1", requested="auto", prompt_path=pp,
+            )
+            self.assertTrue(result["_reconcile_pending"])
+            self.assertEqual(seen_pools[-1], ["acct7", "acct8"])
