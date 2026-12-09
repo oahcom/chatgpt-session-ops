@@ -235,7 +235,7 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
                 self._send("job-exc-429", "conv-exc", pp)
         self.assertEqual(ctx.exception.code, "RESOURCE_EXHAUSTED")
         self.assertTrue(ctx.exception.retryable)
-        self.assertGreater(c._get_harvest_cooldown_until("acct1"), time.time())
+        self.assertGreater(c._get_submit_cooldown_until("acct1"), time.time())
 
     def test_harvest_completion_uses_gradual_strike_decay_not_instant_clear(self) -> None:
         c = self.client
