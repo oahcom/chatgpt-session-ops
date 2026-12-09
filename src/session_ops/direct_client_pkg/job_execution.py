@@ -376,7 +376,32 @@ class JobExecutionMixin:
                         self._set_session_send_attempt_state(job_id, next_state)
                     except Exception:
                         logger.error("session_send_attempt_checkpoint_failure job_id=%s", job_id)
-            logger.warning("chatgpt_job_failed job_id=%s op=%s code=%s retryable=%s", job_id, row["operation"], exc.code, exc.retryable)
+            failed_account = row["resolved_account"] or row["requested_account"] or "auto"
+            if failed_account == "auto":
+                try:
+                    with self._connect() as conn:
+                        owner = (
+                            conn.execute(
+                                "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
+                                (row["conversation_id"],),
+                            ).fetchone()
+                            if row["conversation_id"] else None
+                        )
+                        if owner and owner["account"]:
+                            failed_account = owner["account"]
+                        elif row["active_attempt_id"]:
+                            receipt = conn.execute(
+                                "SELECT account FROM chatgpt_session_create_receipts WHERE attempt_id=?",
+                                (row["active_attempt_id"],),
+                            ).fetchone()
+                            if receipt and receipt["account"]:
+                                failed_account = receipt["account"]
+                except Exception:
+                    pass
+            logger.warning(
+                "chatgpt_job_failed job_id=%s op=%s account=%s code=%s retryable=%s",
+                job_id, row["operation"], failed_account, exc.code, exc.retryable,
+            )
             self._record_job_failure_with_busy_retry(
                 job_id,
                 exc.code,
