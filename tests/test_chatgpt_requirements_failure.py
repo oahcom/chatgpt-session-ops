@@ -1,6 +1,7 @@
 """Requirements preflight failures must preserve status and POST certainty."""
 from __future__ import annotations
 
+import json
 import pytest
 from unittest import mock
 
@@ -263,7 +264,7 @@ def test_reconcile_session_create_is_get_only_and_binds_exact_prompt_and_termina
             self._last_reply_text = None
 
         def list_conversations(self, page_size, max_pages, **_timeouts):
-            assert page_size == 100 and max_pages == 100
+            assert page_size == 100 and max_pages == 5
             return ([{"id": conversation_id, "updated": submitted_epoch + 3}], 200, "")
 
         def req(self, method, url, timeout, **_timeouts):
@@ -604,7 +605,7 @@ def test_attempt_create_stops_when_429_cooldown_persistence_fails():
             mock.patch.object(sender, "mutate_rotation", side_effect=OSError("disk unavailable")):
         status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
 
-    assert status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED"
+    assert status == "COOLDOWN_PERSISTENCE_FAILED"
     assert conv is None
     assert attempts[0]["stage"] == "requirements"
     assert attempts[0]["submitted"] is False
@@ -631,7 +632,7 @@ def test_create_rotation_stops_on_429_cooldown_persistence_failure():
             mock.patch.object(sender, "is_unavailable", return_value=False), \
             mock.patch.object(
                 sender, "_attempt_create",
-                return_value=("PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None),
+                return_value=("COOLDOWN_PERSISTENCE_FAILED", None),
             ) as attempt:
         code = sender.create_chat_rotating("prompt.md", account="auto")
     assert code == 5
