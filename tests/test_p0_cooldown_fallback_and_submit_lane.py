@@ -17,8 +17,8 @@ def test_session_create_auto_fails_fast_when_all_accounts_cooling(tmp_path: Path
     client = _make_client(tmp_path)
     try:
         future = time.time() + 120.0
-        client._persist_account_cooldown("acct1", future)
-        client._persist_account_cooldown("acct2", future)
+        assert client._record_submit_rate_limit("acct1", future)
+        assert client._record_submit_rate_limit("acct2", future)
         with patch.object(client, "_validate_create_account", return_value=["acct1", "acct2"]):
             row = {"job_id": "cgj_test_1", "active_attempt_id": "att_1"}
             try:
@@ -139,3 +139,44 @@ def test_dispatch_queued_jobs_does_not_starve_other_accounts_beyond_50_rows(tmp_
             assert dispatched_ids == ["cgj_q_idle"]
     finally:
         client.stop()
+
+
+def test_harvest_429_sqlite_failure_quarantines_across_restart(tmp_path: Path):
+    client = _make_client(tmp_path)
+    try:
+        with client._connect() as conn:
+            conn.execute("""
+                CREATE TRIGGER fail_harvest_cooldown_insert
+                BEFORE INSERT ON chatgpt_account_cooldowns
+                BEGIN SELECT RAISE(ABORT, 'injected harvest cooldown write failure'); END
+            """)
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=75, scope="harvest"
+        ) is False
+        assert client._get_harvest_cooldown_until("acct1") > time.time()
+        assert client._get_submit_cooldown_until("acct1") <= time.time()
+        assert "acct1" not in client._active_accounts()
+        with client._connect() as conn:
+            assert conn.execute(
+                "SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'"
+            ).fetchone() is None
+            health = conn.execute(
+                "SELECT state FROM chatgpt_account_health WHERE account='acct1'"
+            ).fetchone()
+        assert health["state"] == "cooldown_persistence_failed"
+        database_path = client.database_path
+        repository_root = client.repository_root
+        accounts_dir = client.accounts_dir
+        runtime_dir = client.runtime_dir
+    finally:
+        client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+        assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+    finally:
+        restarted.stop()
