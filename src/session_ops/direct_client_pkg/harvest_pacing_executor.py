@@ -146,6 +146,7 @@ class HarvestPacingExecutorMixin:
                 target_base = (
                     cooldown_until + self._jitter_fn(1.0, 3.0)
                 )
+                first_foreground_target: float | None = None
                 for idx, row in enumerate(rows):
                     target_epoch = target_base + idx * effective_interval
                     target = self._format_harvest_after(target_epoch)
@@ -159,6 +160,12 @@ class HarvestPacingExecutorMixin:
                         )
                     except (TypeError, ValueError, AttributeError):
                         current_epoch = 0.0
+                    effective_deadline = max(current_epoch, target_epoch)
+                    if (
+                        first_foreground_target is None
+                        or effective_deadline < first_foreground_target
+                    ):
+                        first_foreground_target = effective_deadline
                     if current_epoch < target_epoch:
                         conn.execute(
                             "UPDATE chatgpt_jobs SET harvest_after=? "
@@ -167,8 +174,13 @@ class HarvestPacingExecutorMixin:
                             (target, row["job_id"]),
                         )
 
+                reconcile_base = (
+                    first_foreground_target
+                    if first_foreground_target is not None
+                    else target_base
+                )
                 reconcile_target = self._format_harvest_after(
-                    cooldown_until + self._jitter_fn(1.0, 3.0)
+                    reconcile_base + effective_interval + self._jitter_fn(1.0, 3.0)
                 )
                 reconcile_target_epoch = datetime.fromisoformat(
                     reconcile_target.replace("Z", "+00:00")

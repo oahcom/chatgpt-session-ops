@@ -404,7 +404,6 @@ class HarvestWorkerRecoveryMixin:
                 self._harvest_wakeup.clear()
                 self._dispatch_queued_jobs()
                 self._sweep_stuck_submitting_jobs()
-                self._dispatch_due_reconciliations()
                 self._record_worker_heartbeat()
                 self._probe_and_recover_auth_unavailable_accounts()
                 self._process_snapshot_refresh_requests()
@@ -458,6 +457,9 @@ class HarvestWorkerRecoveryMixin:
                                         for rem_key, _rem_row in dispatch_batch[idx:]:
                                             self._harvest_in_flight_accounts.discard(rem_key)
                                     break
+                if self._closed:
+                    break
+                self._dispatch_due_reconciliations()
                 if self._closed:
                     break
                 if self._harvest_wakeup.is_set():

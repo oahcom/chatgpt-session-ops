@@ -404,11 +404,22 @@ class OperationRunnerMixin:
                             exc_info=True,
                         )
                 try:
+                    now_ts = _now()
+                    next_probe_ts = now_ts
+                    if account and getattr(self, "_db_lock", None) is not None:
+                        cooldown_until = self._get_harvest_cooldown_until(account)
+                        if cooldown_until > time.time():
+                            stagger = self._get_effective_harvest_min_interval_seconds(
+                                account
+                            )
+                            next_probe_ts = self._format_harvest_after(
+                                cooldown_until + stagger + self._jitter_fn(1.0, 3.0)
+                            )
                     with self._db_lock, self._connect() as conn:
                         conn.execute(
                             "UPDATE chatgpt_job_reconciliations SET next_probe_at=?, updated_at=? "
                             "WHERE job_id=? AND state='pending'",
-                            (_now(), _now(), job_id),
+                            (next_probe_ts, now_ts, job_id),
                         )
                 except Exception:
                     logger.debug("chatgpt_create_reconcile_probe_reset_skipped job_id=%s", job_id, exc_info=True)
@@ -723,14 +734,36 @@ class OperationRunnerMixin:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-        rotation = self._load_rotation_state()
-        if self._cli.is_unavailable(rotation, account):
-            raise SessionOpsError(
-                "RESOURCE_EXHAUSTED",
-                "recorded session account is rate limited and cooling down; "
-                "conversation ownership prevents account rotation",
-                retryable=True,
+        def _ensure_account_send_admitted() -> None:
+            rotation = self._load_rotation_state()
+            if self._cli.is_unavailable(rotation, account) or (
+                getattr(self, "_db_lock", None) is not None
+                and self._get_harvest_cooldown_until(account) > time.time()
+            ):
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "recorded session account is rate limited and cooling down; "
+                    "conversation ownership prevents account rotation",
+                    retryable=True,
+                )
+
+        def _raise_known_429_cooldown(cause: Exception | None = None) -> None:
+            cooldown_persisted = self._cooldown_bound_account_after_429(
+                account,
+                cooldown_seconds=getattr(api, "last_failure_retry_after", None),
             )
+            detail = (
+                "upstream rejected send with HTTP 429; account cooldown recorded"
+                if cooldown_persisted
+                else "upstream rejected send with HTTP 429; account quarantined "
+                     "because cooldown persistence failed"
+            )
+            err = SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
+            if cause is not None:
+                raise err from cause
+            raise err
+
+        _ensure_account_send_admitted()
         api = self._cli.ChatGPTAPI(account=account)
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
@@ -757,6 +790,7 @@ class OperationRunnerMixin:
                 lock.__exit__(None, None, None)
 
         with conv_lock, _retryable_submit_lock(acct_lock):
+            _ensure_account_send_admitted()
             local_tail_id = None
             if self.enable_async_harvest:
                 try:
@@ -842,6 +876,8 @@ class OperationRunnerMixin:
                 if not may_retry:
                     if send_exception is not None:
                         if known_not_submitted:
+                            if status == 429:
+                                _raise_known_429_cooldown(send_exception)
                             raise self._known_send_failure(api, status) from send_exception
                         raise send_exception
                     break
@@ -853,6 +889,9 @@ class OperationRunnerMixin:
                 delay = self._pre_submit_retry_delay(retry_number)
                 if delay:
                     self._sleep_fn(delay)
+            if status == 429 and self._is_known_not_submitted(api, status):
+                # Persist cooldown before releasing acct_lock so queued waiters re-check cleanly.
+                _raise_known_429_cooldown()
         if (
             self.enable_async_harvest
             and status == 200
@@ -861,20 +900,6 @@ class OperationRunnerMixin:
         ):
             self._store_owner(conversation_id, tenant_id, principal_id, account)
             return {"_harvest_pending": True, "conversation_id": conversation_id, "account": account}
-        if status == 429 and self._is_known_not_submitted(api, status):
-            # A requirements-preflight 429 is known not-submitted; existing
-            # conversations remain pinned, so cool only the bound account.
-            cooldown_persisted = self._cooldown_bound_account_after_429(
-                account,
-                cooldown_seconds=getattr(api, "last_failure_retry_after", None),
-            )
-            detail = (
-                "upstream rejected send with HTTP 429; account cooldown recorded"
-                if cooldown_persisted
-                else "upstream rejected send with HTTP 429; account quarantined "
-                     "because cooldown persistence failed"
-            )
-            raise SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
         if self._is_known_not_submitted(api, status):
             # API certainty is lower-level evidence only. Receipt/Attempt state
             # is separately guarded by the Option A transition trigger; a

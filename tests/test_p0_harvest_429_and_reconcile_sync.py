@@ -670,12 +670,16 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
             self.client._cli, "reconcile_session_create", return_value=result
         ), patch.object(
             self.client,
-            "_clear_harvest_rate_limit_strikes",
+            "_record_harvest_incomplete_200",
             side_effect=clear_after_commit,
-        ):
+        ), patch.object(
+            self.client,
+            "_clear_harvest_rate_limit_strikes",
+        ) as instant_clear:
             recovered = self.client._reconcile_session_create(row)
 
         self.assertTrue(recovered["_terminalized"])
+        instant_clear.assert_not_called()
         self.assertEqual(
             clear_observed,
             [("acct1", 0, "succeeded")],

@@ -394,7 +394,7 @@ class SessionCreateReconciliationMixin:
                     conn.execute("COMMIT")
 
                 if rate_limit_gen is not None:
-                    self._clear_harvest_rate_limit_strikes(
+                    self._record_harvest_incomplete_200(
                         account, rate_limit_gen
                     )
                 result["_terminalized"] = True
