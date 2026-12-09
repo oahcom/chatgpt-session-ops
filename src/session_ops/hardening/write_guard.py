@@ -520,6 +520,9 @@ class TurnReceiptVerifier:
                 fail_code = "RAW_SHA256_INVALID"
             elif raw_text is not None and not isinstance(raw_text, str):
                 fail_code = "RAW_TEXT_INVALID"
+            elif (raw_sha256 is None) != (raw_text is None):
+                # Provenance is a pair: neither half may be persisted without its counterpart.
+                fail_code = "RAW_PROVENANCE_INCOMPLETE"
             elif raw_sha256 is not None and raw_text is not None:
                 try:
                     computed_raw_hash = hashlib.sha256(_encode_utf8_strict(raw_text)).hexdigest()

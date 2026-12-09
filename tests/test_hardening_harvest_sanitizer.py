@@ -149,6 +149,11 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertIn("<box><badge>keep-unclosed</badge></box>", cleaned)
 
     def test_technical_html_xml_tags_and_markdown_hard_breaks_are_preserved(self) -> None:
+        structured_xml = "<box><row><title>Invoice</title></row></box>"
+        preserved_xml, xml_count = strip_display_jsx_tags(structured_xml)
+        self.assertEqual(preserved_xml, structured_xml)
+        self.assertEqual(xml_count, 0)
+
         technical = (
             "XML element: <title>Invoice</title>\n"
             "HTML control: <button type=\"submit\">Save</button>\n"

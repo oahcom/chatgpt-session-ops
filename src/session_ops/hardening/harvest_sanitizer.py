@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
@@ -151,6 +152,18 @@ def _split_fenced_blocks(text: str) -> list[tuple[bool, str]]:
 
 def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, int]:
     """Strip JSX tags and collapse inline repeated spaces without flattening line indents."""
+    # A well-formed XML document containing a semantic/non-UI element is structured
+    # user content, even when its outer elements share names with display components.
+    try:
+        xml_root = ET.fromstring(segment.strip())
+    except ET.ParseError:
+        xml_root = None
+    if xml_root is not None and any(
+        element.tag.rsplit("}", 1)[-1].lower() not in DISPLAY_JSX_TAGS
+        for element in xml_root.iter()
+    ):
+        return segment, 0
+
     cleaned, button_pairs = _DISPLAY_BUTTON_PAIR_RE.subn(lambda match: match.group(1), segment)
     cleaned, count = _JSX_TAG_RE.subn("", cleaned)
     count += button_pairs * 2

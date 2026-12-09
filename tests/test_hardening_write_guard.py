@@ -1100,7 +1100,7 @@ class TestSessionWriteGuardAndReceiptVerifier(unittest.TestCase):
             )
             self.assertTrue(missing.ok)
 
-            # P2-3: raw_sha256 without raw_text
+            # P1: raw_sha256 without raw_text is incomplete provenance and fails closed.
             self.assertTrue(
                 self.guard.acquire_send(
                     conn, DEFAULT_TENANT, DEFAULT_PRINCIPAL, "conv-dv2", "job-dv2", "Dual prompt 2", "idem-dv2"
@@ -1116,14 +1116,23 @@ class TestSessionWriteGuardAndReceiptVerifier(unittest.TestCase):
                     {"role": "assistant", "display_text": "Clean reply 2", "raw_sha256": "b" * 64},
                 ],
             )
-            self.assertTrue(dv_res2.ok)
-            parsed_dv2 = json.loads(
-                conn.execute("SELECT result_json FROM chatgpt_jobs WHERE job_id = ?", ("job-dv2",)).fetchone()[
-                    "result_json"
-                ]
+            self.assertFalse(dv_res2.ok or dv_res2.receipt_durable)
+            self.assertEqual(dv_res2.error_code, "RAW_PROVENANCE_INCOMPLETE")
+
+            # P1: raw_text without raw_sha256 is equally incomplete and fails closed.
+            self.assertTrue(self.guard.acquire_send(
+                conn, DEFAULT_TENANT, DEFAULT_PRINCIPAL, "conv-dv-text-only", "job-dv-text-only",
+                "Dual prompt text-only", "idem-dv-text-only",
+            ).ok)
+            text_only = self.verifier.verify_and_commit_receipt(
+                conn, DEFAULT_TENANT, "conv-dv-text-only", "job-dv-text-only",
+                [
+                    {"role": "user", "content": "Dual prompt text-only"},
+                    {"role": "assistant", "display_text": "Clean reply", "raw_text": "unhashed raw text"},
+                ],
             )
-            self.assertEqual(parsed_dv2["raw_sha256"], "b" * 64)
-            self.assertNotIn("raw_text", parsed_dv2)
+            self.assertFalse(text_only.ok or text_only.receipt_durable)
+            self.assertEqual(text_only.error_code, "RAW_PROVENANCE_INCOMPLETE")
 
             # P2-3: Lone surrogate inside raw_text fails closed with INVALID_UTF8_SURROGATE
             self.assertTrue(
