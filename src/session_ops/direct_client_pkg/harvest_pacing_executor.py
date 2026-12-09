@@ -315,17 +315,67 @@ class HarvestPacingExecutorMixin:
 
     def _record_submit_rate_limit(
         self, account: str, cooldown_until: float
-    ) -> None:
+    ) -> bool:
         self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
             prev = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
             if cooldown_until > prev:
                 self._submit_account_cooldowns[account] = float(cooldown_until)
+        if not account or not hasattr(self, "_connect"):
+            return False
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_submit_account_cooldowns(
+                           account, cooldown_until, updated_at
+                       ) VALUES(?, ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           cooldown_until=CASE
+                               WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL
+                                 OR chatgpt_submit_account_cooldowns.cooldown_until < excluded.cooldown_until
+                               THEN excluded.cooldown_until
+                               ELSE chatgpt_submit_account_cooldowns.cooldown_until
+                           END,
+                           updated_at=excluded.updated_at""",
+                    (account, self._format_harvest_after(cooldown_until), _now()),
+                )
+            return True
+        except Exception:
+            logger.warning(
+                "chatgpt_submit_cooldown_persist_failed account=%s",
+                account,
+                exc_info=True,
+            )
+            return False
 
     def _get_submit_cooldown_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
-            return float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+            mem_until = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+        if account and hasattr(self, "_connect"):
+            try:
+                with self._connect() as conn:
+                    row = conn.execute(
+                        "SELECT cooldown_until FROM chatgpt_submit_account_cooldowns WHERE account=?",
+                        (account,),
+                    ).fetchone()
+                if row is not None and row["cooldown_until"]:
+                    parsed = self._parse_iso_utc(row["cooldown_until"])
+                    if parsed is not None:
+                        db_until = parsed.timestamp()
+                        if db_until > mem_until:
+                            with self._harvest_rate_limit_lock:
+                                self._submit_account_cooldowns[account] = db_until
+                        return max(mem_until, db_until)
+            except Exception as exc:
+                if "no such table" not in str(exc).lower():
+                    logger.warning(
+                        "chatgpt_submit_cooldown_read_failed account=%s exc=%s",
+                        account,
+                        type(exc).__name__,
+                    )
+                    return max(mem_until, time.time() + 5.0)
+        return mem_until
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()
