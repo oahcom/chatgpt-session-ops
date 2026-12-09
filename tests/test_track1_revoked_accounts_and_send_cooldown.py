@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 import scripts.chatgpt_send as cli
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.direct_client_pkg.common import SessionOpsError
 from tests.test_so_mcp_p2_speed import ClientTestCase
 
@@ -86,6 +87,73 @@ def test_env_disabled_accounts_fail_closed_on_malformed_entry(monkeypatch):
         cli._env_disabled_accounts()
 
 
+def test_submit_and_harvest_cooldowns_are_isolated_across_sqlite_restart(tmp_path):
+    accounts_dir = tmp_path / "accounts"
+    _write_fake_creds(str(tmp_path), ["acct1"])
+    runtime_dir = tmp_path / "runtime"
+    runtime_dir.mkdir(mode=0o700)
+    database_path = tmp_path / "session-ops.sqlite3"
+    repository_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    def new_client():
+        return ChatGPTDirectClient(
+            database_path,
+            repository_root=repository_root,
+            accounts_dir=accounts_dir,
+            runtime_dir=runtime_dir,
+        )
+
+    first = new_client()
+    first._jitter_fn = lambda lo, hi: lo
+    submit_deadline = time.time() + 300.0
+    try:
+        assert first._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=300.0, scope="submit"
+        )
+        assert first._get_harvest_cooldown_until("acct1") <= time.time()
+    finally:
+        first.stop()
+
+    second = new_client()
+    second._jitter_fn = lambda lo, hi: lo
+    try:
+        with patch.object(
+            second._cli, "discover_configured_accounts", return_value=["acct1"]
+        ):
+            assert second._get_submit_cooldown_until("acct1") >= submit_deadline - 2.0
+            assert second._get_harvest_cooldown_until("acct1") <= time.time()
+            assert "acct1" in second._active_accounts()
+        assert not second._cli.is_unavailable(
+            second._load_rotation_state(), "acct1"
+        )
+
+        harvest_deadline, _ = second._record_harvest_rate_limit(
+            "acct1", retry_after=240.0
+        )
+        assert harvest_deadline > time.time()
+        assert second._get_submit_cooldown_until("acct1") >= submit_deadline - 2.0
+    finally:
+        second.stop()
+
+    third = new_client()
+    try:
+        assert third._get_harvest_cooldown_until("acct1") >= harvest_deadline - 2.0
+        assert third._get_submit_cooldown_until("acct1") >= submit_deadline - 2.0
+        with third._connect() as conn:
+            submit_row = conn.execute(
+                "SELECT cooldown_until FROM chatgpt_submit_account_cooldowns WHERE account=?",
+                ("acct1",),
+            ).fetchone()
+            harvest_row = conn.execute(
+                "SELECT cooldown_until FROM chatgpt_account_cooldowns WHERE account=?",
+                ("acct1",),
+            ).fetchone()
+        assert submit_row is not None and submit_row["cooldown_until"]
+        assert harvest_row is not None and harvest_row["cooldown_until"]
+    finally:
+        third.stop()
+
+
 class TestTrack1DirectClientAdmission(ClientTestCase):
     def setUp(self) -> None:
         super().setUp()
@@ -99,6 +167,32 @@ class TestTrack1DirectClientAdmission(ClientTestCase):
         with open(path, "w", encoding="utf-8") as fh:
             fh.write("hello")
         return path
+
+    def test_resource_exhausted_job_failure_log_includes_account(self) -> None:
+        row = {
+            "job_id": "j-account-log",
+            "operation": "session.create",
+            "requested_account": "acct1",
+            "resolved_account": "acct1",
+            "conversation_id": None,
+            "active_attempt_id": None,
+            "prompt_path": None,
+        }
+        with patch.object(self.client, "_claim_job", return_value=row), \
+             patch.object(
+                 self.client, "_run_operation",
+                 side_effect=SessionOpsError("RESOURCE_EXHAUSTED", "rate limited"),
+             ), \
+             patch.object(self.client, "_record_job_failure_with_busy_retry"), \
+             patch.object(self.client, "_notify_events_dispatcher"), \
+             patch.object(self.client, "_notify_job_waiters"), \
+             self.assertLogs("src.session_ops.chatgpt_direct_client", level="WARNING") as logs:
+            self.client._execute_job("j-account-log")
+
+        assert (
+            "chatgpt_job_failed job_id=j-account-log op=session.create "
+            "account=acct1 code=RESOURCE_EXHAUSTED"
+        ) in "\n".join(logs.output)
 
     def test_env_disabled_account_rejected_by_validate_and_send(self) -> None:
         with patch.dict(os.environ, {"SO_MCP_DISABLED_ACCOUNTS": "acct2,acct9,acct10,acct12"}):

@@ -17,8 +17,8 @@ def test_session_create_auto_fails_fast_when_all_accounts_cooling(tmp_path: Path
     client = _make_client(tmp_path)
     try:
         future = time.time() + 120.0
-        client._persist_account_cooldown("acct1", future)
-        client._persist_account_cooldown("acct2", future)
+        assert client._record_submit_rate_limit("acct1", future)
+        assert client._record_submit_rate_limit("acct2", future)
         with patch.object(client, "_validate_create_account", return_value=["acct1", "acct2"]):
             row = {"job_id": "cgj_test_1", "active_attempt_id": "att_1"}
             try:
