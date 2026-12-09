@@ -18,7 +18,6 @@ import uuid
 import weakref
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
-from src.session_ops.github_event_normalizer import WebhookConflict
 from src.session_ops.authority import (
     AuthorityError,
     InvalidTransition,
@@ -50,6 +49,7 @@ from src.session_ops.events_store.transport_types import (
     _post_public_https,
     _KEY_CHECK_CONTEXT,
     CallbackEndpointError,
+    EventStoreConflictError,
     EventStoreError,
     assert_terminal_version_monotonic,
     MAX_EVENT_BYTES,
@@ -575,8 +575,13 @@ class _EventsGitHubBindingsMixin:
         with self._db() as db:
             rows = db.execute("SELECT work_item_id FROM github_work_item_pr_bindings WHERE repository_full_name=? AND pull_request_number=? ORDER BY work_item_id",
                               (repository_full_name, pull_request_number)).fetchall()
-        if len(rows) != 1:
-            raise ValueError("github_work_item_match_count:%d" % len(rows))
+        if len(rows) == 0:
+            raise ValueError("github_work_item_match_count:0")
+        if len(rows) > 1:
+            raise EventStoreConflictError(
+                "ambiguous_work_item",
+                "github_work_item_match_count:%d" % len(rows),
+            )
         return str(rows[0]["work_item_id"])
 
     def audit_github_webhook(self, delivery_id: str | None, event_name: str | None, outcome: str, reason: str) -> None:
@@ -600,17 +605,26 @@ class _EventsGitHubBindingsMixin:
             db.execute("BEGIN IMMEDIATE")
             owner_table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'").fetchone()
             if owner_table is None:
-                raise WebhookConflict("WorkItem ownership authority is unavailable")
+                raise EventStoreConflictError(
+                    "ownership_conflict",
+                    "WorkItem ownership authority is unavailable",
+                )
             owners = db.execute("SELECT tenant_id,owner_principal_id FROM work_item_owners WHERE work_item_id=?", (work_item_id,)).fetchall()
             if len(owners) != 1:
-                raise WebhookConflict("WorkItem owner is missing or ambiguous")
+                raise EventStoreConflictError(
+                    "ownership_conflict",
+                    "WorkItem owner is missing or ambiguous",
+                )
             tenant_id, principal_id = owners[0]["tenant_id"], owners[0]["owner_principal_id"]
             existing = db.execute("SELECT event_id,tenant_id,principal_id,name,data_json FROM event_outbox WHERE event_key=?", (event_key,)).fetchone()
             expected = (event_id, tenant_id, principal_id, event_type, canonical)
             if existing is not None:
                 actual = tuple(existing[k] for k in ("event_id", "tenant_id", "principal_id", "name", "data_json"))
                 if actual != expected:
-                    raise WebhookConflict("github_event_integrity_conflict")
+                    raise EventStoreConflictError(
+                        "integrity_conflict",
+                        "github_event_integrity_conflict",
+                    )
             else:
                 db.execute("INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,name,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
                            (event_id, event_key, tenant_id, principal_id, event_type, canonical, now))
