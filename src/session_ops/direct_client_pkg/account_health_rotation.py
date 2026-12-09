@@ -76,10 +76,11 @@ class AccountHealthRotationMixin:
             )
 
     def _cooldown_bound_account_after_429(
-        self, account: str, *, cooldown_seconds=None
+        self, account: str, *, cooldown_seconds=None, scope: str = "harvest"
     ) -> bool:
-        """Persist a definitive, bounded 429 cooldown for a pinned account."""
-        reason = "HTTP 429 限速冷却"
+        """Record a 429 in its operation-specific namespace, never shared unavailable."""
+        if scope not in ("harvest", "submit"):
+            raise ValueError("429 cooldown scope must be 'harvest' or 'submit'")
         try:
             cooldown = float(
                 self._cli.COOLDOWN_429
@@ -88,42 +89,16 @@ class AccountHealthRotationMixin:
         except (TypeError, ValueError, OverflowError):
             cooldown = float(self._cli.COOLDOWN_429)
         cooldown = max(5.0, min(cooldown, 3600.0))
-
-        def record_rate_limit(state):
-            failures = state.setdefault("failures", {})
-            failures[account] = int(failures.get(account, 0) or 0) + 1
-            self._cli.mark_unavailable(
-                state, account, reason, int(cooldown)
+        if scope == "submit":
+            # POST submit throttling is durable but cannot mutate Harvest GET
+            # cooldowns, rotation.unavailable, or emergency account quarantine.
+            return self._record_submit_rate_limit(
+                account, time.time() + cooldown
             )
-
-        # Keep the upstream-derived duration separate from the persisted
-        # rotation entry. mutate_rotation may return an empty mapping when its
-        # lock/write path fails without raising; that must not erase Retry-After.
-        requested_cooldown = cooldown
-        cooldown_persisted = False
-        try:
-            rotation = self._cli.mutate_rotation(record_rate_limit)
-            persisted_entry = (
-                rotation.get("unavailable", {}).get(account)
-                if isinstance(rotation, dict) else None
-            )
-            cooldown_persisted = bool(
-                persisted_entry and persisted_entry.get("reason") == reason
-            )
-        except Exception:
-            # The upstream 429 is authoritative even if local state persistence fails.
-            cooldown_persisted = False
-        if not cooldown_persisted:
-            self._quarantine_account(
-                account,
-                "HTTP 429 received but rotation cooldown persistence failed; "
-                "manual account recovery required",
-                cooldown_seconds=requested_cooldown,
-            )
-        cooldown_until = time.time() + requested_cooldown
-        self._record_submit_rate_limit(account, cooldown_until)
-        self._persist_account_cooldown(account, cooldown_until)
-        return cooldown_persisted
+        # GET throttling belongs exclusively to the harvest pacing state and
+        # chatgpt_account_cooldowns table. It must not affect POST admission.
+        self._record_harvest_rate_limit(account, retry_after=cooldown)
+        return True
 
     def _persist_account_cooldown(
         self, account: str, cooldown_until_epoch: float | None,
@@ -390,6 +365,12 @@ class AccountHealthRotationMixin:
                 if reason:
                     detail += f": {reason}"
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+        if requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                f"account {requested_account} is in submit cooldown",
+                retryable=True,
+            )
         return active
 
     def _available_credential_accounts(self):
