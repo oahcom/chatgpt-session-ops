@@ -491,17 +491,44 @@ class LifecycleRuntimeMixin:
         ):
             raise ValueError("timeout_seconds must be a finite number in (0, 1.0]")
         busy_timeout_ms = max(1, int(round(timeout * 1000)))
-        database_uri = (
-            Path(os.path.abspath(os.fspath(self.database_path))).as_uri() + "?mode=ro"
-        )
+        db_path = Path(os.path.abspath(os.fspath(self.database_path)))
+        database_uri = db_path.as_uri() + "?mode=ro"
         # Read-only probes must never create directories/files, tighten permissions,
         # or hold a 10s write-path busy_timeout on contention.
-        conn = sqlite3.connect(
-            database_uri,
-            timeout=timeout,
-            uri=True,
-            isolation_level=None,
-        )
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        shm_fd: int | None = None
+        try:
+            try:
+                wal_meta = wal_path.lstat()
+            except FileNotFoundError:
+                wal_meta = None
+            if wal_meta is not None:
+                if not stat.S_ISREG(wal_meta.st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL sidecar must be a regular non-symlink file"
+                    )
+                try:
+                    shm_fd = os.open(
+                        shm_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    )
+                except OSError as exc:
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                    ) from exc
+                if not stat.S_ISREG(os.fstat(shm_fd).st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
+                    )
+            conn = sqlite3.connect(
+                database_uri,
+                timeout=timeout,
+                uri=True,
+                isolation_level=None,
+            )
+        finally:
+            if shm_fd is not None:
+                os.close(shm_fd)
         try:
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")

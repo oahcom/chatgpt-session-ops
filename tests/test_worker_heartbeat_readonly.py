@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import threading
@@ -149,6 +150,49 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
         client.database_path = empty_db
 
+        with self.assertRaises(sqlite3.OperationalError):
+            client.worker_heartbeat_snapshot()
+
+    def test_worker_heartbeat_snapshot_wal_missing_shm_fails_closed_without_creating_shm(self):
+        worker = self._make_client(execution_mode="worker")
+        worker._record_worker_heartbeat(force=True)
+
+        copied_dir = self.root / "wal-missing-shm"
+        copied_dir.mkdir(mode=0o700)
+        copied_db = copied_dir / "so_mcp.sqlite3"
+
+        # Keep a WAL connection open while copying db + -wal so an uncheckpointed
+        # -wal file exists without a -shm sidecar in the destination directory.
+        with sqlite3.connect(str(self.db_path), isolation_level=None) as wal_conn:
+            self.assertEqual(
+                str(wal_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower(),
+                "wal",
+            )
+            wal_conn.execute("BEGIN IMMEDIATE")
+            wal_conn.execute(
+                "UPDATE chatgpt_worker_heartbeat SET loop_seq = loop_seq + 1"
+            )
+            wal_conn.execute("COMMIT")
+            shutil.copy2(self.db_path, copied_db)
+            shutil.copy2(f"{self.db_path}-wal", f"{copied_db}-wal")
+
+        before_files = sorted(p.name for p in copied_dir.iterdir())
+        self.assertEqual(before_files, ["so_mcp.sqlite3", "so_mcp.sqlite3-wal"])
+
+        client = ChatGPTDirectClient.__new__(ChatGPTDirectClient)
+        client.database_path = copied_db
+
+        with self.assertRaises(sqlite3.OperationalError):
+            client.worker_heartbeat_snapshot()
+
+        after_files = sorted(p.name for p in copied_dir.iterdir())
+        self.assertEqual(after_files, before_files)
+        self.assertFalse(Path(f"{copied_db}-shm").exists())
+
+        # A symlinked -shm sidecar must also fail closed without being followed.
+        decoy = copied_dir / "decoy.shm"
+        decoy.write_bytes(b"\x00" * 32)
+        os.symlink(decoy, f"{copied_db}-shm")
         with self.assertRaises(sqlite3.OperationalError):
             client.worker_heartbeat_snapshot()
 
