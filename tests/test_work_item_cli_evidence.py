@@ -327,14 +327,14 @@ def test_reconcile_work_item_submit_fails_closed_when_message_is_not_in_get_mapp
     assert not (tmp_path / "replies").exists()
 
 
-def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
+def test_chatgpt_conversation_post_429_is_definitively_not_submitted():
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (429, "rate limited")
     status, _response = api.send(
         "conversation-id", "prompt", "parent-id", "requirements", "proof"
     )
     assert status == 429
-    assert api.last_send_certainty == "UNKNOWN"
+    assert api.last_send_certainty == "NOT_SUBMITTED"
 
 
 def test_execute_work_item_submit_preserves_ambiguous_post_429_status(
@@ -986,7 +986,7 @@ def test_chatgpt_send_success_http_status_sets_submitted(status):
     assert api.last_send_certainty == "SUBMITTED"
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 429])
 def test_chatgpt_send_explicit_rejection_http_status_sets_not_submitted(status):
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (status, "rejected")
@@ -995,7 +995,7 @@ def test_chatgpt_send_explicit_rejection_http_status_sets_not_submitted(status):
     assert api.last_send_certainty == "NOT_SUBMITTED"
 
 
-@pytest.mark.parametrize("status", [429, 500, 418, 0])
+@pytest.mark.parametrize("status", [500, 418, 0])
 def test_chatgpt_send_other_http_status_remains_unknown(status):
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (status, "uncertain")

@@ -308,8 +308,8 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        # A conversation POST 429 has no verified no-side-effect guarantee.
-        self.assertEqual(api.last_send_certainty, "UNKNOWN")
+        # HTTP 429 on conversation POST is a rate-limit rejection (not submitted).
+        self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
         with (
@@ -527,11 +527,85 @@ class AID2026011Tests(unittest.TestCase):
             rate_limited = AmbiguousAPI()
             rate_limited.status = 429
             rate_limited.certainty = "UNKNOWN"
-            with self.assertRaises(m.RemoteSendOutcomeUnknown) as raised:
+            self.assertEqual(
                 m._send_prompt_impl(
                     rate_limited, None, prompt, new_chat=True, thinking=False
+                ),
+                (429, None, None),
+            )
+            self.assertEqual(rate_limited.last_send_certainty, "NOT_SUBMITTED")
+
+            rate_limited_none = AmbiguousAPI()
+            rate_limited_none.status = 429
+            rate_limited_none.certainty = None
+            self.assertEqual(
+                m._send_prompt_impl(
+                    rate_limited_none, None, prompt, new_chat=True, thinking=False
+                ),
+                (429, None, None),
+            )
+            self.assertEqual(rate_limited_none.last_send_certainty, "NOT_SUBMITTED")
+
+    def test_conversation_post_429_rotates_to_next_healthy_account_and_advances_cursor(self):
+        created = []
+
+        class Post429ThenSuccessAPI:
+            def __init__(self, account):
+                self.account = account
+                self.is_anon = False
+                self.last_status = 200
+                self.last_body = ""
+                self.last_send_certainty = None
+
+            def requirements(self):
+                return "token", "proof"
+
+            def send(self, *args, **kwargs):
+                if self.account == "acct1":
+                    self.last_status = 429
+                    self.last_body = '{"detail":"rate limited"}'
+                    # Simulate adapter leaving certainty as UNKNOWN on POST 429.
+                    self.last_send_certainty = "UNKNOWN"
+                    return 429, self.last_body
+                self.last_status = 200
+                self.last_send_certainty = "SUBMITTED"
+                return 200, "ok"
+
+        def make_api(account):
+            api = Post429ThenSuccessAPI(account)
+            created.append(api)
+            return api
+
+        def send_prompt(api, *_args, **_kwargs):
+            if api.account == "acct1":
+                return m._send_prompt_impl(
+                    api,
+                    None,
+                    "prompt.md",
+                    new_chat=True,
+                    thinking=False,
+                    text="task body",
                 )
-            self.assertEqual(raised.exception.status, 429)
+            return 200, None, m.ConvRef("conv-from-acct2")
+
+        with (
+            mock.patch.object(m, "ChatGPTAPI", side_effect=make_api),
+            mock.patch.object(m, "send_prompt", side_effect=send_prompt),
+            mock.patch("builtins.print"),
+        ):
+            result = {}
+            rc = m.create_chat_rotating("prompt.md", result_out=result)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual([api.account for api in created], ["acct1", "acct2"])
+        self.assertEqual(created[0].last_send_certainty, "NOT_SUBMITTED")
+        self.assertEqual(result["terminal_cause"], "SUCCESS")
+        self.assertEqual(result["account"], "acct2")
+        saved = self.read_rotation()
+        self.assertEqual(saved["unavailable"]["acct1"]["reason"], "HTTP 429 限速冷却")
+        self.assertEqual(saved["unavailable"]["acct1"]["ttl"], m.COOLDOWN_429)
+        self.assertEqual(saved["cursor"], 2)
+        self.assertEqual(saved["last"]["account"], "acct2")
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""

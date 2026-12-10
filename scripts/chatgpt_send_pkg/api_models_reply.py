@@ -275,10 +275,9 @@ class ChatGPTAPIModelsReplyMixin:
         )
         if 200 <= status < 300:
             self.last_send_certainty = "SUBMITTED"
-        elif status in (400, 401, 403, 404, 413, 422):
-            # A conversation POST 429 is not proven side-effect-free by the
-            # upstream contract. Keep UNKNOWN; only requirements preflight 429
-            # is safely NOT_SUBMITTED because no conversation POST was made.
+        elif status in (400, 401, 403, 404, 413, 422, 429):
+            # Explicit 4xx rejections (including HTTP 429 rate-limit rejection)
+            # did not accept the conversation POST and are safely NOT_SUBMITTED.
             self.last_send_certainty = "NOT_SUBMITTED"
             if status in (400, 403, 404, 422):
                 resp_text = response if isinstance(response, str) else (

@@ -273,10 +273,13 @@ def _send_prompt_impl(
             send_kwargs["return_after_submitted"] = True
         st, resp = api.send(conv_id, text, tail, req_token, proof, **send_kwargs)
         send_certainty = getattr(api, "last_send_certainty", None)
-        if send_certainty is None:
+        if st == 429 and send_certainty in (None, "UNKNOWN"):
+            send_certainty = "NOT_SUBMITTED"
+            api.last_send_certainty = "NOT_SUBMITTED"
+        elif send_certainty is None:
             send_certainty = (
                 "NOT_SUBMITTED"
-                if st in (400, 401, 403, 404, 413, 422)
+                if st in (400, 401, 403, 404, 413, 422, 429)
                 else "UNKNOWN"
             )
         if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
