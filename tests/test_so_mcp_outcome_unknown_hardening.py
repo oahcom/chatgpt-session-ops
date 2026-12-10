@@ -486,14 +486,14 @@ class TestHarvest429Hardening(ClientTestCase):
         third = self.client._record_harvest_rate_limit("acct1")
         fourth = self.client._record_harvest_rate_limit("acct1")
         retry_after = self.client._record_harvest_rate_limit(
-            "acct2", retry_after=500.0
+            "acct2", retry_after=5000.0
         )
 
         self.assertEqual(first[1], 62.5)
         self.assertEqual(second[1], 92.5)
         self.assertEqual(third[1], 122.5)
         self.assertEqual(fourth[1], 122.5)
-        self.assertEqual(retry_after[1], 182.5)
+        self.assertEqual(retry_after[1], 3602.5)
         self.assertEqual(self.client._harvest_account_429_strikes["acct1"], 4)
 
     def test_concurrent_rate_limits_do_not_lose_strike_increments(self):
@@ -785,8 +785,7 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         return api, result
 
     def test_session_send_skips_pre_post_tail_during_account_cooldown(self):
-        # Track 1 P0: harvest GET 429 cooldown is decoupled from submit/POST cooldown,
-        # so session.send proceeds without issuing a pre-post tail GET.
+        # Harvest 429 cooldown is decoupled from submit; skip pre-post tail GET.
         api, result = self.run_session_send(
             cooldown_until=time.time() + 120.0,
             history_status=200,
@@ -795,8 +794,7 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         self.assertTrue(getattr(api, "_skip_pre_post_tail", False))
         self.assertTrue(result["_harvest_pending"])
 
-        # Submit/POST 429 cooldown still fails fast with retryable RESOURCE_EXHAUSTED
-        # before constructing ChatGPTAPI (isolated from harvest cooldown).
+        # Submit 429 cooldown still fails fast with retryable RESOURCE_EXHAUSTED.
         self.client._record_submit_rate_limit("acct1", time.time() + 120.0)
         with self.assertRaises(SessionOpsError) as ctx:
             self.run_session_send(
