@@ -11,6 +11,10 @@ from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.hardening import DEFAULT_SEND_OPERATION, SessionWriteGuard
 from src.session_ops.mcp_server_pkg.projections import _project_job, _project_job_submission
 
+_T0 = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+_EXP = "STALE_JOB_LEASE_EXPIRED"
+_BLK = "OUTCOME_UNKNOWN_BLOCKED"
+
 @pytest.fixture
 def db(tmp_path):
     p, acc = tmp_path / "cso.sqlite3", tmp_path / "acc"
@@ -67,36 +71,36 @@ def test_multithreaded_barrier_begin_immediate_mutual_exclusion(db):
         assert c.execute("SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id='c-race' AND status='queued'").fetchone()[0] == 1
 
 def test_stale_running_lease_outcome_unknown_and_fail_closed(db):
-    wg, t0 = SessionWriteGuard(stale_lease_seconds=60), datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    wg, t0 = SessionWriteGuard(stale_lease_seconds=60), _T0
     with _conn(db) as c:
         assert send(wg, c, "c-run", "jr1", "hi", "i1", now=t0).ok is True
         c.execute("UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id='jr1'", (t0.strftime("%Y-%m-%dT%H:%M:%SZ"),))
         blk = send(wg, c, "c-run", "jr2", "next", "i2", now=t0 + timedelta(seconds=120))
-        assert blk.ok is False and blk.error_code == "OUTCOME_UNKNOWN_BLOCKED"
+        assert blk.ok is False and blk.error_code == _BLK
         assert blk.has_unresolved_outcome_unknown is True and blk.outcome_unknown_job_ids == ("jr1",)
-        assert c.execute("SELECT json_valid(error_json),json_extract(error_json,'$.code') FROM chatgpt_jobs WHERE job_id='jr1'").fetchone() == (1, "STALE_JOB_LEASE_EXPIRED")
+        assert c.execute("SELECT json_valid(error_json),json_extract(error_json,'$.code') FROM chatgpt_jobs WHERE job_id='jr1'").fetchone() == (1, _EXP)
         pr = _proj(c, "jr1")
-        assert pr["outcome_unknown"] is True and pr["error"] == {"code": "STALE_JOB_LEASE_EXPIRED", "retryable": False}
+        assert pr["outcome_unknown"] is True and pr["error"] == {"code": _EXP, "retryable": False}
         ok = send(wg, c, "c-run", "jr2", "next", "i2", block_on_outcome_unknown=False, now=t0 + timedelta(seconds=125))
         assert ok.ok is True and ok.job_id == "jr2"
 
 def test_stale_queued_lease_uses_created_at_not_started_at(db):
-    wg, t0 = SessionWriteGuard(stale_lease_seconds=60), datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    wg, t0 = SessionWriteGuard(stale_lease_seconds=60), _T0
     with _conn(db) as c:
         assert send(wg, c, "c-q", "jq1", "p1", "iq1", now=t0).ok is True
         c.execute("UPDATE chatgpt_jobs SET started_at=? WHERE job_id='jq1'", ((t0 + timedelta(seconds=110)).strftime("%Y-%m-%dT%H:%M:%SZ"),))
         d = send(wg, c, "c-q", "jq2", "p2", "iq2", now=t0 + timedelta(seconds=120))
         assert d.ok is True and d.job_id == "jq2"
-        assert c.execute("SELECT status,outcome_unknown,json_extract(error_json,'$.code') FROM chatgpt_jobs WHERE job_id='jq1'").fetchone() == ("failed", 0, "STALE_JOB_LEASE_EXPIRED")
+        assert c.execute("SELECT status,outcome_unknown,json_extract(error_json,'$.code') FROM chatgpt_jobs WHERE job_id='jq1'").fetchone() == ("failed", 0, _EXP)
 
 def test_microsecond_and_offset_iso8601_timestamps_do_not_deadlock(db):
-    wg, now = SessionWriteGuard(stale_lease_seconds=60), datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+    wg, now = SessionWriteGuard(stale_lease_seconds=60), _T0
     with _conn(db) as c:
         assert send(wg, c, "c-ts", "jt1", "hi", "it1", now=now - timedelta(seconds=10)).ok is True
         c.execute("UPDATE chatgpt_jobs SET status='running',started_at='2026-06-01T11:59:50.123456Z' WHERE job_id='jt1'")
         assert send(wg, c, "c-ts", "jt2", "hi2", "it2", now=now).error_code == "SESSION_BUSY"
         c.execute("UPDATE chatgpt_jobs SET started_at='2026-06-01T20:58:00.654321+09:00' WHERE job_id='jt1'")
-        assert send(wg, c, "c-ts", "jt2", "hi2", "it2", now=now).error_code == "OUTCOME_UNKNOWN_BLOCKED"
+        assert send(wg, c, "c-ts", "jt2", "hi2", "it2", now=now).error_code == _BLK
 
 def test_idempotent_replay_by_status_and_missing_payload_hash_fail_closed(db):
     wg = SessionWriteGuard()
@@ -152,3 +156,12 @@ def test_owner_account_mismatch_and_contradiction_rejected(db):
         assert send(wg, c, "c-acc", "j4", "x", "ka4", requested_account="auto", arguments={"account": "acct1"}).error_code == "CONFLICT"
         assert send(wg, c, "c-acc", "j5", "x", "ka5", requested_account="acct1", arguments={"account": "acct1"}).ok is True
         assert send(wg, c, "c-acc2", "j6", "x", "ka6", requested_account="auto").ok is True
+
+def test_resolved_account_must_match_owner(db):
+    wg = SessionWriteGuard()
+    with _conn(db) as c:
+        for i, kw in enumerate(({"requested_account": "auto", "resolved_account": "acct2"}, {"resolved_account": "acct2"}, {"requested_account": "auto", "resolved_account": ""}, {"requested_account": "acct1", "resolved_account": "acct2"})):
+            assert send(wg, c, "c-res", f"jr{i}", "x", f"kr{i}", **kw).error_code == "CONFLICT"
+        assert c.execute("SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id='c-res'").fetchone()[0] == 0
+        assert send(wg, c, "c-res", "jr5", "x", "kr5", requested_account="auto", resolved_account="acct1").ok is True
+        assert c.execute("SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id='c-res'").fetchone()[0] == 1
