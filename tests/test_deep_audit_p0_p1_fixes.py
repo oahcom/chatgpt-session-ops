@@ -16,6 +16,7 @@ import scripts.chatgpt_send_pkg.chat_creation as chat_creation
 import src.session_ops.chatgpt_direct_client as direct
 import src.session_ops.direct_client_pkg.database_schema as database_schema
 import src.session_ops.mcp_server as mcp
+import scripts.chatgpt_send_pkg.chat_creation as chat_creation
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
 
