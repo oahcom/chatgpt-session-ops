@@ -169,7 +169,8 @@ class DatabaseSchemaMixin:
                   OR (OLD.archive_sha256 IS NOT NULL AND OLD.archive_sha256 IS NOT NEW.archive_sha256)
                   OR (OLD.archive_size IS NOT NULL AND OLD.archive_size IS NOT NEW.archive_size)
                 BEGIN SELECT RAISE(ABORT, 'session.create receipt identity/checkpoint is immutable'); END;
-                CREATE TRIGGER IF NOT EXISTS trg_session_create_receipt_state_transition
+                DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition;
+                CREATE TRIGGER trg_session_create_receipt_state_transition
                 BEFORE UPDATE OF state ON chatgpt_session_create_receipts
                 WHEN NOT (
                     OLD.state=NEW.state

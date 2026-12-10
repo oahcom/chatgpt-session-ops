@@ -29,9 +29,7 @@ def _classify_bridge_error(code,msg):
   for ks,_,ec,ret in _RULES:
    if c in ks:return _err(ec,c if ec=="TIMEOUT" else ks[0],m,ret)
   return _err(_OU,c,m,0)
- for ks,pat,ec,ret in _RULES:
-  if re.search(pat,m,re.I):return _err(ec,("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT") if ec=="TIMEOUT" else ks[0],m,ret)
- return _err(_DU,"BRIDGE_ERROR",m,1)
+ return _err(_OU,"BRIDGE_ERROR",m,0)
 def _he(e):
  raw=e.read().decode(errors="replace")
  try:d=json.loads(raw);return _classify_bridge_error(_s(d.get("errorCode")),_s(d.get("error"),f"HTTP {e.code}"))

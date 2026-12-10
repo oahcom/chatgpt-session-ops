@@ -78,7 +78,7 @@ class T(unittest.TestCase):
      assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
      assert _ec(cl,"hi",ik)[ST]=="failed"
    finally:cl.stop()
- def test_unknown_code_fails_closed_and_empty_code_uses_msg_regex(s):
+ def test_unknown_and_missing_code_fail_closed_without_msg_regex(s):
   msg="Send button not ready after submit"
   err=cb("UNKNOWN_FATAL",msg)
   assert err.code==OU and not err.retryable and "[UNKNOWN_FATAL]" in str(err) and "[SEND_BUTTON_NOT_READY]" not in str(err)
@@ -99,9 +99,9 @@ class T(unittest.TestCase):
    finally:cl.stop()
   for blank in ("","   ",None):
    fb=cb(blank,msg)
-   assert fb.code=="TRANSIENT_FAILURE" and fb.retryable and "[SEND_BUTTON_NOT_READY]" in str(fb)
+   assert fb.code==OU and not fb.retryable and not fb.pre_submit and fb.bridge_error_code=="BRIDGE_ERROR" and "[SEND_BUTTON_NOT_READY]" not in str(fb)
   unmatched=cb("   ","unexpected upstream failure")
-  assert unmatched.code=="DEPENDENCY_UNAVAILABLE" and unmatched.retryable and "[BRIDGE_ERROR]" in str(unmatched)
+  assert unmatched.code==OU and not unmatched.retryable and not unmatched.pre_submit and "[BRIDGE_ERROR]" in str(unmatched)
  def test_unknown_code_with_bracketed_marker_never_retries_and_fails_closed(s):
   import json,sqlite3
   bad=json.dumps({"ok":False,"errorCode":"UNKNOWN_FATAL","error":"boom [SEND_BUTTON_NOT_READY] after click"}).encode()
@@ -134,3 +134,39 @@ class T(unittest.TestCase):
      cl._claim_job(jtrg);g._cr(cl,jtrg,"POST_STARTED",("PREPARED",))
      with s.assertRaises(sqlite3.IntegrityError):g._cr(cl,jtrg,NS)
    finally:cl.stop()
+ def test_send_http502_missing_error_code_never_retries_and_trigger_upgrades_idempotently(s):
+  import json,sqlite3
+  msg="Send button click timed out after dispatch"
+  with tf.TemporaryDirectory() as td:
+   tp=Path(td);cl=_cli(tp)
+   try:
+    with pg("check_gemini_bridge_health",return_value={BU:U2}),po(g.time,"sleep") as msl:
+     with ps(return_value=_R()):cid=_rc(cl,"j_502","q")[CI]
+     for payload in ({"ok":False,"errorCode":"","error":msg},{"ok":False,"errorCode":None,"error":msg}):
+      js=_es(cl,cid,"follow-502")
+      def _raise_502(q,**k):
+       raise g.ue.HTTPError(q.full_url,502,"Bad Gateway",{},io.BytesIO(json.dumps(payload).encode()))
+      with po(U,"urlopen",side_effect=_raise_502) as mu:
+       xj(cl,js)
+      assert mu.call_count==1 and not msl.called
+      xs=_j(cl,js)
+      assert xs[ST]=="failed" and xs[OK] and xs[ER]["code"]==OU and not xs[ER][RT] and _st(cl,js)==OU
+    # Simulate legacy permissive trigger on existing user_version=1 DB and verify idempotent upgrade
+    with cl._connect() as conn:
+     conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition")
+     conn.execute(
+      "CREATE TRIGGER trg_session_create_receipt_state_transition "
+      "BEFORE UPDATE OF state ON chatgpt_session_create_receipts "
+      "WHEN NOT (OLD.state=NEW.state OR (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) "
+      "OR (OLD.state='POST_STARTED' AND NEW.state IN ('SUBMITTED','OUTCOME_UNKNOWN','NOT_SUBMITTED')) "
+      "OR (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) "
+      "OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='FINALIZED')) "
+      "BEGIN SELECT RAISE(ABORT, 'invalid session.create receipt state transition'); END"
+     )
+   finally:cl.stop()
+   cl2=_cli(tp)
+   try:
+    jtrg=_ec(cl2,"trg-upgrade")[JI]
+    cl2._claim_job(jtrg);g._cr(cl2,jtrg,"POST_STARTED",("PREPARED",))
+    with s.assertRaises(sqlite3.IntegrityError):g._cr(cl2,jtrg,NS)
+   finally:cl2.stop()
