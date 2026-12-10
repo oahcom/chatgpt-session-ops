@@ -127,3 +127,5 @@ src/session_ops/direct_client_pkg/snapshot_session_storage.py
 src/session_ops/direct_client_pkg/snapshot_sessions.py
 src/session_ops/direct_client_pkg/work_item_intents_evidence.py
 src/session_ops/direct_client_pkg/work_item_submit.py
+src/session_ops/hardening/__init__.py
+src/session_ops/hardening/harvest_sanitizer.py
