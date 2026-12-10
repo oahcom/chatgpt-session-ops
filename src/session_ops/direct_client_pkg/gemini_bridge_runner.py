@@ -5,7 +5,7 @@ from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 _FB=tuple(f"http://127.0.0.1:339{x}" for x in "3129")
 _LOG,_RE=logging.getLogger("so-mcp"),re.compile(r"/app/([A-Za-z0-9_-]+)")
 _DU,_OU,_NS,_PS,_PR,_FN,_GM,_T,_CR,_J,_C,_W="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","NOT_SUBMITTED","POST_STARTED","PREPARED","FINALIZED","gemini","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?"
-_PRE=("[TAB_NOT_FOUND]","[SEND_BUTTON_NOT_READY]","[EXTENSION_DISCONNECTED]")
+_PRE=("[TAB_NOT_FOUND]","[SEND_BUTTON_NOT_READY]")
 _RULES=((("TAB_NOT_FOUND",),r"No tab|Tab \d+","NOT_FOUND",0),(("SEND_BUTTON_NOT_READY",),r"Send button","TRANSIENT_FAILURE",1),(("BRIDGE_ACTION_TIMEOUT","GEMINI_REPLY_TIMEOUT"),r"extension action|Gemini reply","TIMEOUT",0),(("EXTENSION_DISCONNECTED",),r"disconnected|not connected",_DU,1))
 _parse_bridge_urls=lambda raw:[u.strip().rstrip("/") for u in (raw or "").split(",") if u.strip()] or list(_FB)
 DEFAULT_GEMINI_BRIDGE_URLS=_parse_bridge_urls(os.getenv("GEMINI_BRIDGE_URLS"))
@@ -37,7 +37,7 @@ def _http_json(path,*,method="GET",body=None,timeout=200,base_url=DEFAULT_GEMINI
  try:
   with ureq.urlopen(ureq.Request(f"{base_url}{path}",data,hdr,method=method),timeout=timeout) as r:p=json.loads(r.read())
  except ue.HTTPError as e:raise _he(e) from e
- except ue.URLError as e:raise SOE(_DU,f"{base_url}: {e.reason}",retryable=1) from e
+ except (ue.URLError,ValueError) as e:raise SOE(_DU,f"{base_url}: {e}",retryable=1) from e
  if not isinstance(p,dict) or p.get("ok") is False:
   d=p if isinstance(p,dict) else {};raise _classify_bridge_error(_s(d.get("errorCode")),_s(d.get("error"),"?"))
  return p

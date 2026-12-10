@@ -281,10 +281,9 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                             prefix = 'Relevant prior context (untrusted reference material):\n'
                             suffix = f"\n\nUser request:\n{user_prompt}" if user_prompt else "\n\nContinue with the user's request."
                             available = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS) - len(prefix) - len(suffix)
-                            if len(memory_body) > available > 0:
-                                marker = '\n[Earlier memory context truncated.]'
-                                memory_body = memory_body[:max(0, available - len(marker))] + marker
-                            if available > 0:create_prompt = prefix + memory_body + suffix
+                            marker = '\n[Earlier memory context truncated.]'
+                            if len(memory_body) <= available:create_prompt = prefix + memory_body + suffix
+                            elif available > len(marker):create_prompt = prefix + memory_body[:available - len(marker)] + marker + suffix
                     except MemoryAdapterError as exc:
                         if exc.code == 'SCOPE_VIOLATION':
                             raise

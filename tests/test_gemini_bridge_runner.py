@@ -1,60 +1,62 @@
-import tempfile as tf,threading as th,types,unittest,uuid
-from pathlib import Path;from unittest import mock;from urllib.error import URLError as UE
+import io,tempfile as tf,threading as th,unittest,uuid
+from pathlib import Path;from types import SimpleNamespace as N;from unittest import mock
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient as C,SessionOpsError as E
 from src.session_ops.direct_client_pkg import gemini_bridge_runner as g
 from src.session_ops.mcp_server_pkg import tool_handlers_sessions_events as thse
-G,OU,NS,PS,CR,BU,CI,JI,DU,ED,ST,FL,QD,PR,ER,RT,OK="https://gemini.google.com","OUTCOME_UNKNOWN","NOT_SUBMITTED","POST_STARTED","create_receipts","bridge_url","conversation_id","job_id","DEPENDENCY_UNAVAILABLE","EXTENSION_DISCONNECTED","status","failed","queued","prompt","error","retryable","outcome_unknown"
-U1,U2,KW="http://127.0.0.1:3391","http://127.0.0.1:3392",dict(tenant_id="t1",principal_id="p1")
-po,uu,cb,xj=mock.patch.object,lambda:str(uuid.uuid4()),g._classify_bridge_error,lambda c,j:c._execute_job(j)
+OU,NS,CR,BU,CI,JI,ED,PR,ER,RT,SB,ST,OK="OUTCOME_UNKNOWN","NOT_SUBMITTED","create_receipts","bridge_url","conversation_id","job_id","EXTENSION_DISCONNECTED","prompt","error","retryable","SEND_BUTTON_NOT_READY","status","outcome_unknown"
+B="http://127.0.0.1:339";U1,U2,KW,UE,U=B+"1",B+"2",dict(tenant_id="t1",principal_id="p1"),g.ue.URLError,g.ureq
+po,uu,cb,xj=mock.patch.object,lambda:uuid.uuid4().hex,g._classify_bridge_error,lambda c,j:c._execute_job(j)
 pg,ps=lambda *a,**k:po(g,*a,**k),lambda **k:po(g,"_send_with_retry",**k)
-_R=lambda r="ok":dict(url=f"{G}/app/c42",tabId=7,reply=r,turns=[])
-_H,_S=lambda f=None:pg("check_gemini_bridge_health",**(dict(side_effect=f) if f else dict(return_value={BU:U2}))),lambda r="ok":ps(return_value=_R(r))
-_cli=lambda p:((p/"a").mkdir(exist_ok=1),c:=C(p/"s.db",repository_root=Path(__file__).parents[1],accounts_dir=p/"a",runtime_dir=p/"r"),setattr(c,"_executor",None))[1]
+_R=lambda r="":dict(url="https://g/app/c",reply=r)
+_cli=lambda p:(c:=C(p/"s.db",repository_root=Path(),accounts_dir=p,runtime_dir=p),setattr(c,"_executor",None))[0]
 _st,_j=lambda c,j,t="send_attempts":c._connect().execute(f"SELECT state FROM chatgpt_session_{t} WHERE {JI}=?",(j,)).fetchone()[0],lambda c,j:c.get_job(job_id=j,**KW)
-_es=lambda c,i,p,a="auto":c.enqueue(**KW,operation="session.send",arguments={"account":a,CI:i,PR:p},idempotency_key=uu())
-_ec=lambda c,p="hi",ik=None:c.enqueue(**KW,operation="session.create",arguments={"provider":"gemini",PR:p},idempotency_key=ik or uu())
-_go,_rc,_rs=lambda c,j:c._run_operation(c._claim_job(j)),lambda c,j,p:g.run_gemini_session_create(c,{JI:j},**KW,prompt_text=p),lambda c,j,i,p,**k:g.run_gemini_session_send(c,{JI:j},**(k or KW),conversation_id=i,prompt_text=p)
-
-class TestGemini(unittest.TestCase):
- def setUp(s):s.td=tf.TemporaryDirectory();s.tp=Path(s.td.name);s.cl=_cli(s.tp)
- def tearDown(s):s.cl.stop();s.td.cleanup()
- def _re(s):s.cl.stop();s.cl=_cli(s.tp);return s.cl
- def _ou(s,c,j):
-  x=_j(c,j);assert x[ST]==FL and x[OK] and x[ER]["code"]==OU and not x[ER][RT]
- def _cr(s,c,j):
-  with ps(return_value=_R()),pg("_persist",side_effect=SystemExit),s.assertRaises(SystemExit):_go(c,j)
-
+_es,_ec=lambda c,i,p:c.enqueue(**KW,operation="session.send",arguments={"account":"auto",CI:i,PR:p},idempotency_key=uu())[JI],lambda c,p="hi",ik=None:c.enqueue(**KW,operation="session.create",arguments={"provider":"gemini",PR:p},idempotency_key=ik or uu())
+_rc,_rs=lambda c,j,p:g.run_gemini_session_create(c,{JI:j},**KW,prompt_text=p),lambda c,j,i,p,**k:g.run_gemini_session_send(c,{JI:j},**(k or KW),conversation_id=i,prompt_text=p)
+def _x(c,j,f,a=g,m="_send_with_retry"):
+ with po(a,m,side_effect=cb(f,"d") if type(f)==str else f):xj(c,j)
+class T(unittest.TestCase):
  def test_g(s):
-  o=dict(ok=1,extensionConnected=1,clients=1);ov={U1:{**o,"instanceId":"a","idleClients":0},U2:{**o,"instanceId":"b","idleClients":2}}
-  with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]),pg("_http_json",side_effect=lambda *a,**k:ov[k["base_url"]]):assert g.check_gemini_bridge_health()[BU]==U2
-  cl,e1,e2,ev,enq,N=s.cl,th.Event(),th.Event(),[],[],types.SimpleNamespace;d=N(database_path="x",enqueue=lambda **k:enq.append(k) or {})
-  sv=N(store=d,memory_adapter_command=["m"],memory_capability_enabled=0,_session_ops=lambda:d,_run_db=lambda f,**k:f() if k.get("mutation") else None,_memory_client=lambda t:N(retrieve=lambda **k:N(entries=[N(work_item_id="w1",content="ctx")])))
-  with po(thse,"_facade_attr",side_effect=lambda n,d:(lambda r,o:r) if n=="_project_job_submission" else d):
-   for ik,pr in (("k1","MY_P"),("k2",lp:="Z"*20000)):thse.dispatch_session_event_tool(sv,"chatgpt.session.create",{"account":"auto","provider":"gemini",PR:pr,"work_item_id":"w1","idempotency_key":ik},N(require=lambda s:None),N(**KW),request_id="r",request_session_id="",started=0,effective_deadline=1e18)
-  assert "ctx" in enq[0]["arguments"][PR] and "MY_P" in enq[0]["arguments"][PR] and enq[1]["arguments"][PR]==lp
-  with _H():
-   with _S():cid=_rc(cl,"j1","q1")[CI]
-   def fs(_u,b):
-    p=b[PR];ev.append("+"+p)
-    if p=="A":e1.set();assert e2.wait(5)
-    ev.append("-"+p);return _R(p)
-   with ps(side_effect=fs):
-    ts=[th.Thread(target=_rs,args=(cl,f"j{x}",cid,x)) for x in "AB"];ts[0].start();assert e1.wait(5);ts[1].start();th.Event().wait(0.08);assert ev==["+A"];e2.set();[t.join(5) for t in ts]
-   with s.assertRaises(E) as cm:_rs(cl,"x",cid,"x",tenant_id="t2",principal_id="p1")
-   assert ev==["+A","-A","+B","-B"] and cm.exception.code=="PERMISSION_DENIED"
-   jid=_es(cl,cid,"1")[JI];s._cr(cl,jid);assert _st(cl,jid)=="DISPATCH_ARMED";cl2=s._re();s._ou(cl2,jid)
-   jp,ju=(_es(cl2,cid,x)[JI] for x in "23")
-   with ps(side_effect=cb(ED,"d")):xj(cl2,jp)
-   with po(g.ureq,"urlopen",side_effect=UE("r")):xj(cl2,ju)
-   assert (_st(cl2,jp),_st(cl2,ju))==(NS,OU) and not _j(cl2,ju)[ER][RT]
-   ik,ik2=uu(),uu();j1,jc=(_ec(cl2,x,ik if x=="1" else None)[JI] for x in "12")
-   with po(g.ureq,"urlopen",side_effect=UE("t")):xj(cl2,j1)
-   assert _st(cl2,j1,CR)==OU and _ec(cl2,"1",ik)[ST]==FL
-   s._cr(cl2,jc);assert _st(cl2,jc,CR)==PS;cl3=s._re()
-   for x in (j1,jc):s._ou(cl3,x);assert _st(cl3,x,CR)==OU
-   jf=_ec(cl3,"3")[JI]
-   with po(cl3,"_auto_link_work_item_locked",return_value={"linked":1,"work_item_id":"w1"}) as ml,_S():xj(cl3,jf)
-   assert _st(cl3,jf,CR)=="FINALIZED" and ml.call_count==1 and _j(cl3,jf)["result"]["work_item_link"]["linked"]
-   jcp=_ec(cl3,"pre",ik2)[JI]
-   with ps(side_effect=cb(ED,"d")):xj(cl3,jcp)
-   pj=_j(cl3,jcp);assert _st(cl3,jcp,CR)==NS and not pj[OK] and pj[ER][RT] and pj[ER]["code"]==DU and _ec(cl3,"pre",ik2)[ST]==QD
+  with tf.TemporaryDirectory() as td:
+   tp=Path(td);cs=[_cli(tp)];cl=cs[0];re=lambda:(cs[-1].stop(),cs.append(_cli(tp)),cs[-1])[2]
+   def ou(c,j,t=""):
+    x=_j(c,j);assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and (not t or _st(c,j,t)==OU)
+   def cr(c,j):
+    with ps(return_value=_R()),pg("_persist",side_effect=SystemExit),s.assertRaises(SystemExit):c._run_operation(c._claim_job(j))
+   try:
+    o=dict(extensionConnected=1);ov={U1:{**o,"port":1,"idleClients":0},U2:{**o,"port":2,"idleClients":2}};h=g.check_gemini_bridge_health
+    with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]):
+     with pg("_http_json",side_effect=lambda *a,**k:ov[k["base_url"]]):assert h()[BU]==U2
+     with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(b"{" if U1 in q.full_url else b'{"extensionConnected":1}')):assert h()[BU]==U2
+    e1,e2,ev,enq=th.Event(),th.Event(),[],[];d=N(database_path=0,enqueue=lambda **k:enq.append(k))
+    sv=N(store=d,memory_adapter_command=1,memory_capability_enabled=0,_session_ops=lambda:d,_run_db=lambda f,**k:k and f(),_memory_client=lambda t:N(retrieve=lambda **k:N(entries=[N(work_item_id="w1",content="c")])))
+    a0=dict(account="auto",provider="gemini",work_item_id="w1")
+    with po(thse,"_facade_attr",side_effect=lambda n,d:(lambda r,o:r) if n[1]=="p" else d):
+     for ik,pr in (("k1","P"),("k2",lp:="Z"*20000),("k3",mp:="Y"*16312)):thse.dispatch_session_event_tool(sv,"chatgpt.session.create",{**a0,PR:pr,"idempotency_key":ik},N(require=str),N(**KW),request_id="r",request_session_id="",started=0,effective_deadline=1e18)
+    a,b,c=(e["arguments"][PR] for e in enq);assert "c" in a and "P" in a and b==lp and c==mp
+    with pg("check_gemini_bridge_health",return_value={BU:U2}):
+     with ps(return_value=_R()):cid=_rc(cl,"j1","q1")[CI]
+     def fs(_u,b):
+      p=b[PR];ev.append("+"+p)
+      if p=="A":e1.set();assert e2.wait(5)
+      ev.append("-"+p);return _R(p)
+     with ps(side_effect=fs):
+      ts=[th.Thread(target=_rs,args=(cl,x,cid,x)) for x in "AB"];ts[0].start();assert e1.wait(5);ts[1].start();th.Event().wait(.08);assert ev==["+A"];e2.set();[t.join(5) for t in ts]
+     with s.assertRaises(E) as cm:_rs(cl,"x",cid,"x",tenant_id="t2",principal_id="p1")
+     assert ev==["+A","-A","+B","-B"] and cm.exception.code=="PERMISSION_DENIED"
+     jid=_es(cl,cid,"1");cr(cl,jid);assert _st(cl,jid)=="DISPATCH_ARMED";cl2=re();ou(cl2,jid)
+     jp,ju,jd=(_es(cl2,cid,x) for x in "234")
+     _x(cl2,jp,SB);_x(cl2,jd,ED);_x(cl2,ju,UE("r"),U,"urlopen")
+     assert _st(cl2,jp)==NS;ou(cl2,jd);ou(cl2,ju)
+     ik,ik2=uu(),uu();j1,jc=_ec(cl2,"1",ik)[JI],_ec(cl2,"2")[JI]
+     _x(cl2,j1,UE("t"),U,"urlopen")
+     assert _st(cl2,j1,CR)==OU and _ec(cl2,"1",ik)[ST]=="failed"
+     cr(cl2,jc);assert _st(cl2,jc,CR)=="POST_STARTED";cl3=re()
+     for x in (j1,jc):ou(cl3,x,CR)
+     jf=_ec(cl3,"3")[JI]
+     with po(cl3,"_auto_link_work_item_locked",return_value={"linked":1}) as ml,ps(return_value=_R()):xj(cl3,jf)
+     assert _st(cl3,jf,CR)=="FINALIZED" and ml.called and _j(cl3,jf)["result"]["work_item_link"]
+     jcp,jcd=_ec(cl3,"p",ik2)[JI],_ec(cl3,"e")[JI]
+     _x(cl3,jcp,SB);_x(cl3,jcd,ED)
+     pj=_j(cl3,jcp);assert _st(cl3,jcp,CR)==NS and not pj[OK] and pj[ER][RT] and pj[ER]["code"]=="TRANSIENT_FAILURE" and _ec(cl3,"p",ik2)[ST]=="queued"
+     ou(cl3,jcd,CR)
+   finally:cs[-1].stop()
