@@ -330,7 +330,7 @@ class DatabaseSchemaMixin:
                         raise RuntimeError(f"session.create migration foreign-key violations: {violations!r}")
                 conn.execute("COMMIT")
             conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition")
-            conn.execute("CREATE TRIGGER trg_session_create_receipt_state_transition BEFORE UPDATE OF state ON chatgpt_session_create_receipts WHEN NOT (OLD.state=NEW.state OR (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR (OLD.state='POST_STARTED' AND NEW.state IN ('SUBMITTED','OUTCOME_UNKNOWN')) OR (OLD.state='POST_STARTED' AND NEW.state='NOT_SUBMITTED' AND OLD.submitted_at IS NULL AND NEW.submitted_at IS NULL AND NEW.http_status=429) OR (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='FINALIZED')) BEGIN SELECT RAISE(ABORT,'invalid session.create receipt state transition'); END")
+            conn.execute("CREATE TRIGGER trg_session_create_receipt_state_transition BEFORE UPDATE OF state ON chatgpt_session_create_receipts WHEN NOT (OLD.state=NEW.state OR (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR (OLD.state='POST_STARTED' AND NEW.state IN ('SUBMITTED','OUTCOME_UNKNOWN')) OR (OLD.state='POST_STARTED' AND NEW.state='NOT_SUBMITTED' AND OLD.submitted_at IS NULL AND NEW.submitted_at IS NULL AND NEW.http_status IS 429) OR (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='FINALIZED')) BEGIN SELECT RAISE(ABORT,'invalid session.create receipt state transition'); END")
             # CREATE TRIGGER IF NOT EXISTS leaves an older definition in place.
             # Reinstall the legacy-column-safe transition guard here; the
             # accepted-checkpoint extension is installed after its additive
@@ -469,7 +469,7 @@ class DatabaseSchemaMixin:
                 "OLD.state = NEW.state OR "
                 "(OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR "
                 "(OLD.state='POST_STARTED' AND NEW.state IN ('EVIDENCE_DURABLE','OUTCOME_UNKNOWN')) OR "
-                "(OLD.state='POST_STARTED' AND NEW.state='NOT_SUBMITTED' AND OLD.submitted_at IS NULL AND NEW.submitted_at IS NULL AND NEW.http_status=429) OR "
+                "(OLD.state='POST_STARTED' AND NEW.state='NOT_SUBMITTED' AND OLD.submitted_at IS NULL AND NEW.submitted_at IS NULL AND NEW.http_status IS 429) OR "
                 "(OLD.state='OUTCOME_UNKNOWN' AND NEW.state='EVIDENCE_DURABLE' "
                 "AND OLD.submitted_at IS NOT NULL AND OLD.http_status=200 AND OLD.user_message_id IS NOT NULL) OR "
                 "(OLD.state='EVIDENCE_DURABLE' AND NEW.state IN ('FINALIZED','REJECTED'))"
