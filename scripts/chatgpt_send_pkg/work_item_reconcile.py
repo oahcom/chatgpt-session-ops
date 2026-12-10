@@ -103,28 +103,61 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             os.close(archive_fd)
         if directory_fd is not None:
             os.close(directory_fd)
-def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply):
-    """Join all completed user-facing assistant blocks in the user_message_id turn."""
-    if not isinstance(mapping, dict):
-        return fallback_reply
-    ordered = []
-    for order, node in enumerate(mapping.values()):
+def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply, assistant_message_id=None):
+    """Join completed user-facing assistant blocks strictly along the verified parent lineage."""
+    if not isinstance(mapping, dict) or not assistant_message_id:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "assistant reply lineage inputs missing", True
+        )
+    user_node_key = None
+    terminal_node_key = None
+    for node_key, node in mapping.items():
         msg = node.get("message") if isinstance(node, dict) else None
-        role = msg.get("author", {}).get("role") if isinstance(msg, dict) and isinstance(msg.get("author"), dict) else None
-        if role not in ("user", "assistant"):
+        if not isinstance(msg, dict):
             continue
-        ok, ct = _as_ctime(msg.get("create_time"))
-        if not ok:
-            return fallback_reply
-        ordered.append((ct, order, role, msg))
-    ordered.sort(key=lambda item: (item[0], item[1]))
-    start_idx = next((i for i, (_, _, r, m) in enumerate(ordered) if r == "user" and m.get("id") == user_message_id), None)
-    if start_idx is None:
+        mid = msg.get("id")
+        if mid == user_message_id:
+            user_node_key = node_key
+        if mid == assistant_message_id:
+            terminal_node_key = node_key
+    if not terminal_node_key or not user_node_key:
         return fallback_reply
-    blocks = []
-    for _, _, role, msg in ordered[start_idx + 1:]:
-        if role == "user":
+    lineage_msgs = []
+    visited = set()
+    cur_key = terminal_node_key
+    reached_user = False
+    for _ in range(len(mapping) + 1):
+        if cur_key in (user_message_id, user_node_key):
+            reached_user = True
             break
+        if not isinstance(cur_key, str) or not cur_key or cur_key in visited:
+            if cur_key is None and len(lineage_msgs) == 1:
+                return fallback_reply
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage is cyclic or disconnected", True
+            )
+        visited.add(cur_key)
+        node = mapping.get(cur_key)
+        if not isinstance(node, dict) or not isinstance(node.get("message"), dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant reply lineage contains a dangling or malformed node", True
+            )
+        msg = node["message"]
+        if msg.get("id") == user_message_id:
+            reached_user = True
+            break
+        lineage_msgs.append(msg)
+        cur_key = node.get("parent")
+    if not reached_user:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "assistant reply lineage does not reach submitted user message", True
+        )
+    lineage_msgs.reverse()
+    blocks = []
+    for msg in lineage_msgs:
+        role = msg.get("author", {}).get("role") if isinstance(msg.get("author"), dict) else None
+        if role != "assistant":
+            continue
         if ("status" in msg and msg.get("status") != "finished_successfully") or ("end_turn" in msg and msg.get("end_turn") is not True):
             continue
         if msg.get("recipient") not in (None, "all"):
@@ -136,9 +169,15 @@ def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply):
         if parts is None:
             parts = [content["text"]] if content.get("content_type") in ("code", "text") and isinstance(content.get("text"), str) else []
         if not isinstance(parts, list):
-            continue
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant block in turn lineage has malformed parts", True
+            )
         texts, structured, malformed = _split_parts(parts)
-        txt = "" if (malformed or structured) else _assistant_text(texts)
+        if malformed or structured:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "assistant block in turn lineage contains structured or malformed content", True
+            )
+        txt = _assistant_text(texts)
         if txt:
             blocks.append(txt)
     return "\n\n".join(blocks) if blocks else fallback_reply
@@ -607,7 +646,9 @@ def reconcile_session_create(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
             )
-        full_reply = _collect_turn_assistant_reply(mapping, user_message_id, reply)
+        full_reply = _collect_turn_assistant_reply(
+            mapping, user_message_id, reply, assistant_message_id=assistant_message_id
+        )
         matches.append((candidate_id, full_reply, assistant_message_id))
         if len(matches) > 1:
             raise WorkItemSubmitEvidenceError(
@@ -744,7 +785,9 @@ def reconcile_work_item_submit(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem reconciliation", True
             )
-        full_reply = _collect_turn_assistant_reply(mapping_nodes, user_message_id, reply)
+        full_reply = _collect_turn_assistant_reply(
+            mapping_nodes, user_message_id, reply, assistant_message_id=assistant_message_id
+        )
         full_reply_sha256 = hashlib.sha256(full_reply.encode("utf-8")).hexdigest()
         prompt_label = os.path.basename(os.fspath(prompt_file))
         archive_path = api.save_reply(conv_id, prompt_label, full_reply)
