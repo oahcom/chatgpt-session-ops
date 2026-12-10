@@ -43,22 +43,7 @@ class LifecycleRuntimeMixin:
         self.accounts_dir = Path(accounts_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.prompt_dir = self.runtime_dir / "prompts"
-        if allow_multi_worker:
-            if (
-                type(max_workers) is not int
-                or not 1 <= max_workers <= 32
-                or type(max_queue_size) is not int
-                or not 1 <= max_queue_size <= 512
-            ):
-                raise ValueError("multi-worker queue requires 1..32 workers and 1..512 max_queue_size")
-        else:
-            if (
-                type(max_workers) is not int
-                or max_workers != 1
-                or type(max_queue_size) is not int
-                or not 1 <= max_queue_size <= 9
-            ):
-                raise ValueError("the direct ChatGPT queue requires one consumer and at most nine outstanding jobs")
+        self._validate_queue_limits(max_workers, max_queue_size, allow_multi_worker)
         self.max_workers = max_workers
         self.max_queue_size = max_queue_size
         self.allow_multi_worker = bool(allow_multi_worker)
@@ -69,20 +54,12 @@ class LifecycleRuntimeMixin:
         self._pre_submit_transient_retries = max(
             0, int(pre_submit_transient_retries)
         )
-        try:
-            retry_base_delay = float(pre_submit_retry_base_delay)
-            if not math.isfinite(retry_base_delay):
-                retry_base_delay = 0.25
-        except (TypeError, ValueError, OverflowError):
-            retry_base_delay = 0.25
-        self._pre_submit_retry_base_delay = max(0.0, retry_base_delay)
-        try:
-            retry_max_delay = float(pre_submit_retry_max_delay)
-            if not math.isfinite(retry_max_delay):
-                retry_max_delay = 1.5
-        except (TypeError, ValueError, OverflowError):
-            retry_max_delay = 1.5
-        self._pre_submit_retry_max_delay = max(0.0, retry_max_delay)
+        self._pre_submit_retry_base_delay = self._coerce_retry_delay(
+            pre_submit_retry_base_delay, 0.25
+        )
+        self._pre_submit_retry_max_delay = self._coerce_retry_delay(
+            pre_submit_retry_max_delay, 1.5
+        )
         self._sleep_fn = sleep_fn or time.sleep
         self._jitter_fn = jitter_fn or random.uniform
         self.memory_adapter_command = tuple(memory_adapter_command) if memory_adapter_command else None
@@ -185,6 +162,41 @@ class LifecycleRuntimeMixin:
                     self._release_process_cli_owner()
             raise
 
+    @staticmethod
+    def _validate_queue_limits(
+        max_workers: int, max_queue_size: int, allow_multi_worker: bool
+    ) -> None:
+        if allow_multi_worker:
+            if (
+                type(max_workers) is not int
+                or not 1 <= max_workers <= 32
+                or type(max_queue_size) is not int
+                or not 1 <= max_queue_size <= 512
+            ):
+                raise ValueError(
+                    "multi-worker queue requires 1..32 workers and 1..512 max_queue_size"
+                )
+            return
+        if (
+            type(max_workers) is not int
+            or max_workers != 1
+            or type(max_queue_size) is not int
+            or not 1 <= max_queue_size <= 9
+        ):
+            raise ValueError(
+                "the direct ChatGPT queue requires one consumer and at most nine outstanding jobs"
+            )
+
+    @staticmethod
+    def _coerce_retry_delay(value: Any, default: float) -> float:
+        try:
+            delay = float(value)
+            if not math.isfinite(delay):
+                delay = default
+        except (TypeError, ValueError, OverflowError):
+            delay = default
+        return max(0.0, delay)
+
     @classmethod
     def from_env(
         cls,
@@ -256,6 +268,8 @@ class LifecycleRuntimeMixin:
         self._harvest_wakeup.set()
         self._notify_job_waiters()
         try:
+            bounded_timeout: float | None = None
+            deadline: float | None = None
             if wait_timeout is None:
                 if self._executor is not None:
                     self._executor.shutdown(wait=True, cancel_futures=True)
@@ -266,17 +280,11 @@ class LifecycleRuntimeMixin:
                 bounded_timeout = max(0.0, float(wait_timeout))
                 deadline = time.monotonic() + bounded_timeout
                 if self._executor is not None:
-                    self._executor.shutdown(wait=False, cancel_futures=True)
-                    threads = list(getattr(self._executor, "_threads", ()))
+                    alive_workers = self._shutdown_executor_bounded(
+                        self._executor, deadline
+                    )
                 else:
-                    threads = []
-                for thread in threads:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    if thread.is_alive():
-                        thread.join(timeout=remaining)
-                alive_workers = [t for t in threads if t.is_alive()]
+                    alive_workers = []
                 if alive_workers:
                     self._shutdown_timed_out = True
                     logger.warning(
@@ -293,44 +301,60 @@ class LifecycleRuntimeMixin:
                         "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
                         bounded_timeout,
                     )
-            with self._lifecycle_lock:
-                harvest_executor = self._harvest_executor
-            if harvest_executor is not None:
-                if wait_timeout is None:
-                    harvest_executor.shutdown(wait=True, cancel_futures=True)
-                else:
-                    harvest_executor.shutdown(wait=False, cancel_futures=True)
-                    harvest_threads = list(getattr(harvest_executor, "_threads", ()))
-                    for thread in harvest_threads:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        if thread.is_alive():
-                            thread.join(timeout=remaining)
-                    alive_harvest_workers = [
-                        t for t in harvest_threads if t.is_alive()
-                    ]
-                    if alive_harvest_workers:
-                        self._shutdown_timed_out = True
-                        logger.warning(
-                            "chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d",
-                            bounded_timeout,
-                            len(alive_harvest_workers),
-                        )
+            self._stop_harvest_executor(wait_timeout, deadline, bounded_timeout)
         finally:
-            if getattr(self, "execution_mode", "all") != "gateway":
-                self._clear_worker_heartbeat()
+            self._cleanup_after_stop()
+
+    @staticmethod
+    def _shutdown_executor_bounded(executor: Any, deadline: float) -> list[Any]:
+        executor.shutdown(wait=False, cancel_futures=True)
+        threads = list(getattr(executor, "_threads", ()))
+        for thread in threads:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if thread.is_alive():
+                thread.join(timeout=remaining)
+        return [t for t in threads if t.is_alive()]
+
+    def _stop_harvest_executor(
+        self,
+        wait_timeout: float | None,
+        deadline: float | None,
+        bounded_timeout: float | None,
+    ) -> None:
+        with self._lifecycle_lock:
+            harvest_executor = self._harvest_executor
+        if harvest_executor is None:
+            return
+        if wait_timeout is None:
+            harvest_executor.shutdown(wait=True, cancel_futures=True)
+            return
+        alive_harvest_workers = self._shutdown_executor_bounded(
+            harvest_executor, deadline
+        )
+        if alive_harvest_workers:
+            self._shutdown_timed_out = True
+            logger.warning(
+                "chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d",
+                bounded_timeout,
+                len(alive_harvest_workers),
+            )
+
+    def _cleanup_after_stop(self) -> None:
+        if getattr(self, "execution_mode", "all") != "gateway":
+            self._clear_worker_heartbeat()
+        try:
+            # A timed-out worker may still have live threads using the
+            # database. Keep its process lock until process exit so a
+            # replacement Worker cannot start concurrently.
+            if not getattr(self, "_shutdown_timed_out", False):
+                self._release_process_lock()
+        finally:
             try:
-                # A timed-out worker may still have live threads using the
-                # database. Keep its process lock until process exit so a
-                # replacement Worker cannot start concurrently.
-                if not getattr(self, "_shutdown_timed_out", False):
-                    self._release_process_lock()
+                self._release_process_cli_owner()
             finally:
-                try:
-                    self._release_process_cli_owner()
-                finally:
-                    _ACTIVE_DIRECT_CLIENTS.discard(self)
+                _ACTIVE_DIRECT_CLIENTS.discard(self)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
@@ -396,34 +420,9 @@ class LifecycleRuntimeMixin:
                 ),
             )
             for lock_path, directory_fd, conflict_detail in lock_specs:
-                fd = None
-                try:
-                    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
-                    if directory_fd is None:
-                        fd = os.open(lock_path, flags, 0o600)
-                    else:
-                        fd = os.open(lock_path, flags, 0o600, dir_fd=directory_fd)
-                    info = os.fstat(fd)
-                    if (
-                        not stat.S_ISREG(info.st_mode)
-                        or info.st_uid != os.geteuid()
-                        or info.st_nlink != 1
-                    ):
-                        raise SessionOpsError(
-                            "DEPENDENCY_UNAVAILABLE",
-                            "direct ChatGPT process lock must be a singly-linked regular file owned by the service user",
-                        )
-                    os.fchmod(fd, 0o600)
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError as exc:
-                        raise SessionOpsError("SERVICE_UNAVAILABLE", conflict_detail) from exc
-                    lock_file = os.fdopen(fd, "a+")
-                    fd = None
-                    lock_files.append(lock_file)
-                finally:
-                    if fd is not None:
-                        os.close(fd)
+                lock_files.append(
+                    self._open_and_lock_file(lock_path, directory_fd, conflict_detail)
+                )
 
             # Confirm the path still names the directory whose fd owns the lock.
             path_info = os.stat(self.runtime_dir, follow_symlinks=False)
@@ -447,6 +446,39 @@ class LifecycleRuntimeMixin:
         finally:
             if runtime_dir_fd is not None:
                 os.close(runtime_dir_fd)
+
+    @staticmethod
+    def _open_and_lock_file(
+        lock_path: Any, directory_fd: int | None, conflict_detail: str
+    ) -> Any:
+        fd = None
+        try:
+            flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+            if directory_fd is None:
+                fd = os.open(lock_path, flags, 0o600)
+            else:
+                fd = os.open(lock_path, flags, 0o600, dir_fd=directory_fd)
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+            ):
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "direct ChatGPT process lock must be a singly-linked regular file owned by the service user",
+                )
+            os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise SessionOpsError("SERVICE_UNAVAILABLE", conflict_detail) from exc
+            lock_file = os.fdopen(fd, "a+")
+            fd = None
+            return lock_file
+        finally:
+            if fd is not None:
+                os.close(fd)
 
     def _release_process_lock(self) -> None:
         lock_files = self._process_lock_files
@@ -598,35 +630,63 @@ class LifecycleRuntimeMixin:
         sources.sort(key=lambda item: int(item[0][4:]))
         try:
             for account_name, source in sources:
-                if source.is_symlink() or not source.is_dir():
-                    continue
-                target = accounts_runtime / account_name
-                target_fd = _open_private_runtime_directory(accounts_runtime_fd, account_name)
-                try:
-                    for filename in ("cookies.json", "access_token.txt"):
-                        link, credential = target / filename, source / filename
-                        if credential.is_symlink():
-                            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account vault credentials must not be symlinks")
-                        if not credential.is_file() or not os.access(credential, os.R_OK):
-                            continue
-                        if link.is_symlink():
-                            try:
-                                current_target = link.resolve(strict=True)
-                            except FileNotFoundError:
-                                link.unlink()
-                                link.symlink_to(credential)
-                            else:
-                                if current_target != credential.resolve(strict=True):
-                                    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential link target mismatch")
-                        elif link.exists():
-                            if not link.is_file():
-                                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "runtime credential path is not a regular file")
-                        else:
-                            link.symlink_to(credential)
-                    for dirname in ("replies", "conv-api", "timeouts"):
-                        child_fd = _open_private_runtime_directory(target_fd, dirname)
-                        os.close(child_fd)
-                finally:
-                    os.close(target_fd)
+                self._sync_single_runtime_account(
+                    accounts_runtime, accounts_runtime_fd, account_name, source
+                )
         finally:
             os.close(accounts_runtime_fd)
+
+    @staticmethod
+    def _sync_runtime_credential_file(
+        target: Path, source: Path, filename: str
+    ) -> None:
+        link, credential = target / filename, source / filename
+        if credential.is_symlink():
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "account vault credentials must not be symlinks",
+            )
+        if not credential.is_file() or not os.access(credential, os.R_OK):
+            return
+        if link.is_symlink():
+            try:
+                current_target = link.resolve(strict=True)
+            except FileNotFoundError:
+                link.unlink()
+                link.symlink_to(credential)
+            else:
+                if current_target != credential.resolve(strict=True):
+                    raise SessionOpsError(
+                        "DEPENDENCY_UNAVAILABLE",
+                        "runtime credential link target mismatch",
+                    )
+        elif link.exists():
+            if not link.is_file():
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "runtime credential path is not a regular file",
+                )
+        else:
+            link.symlink_to(credential)
+
+    @staticmethod
+    def _sync_single_runtime_account(
+        accounts_runtime: Path,
+        accounts_runtime_fd: int,
+        account_name: str,
+        source: Path,
+    ) -> None:
+        if source.is_symlink() or not source.is_dir():
+            return
+        target = accounts_runtime / account_name
+        target_fd = _open_private_runtime_directory(accounts_runtime_fd, account_name)
+        try:
+            for filename in ("cookies.json", "access_token.txt"):
+                LifecycleRuntimeMixin._sync_runtime_credential_file(
+                    target, source, filename
+                )
+            for dirname in ("replies", "conv-api", "timeouts"):
+                child_fd = _open_private_runtime_directory(target_fd, dirname)
+                os.close(child_fd)
+        finally:
+            os.close(target_fd)
