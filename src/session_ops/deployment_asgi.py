@@ -92,6 +92,60 @@ def _add_access_manage_to_challenge(value: bytes) -> bytes:
     return value[:match.start(1)] + replacement + value[match.end(1):]
 
 
+def _rewrite_challenge_headers(message: dict[str, Any]) -> dict[str, Any]:
+    headers = [
+        (
+            name,
+            _add_access_manage_to_challenge(value)
+            if name.lower() == b"www-authenticate"
+            else value,
+        )
+        for name, value in message.get("headers", ())
+    ]
+    updated = dict(message)
+    updated["headers"] = headers
+    return updated
+
+
+def _collect_dispatcher_reasons(dispatcher: Any, outbox: dict[str, Any]) -> list[str]:
+    running = isinstance(dispatcher, dict) and dispatcher.get("running") is True
+    last_loop_at = dispatcher.get("last_loop_at") if isinstance(dispatcher, dict) else None
+    loop_age = (
+        max(0, time.time() - float(last_loop_at))
+        if isinstance(last_loop_at, (int, float))
+        else None
+    )
+    reasons: list[str] = []
+    if not running:
+        reasons.append("dispatcher_stopped")
+    if int(dispatcher.get("consecutive_errors", 0) or 0) > 0:
+        reasons.append("dispatcher_errors")
+    if loop_age is not None and loop_age > 60:
+        reasons.append("dispatcher_stale")
+    if loop_age is None and int(outbox.get("pending", 0) or 0) > 0:
+        reasons.append("dispatcher_not_progressing")
+    return reasons
+
+
+def _evaluate_readiness_reasons(event_snapshot: dict[str, Any]) -> list[str]:
+    dispatcher = event_snapshot.get("dispatcher", {})
+    store = event_snapshot.get("store", {})
+    outbox = store.get("outbox", {}) if isinstance(store, dict) else {}
+    role = event_snapshot.get("role")
+    reasons = _collect_dispatcher_reasons(dispatcher, outbox) if role != "gateway" else []
+    if int(outbox.get("oldest_pending_age_seconds", 0) or 0) > 120:
+        reasons.append("old_pending_deliveries")
+    if int(outbox.get("retry_exhausted", 0) or 0) > 0:
+        reasons.append("retry_exhausted")
+    worker = event_snapshot.get("worker")
+    if role == "gateway" and isinstance(worker, dict):
+        if worker.get("present") is False:
+            reasons.append("worker_heartbeat_missing")
+        elif worker.get("stale") is True:
+            reasons.append("worker_stale")
+    return reasons
+
+
 class DeploymentASGI:
     """Add health and RFC 9728 metadata endpoints around the MCP ASGI app."""
 
@@ -188,45 +242,93 @@ class DeploymentASGI:
                 return
         task.stop()
 
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") == "lifespan":
-            started_tasks: list[Any] = []
-            stop_attempted_tasks: set[int] = set()
+    def _stop_started_tasks(
+        self, started_tasks: list[Any], stop_attempted_tasks: set[int]
+    ) -> None:
+        self._draining = True
+        for task in reversed(started_tasks):
+            task_id = id(task)
+            if task_id in stop_attempted_tasks:
+                continue
+            stop_attempted_tasks.add(task_id)
+            self._stop_task(task)
 
-            async def receive_with_task_lifecycle() -> dict[str, Any]:
-                message = await receive()
-                if message.get("type") == "lifespan.startup":
-                    for task in self.background_tasks:
-                        task.start()
-                        started_tasks.append(task)
-                elif message.get("type") == "lifespan.shutdown":
-                    self._draining = True
-                    for task in reversed(started_tasks):
-                        task_id = id(task)
-                        if task_id in stop_attempted_tasks:
-                            continue
-                        stop_attempted_tasks.add(task_id)
-                        self._stop_task(task)
-                return message
+    async def _handle_lifespan(self, scope: Any, receive: Any, send: Any) -> None:
+        started_tasks: list[Any] = []
+        stop_attempted_tasks: set[int] = set()
 
-            try:
-                await self.inner(scope, receive_with_task_lifecycle, send)
-            finally:
-                self._draining = True
-                for task in reversed(started_tasks):
-                    task_id = id(task)
-                    if task_id not in stop_attempted_tasks:
-                        stop_attempted_tasks.add(task_id)
-                        self._stop_task(task)
+        async def receive_with_task_lifecycle() -> dict[str, Any]:
+            message = await receive()
+            msg_type = message.get("type")
+            if msg_type == "lifespan.startup":
+                for task in self.background_tasks:
+                    task.start()
+                    started_tasks.append(task)
+            elif msg_type == "lifespan.shutdown":
+                self._stop_started_tasks(started_tasks, stop_attempted_tasks)
+            return message
+
+        try:
+            await self.inner(scope, receive_with_task_lifecycle, send)
+        finally:
+            self._stop_started_tasks(started_tasks, stop_attempted_tasks)
+
+    async def _handle_readyz(self, scope: dict[str, Any], send: Any) -> None:
+        if self._draining:
+            await self._respond(scope, send, 503, self._draining_body)
             return
+        if self.readiness_snapshot is None:
+            readiness = {"status": "ready", "events": {"enabled": False}}
+            status_code = 200
+        else:
+            try:
+                event_snapshot = await asyncio.to_thread(self.readiness_snapshot)
+                reasons = _evaluate_readiness_reasons(event_snapshot)
+                healthy = not reasons
+                readiness = {
+                    "status": "ready" if healthy else "degraded",
+                    "reasons": reasons,
+                    "events": {"enabled": True, **event_snapshot},
+                }
+                status_code = 200 if healthy else 503
+            except Exception:
+                # Do not leak exception messages, DB paths, or payloads.
+                readiness = {
+                    "status": "degraded",
+                    "events": {"enabled": True, "snapshot": "unavailable"},
+                }
+                status_code = 503
+        body = json.dumps(readiness, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        await self._respond(scope, send, status_code, body)
 
-        if scope.get("type") != "http":
+    async def _forward_to_inner(
+        self, scope: Any, receive: Any, send: Any, path: str
+    ) -> None:
+        inner_scope = (
+            _without_non_bearer_authorization(scope)
+            if path == self.endpoint_path
+            else scope
+        )
+
+        async def send_with_contract_scopes(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                await send(_rewrite_challenge_headers(message))
+                return
+            await send(message)
+
+        await self.inner(inner_scope, receive, send_with_contract_scopes)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            await self._handle_lifespan(scope, receive, send)
+            return
+        if scope_type != "http":
             await self.inner(scope, receive, send)
             return
 
         method = scope.get("method", "").upper()
         path = scope.get("path", "")
-
         if path == "/healthz" and method in ("GET", "HEAD"):
             await self._respond(
                 scope,
@@ -235,104 +337,13 @@ class DeploymentASGI:
                 self._draining_body if self._draining else self._health_body,
             )
             return
-
         if path == "/readyz" and method in ("GET", "HEAD"):
-            if self._draining:
-                await self._respond(
-                    scope,
-                    send,
-                    503,
-                    self._draining_body,
-                )
-                return
-
-            if self.readiness_snapshot is None:
-                readiness = {"status": "ready", "events": {"enabled": False}}
-                status_code = 200
-            else:
-                try:
-                    event_snapshot = await asyncio.to_thread(self.readiness_snapshot)
-                    dispatcher = event_snapshot.get("dispatcher", {})
-                    store = event_snapshot.get("store", {})
-                    outbox = store.get("outbox", {}) if isinstance(store, dict) else {}
-                    running = isinstance(dispatcher, dict) and dispatcher.get("running") is True
-                    last_loop_at = dispatcher.get("last_loop_at") if isinstance(dispatcher, dict) else None
-                    loop_age = (
-                        max(0, time.time() - float(last_loop_at))
-                        if isinstance(last_loop_at, (int, float)) else None
-                    )
-                    reasons = []
-                    if event_snapshot.get("role") != "gateway":
-                        if not running:
-                            reasons.append("dispatcher_stopped")
-                        if int(dispatcher.get("consecutive_errors", 0) or 0) > 0:
-                            reasons.append("dispatcher_errors")
-                        if loop_age is not None and loop_age > 60:
-                            reasons.append("dispatcher_stale")
-                        if loop_age is None and int(outbox.get("pending", 0) or 0) > 0:
-                            reasons.append("dispatcher_not_progressing")
-                    if int(outbox.get("oldest_pending_age_seconds", 0) or 0) > 120:
-                        reasons.append("old_pending_deliveries")
-                    if int(outbox.get("retry_exhausted", 0) or 0) > 0:
-                        reasons.append("retry_exhausted")
-                    worker = event_snapshot.get("worker")
-                    if event_snapshot.get("role") == "gateway" and isinstance(worker, dict):
-                        if worker.get("present") is False:
-                            reasons.append("worker_heartbeat_missing")
-                        elif worker.get("stale") is True:
-                            reasons.append("worker_stale")
-                    healthy = not reasons
-                    readiness = {
-                        "status": "ready" if healthy else "degraded",
-                        "reasons": reasons,
-                        "events": {"enabled": True, **event_snapshot},
-                    }
-                    status_code = 200 if healthy else 503
-                except Exception:
-                    # Do not leak exception messages, DB paths, or payloads.
-                    readiness = {
-                        "status": "degraded",
-                        "events": {"enabled": True, "snapshot": "unavailable"},
-                    }
-                    status_code = 503
-            body = json.dumps(readiness, separators=(",", ":"), sort_keys=True).encode("utf-8")
-            await self._respond(scope, send, status_code, body)
+            await self._handle_readyz(scope, send)
             return
-
         if self.github_webhook_ingress is not None and path == self.github_webhook_ingress.path:
             await self.github_webhook_ingress(scope, receive, send)
             return
-
         if path == self.metadata_path and method in ("GET", "HEAD"):
-            await self._respond(
-                scope,
-                send,
-                200,
-                self._metadata_body,
-            )
+            await self._respond(scope, send, 200, self._metadata_body)
             return
-
-        inner_scope = scope
-        if path == self.endpoint_path:
-            inner_scope = _without_non_bearer_authorization(scope)
-
-        async def send_with_contract_scopes(message: dict[str, Any]) -> None:
-            if message.get("type") == "http.response.start":
-                headers = []
-                for name, value in message.get("headers", ()):
-                    if name.lower() == b"www-authenticate":
-                        value = _add_access_manage_to_challenge(value)
-                    headers.append((name, value))
-
-                updated = dict(message)
-                updated["headers"] = headers
-                await send(updated)
-                return
-
-            await send(message)
-
-        await self.inner(
-            inner_scope,
-            receive,
-            send_with_contract_scopes,
-        )
+        await self._forward_to_inner(scope, receive, send, path)
