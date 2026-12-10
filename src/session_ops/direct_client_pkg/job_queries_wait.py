@@ -176,21 +176,8 @@ class JobQueriesWaitMixin:
             "as_of": as_of,
         }
 
-    def wait_jobs(
-        self,
-        *,
-        principal_id,
-        tenant_id,
-        job_ids,
-        timeout_seconds=180,
-        wait_mode="all",
-        include_reply=True,
-        wait_cursor=None,
-    ):
-        import base64
-        import binascii
-
-        started = time.monotonic()
+    @staticmethod
+    def _validate_wait_jobs_args(job_ids, timeout_seconds, wait_mode, include_reply):
         if (
             isinstance(job_ids, (str, bytes))
             or not isinstance(job_ids, (list, tuple))
@@ -209,70 +196,70 @@ class JobQueriesWaitMixin:
         if not isinstance(include_reply, bool):
             raise SessionOpsError("INVALID_ARGUMENT", "include_reply must be a boolean")
 
-        canonical_job_ids = sorted(job_ids)
-        cursor_versions = None
-        if wait_cursor is not None:
-            try:
-                if (
-                    not isinstance(wait_cursor, str)
-                    or not 1 <= len(wait_cursor) <= 4096
-                    or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
-                ):
-                    raise ValueError("invalid cursor encoding")
-                padded = wait_cursor + ("=" * ((4 - len(wait_cursor) % 4) % 4))
-                decoded = base64.b64decode(
-                    padded.encode("ascii"),
-                    altchars=b"-_",
-                    validate=True,
-                )
-                cursor_payload = json.loads(decoded.decode("utf-8"))
-                if (
-                    not isinstance(cursor_payload, dict)
-                    or set(cursor_payload) != {
-                        "v",
-                        "tenant_id",
-                        "principal_id",
-                        "job_ids",
-                        "terminal_versions",
-                    }
-                    or cursor_payload["v"] != 1
-                    or isinstance(cursor_payload["v"], bool)
-                    or cursor_payload["tenant_id"] != tenant_id
-                    or cursor_payload["principal_id"] != principal_id
-                    or cursor_payload["job_ids"] != canonical_job_ids
-                    or not isinstance(cursor_payload["terminal_versions"], dict)
-                    or set(cursor_payload["terminal_versions"]) != set(canonical_job_ids)
-                ):
-                    raise ValueError("cursor identity or job set mismatch")
-                cursor_versions = cursor_payload["terminal_versions"]
-                if any(
-                    isinstance(version, bool)
-                    or not isinstance(version, int)
-                    or version < 0
-                    for version in cursor_versions.values()
-                ):
-                    raise ValueError("invalid terminal version watermark")
-            except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error):
-                raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor is invalid or does not match this caller and job set")
+    @staticmethod
+    def _validate_wait_cursor_payload(cursor_payload, *, tenant_id, principal_id, canonical_job_ids):
+        expected_keys = {"v", "tenant_id", "principal_id", "job_ids", "terminal_versions"}
+        if (
+            not isinstance(cursor_payload, dict)
+            or set(cursor_payload) != expected_keys
+            or cursor_payload["v"] != 1
+            or isinstance(cursor_payload["v"], bool)
+        ):
+            raise ValueError("cursor identity or job set mismatch")
+        if (
+            cursor_payload["tenant_id"] != tenant_id
+            or cursor_payload["principal_id"] != principal_id
+            or cursor_payload["job_ids"] != canonical_job_ids
+        ):
+            raise ValueError("cursor identity or job set mismatch")
+        cursor_versions = cursor_payload["terminal_versions"]
+        if not isinstance(cursor_versions, dict) or set(cursor_versions) != set(canonical_job_ids):
+            raise ValueError("cursor identity or job set mismatch")
+        if any(
+            isinstance(version, bool) or not isinstance(version, int) or version < 0
+            for version in cursor_versions.values()
+        ):
+            raise ValueError("invalid terminal version watermark")
+        return cursor_versions
 
-        initial_snapshots = [
-            self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
-            for jid in job_ids
-        ]
-        if cursor_versions is not None:
-            for job in initial_snapshots:
-                current_version = job.get("terminal_version")
-                if (
-                    isinstance(current_version, bool)
-                    or not isinstance(current_version, int)
-                    or current_version < cursor_versions[job["job_id"]]
-                ):
-                    raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor terminal version watermark is ahead of the current job")
+    @classmethod
+    def _decode_wait_cursor(cls, wait_cursor, *, tenant_id, principal_id, canonical_job_ids):
+        import base64
+        import binascii
 
-        deadline = started + timeout_seconds
+        try:
+            if (
+                not isinstance(wait_cursor, str)
+                or not 1 <= len(wait_cursor) <= 4096
+                or re.fullmatch(r"[A-Za-z0-9_-]+", wait_cursor) is None
+            ):
+                raise ValueError("invalid cursor encoding")
+            padded = wait_cursor + ("=" * ((4 - len(wait_cursor) % 4) % 4))
+            decoded = base64.b64decode(padded.encode("ascii"), altchars=b"-_", validate=True)
+            cursor_payload = json.loads(decoded.decode("utf-8"))
+            return cls._validate_wait_cursor_payload(
+                cursor_payload,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                canonical_job_ids=canonical_job_ids,
+            )
+        except (ValueError, TypeError, KeyError, UnicodeError, binascii.Error):
+            raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor is invalid or does not match this caller and job set")
+
+    @staticmethod
+    def _verify_wait_cursor_watermarks(initial_snapshots, cursor_versions):
+        for job in initial_snapshots:
+            current_version = job.get("terminal_version")
+            if (
+                isinstance(current_version, bool)
+                or not isinstance(current_version, int)
+                or current_version < cursor_versions[job["job_id"]]
+            ):
+                raise SessionOpsError("INVALID_ARGUMENT", "wait_cursor terminal version watermark is ahead of the current job")
+
+    def _poll_jobs_until_ready(self, *, principal_id, tenant_id, job_ids, deadline, wait_mode):
         terminal_states = frozenset(("succeeded", "failed"))
         timed_out = False
-
         with self._job_waiters:
             while True:
                 snapshots = [
@@ -291,62 +278,66 @@ class JobQueriesWaitMixin:
                     timed_out = True
                     break
                 self._job_waiters.wait(timeout=min(remaining, 1.0))
+        return snapshots, timed_out
 
-        if include_reply and not timed_out:
-            reply_jobs = [
-                job for job in snapshots
-                if job["status"] == "succeeded" and job.get("conversation_id")
-            ]
-            total_budget = (
-                24576 if len(reply_jobs) == 1 else 32768
+    @staticmethod
+    def _extract_latest_assistant_reply(conversation):
+        messages = conversation.get("messages", [])
+        if not isinstance(messages, list):
+            return None, False
+        for message in reversed(messages):
+            if (
+                isinstance(message, dict)
+                and message.get("role") == "assistant"
+                and isinstance(message.get("content"), str)
+            ):
+                return message["content"], bool(message.get("content_truncated", False))
+        return None, False
+
+    def _attach_wait_job_reply(self, job, *, principal_id, tenant_id, started, reply_budget):
+        try:
+            remaining_reply_budget = max(1.0, min(10.0, 245.0 - (time.monotonic() - started)))
+            conversation = self.read_session(
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                conversation_id=job["conversation_id"],
+                limit=50,
+                _refresh_timeout_seconds=remaining_reply_budget,
             )
-            reply_budget = (
-                total_budget // len(reply_jobs) if reply_jobs else 0
+            latest_reply, upstream_truncated = self._extract_latest_assistant_reply(conversation)
+            if latest_reply is None:
+                return
+            reply, _chars, truncated, _raw_bytes, _json_bytes = _utf8_prefix_by_budget(latest_reply, reply_budget)
+            final_truncated = upstream_truncated or truncated
+            job["latest_reply"] = reply
+            job["reply_truncated"] = final_truncated
+            job["latest_reply_truncated"] = final_truncated
+        except Exception:
+            return
+
+    def _populate_wait_job_replies(self, snapshots, *, principal_id, tenant_id, started):
+        reply_jobs = [job for job in snapshots if job["status"] == "succeeded" and job.get("conversation_id")]
+        total_budget = 24576 if len(reply_jobs) == 1 else 32768
+        reply_budget = total_budget // len(reply_jobs) if reply_jobs else 0
+        for job in reply_jobs:
+            if time.monotonic() - started >= 245.0:
+                break
+            if reply_budget < 256:
+                job["latest_reply"] = ""
+                job["reply_truncated"] = True
+                job["latest_reply_truncated"] = True
+                continue
+            self._attach_wait_job_reply(
+                job,
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                started=started,
+                reply_budget=reply_budget,
             )
-            for job in reply_jobs:
-                if time.monotonic() - started >= 245.0:
-                    break
-                if reply_budget < 256:
-                    job["latest_reply"] = ""
-                    job["reply_truncated"] = True
-                    job["latest_reply_truncated"] = True
-                    continue
-                try:
-                    remaining_reply_budget = max(
-                        1.0, min(10.0, 245.0 - (time.monotonic() - started))
-                    )
-                    conversation = self.read_session(
-                        principal_id=principal_id,
-                        tenant_id=tenant_id,
-                        conversation_id=job["conversation_id"],
-                        limit=50,
-                        _refresh_timeout_seconds=remaining_reply_budget,
-                    )
-                    messages = conversation.get("messages", [])
-                    if not isinstance(messages, list):
-                        continue
-                    latest_reply = None
-                    upstream_truncated = False
-                    for message in reversed(messages):
-                        if (
-                            isinstance(message, dict)
-                            and message.get("role") == "assistant"
-                            and isinstance(message.get("content"), str)
-                        ):
-                            latest_reply = message["content"]
-                            upstream_truncated = bool(message.get("content_truncated", False))
-                            break
-                    if latest_reply is None:
-                        continue
-                    reply, _chars, truncated, _raw_bytes, _json_bytes = (
-                        _utf8_prefix_by_budget(latest_reply, reply_budget)
-                    )
-                    final_truncated = upstream_truncated or truncated
-                    job["latest_reply"] = reply
-                    job["reply_truncated"] = final_truncated
-                    job["latest_reply_truncated"] = final_truncated
-                except Exception:
-                    continue
+
+    @staticmethod
+    def _encode_wait_cursor(snapshots, *, tenant_id, principal_id, canonical_job_ids):
+        import base64
 
         terminal_versions = {}
         for job in snapshots:
@@ -354,16 +345,12 @@ class JobQueriesWaitMixin:
             if isinstance(version, bool) or not isinstance(version, int) or version < 0:
                 raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "job terminal_version is malformed")
             terminal_versions[job["job_id"]] = version
-
         cursor_payload = {
             "v": 1,
             "tenant_id": tenant_id,
             "principal_id": principal_id,
             "job_ids": canonical_job_ids,
-            "terminal_versions": {
-                job_id: terminal_versions[job_id]
-                for job_id in canonical_job_ids
-            },
+            "terminal_versions": {job_id: terminal_versions[job_id] for job_id in canonical_job_ids},
         }
         cursor_bytes = json.dumps(
             cursor_payload,
@@ -371,7 +358,55 @@ class JobQueriesWaitMixin:
             separators=(",", ":"),
             ensure_ascii=False,
         ).encode("utf-8")
-        next_cursor = base64.urlsafe_b64encode(cursor_bytes).decode("ascii").rstrip("=")
+        return base64.urlsafe_b64encode(cursor_bytes).decode("ascii").rstrip("=")
+
+    def wait_jobs(
+        self,
+        *,
+        principal_id,
+        tenant_id,
+        job_ids,
+        timeout_seconds=180,
+        wait_mode="all",
+        include_reply=True,
+        wait_cursor=None,
+    ):
+        started = time.monotonic()
+        self._validate_wait_jobs_args(job_ids, timeout_seconds, wait_mode, include_reply)
+
+        canonical_job_ids = sorted(job_ids)
+        cursor_versions = None
+        if wait_cursor is not None:
+            cursor_versions = self._decode_wait_cursor(
+                wait_cursor,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                canonical_job_ids=canonical_job_ids,
+            )
+
+        initial_snapshots = [
+            self.get_job(principal_id=principal_id, tenant_id=tenant_id, job_id=jid)
+            for jid in job_ids
+        ]
+        if cursor_versions is not None:
+            self._verify_wait_cursor_watermarks(initial_snapshots, cursor_versions)
+
+        snapshots, timed_out = self._poll_jobs_until_ready(
+            principal_id=principal_id,
+            tenant_id=tenant_id,
+            job_ids=job_ids,
+            deadline=started + timeout_seconds,
+            wait_mode=wait_mode,
+        )
+        if include_reply and not timed_out:
+            self._populate_wait_job_replies(snapshots, principal_id=principal_id, tenant_id=tenant_id, started=started)
+
+        next_cursor = self._encode_wait_cursor(
+            snapshots,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            canonical_job_ids=canonical_job_ids,
+        )
 
         elapsed = time.monotonic() - started
         return {
@@ -434,11 +469,8 @@ class JobQueriesWaitMixin:
         except (TypeError, ValueError, OverflowError):
             return None
 
-    def _job_payload_with_diagnostics(self, row) -> dict[str, Any]:
-        payload = self._job_payload(row)
-        row_dict = dict(row)
+    def _compute_job_timing(self, payload: dict[str, Any], now_dt: datetime) -> tuple[int | None, int | None]:
         status = payload["status"]
-        now_dt = datetime.now(timezone.utc)
         created_dt = self._parse_iso_utc(payload.get("created_at"))
         started_dt = self._parse_iso_utc(payload.get("started_at"))
         completed_dt = self._parse_iso_utc(payload.get("completed_at"))
@@ -451,16 +483,55 @@ class JobQueriesWaitMixin:
         else:
             ref_start = created_dt
             ref_end = now_dt
-        elapsed_seconds = (
-            max(0, int((ref_end - ref_start).total_seconds()))
-            if ref_start is not None
-            else None
+        elapsed_seconds = max(0, int((ref_end - ref_start).total_seconds())) if ref_start is not None else None
+        age_seconds = max(0, int((ref_end - created_dt).total_seconds())) if created_dt is not None else elapsed_seconds
+        return elapsed_seconds, age_seconds
+
+    def _resolve_active_job_cooldown(self, account: str | None, *, worker_heartbeat_stale: bool) -> float | None:
+        account_cooldown_remaining = self._read_account_cooldown_remaining_seconds(
+            account, worker_stale=bool(worker_heartbeat_stale)
         )
-        age_seconds = (
-            max(0, int((ref_end - created_dt).total_seconds()))
-            if created_dt is not None
-            else elapsed_seconds
-        )
+        if (
+            self.execution_mode != "gateway"
+            and account
+            and (account_cooldown_remaining is None or account_cooldown_remaining <= 0.0)
+        ):
+            mem_until = self._get_harvest_cooldown_until(account)
+            if mem_until > time.time():
+                account_cooldown_remaining = round(mem_until - time.time(), 1)
+        return account_cooldown_remaining
+
+    def _resolve_stall_status(
+        self,
+        *,
+        status: str,
+        worker_heartbeat_stale: bool,
+        account_cooldown_remaining: float | None,
+        elapsed_seconds: int | None,
+        age_seconds: int | None,
+    ) -> tuple[bool, str | None]:
+        queued_threshold, running_threshold = self._stall_thresholds()
+        if worker_heartbeat_stale:
+            return True, "worker_heartbeat_stale"
+        if account_cooldown_remaining is not None and account_cooldown_remaining > 0.0:
+            return True, "account_cooldown"
+        if status == "queued" and elapsed_seconds is not None and elapsed_seconds > queued_threshold:
+            return True, "queued_exceeded_threshold"
+        if (
+            status == "running"
+            and (
+                (elapsed_seconds is not None and elapsed_seconds > running_threshold)
+                or (age_seconds is not None and age_seconds > running_threshold)
+            )
+        ):
+            return True, "running_exceeded_threshold"
+        return False, None
+
+    def _job_payload_with_diagnostics(self, row) -> dict[str, Any]:
+        payload = self._job_payload(row)
+        row_dict = dict(row)
+        status = payload["status"]
+        elapsed_seconds, age_seconds = self._compute_job_timing(payload, datetime.now(timezone.utc))
         phase = row_dict.get("phase")
         harvest_attempts = int(row_dict.get("harvest_attempts") or 0)
         next_harvest_at = row_dict.get("harvest_after")
@@ -481,36 +552,16 @@ class JobQueriesWaitMixin:
                 worker_heartbeat_stale = bool(hb.get("stale"))
             else:
                 worker_heartbeat_stale = False
-            account_cooldown_remaining = self._read_account_cooldown_remaining_seconds(
-                account, worker_stale=bool(worker_heartbeat_stale)
+            account_cooldown_remaining = self._resolve_active_job_cooldown(
+                account, worker_heartbeat_stale=worker_heartbeat_stale
             )
-            if (
-                self.execution_mode != "gateway"
-                and account
-                and (account_cooldown_remaining is None or account_cooldown_remaining <= 0.0)
-            ):
-                mem_until = self._get_harvest_cooldown_until(account)
-                if mem_until > time.time():
-                    account_cooldown_remaining = round(mem_until - time.time(), 1)
-            queued_threshold, running_threshold = self._stall_thresholds()
-            if worker_heartbeat_stale:
-                stall_warning = True
-                stall_reason = "worker_heartbeat_stale"
-            elif account_cooldown_remaining is not None and account_cooldown_remaining > 0.0:
-                stall_warning = True
-                stall_reason = "account_cooldown"
-            elif status == "queued" and elapsed_seconds is not None and elapsed_seconds > queued_threshold:
-                stall_warning = True
-                stall_reason = "queued_exceeded_threshold"
-            elif (
-                status == "running"
-                and (
-                    (elapsed_seconds is not None and elapsed_seconds > running_threshold)
-                    or (age_seconds is not None and age_seconds > running_threshold)
-                )
-            ):
-                stall_warning = True
-                stall_reason = "running_exceeded_threshold"
+            stall_warning, stall_reason = self._resolve_stall_status(
+                status=status,
+                worker_heartbeat_stale=worker_heartbeat_stale,
+                account_cooldown_remaining=account_cooldown_remaining,
+                elapsed_seconds=elapsed_seconds,
+                age_seconds=age_seconds,
+            )
 
         payload["phase"] = phase if isinstance(phase, str) else None
         payload["elapsed_seconds"] = elapsed_seconds
