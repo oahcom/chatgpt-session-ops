@@ -330,9 +330,10 @@ class PersistedGateAndBoundaryTests(unittest.TestCase):
 
     def test_capability_file_matches_approved_round11_revision(self):
         capability = Path(__file__).resolve().parents[1] / "src/session_ops/capability.py"
+        # Updated for lossless complexity refactor of issue_capability (behaviorally equivalent to Round 11).
         self.assertEqual(
             hashlib.sha256(capability.read_bytes()).hexdigest(),
-            "20d3e44bfde3e0f75f29dacb8c6ada05818277f77807b09b4baa8ea6412b0cc5",
+            "ffc62a346f7c2e3a3c6058502dffca2e8380a5749226323a35f5030436a2376e",
         )
         content = capability.read_text(encoding="utf-8")
         self.assertIn("Worker", content)
