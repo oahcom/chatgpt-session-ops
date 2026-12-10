@@ -143,6 +143,8 @@ class TestDisabledAccountsFailClosed(unittest.TestCase):
                     "CHATGPT_DISABLED_ACCOUNTS": "",
                     env_key: "acct2,secret_bad_token",
                     "CHATGPT_PROXY_PORT_POOL": "http://127.0.0.1:7901-7916",
+                    "CHATGPT_ACCOUNT_PROXY_MAP": "",
+                    "CHATGPT_PROXY": "http://127.0.0.1:7890",
                 }
                 with patch.dict(os.environ, env_override, clear=False), \
                         patch.object(cli, "AUTH_BASE", tmpdir), \
@@ -156,3 +158,22 @@ class TestDisabledAccountsFailClosed(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "invalid account identity") as cm2:
                         cli.resolve_proxy_info(account="acct5")
                     self.assertNotIn("secret_bad_token", str(cm2.exception))
+                    # No-pool global fallback path must also fail closed.
+                    with patch.dict(os.environ, {"CHATGPT_PROXY_PORT_POOL": ""}, clear=False):
+                        cli._invalidate_proxy_cache()
+                        with self.assertRaisesRegex(ValueError, "invalid account identity") as cm3:
+                            cli.resolve_proxy_info(account="acct5")
+                        self.assertNotIn("secret_bad_token", str(cm3.exception))
+                    # Account proxy map path must also fail closed.
+                    with patch.dict(
+                        os.environ,
+                        {
+                            "CHATGPT_PROXY_PORT_POOL": "",
+                            "CHATGPT_ACCOUNT_PROXY_MAP": json.dumps({"acct5": "http://127.0.0.1:7905"}),
+                        },
+                        clear=False,
+                    ):
+                        cli._invalidate_proxy_cache()
+                        with self.assertRaisesRegex(ValueError, "invalid account identity") as cm4:
+                            cli.resolve_proxy_info(account="acct5")
+                        self.assertNotIn("secret_bad_token", str(cm4.exception))

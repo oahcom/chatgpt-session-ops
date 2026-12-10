@@ -376,6 +376,8 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
         "_multi_proxy": len(usable) > 1,
     }
 def resolve_proxy_info(refresh=False, account=None):
+    if account is not None:
+        _env_disabled_accounts()
     raw = os.environ.get("CHATGPT_ACCOUNT_PROXY_MAP")
     if account and raw:
         try:
