@@ -309,3 +309,44 @@ class SnapshotSessionStorageMixin:
             status == 0
             and any(tok in str(upstream_error).lower() for tok in ("timeout", "timed out"))
         )
+
+    def _write_reply_archive(self, job_id: str, reply: str) -> tuple[str | None, str]:
+        """Durably write raw assistant reply bytes to a private, symlink-safe immutable file."""
+        raw = reply.encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        runtime_dir = getattr(self, "runtime_dir", None)
+        if not runtime_dir or not job_id:
+            return None, digest
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id))
+        archive_dir = Path(runtime_dir) / "reply_archives"
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        dir_fd = os.open(str(archive_dir), dir_flags)
+        try:
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "reply_archives path is not a directory")
+            os.fchmod(dir_fd, 0o700)
+            tmp_name = f".{safe_id}.{uuid.uuid4().hex}.tmp"
+            final_name = f"{safe_id}.txt"
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fd = None
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            except BaseException:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+                raise
+        finally:
+            os.close(dir_fd)
+        return str(archive_dir / final_name), digest

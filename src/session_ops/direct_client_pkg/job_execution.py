@@ -352,6 +352,19 @@ class JobExecutionMixin:
                 )
             else:
                 harvest_reply = result.pop("_harvest_reply", None) if isinstance(result, dict) else None
+                if isinstance(result, dict) and isinstance(harvest_reply, str) and harvest_reply:
+                    archive_path, reply_sha = self._write_reply_archive(job_id, harvest_reply)
+                    result.setdefault("response_chars", len(harvest_reply))
+                    result.setdefault("reply_sha256", reply_sha)
+                    result.setdefault("reply_state", "captured")
+                    result.setdefault(
+                        "reply_source",
+                        "gemini_bridge" if result.get("provider") == "gemini" else "upstream_cli",
+                    )
+                    result.setdefault("receipt_durable", True)
+                    if archive_path and not result.get("archive_path"):
+                        result["archive_path"] = archive_path
+                        result["archive_sha256"] = reply_sha
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))

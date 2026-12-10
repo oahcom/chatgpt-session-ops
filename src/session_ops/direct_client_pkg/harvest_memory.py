@@ -549,15 +549,19 @@ class HarvestMemoryMixin:
                 if complete and timed_msgs and (count_matched or time_matched):
                     reply = timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
+                    archive_path, reply_sha = self._write_reply_archive(job_id, reply)
                     result = {
                         "conversation_id": conversation_id,
                         "account": account,
                         "response_chars": len(reply),
-                        "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+                        "reply_sha256": reply_sha,
                         "reply_state": "captured",
                         "reply_source": "async_harvest",
                         "receipt_durable": True,
                     }
+                    if archive_path:
+                        result["archive_path"] = archive_path
+                        result["archive_sha256"] = reply_sha
                     with self._db_lock, self._connect() as conn:
                         term_at = _now()
                         cur = conn.execute(
