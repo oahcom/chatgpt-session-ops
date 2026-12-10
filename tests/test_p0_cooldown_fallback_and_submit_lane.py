@@ -180,3 +180,28 @@ def test_harvest_429_sqlite_failure_quarantines_across_restart(tmp_path: Path):
         assert restarted._get_submit_cooldown_until("acct1") <= time.time()
     finally:
         restarted.stop()
+
+
+def test_long_retry_after_quarantine_marker_survives_restart_and_caps_overlimit(tmp_path: Path):
+    client = _make_client(tmp_path)
+    try:
+        with client._connect() as conn:
+            conn.execute("DROP TABLE chatgpt_submit_account_cooldowns")
+        assert client._cooldown_bound_account_after_429(
+            "acct1", cooldown_seconds=7200, scope="submit"
+        ) is False
+        deadline = client._emergency_quarantine_deadlines["acct1"]
+        assert time.time() + 3500.0 <= deadline <= time.time() + 3605.0
+        database_path, repository_root = client.database_path, client.repository_root
+        accounts_dir, runtime_dir = client.accounts_dir, client.runtime_dir
+    finally:
+        client.stop()
+
+    restarted = ChatGPTDirectClient(
+        database_path, repository_root=repository_root,
+        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+    )
+    try:
+        assert "acct1" not in restarted._active_accounts()
+    finally:
+        restarted.stop()
