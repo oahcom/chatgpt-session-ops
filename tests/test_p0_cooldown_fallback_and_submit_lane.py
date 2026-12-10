@@ -141,71 +141,61 @@ def test_dispatch_queued_jobs_does_not_starve_other_accounts_beyond_50_rows(tmp_
         client.stop()
 
 
-def test_harvest_429_sqlite_failure_quarantines_across_restart(tmp_path: Path):
-    client = _make_client(tmp_path)
-    try:
-        with client._connect() as conn:
-            conn.execute("""
-                CREATE TRIGGER fail_harvest_cooldown_insert
-                BEFORE INSERT ON chatgpt_account_cooldowns
-                BEGIN SELECT RAISE(ABORT, 'injected harvest cooldown write failure'); END
-            """)
-        assert client._cooldown_bound_account_after_429("acct1", cooldown_seconds=75, scope="harvest") is False
-        assert client._get_harvest_cooldown_until("acct1") > time.time()
-        assert client._get_submit_cooldown_until("acct1") <= time.time()
-        assert "acct1" not in client._active_accounts()
-        with client._connect() as conn:
-            assert conn.execute(
-                "SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'"
-            ).fetchone() is None
-            health = conn.execute(
-                "SELECT state FROM chatgpt_account_health WHERE account='acct1'"
-            ).fetchone()
-        assert health["state"] == "cooldown_persistence_failed"
-        database_path, repository_root = client.database_path, client.repository_root
-        accounts_dir, runtime_dir = client.accounts_dir, client.runtime_dir
-    finally:
-        client.stop()
-
-    restarted = ChatGPTDirectClient(
-        database_path, repository_root=repository_root,
-        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
+def _reopen(c):
+    return ChatGPTDirectClient(
+        c.database_path, repository_root=c.repository_root,
+        accounts_dir=c.accounts_dir, runtime_dir=c.runtime_dir,
     )
+
+
+def test_harvest_429_sqlite_failure_quarantines_across_restart(tmp_path: Path):
+    c = _make_client(tmp_path)
     try:
-        assert "acct1" not in restarted._active_accounts()
-        assert restarted._get_submit_cooldown_until("acct1") <= time.time()
+        with c._connect() as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_hc BEFORE INSERT ON chatgpt_account_cooldowns "
+                "BEGIN SELECT RAISE(ABORT, 'injected'); END"
+            )
+        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=75, scope="harvest") is False
+        assert c._get_harvest_cooldown_until("acct1") > time.time()
+        assert c._get_submit_cooldown_until("acct1") <= time.time()
+        assert "acct1" not in c._active_accounts()
+        with c._connect() as conn:
+            assert conn.execute("SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'").fetchone() is None
+            row = conn.execute("SELECT state FROM chatgpt_account_health WHERE account='acct1'").fetchone()
+        assert row["state"] == "cooldown_persistence_failed"
     finally:
-        restarted.stop()
+        c.stop()
+    r = _reopen(c)
+    try:
+        assert "acct1" not in r._active_accounts()
+        assert r._get_submit_cooldown_until("acct1") <= time.time()
+    finally:
+        r.stop()
 
 
 def test_long_retry_after_quarantine_marker_survives_restart_and_caps_overlimit(tmp_path: Path):
-    client = _make_client(tmp_path)
+    c = _make_client(tmp_path)
     try:
-        with client._connect() as conn:
+        with c._connect() as conn:
             conn.execute("DROP TABLE chatgpt_submit_account_cooldowns")
-        assert client._cooldown_bound_account_after_429("acct1", cooldown_seconds=7200, scope="submit") is False
-        deadline = client._emergency_quarantine_deadlines["acct1"]
+        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=7200, scope="submit") is False
+        deadline = c._emergency_quarantine_deadlines["acct1"]
         assert time.time() + 3500.0 <= deadline <= time.time() + 3605.0
-        database_path, repository_root = client.database_path, client.repository_root
-        accounts_dir, runtime_dir = client.accounts_dir, client.runtime_dir
     finally:
-        client.stop()
-
-    restarted = ChatGPTDirectClient(
-        database_path, repository_root=repository_root,
-        accounts_dir=accounts_dir, runtime_dir=runtime_dir,
-    )
+        c.stop()
+    r = _reopen(c)
     try:
-        assert "acct1" not in restarted._active_accounts()
+        assert "acct1" not in r._active_accounts()
     finally:
-        restarted.stop()
+        r.stop()
 
 
 def test_harvest_429_honors_long_retry_after(tmp_path: Path):
-    client = _make_client(tmp_path)
+    c = _make_client(tmp_path)
     try:
         before = time.time()
-        assert client._cooldown_bound_account_after_429("acct1", cooldown_seconds=600, scope="harvest") is True
-        assert client._get_harvest_cooldown_until("acct1") >= before + 599
+        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=600, scope="harvest") is True
+        assert c._get_harvest_cooldown_until("acct1") >= before + 599
     finally:
-        client.stop()
+        c.stop()
