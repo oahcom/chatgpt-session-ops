@@ -94,14 +94,16 @@ class TestGeminiBridgeRunner(unittest.TestCase):
  def test_gemini_create_timeout_is_outcome_unknown(self):
   cl=self.cl;calls,ik=[0],uu()
   def drop(*a,**kw):calls[0]+=1;raise UE("t")
-  jh=_ec(cl,"0")["job_id"]
+  with _H():jh=_ec(cl,"0")["job_id"]
   with _H(E("DEPENDENCY_UNAVAILABLE","d",retryable=True)):cl._execute_job(jh)
   assert _cr(cl,jh)==NS and not _j(cl,jh)["outcome_unknown"]
-  jid=_ec(cl,"1",ik)["job_id"]
+  with _H():jid=_ec(cl,"1",ik)["job_id"]
   with _H(),_uo(drop):cl._execute_job(jid)
   _ou(cl,jid);assert calls[0]==1 and _cr(cl,jid)==OU and _ec(cl,"1",ik)["status"]=="failed" and cl._claim_job(jid) is None and calls[0]==1
-  jc=_ec(cl,"2")["job_id"];self._crash(cl,jc,calls);assert _cr(cl,jc)==PS and calls[0]==2;cl2=self._re()
+  with _H():jc=_ec(cl,"2")["job_id"]
+  self._crash(cl,jc,calls);assert _cr(cl,jc)==PS and calls[0]==2;cl2=self._re()
   for x in (jid,jc):_ou(cl2,x);assert _cr(cl2,x)==OU
-  assert _ec(cl2,"1",ik)["status"]=="failed" and calls[0]==2;jf=_ec(cl2,"3")["job_id"]
+  assert _ec(cl2,"1",ik)["status"]=="failed" and calls[0]==2
+  with _H():jf=_ec(cl2,"3")["job_id"]
   with _H(),_S():cl2._execute_job(jf)
   assert _cr(cl2,jf)=="FINALIZED" and _j(cl2,jf)["status"]=="succeeded"
