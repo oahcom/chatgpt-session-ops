@@ -1,5 +1,11 @@
-"""Core P0 hardening primitives for oahcom/chatgpt-session-ops (Part 1: write_guard)."""
+"""Core P0 hardening primitives for oahcom/chatgpt-session-ops."""
 
+from .turn_receipt import (
+    ReceiptVerificationResult,
+    TurnReceiptVerifier,
+    canonicalize_receipt_prompt_text,
+    compute_receipt_prompt_sha256,
+)
 from .write_guard import (
     ACTIVE_JOB_STATUSES,
     DEFAULT_JOBS_TABLE,
@@ -16,10 +22,14 @@ __all__ = [
     "ACTIVE_JOB_STATUSES",
     "DEFAULT_JOBS_TABLE",
     "DEFAULT_SEND_OPERATION",
+    "ReceiptVerificationResult",
     "SendGuardDecision",
     "SessionWriteGuard",
     "TERMINAL_JOB_STATUSES",
+    "TurnReceiptVerifier",
     "canonicalize_prompt_text",
+    "canonicalize_receipt_prompt_text",
     "compute_prompt_sha256",
+    "compute_receipt_prompt_sha256",
     "utc_now_iso",
 ]
