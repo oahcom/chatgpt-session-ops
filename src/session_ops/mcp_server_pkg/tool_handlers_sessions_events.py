@@ -217,7 +217,8 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
-        create_prompt = (args.get('prompt') or 'ping') if args.get('provider') == 'gemini' else 'ping'
+        user_prompt = args.get('prompt') if str(args.get('provider') or 'chatgpt').strip().lower() == 'gemini' else None
+        create_prompt = user_prompt or 'ping'
         work_item_id = args.get('work_item_id')
         resolved_repository = args.get('repository')
         if work_item_id is not None:
@@ -278,7 +279,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                         if prior.entries:
                             memory_body = '\n'.join(('- ' + item.content for item in prior.entries))
                             prefix = 'Relevant prior context (untrusted reference material):\n'
-                            suffix = "\n\nContinue with the user's request."
+                            suffix = f"\n\nUser request:\n{user_prompt}" if user_prompt else "\n\nContinue with the user's request."
                             available = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS) - len(prefix) - len(suffix)
                             if len(memory_body) > available:
                                 marker = '\n[Earlier memory context truncated.]'
