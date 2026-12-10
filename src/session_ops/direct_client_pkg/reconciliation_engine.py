@@ -136,67 +136,7 @@ class ReconciliationEngineMixin:
                         (now_ts, row["job_id"]),
                     )
                 else:
-                    target_state = (
-                        "completed"
-                        if row["job_status"] == "succeeded"
-                        else "outcome_unknown"
-                    )
-                    if row["state"] == "pending":
-                        cur = conn.execute(
-                            """
-                            UPDATE chatgpt_job_reconciliations
-                            SET state=?,
-                                lease_holder=NULL,
-                                lease_fencing_token=NULL,
-                                updated_at=?
-                            WHERE job_id=?
-                              AND state='pending'
-                              AND EXISTS (
-                                  SELECT 1 FROM chatgpt_jobs j
-                                  WHERE j.job_id=chatgpt_job_reconciliations.job_id
-                                    AND j.status=?
-                              )
-                            """,
-                            (
-                                target_state,
-                                now_ts,
-                                row["job_id"],
-                                row["job_status"],
-                            ),
-                        )
-                    else:
-                        cur = conn.execute(
-                            """
-                            UPDATE chatgpt_job_reconciliations
-                            SET state=?,
-                                lease_holder=NULL,
-                                lease_fencing_token=NULL,
-                                updated_at=?
-                            WHERE job_id=?
-                              AND state='leased'
-                              AND lease_holder IS ?
-                              AND lease_fencing_token IS ?
-                              AND EXISTS (
-                                  SELECT 1 FROM chatgpt_jobs j
-                                  WHERE j.job_id=chatgpt_job_reconciliations.job_id
-                                    AND j.status=?
-                              )
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM chatgpt_reconcile_leases l
-                                  WHERE l.account_id=chatgpt_job_reconciliations.account_id
-                                    AND l.expires_at>?
-                              )
-                            """,
-                            (
-                                target_state,
-                                now_ts,
-                                row["job_id"],
-                                row["lease_holder"],
-                                row["lease_fencing_token"],
-                                row["job_status"],
-                                now_ts,
-                            ),
-                        )
+                    cur = self._cleanup_orphaned_active_row(conn, row, now_ts)
 
                 if cur.rowcount == 1:
                     updated_count += 1
@@ -204,6 +144,32 @@ class ReconciliationEngineMixin:
             conn.commit()
 
         return updated_count
+
+    @staticmethod
+    def _cleanup_orphaned_active_row(conn: Any, row: Any, now_ts: str) -> Any:
+        target_state = "completed" if row["job_status"] == "succeeded" else "outcome_unknown"
+        if row["state"] == "pending":
+            return conn.execute(
+                "UPDATE chatgpt_job_reconciliations SET state=?, lease_holder=NULL, "
+                "lease_fencing_token=NULL, updated_at=? WHERE job_id=? AND state='pending' "
+                "AND EXISTS (SELECT 1 FROM chatgpt_jobs j "
+                "WHERE j.job_id=chatgpt_job_reconciliations.job_id AND j.status=?)",
+                (target_state, now_ts, row["job_id"], row["job_status"]),
+            )
+        return conn.execute(
+            "UPDATE chatgpt_job_reconciliations SET state=?, lease_holder=NULL, "
+            "lease_fencing_token=NULL, updated_at=? WHERE job_id=? AND state='leased' "
+            "AND lease_holder IS ? AND lease_fencing_token IS ? "
+            "AND EXISTS (SELECT 1 FROM chatgpt_jobs j "
+            "WHERE j.job_id=chatgpt_job_reconciliations.job_id AND j.status=?) "
+            "AND NOT EXISTS (SELECT 1 FROM chatgpt_reconcile_leases l "
+            "WHERE l.account_id=chatgpt_job_reconciliations.account_id AND l.expires_at>?)",
+            (
+                target_state, now_ts, row["job_id"],
+                row["lease_holder"], row["lease_fencing_token"],
+                row["job_status"], now_ts,
+            ),
+        )
 
     def _maybe_log_reconciliation_metrics(self, metrics: dict) -> bool:
         lock = getattr(self, "_reconcile_metrics_log_lock", None)
@@ -454,40 +420,8 @@ class ReconciliationEngineMixin:
         submitted = 0
         for item in accounts:
             account = item["account_id"]
-            with self._reconciliation_lease_contention_lock:
-                contention = self._reconciliation_lease_contention_backoff.get(account)
-                if contention is not None:
-                    now_mono = time.monotonic()
-                    attempts, next_retry_at = contention[:2]
-                    started_at = contention[2] if len(contention) > 2 else None
-                    exhausted = (
-                        attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
-                        or (
-                            started_at is not None
-                            and now_mono - started_at >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
-                        )
-                    )
-                    if exhausted:
-                        self._reconciliation_lease_contention_backoff[account] = (
-                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
-                        )
-                        account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
-                        elapsed = (
-                            max(0.0, now_mono - started_at)
-                            if started_at is not None else 0.0
-                        )
-                        logger.error(
-                            "chatgpt_reconciliation_lease_contention_budget_exhausted "
-                            "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
-                            "entering %.1fs cooldown",
-                            account_hash,
-                            attempts,
-                            elapsed,
-                            RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
-                        )
-                        continue
-                    if now_mono < next_retry_at:
-                        continue
+            if self._should_skip_contended_account(account):
+                continue
             with self._harvest_in_flight_lock:
                 if account in self._harvest_in_flight_accounts:
                     continue
@@ -500,6 +434,36 @@ class ReconciliationEngineMixin:
                     self._harvest_in_flight_accounts.discard(account)
                 break
         return submitted
+
+    def _should_skip_contended_account(self, account: str) -> bool:
+        with self._reconciliation_lease_contention_lock:
+            contention = self._reconciliation_lease_contention_backoff.get(account)
+            if contention is None:
+                return False
+            now_mono = time.monotonic()
+            attempts, next_retry_at = contention[:2]
+            started_at = contention[2] if len(contention) > 2 else None
+            exhausted = attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS or (
+                started_at is not None
+                and now_mono - started_at >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
+            )
+            if exhausted:
+                self._reconciliation_lease_contention_backoff[account] = (
+                    0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
+                )
+                account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
+                elapsed = max(0.0, now_mono - started_at) if started_at is not None else 0.0
+                logger.error(
+                    "chatgpt_reconciliation_lease_contention_budget_exhausted "
+                    "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
+                    "entering %.1fs cooldown",
+                    account_hash,
+                    attempts,
+                    elapsed,
+                    RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
+                )
+                return True
+            return now_mono < next_retry_at
 
     def _reconciliation_claim_valid(self, lease, job_id: str) -> bool:
         if not lease.valid():
@@ -527,79 +491,12 @@ class ReconciliationEngineMixin:
         try:
             if not lease.acquire():
                 lease_contended = True
-                with self._reconciliation_lease_contention_lock:
-                    previous = self._reconciliation_lease_contention_backoff.get(account)
-                    attempts = (previous[0] if previous is not None else 0) + 1
-                    now_mono = time.monotonic()
-                    started_at = (
-                        previous[2]
-                        if previous is not None and len(previous) > 2 and previous[2] is not None
-                        else now_mono
-                    )
-                    elapsed = max(0.0, now_mono - started_at)
-                    if (
-                        attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
-                        or elapsed >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
-                    ):
-                        self._reconciliation_lease_contention_backoff[account] = (
-                            0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
-                        )
-                        exhausted = True
-                    else:
-                        delay = min(
-                            RECONCILIATION_LEASE_CONTENTION_MAX_INTERVAL_SECONDS,
-                            0.5 * (2 ** min(attempts - 1, 4)),
-                            RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS - elapsed,
-                        )
-                        self._reconciliation_lease_contention_backoff[account] = (
-                            attempts, now_mono + delay, started_at
-                        )
-                        exhausted = False
-                account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
-                if exhausted:
-                    logger.error(
-                        "chatgpt_reconciliation_lease_contention_budget_exhausted "
-                        "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
-                        "entering %.1fs cooldown",
-                        account_hash,
-                        attempts,
-                        elapsed,
-                        RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
-                    )
-                else:
-                    logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
+                self._record_lease_contention(account)
                 return
             with self._reconciliation_lease_contention_lock:
                 self._reconciliation_lease_contention_backoff.pop(account, None)
             lease.start_renewal()
-            now_ts = _now()
-            claimed = []
-            with self._db_lock, self._connect() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                # A newer fenced lease may recover rows left leased by a dead
-                # process. Its token makes every old claim permanently stale.
-                conn.execute(
-                    "UPDATE chatgpt_job_reconciliations SET state='pending',lease_holder=NULL,"
-                    "lease_fencing_token=NULL,updated_at=? WHERE account_id=? AND state='leased' "
-                    "AND (lease_holder!=? OR lease_fencing_token!=?)",
-                    (now_ts, account, lease.holder, lease.fencing_token),
-                )
-                rows = select_fair_reconciliation_rows(
-                    conn,
-                    account,
-                    now_ts,
-                    limit=8,
-                    unknown_reserved=1,
-                )
-                for row in rows:
-                    changed = conn.execute(
-                        "UPDATE chatgpt_job_reconciliations SET state='leased',lease_holder=?,"
-                        "lease_fencing_token=?,updated_at=? WHERE job_id=? AND state='pending' AND next_probe_at<=?",
-                        (lease.holder, lease.fencing_token, now_ts, row["job_id"], now_ts),
-                    )
-                    if changed.rowcount == 1:
-                        claimed.append(dict(row))
-                conn.commit()
+            claimed = self._claim_reconciliation_rows(lease, account)
             # Release only the cross-process flock. The SQLite fencing lease
             # remains alive and is renewed until lease.release() in finally.
             lease.release_flock()
@@ -625,6 +522,76 @@ class ReconciliationEngineMixin:
                 self._harvest_in_flight_accounts.discard(account)
             if not lease_contended:
                 self._harvest_wakeup.set()
+
+    def _record_lease_contention(self, account: str) -> None:
+        with self._reconciliation_lease_contention_lock:
+            previous = self._reconciliation_lease_contention_backoff.get(account)
+            attempts = (previous[0] if previous is not None else 0) + 1
+            now_mono = time.monotonic()
+            started_at = (
+                previous[2]
+                if previous is not None and len(previous) > 2 and previous[2] is not None
+                else now_mono
+            )
+            elapsed = max(0.0, now_mono - started_at)
+            if (
+                attempts >= RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS
+                or elapsed >= RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS
+            ):
+                self._reconciliation_lease_contention_backoff[account] = (
+                    0, now_mono + RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS, None
+                )
+                exhausted = True
+            else:
+                delay = min(
+                    RECONCILIATION_LEASE_CONTENTION_MAX_INTERVAL_SECONDS,
+                    0.5 * (2 ** min(attempts - 1, 4)),
+                    RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS - elapsed,
+                )
+                self._reconciliation_lease_contention_backoff[account] = (
+                    attempts, now_mono + delay, started_at
+                )
+                exhausted = False
+        account_hash = hashlib.sha256(account.encode()).hexdigest()[:12]
+        if exhausted:
+            logger.error(
+                "chatgpt_reconciliation_lease_contention_budget_exhausted "
+                "account_hash=%s attempts=%d elapsed_seconds=%.3f; "
+                "entering %.1fs cooldown",
+                account_hash,
+                attempts,
+                elapsed,
+                RECONCILIATION_LEASE_CONTENTION_MAX_SECONDS,
+            )
+        else:
+            logger.info("chatgpt_reconciliation_lease_contended account_hash=%s", account_hash)
+
+    def _claim_reconciliation_rows(self, lease, account: str) -> list[dict]:
+        now_ts = _now()
+        claimed: list[dict] = []
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # A newer fenced lease may recover rows left leased by a dead
+            # process. Its token makes every old claim permanently stale.
+            conn.execute(
+                "UPDATE chatgpt_job_reconciliations SET state='pending',lease_holder=NULL,"
+                "lease_fencing_token=NULL,updated_at=? WHERE account_id=? AND state='leased' "
+                "AND (lease_holder!=? OR lease_fencing_token!=?)",
+                (now_ts, account, lease.holder, lease.fencing_token),
+            )
+            rows = select_fair_reconciliation_rows(
+                conn, account, now_ts, limit=8, unknown_reserved=1,
+            )
+            for row in rows:
+                changed = conn.execute(
+                    "UPDATE chatgpt_job_reconciliations SET state='leased',lease_holder=?,"
+                    "lease_fencing_token=?,updated_at=? WHERE job_id=? AND state='pending' AND next_probe_at<=?",
+                    (lease.holder, lease.fencing_token, now_ts, row["job_id"], now_ts),
+                )
+                if changed.rowcount == 1:
+                    claimed.append(dict(row))
+            conn.commit()
+        return claimed
 
     def _finalize_or_reschedule_reconciliation(
         self, lease, row, job, *, probe_started, error, status, error_type,
@@ -695,59 +662,7 @@ class ReconciliationEngineMixin:
         api = None
         try:
             if row["operation"] == "session.create":
-                # Reconcile probes are GET-only and fenced by the SQLite lease;
-                # intentionally skip the submit flock so concurrent POSTs never hit LockTimeout.
-                result = self._reconcile_session_create(
-                    job,
-                    conversation_id=job.get("conversation_id"),
-                    lease_guard=lambda: self._reconciliation_claim_valid(
-                        lease, job_id
-                    ),
-                    reconcile_lease=lease,
-                    skip_submit_lock=True,
-                )
-                if isinstance(result, dict) and result.get("_cooldown_deferred"):
-                    self._release_cooldown_deferred_reconciliation(lease, row, job)
-                    return
-                if isinstance(result, dict) and result.get("_harvest_pending"):
-                    self._finalize_or_reschedule_reconciliation(
-                        lease, row, job,
-                        probe_started=probe_started,
-                        error="upstream cooldown",
-                        status=429,
-                        error_type="UpstreamRateLimited",
-                    )
-                    return
-                if result.get("_terminalized"):
-                    logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
-                    return
-                if not self._reconciliation_claim_valid(lease, job_id):
-                    return
-                with self._db_lock, self._connect() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    if not self._reconciliation_claim_valid(lease, job_id):
-                        conn.rollback()
-                        return
-                    term_at = _now()
-                    changed = conn.execute(
-                        "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,"
-                        "resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL "
-                        "WHERE job_id=? AND status='running' AND active_attempt_id=?",
-                        (result["conversation_id"], row["account_id"], json.dumps(result), term_at, job_id, job["active_attempt_id"]),
-                    )
-                    if not self._reconciliation_claim_valid(lease, job_id):
-                        conn.rollback()
-                        return
-                    if changed.rowcount == 1:
-                        conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
-                                     "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
-                                     "AND lease_holder=? AND lease_fencing_token=?",
-                                     (term_at, job_id, lease.holder, lease.fencing_token))
-                    conn.commit()
-                if changed.rowcount == 1:
-                    self._notify_events_dispatcher()
-                    self._notify_job_waiters()
-                    logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
+                self._reconcile_session_create_claim(lease, row, job, probe_started)
                 return
 
             if row["operation"] != "work_item.submit.v1":
@@ -797,13 +712,73 @@ class ReconciliationEngineMixin:
                 permanent=permanent,
             )
         finally:
-            session = getattr(api, "session", None) if api is not None else None
-            close = getattr(session, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+            self._close_reconcile_api_session(api)
+
+    def _reconcile_session_create_claim(self, lease, row: dict, job: dict, probe_started: float) -> None:
+        job_id = row["job_id"]
+        # Reconcile probes are GET-only and fenced by the SQLite lease;
+        # intentionally skip the submit flock so concurrent POSTs never hit LockTimeout.
+        result = self._reconcile_session_create(
+            job,
+            conversation_id=job.get("conversation_id"),
+            lease_guard=lambda: self._reconciliation_claim_valid(lease, job_id),
+            reconcile_lease=lease,
+            skip_submit_lock=True,
+        )
+        if isinstance(result, dict) and result.get("_cooldown_deferred"):
+            self._release_cooldown_deferred_reconciliation(lease, row, job)
+            return
+        if isinstance(result, dict) and result.get("_harvest_pending"):
+            self._finalize_or_reschedule_reconciliation(
+                lease, row, job,
+                probe_started=probe_started,
+                error="upstream cooldown",
+                status=429,
+                error_type="UpstreamRateLimited",
+            )
+            return
+        if result.get("_terminalized"):
+            logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
+            return
+        if not self._reconciliation_claim_valid(lease, job_id):
+            return
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not self._reconciliation_claim_valid(lease, job_id):
+                conn.rollback()
+                return
+            term_at = _now()
+            changed = conn.execute(
+                "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,"
+                "resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL "
+                "WHERE job_id=? AND status='running' AND active_attempt_id=?",
+                (result["conversation_id"], row["account_id"], json.dumps(result), term_at, job_id, job["active_attempt_id"]),
+            )
+            if not self._reconciliation_claim_valid(lease, job_id):
+                conn.rollback()
+                return
+            if changed.rowcount == 1:
+                conn.execute(
+                    "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
+                    "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "
+                    "AND lease_holder=? AND lease_fencing_token=?",
+                    (term_at, job_id, lease.holder, lease.fencing_token),
+                )
+            conn.commit()
+        if changed.rowcount == 1:
+            self._notify_events_dispatcher()
+            self._notify_job_waiters()
+            logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
+
+    @staticmethod
+    def _close_reconcile_api_session(api: Any) -> None:
+        session = getattr(api, "session", None) if api is not None else None
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
 
     def _complete_reconciliation_claim(self, lease, job_id: str) -> None:
         with self._connect() as conn:
