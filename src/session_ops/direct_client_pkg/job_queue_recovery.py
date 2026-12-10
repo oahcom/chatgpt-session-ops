@@ -310,7 +310,7 @@ class JobQueueRecoveryMixin:
             owner = self._owner(conversation_id, tenant_id, principal_id)
             if requested_account != "auto" and requested_account != owner["account"]:
                 raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-            if owner["account"] not in self._active_accounts():
+            if owner["account"] != "gemini" and owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
         outstanding = conn.execute(
