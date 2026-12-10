@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import unittest
 from unittest.mock import patch
 
 import pytest
@@ -124,3 +126,33 @@ def test_env_disabled_account_rejected_by_validate_and_send(monkeypatch, tmp_pat
                 assert "operator-disabled" in str(ctx.value)
     finally:
         client.stop()
+
+
+class TestDisabledAccountsFailClosed(unittest.TestCase):
+    """unittest-discoverable regressions executed by CI's unittest discovery."""
+
+    def test_malformed_disabled_accounts_env_aliases_fail_closed_without_echo(self):
+        for env_key in ("SO_MCP_DISABLED_ACCOUNTS", "CHATGPT_DISABLED_ACCOUNTS"):
+            with self.subTest(env_key=env_key), tempfile.TemporaryDirectory() as tmpdir:
+                _write_fake_creds(tmpdir, ["acct2", "acct5"])
+                rot_file = os.path.join(tmpdir, "account-rotation.json")
+                with open(rot_file, "w", encoding="utf-8") as fh:
+                    json.dump({"order": ["acct2", "acct5"], "cursor": 0}, fh)
+                env_override = {
+                    "SO_MCP_DISABLED_ACCOUNTS": "",
+                    "CHATGPT_DISABLED_ACCOUNTS": "",
+                    env_key: "acct2,secret_bad_token",
+                    "CHATGPT_PROXY_PORT_POOL": "http://127.0.0.1:7901-7916",
+                }
+                with patch.dict(os.environ, env_override, clear=False), \
+                        patch.object(cli, "AUTH_BASE", tmpdir), \
+                        patch.object(cli, "BASE", tmpdir), \
+                        patch.object(cli, "ROTATION_FILE", rot_file), \
+                        patch.object(cli, "ROTATION_PRIMARY", None):
+                    cli._invalidate_proxy_cache()
+                    with self.assertRaisesRegex(ValueError, "invalid account identity") as cm1:
+                        cli._env_disabled_accounts()
+                    self.assertNotIn("secret_bad_token", str(cm1.exception))
+                    with self.assertRaisesRegex(ValueError, "invalid account identity") as cm2:
+                        cli.resolve_proxy_info(account="acct5")
+                    self.assertNotIn("secret_bad_token", str(cm2.exception))
