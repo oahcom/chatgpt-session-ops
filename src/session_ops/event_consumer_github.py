@@ -93,32 +93,75 @@ def _github_prompt(
         return None, None, "malformed GitHub event identity"
 
     if event_type == "pr.check_completed":
-        if provider_kind == "check_run" or source_event_type == "check_run.completed":
-            return None, None, "check_run completion is intentionally ignored"
-        if (
-            provider_kind != "check_suite"
-            or source_event_type != "check_suite.completed"
-        ):
-            return None, None, "unsupported check completion provider"
-        conclusion = metadata.get("conclusion")
-        if conclusion not in GITHUB_CHECK_CONCLUSIONS:
-            return None, None, "check suite conclusion is not actionable"
-        head_sha = metadata.get("head_sha")
-        if (
-            not isinstance(head_sha, str)
-            or re.fullmatch(r"[0-9a-fA-F]{40,64}", head_sha) is None
-        ):
-            return None, None, "invalid check suite head SHA"
-        prompt = GITHUB_CHECK_PROMPT.format(
+        return _github_check_prompt(
             work_item_id=work_item_id,
-            repository_full_name=repository,
-            pull_request_number=number,
+            repository=repository,
+            number=number,
             event_type=event_type,
-            conclusion=conclusion,
-            head_sha=head_sha.lower(),
+            provider_kind=provider_kind,
+            source_event_type=source_event_type,
+            metadata=metadata,
         )
-        return prompt, conclusion, None
+    return _github_review_prompt(
+        work_item_id=work_item_id,
+        repository=repository,
+        number=number,
+        event_type=event_type,
+        provider_kind=provider_kind,
+        source_event_type=source_event_type,
+        metadata=metadata,
+        data=data,
+    )
 
+
+def _github_check_prompt(
+    *,
+    work_item_id: str,
+    repository: str,
+    number: int,
+    event_type: str,
+    provider_kind: Any,
+    source_event_type: Any,
+    metadata: dict[str, Any],
+) -> tuple[str | None, str | None, str | None]:
+    if provider_kind == "check_run" or source_event_type == "check_run.completed":
+        return None, None, "check_run completion is intentionally ignored"
+    if (
+        provider_kind != "check_suite"
+        or source_event_type != "check_suite.completed"
+    ):
+        return None, None, "unsupported check completion provider"
+    conclusion = metadata.get("conclusion")
+    if conclusion not in GITHUB_CHECK_CONCLUSIONS:
+        return None, None, "check suite conclusion is not actionable"
+    head_sha = metadata.get("head_sha")
+    if (
+        not isinstance(head_sha, str)
+        or re.fullmatch(r"[0-9a-fA-F]{40,64}", head_sha) is None
+    ):
+        return None, None, "invalid check suite head SHA"
+    prompt = GITHUB_CHECK_PROMPT.format(
+        work_item_id=work_item_id,
+        repository_full_name=repository,
+        pull_request_number=number,
+        event_type=event_type,
+        conclusion=conclusion,
+        head_sha=head_sha.lower(),
+    )
+    return prompt, conclusion, None
+
+
+def _github_review_prompt(
+    *,
+    work_item_id: str,
+    repository: str,
+    number: int,
+    event_type: str,
+    provider_kind: Any,
+    source_event_type: Any,
+    metadata: dict[str, Any],
+    data: Mapping[str, Any],
+) -> tuple[str | None, str | None, str | None]:
     if (
         provider_kind != "pull_request_review"
         or source_event_type != "review.completed"
@@ -138,6 +181,302 @@ def _github_prompt(
         review_state=review_state,
     )
     return prompt, review_state, None
+
+
+def _parse_github_event_payload(
+    event: Mapping[str, Any],
+    event_name: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    try:
+        raw_data = _row_value(event, "data_json")
+        data = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+        if not isinstance(data, dict):
+            raise ValueError("event payload must be an object")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None, "malformed GitHub event payload"
+    if data.get("event_type") != event_name:
+        return None, "event_outbox name does not match normalized event type"
+    return data, None
+
+
+def _resolve_github_target_session(
+    conn: sqlite3.Connection,
+    *,
+    work_item_id: str,
+    identity: ConsumerIdentity,
+) -> tuple[str | None, str | None, str | None]:
+    # Revalidate the authoritative owner chain for every delivery. Neither
+    # tenant nor principal identity is ever read from webhook data.
+    owners = conn.execute(
+        """
+        SELECT tenant_id, owner_principal_id
+        FROM work_item_owners
+        WHERE work_item_id=?
+        """,
+        (work_item_id,),
+    ).fetchall()
+    if (
+        len(owners) != 1
+        or owners[0]["tenant_id"] != identity.tenant_id
+        or owners[0]["owner_principal_id"] != identity.principal_id
+    ):
+        return None, "dead", "WorkItem owner does not match authoritative event_outbox identity"
+
+    work_item = conn.execute(
+        "SELECT status FROM work_items WHERE work_item_id=?",
+        (work_item_id,),
+    ).fetchone()
+    if work_item is None:
+        return None, "dead", "WorkItem is missing"
+    if work_item["status"] in ("completed", "cancelled"):
+        return None, "skipped", "WorkItem is terminal"
+
+    links = conn.execute(
+        """
+        SELECT session_id
+        FROM session_links
+        WHERE work_item_id=? AND unlinked_at IS NULL
+        """,
+        (work_item_id,),
+    ).fetchall()
+    if len(links) != 1:
+        return None, "skipped", "WorkItem must have exactly one active session link"
+
+    session_id = links[0]["session_id"]
+    if not _session_owner_matches(
+        conn,
+        session_id=session_id,
+        identity=identity,
+    ):
+        return None, "dead", "linked session ownership does not match event_outbox identity"
+    return session_id, None, None
+
+
+def _claim_github_coalescing_slot(
+    conn: sqlite3.Connection,
+    *,
+    coalescing_key: str,
+    event_id: str,
+    identity: ConsumerIdentity,
+    idempotency_key: str,
+    now: float,
+) -> bool:
+    prior = conn.execute(
+        f"SELECT * FROM {GITHUB_COALESCING_TABLE} WHERE coalescing_key=?",
+        (coalescing_key,),
+    ).fetchone()
+    if (
+        prior is not None
+        and prior["event_id"] == event_id
+        and prior["state"] == "retryable"
+    ):
+        conn.execute(
+            f"""
+            UPDATE {GITHUB_COALESCING_TABLE}
+            SET state='pending',updated_at=?
+            WHERE coalescing_key=? AND event_id=? AND state='retryable'
+            """,
+            (now, coalescing_key, event_id),
+        )
+        prior = None
+    if prior is not None:
+        return False
+
+    conn.execute(
+        f"""
+        INSERT INTO {GITHUB_COALESCING_TABLE} (
+            coalescing_key,event_id,tenant_id,principal_id,state,
+            idempotency_key,created_at,updated_at
+        )
+        VALUES (?,?,?,?, 'pending', ?,?,?)
+        ON CONFLICT(coalescing_key) DO UPDATE SET
+            state='pending',updated_at=excluded.updated_at
+        WHERE {GITHUB_COALESCING_TABLE}.event_id=excluded.event_id
+          AND {GITHUB_COALESCING_TABLE}.state='retryable'
+        """,
+        (
+            coalescing_key,
+            event_id,
+            identity.tenant_id,
+            identity.principal_id,
+            idempotency_key,
+            now,
+            now,
+        ),
+    )
+    return True
+
+
+def _safe_cleanup_prompt_paths(
+    conn: sqlite3.Connection,
+    *,
+    cleanup_prompt_paths: Callable[[sqlite3.Connection, list[str]], None] | None,
+    created_prompt_paths: list[str] | None,
+    paths_before: int,
+    event_id: str,
+) -> None:
+    if cleanup_prompt_paths is None or created_prompt_paths is None:
+        return
+    try:
+        new_paths = created_prompt_paths[paths_before:]
+        if new_paths:
+            cleanup_prompt_paths(conn, list(new_paths))
+            del created_prompt_paths[paths_before:]
+    except Exception:
+        logger.error("github_event_consumer_prompt_cleanup_failed event_id=%s", event_id)
+
+
+def _update_coalescing_state(
+    conn: sqlite3.Connection,
+    *,
+    coalescing_key: str,
+    state: str,
+    clock: Callable[[], float],
+) -> None:
+    conn.execute(
+        f"""
+        UPDATE {GITHUB_COALESCING_TABLE}
+        SET state=?,updated_at=?
+        WHERE coalescing_key=?
+        """,
+        (state, float(clock()), coalescing_key),
+    )
+
+
+def _record_github_enqueue_failure(
+    conn: sqlite3.Connection,
+    *,
+    exc: Exception,
+    coalescing_key: str,
+    event_id: str,
+    identity: ConsumerIdentity,
+    idempotency_key: str,
+    cleanup_prompt_paths: Callable[[sqlite3.Connection, list[str]], None] | None,
+    created_prompt_paths: list[str] | None,
+    paths_before: int,
+    clock: Callable[[], float],
+) -> dict[str, Any]:
+    if isinstance(exc, sqlite3.OperationalError):
+        message = str(exc).lower()
+        _safe_cleanup_prompt_paths(
+            conn,
+            cleanup_prompt_paths=cleanup_prompt_paths,
+            created_prompt_paths=created_prompt_paths,
+            paths_before=paths_before,
+            event_id=event_id,
+        )
+        if "locked" in message or "busy" in message:
+            state, detail = "retryable", "SQLite busy or locked"
+        else:
+            state, detail = "dead", "SQLite operation failed"
+        _update_coalescing_state(
+            conn, coalescing_key=coalescing_key, state=state, clock=clock
+        )
+        return _save_receipt(
+            conn,
+            event_id=event_id,
+            identity=identity,
+            state=state,
+            idempotency_key=idempotency_key,
+            detail=detail,
+            clock=clock,
+        )
+
+    code = getattr(exc, "code", None)
+    if bool(getattr(exc, "outcome_unknown", False)) or code == "OUTCOME_UNKNOWN":
+        _update_coalescing_state(
+            conn, coalescing_key=coalescing_key, state="dead", clock=clock
+        )
+        return _save_receipt(
+            conn,
+            event_id=event_id,
+            identity=identity,
+            state="dead",
+            idempotency_key=idempotency_key,
+            detail="OUTCOME_UNKNOWN: operator reconciliation required",
+            clock=clock,
+        )
+
+    retryable = bool(getattr(exc, "retryable", False)) or code in {
+        "DEPENDENCY_UNAVAILABLE",
+        "SERVICE_UNAVAILABLE",
+        "TEMPORARILY_UNAVAILABLE",
+    }
+    _safe_cleanup_prompt_paths(
+        conn,
+        cleanup_prompt_paths=cleanup_prompt_paths,
+        created_prompt_paths=created_prompt_paths,
+        paths_before=paths_before,
+        event_id=event_id,
+    )
+    state = "retryable" if retryable else "dead"
+    detail = (
+        "temporary admission failure"
+        if retryable
+        else "GitHub wakeup admission failed"
+    )
+    _update_coalescing_state(
+        conn, coalescing_key=coalescing_key, state=state, clock=clock
+    )
+    return _save_receipt(
+        conn,
+        event_id=event_id,
+        identity=identity,
+        state=state,
+        idempotency_key=idempotency_key,
+        detail=detail,
+        clock=clock,
+    )
+
+
+def _enqueue_github_wakeup(
+    conn: sqlite3.Connection,
+    *,
+    enqueue_locked: EnqueueLocked,
+    identity: ConsumerIdentity,
+    session_id: str,
+    prompt: str,
+    idempotency_key: str,
+    coalescing_key: str,
+    event_id: str,
+    clock: Callable[[], float],
+) -> dict[str, Any]:
+    result = enqueue_locked(
+        conn,
+        principal_id=identity.principal_id,
+        tenant_id=identity.tenant_id,
+        operation="session.send",
+        arguments={
+            "conversation_id": session_id,
+            "prompt": prompt,
+            "account": "auto",
+        },
+        idempotency_key=idempotency_key,
+    )
+    if not isinstance(result, dict):
+        raise TypeError("enqueue_locked must return a dict")
+    job_id = result.get("job_id")
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("enqueue_locked result must contain a job_id")
+    conn.execute(
+        f"""
+        UPDATE {GITHUB_COALESCING_TABLE}
+        SET state='enqueued',job_id=?,updated_at=?
+        WHERE coalescing_key=?
+        """,
+        (job_id, float(clock()), coalescing_key),
+    )
+    return _save_receipt(
+        conn,
+        event_id=event_id,
+        identity=identity,
+        state="enqueued",
+        idempotency_key=idempotency_key,
+        job_id=job_id,
+        clock=clock,
+    )
+
+
 def consume_github(
     conn: sqlite3.Connection,
     *,
@@ -177,30 +516,15 @@ def consume_github(
             clock=clock,
         )
 
-    try:
-        raw_data = _row_value(event, "data_json")
-        data = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
-        if not isinstance(data, dict):
-            raise ValueError("event payload must be an object")
-    except (TypeError, ValueError, json.JSONDecodeError):
+    data, payload_error = _parse_github_event_payload(event, event_name)
+    if payload_error is not None or data is None:
         return _save_receipt(
             conn,
             event_id=event_id,
             identity=identity,
             state="dead",
             idempotency_key=idempotency_key,
-            detail="malformed GitHub event payload",
-            clock=clock,
-        )
-
-    if data.get("event_type") != event_name:
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="dead",
-            idempotency_key=idempotency_key,
-            detail="event_outbox name does not match normalized event type",
+            detail=payload_error,
             clock=clock,
         )
 
@@ -221,88 +545,19 @@ def consume_github(
     pull_request_number = data["pull_request_number"]
     metadata = data["metadata"]
 
-    # Revalidate the authoritative owner chain for every delivery. Neither
-    # tenant nor principal identity is ever read from webhook data.
-    owners = conn.execute(
-        """
-        SELECT tenant_id, owner_principal_id
-        FROM work_item_owners
-        WHERE work_item_id=?
-        """,
-        (work_item_id,),
-    ).fetchall()
-    if (
-        len(owners) != 1
-        or owners[0]["tenant_id"] != identity.tenant_id
-        or owners[0]["owner_principal_id"] != identity.principal_id
-    ):
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="dead",
-            idempotency_key=idempotency_key,
-            detail="WorkItem owner does not match authoritative event_outbox identity",
-            clock=clock,
-        )
-
-    work_item = conn.execute(
-        "SELECT status FROM work_items WHERE work_item_id=?",
-        (work_item_id,),
-    ).fetchone()
-    if work_item is None:
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="dead",
-            idempotency_key=idempotency_key,
-            detail="WorkItem is missing",
-            clock=clock,
-        )
-    if work_item["status"] in ("completed", "cancelled"):
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="skipped",
-            idempotency_key=idempotency_key,
-            detail="WorkItem is terminal",
-            clock=clock,
-        )
-
-    links = conn.execute(
-        """
-        SELECT session_id
-        FROM session_links
-        WHERE work_item_id=? AND unlinked_at IS NULL
-        """,
-        (work_item_id,),
-    ).fetchall()
-    if len(links) != 1:
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="skipped",
-            idempotency_key=idempotency_key,
-            detail="WorkItem must have exactly one active session link",
-            clock=clock,
-        )
-
-    session_id = links[0]["session_id"]
-    if not _session_owner_matches(
+    session_id, reject_state, reject_detail = _resolve_github_target_session(
         conn,
-        session_id=session_id,
+        work_item_id=work_item_id,
         identity=identity,
-    ):
+    )
+    if reject_state is not None or session_id is None:
         return _save_receipt(
             conn,
             event_id=event_id,
             identity=identity,
-            state="dead",
+            state=reject_state,
             idempotency_key=idempotency_key,
-            detail="linked session ownership does not match event_outbox identity",
+            detail=reject_detail,
             clock=clock,
         )
 
@@ -317,25 +572,14 @@ def consume_github(
         head_sha=head_sha,
         review_id=review_id,
     )
-    prior = conn.execute(
-        f"SELECT * FROM {GITHUB_COALESCING_TABLE} WHERE coalescing_key=?",
-        (coalescing_key,),
-    ).fetchone()
-    if (
-        prior is not None
-        and prior["event_id"] == event_id
-        and prior["state"] == "retryable"
+    if not _claim_github_coalescing_slot(
+        conn,
+        coalescing_key=coalescing_key,
+        event_id=event_id,
+        identity=identity,
+        idempotency_key=idempotency_key,
+        now=now,
     ):
-        conn.execute(
-            f"""
-            UPDATE {GITHUB_COALESCING_TABLE}
-            SET state='pending',updated_at=?
-            WHERE coalescing_key=? AND event_id=? AND state='retryable'
-            """,
-            (now, coalescing_key, event_id),
-        )
-        prior = None
-    if prior is not None:
         return _save_receipt(
             conn,
             event_id=event_id,
@@ -346,167 +590,31 @@ def consume_github(
             clock=clock,
         )
 
-    conn.execute(
-        f"""
-        INSERT INTO {GITHUB_COALESCING_TABLE} (
-            coalescing_key,event_id,tenant_id,principal_id,state,
-            idempotency_key,created_at,updated_at
-        )
-        VALUES (?,?,?,?, 'pending', ?,?,?)
-        ON CONFLICT(coalescing_key) DO UPDATE SET
-            state='pending',updated_at=excluded.updated_at
-        WHERE {GITHUB_COALESCING_TABLE}.event_id=excluded.event_id
-          AND {GITHUB_COALESCING_TABLE}.state='retryable'
-        """,
-        (
-            coalescing_key,
-            event_id,
-            identity.tenant_id,
-            identity.principal_id,
-            idempotency_key,
-            now,
-            now,
-        ),
-    )
-
     paths_before = len(created_prompt_paths or [])
 
-    def cleanup_new_prompt_paths() -> None:
-        if cleanup_prompt_paths is None or created_prompt_paths is None:
-            return
-        new_paths = created_prompt_paths[paths_before:]
-        if new_paths:
-            cleanup_prompt_paths(conn, list(new_paths))
-            del created_prompt_paths[paths_before:]
-
     try:
-        result = enqueue_locked(
+        return _enqueue_github_wakeup(
             conn,
-            principal_id=identity.principal_id,
-            tenant_id=identity.tenant_id,
-            operation="session.send",
-            arguments={
-                "conversation_id": session_id,
-                "prompt": prompt,
-                "account": "auto",
-            },
-            idempotency_key=idempotency_key,
-        )
-        if not isinstance(result, dict):
-            raise TypeError("enqueue_locked must return a dict")
-        job_id = result.get("job_id")
-        if not isinstance(job_id, str) or not job_id:
-            raise ValueError("enqueue_locked result must contain a job_id")
-        conn.execute(
-            f"""
-            UPDATE {GITHUB_COALESCING_TABLE}
-            SET state='enqueued',job_id=?,updated_at=?
-            WHERE coalescing_key=?
-            """,
-            (job_id, float(clock()), coalescing_key),
-        )
-        return _save_receipt(
-            conn,
-            event_id=event_id,
+            enqueue_locked=enqueue_locked,
             identity=identity,
-            state="enqueued",
+            session_id=session_id,
+            prompt=prompt,
             idempotency_key=idempotency_key,
-            job_id=job_id,
-            clock=clock,
-        )
-    except sqlite3.OperationalError as exc:
-        message = str(exc).lower()
-        if "locked" in message or "busy" in message:
-            try:
-                cleanup_new_prompt_paths()
-            except Exception:
-                logger.error("github_event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-            conn.execute(
-                f"""
-                UPDATE {GITHUB_COALESCING_TABLE}
-                SET state='retryable',updated_at=?
-                WHERE coalescing_key=?
-                """,
-                (float(clock()), coalescing_key),
-            )
-            return _save_receipt(
-                conn,
-                event_id=event_id,
-                identity=identity,
-                state="retryable",
-                idempotency_key=idempotency_key,
-                detail="SQLite busy or locked",
-                clock=clock,
-            )
-        try:
-            cleanup_new_prompt_paths()
-        except Exception:
-            logger.error("github_event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-        conn.execute(
-            f"""
-            UPDATE {GITHUB_COALESCING_TABLE}
-            SET state='dead',updated_at=?
-            WHERE coalescing_key=?
-            """,
-            (float(clock()), coalescing_key),
-        )
-        return _save_receipt(
-            conn,
+            coalescing_key=coalescing_key,
             event_id=event_id,
-            identity=identity,
-            state="dead",
-            idempotency_key=idempotency_key,
-            detail="SQLite operation failed",
             clock=clock,
         )
     except Exception as exc:
-        code = getattr(exc, "code", None)
-        if bool(getattr(exc, "outcome_unknown", False)) or code == "OUTCOME_UNKNOWN":
-            conn.execute(
-                f"""
-                UPDATE {GITHUB_COALESCING_TABLE}
-                SET state='dead',updated_at=?
-                WHERE coalescing_key=?
-                """,
-                (float(clock()), coalescing_key),
-            )
-            return _save_receipt(
-                conn,
-                event_id=event_id,
-                identity=identity,
-                state="dead",
-                idempotency_key=idempotency_key,
-                detail="OUTCOME_UNKNOWN: operator reconciliation required",
-                clock=clock,
-            )
-        retryable = bool(getattr(exc, "retryable", False)) or code in {
-            "DEPENDENCY_UNAVAILABLE",
-            "SERVICE_UNAVAILABLE",
-            "TEMPORARILY_UNAVAILABLE",
-        }
-        try:
-            cleanup_new_prompt_paths()
-        except Exception:
-            logger.error("github_event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-        conn.execute(
-            f"""
-            UPDATE {GITHUB_COALESCING_TABLE}
-            SET state=?,updated_at=?
-            WHERE coalescing_key=?
-            """,
-            ("retryable" if retryable else "dead", float(clock()), coalescing_key),
-        )
-        return _save_receipt(
+        return _record_github_enqueue_failure(
             conn,
+            exc=exc,
+            coalescing_key=coalescing_key,
             event_id=event_id,
             identity=identity,
-            state="retryable" if retryable else "dead",
             idempotency_key=idempotency_key,
-            detail=(
-                "temporary admission failure"
-                if retryable
-                else "GitHub wakeup admission failed"
-            ),
+            cleanup_prompt_paths=cleanup_prompt_paths,
+            created_prompt_paths=created_prompt_paths,
+            paths_before=paths_before,
             clock=clock,
         )
 
