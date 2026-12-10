@@ -37,6 +37,8 @@ class TestGemini(unittest.TestCase):
  def test_bridge_and_prompt(self):
   o=dict(ok=1,extensionConnected=1,clients=1);rs={U1:{**o,"instanceId":"i"},U2:{**o,"instanceId":"i"}}
   with pg("DEFAULT_GEMINI_BRIDGE_URLS",list(rs)),pg("_http_json",side_effect=lambda *a,**k:rs[k["base_url"]]):assert len(g.list_healthy_gemini_bridges())==1
+  ov={U1:{**o,"instanceId":"a","idleClients":0},U2:{**o,"instanceId":"b","idleClients":2}}
+  with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]),pg("_http_json",side_effect=lambda *a,**k:ov[k["base_url"]]):assert g._FB[0].endswith(":3393") and g.check_gemini_bridge_health()["bridge_url"]==U2
   with po(g.ureq,"urlopen",side_effect=HE("",502,"",{},io.BytesIO(b'{"error":"extension action"}'))):assert _ex(lambda:g._http_json("/s")).code=="TIMEOUT"
   b,sl=g._classify_bridge_error("","Send button"),[]
   with pg("_http_json",side_effect=[b,{"ok":1,"reply":"ok"}]),po(g.time,"sleep",side_effect=sl.append):assert g._send_with_retry(U2,{"prompt":"h"})["reply"]=="ok" and sl==[1.5]

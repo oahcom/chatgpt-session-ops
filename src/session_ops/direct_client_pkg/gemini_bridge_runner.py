@@ -3,7 +3,7 @@ import hashlib,json,logging,os,re,time,uuid
 from urllib import error as uerr,parse as uparse,request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
-_FB=tuple(f"http://127.0.0.1:339{x}" for x in "2139")
+_FB=tuple(f"http://127.0.0.1:339{x}" for x in "3129")
 _LOG,_RE=logging.getLogger("so-mcp"),re.compile(r"/app/([A-Za-z0-9_-]+)")
 _DU,_OU,_T,_CR,_J,_C,_W="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?"
 _PRE=("[TAB_NOT_FOUND]","[SEND_BUTTON_NOT_READY]","[EXTENSION_DISCONNECTED]")
@@ -54,7 +54,8 @@ def list_healthy_gemini_bridges(base_url=None):
   if h.get("extensionConnected") and (k:=_ik(h,u)) not in seen:seen.add(k);ok.append({"bridge_url":u,**h})
  if ok:return ok
  raise last or SOE(_DU,"",retryable=True)
-check_gemini_bridge_health=lambda base_url=None:list_healthy_gemini_bridges(base_url)[0]
+def check_gemini_bridge_health(base_url=None):
+ hs=list_healthy_gemini_bridges(base_url);return next((h for h in hs if h.get("idleClients",1)>0),hs[0])
 def _diag(u,conv):
  if not conv:return ""
  try:
