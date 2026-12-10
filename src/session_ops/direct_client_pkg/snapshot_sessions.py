@@ -529,7 +529,7 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
             except SessionOpsError as exc:
                 if exc.code == "INVALID_ARGUMENT": return None
                 raise
-        from src.session_ops.direct_client_pkg.gemini_bridge_runner import is_gemini_route
+        from .gemini_bridge_runner import is_gemini_route
         with self._connect() as _gconn:
             if is_gemini_route(_gconn, conversation_id):
                 cached = cached_fallback()

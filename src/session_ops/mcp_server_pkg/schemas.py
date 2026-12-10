@@ -142,5 +142,5 @@ _PROVIDER = {'type': 'string', 'enum': ['chatgpt', 'gemini'], 'default': 'chatgp
 TOOL_SCHEMAS['chatgpt.session.create']['properties']['prompt'] = {'type': 'string', 'minLength': 1, 'maxLength': 32768}
 TOOL_SCHEMAS['chatgpt.session.create']['properties']['provider'] = _PROVIDER
 TOOL_SCHEMAS['chatgpt.session.send']['properties']['provider'] = _PROVIDER
-TOOL_DESCRIPTIONS['chatgpt.session.create'] += " Optional provider='gemini' creates a Gemini Web Task-mode (Neon) session under the same job/read/events contract."
-TOOL_DESCRIPTIONS['chatgpt.session.send'] += " Optional provider='gemini' (or an existing Gemini conversation_id) routes to Gemini Web."
+TOOL_DESCRIPTIONS['chatgpt.session.create'] += " Optional provider='gemini' creates a Gemini Web session."
+TOOL_DESCRIPTIONS['chatgpt.session.send'] += " Optional provider='gemini' routes to Gemini Web."

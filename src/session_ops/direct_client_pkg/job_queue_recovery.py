@@ -400,7 +400,7 @@ class JobQueueRecoveryMixin:
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
                     if str(dict(arguments or {}).get("provider") or "").strip().lower() == "gemini":
-                        from src.session_ops.direct_client_pkg.gemini_bridge_runner import check_gemini_bridge_health
+                        from .gemini_bridge_runner import check_gemini_bridge_health
                         check_gemini_bridge_health()
                     else:
                         self._validate_create_account(dict(arguments or {}).get("account", "auto"))
