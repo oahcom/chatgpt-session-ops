@@ -128,6 +128,11 @@ class OperationRunnerMixin:
                 raise SessionOpsError("CONFLICT", "session.send attempt checkpoint changed concurrently")
             conn.execute("COMMIT")
 
+    def _is_gemini_conversation(self, conversation_id):
+        from src.session_ops.direct_client_pkg.gemini_bridge_runner import is_gemini_route
+        with self._connect() as conn:
+            return is_gemini_route(conn, conversation_id)
+
     def _run_operation(self, row):
         if row["operation"] == "work_item.submit.v1":
             raise SessionOpsError(
@@ -137,6 +142,29 @@ class OperationRunnerMixin:
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
+        job_args = json.loads(row["arguments_json"] or "{}") if "arguments_json" in row.keys() else {}
+        provider = (job_args.get("provider") or "chatgpt").lower()
+        if provider == "gemini" or (
+            row["operation"] == "session.send"
+            and self._is_gemini_conversation(row["conversation_id"])
+        ):
+            from src.session_ops.direct_client_pkg.gemini_bridge_runner import (
+                run_gemini_session_create,
+                run_gemini_session_send,
+            )
+            prompt_text = Path(prompt_path).read_text(encoding="utf-8")
+            if row["operation"] == "session.create":
+                return run_gemini_session_create(
+                    self, row, tenant_id=tenant_id, principal_id=principal_id, prompt_text=prompt_text
+                )
+            return run_gemini_session_send(
+                self,
+                row,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                conversation_id=row["conversation_id"],
+                prompt_text=prompt_text,
+            )
         if row["operation"] == "session.create":
             return self._run_session_create(
                 row,

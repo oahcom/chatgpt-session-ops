@@ -399,7 +399,11 @@ class JobQueueRecoveryMixin:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
-                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+                    if dict(arguments or {}).get("provider") == "gemini":
+                        from src.session_ops.direct_client_pkg.gemini_bridge_runner import check_gemini_bridge_health
+                        check_gemini_bridge_health()
+                    else:
+                        self._validate_create_account(dict(arguments or {}).get("account", "auto"))
 
                 # Phase 3: recheck idempotency and insert atomically. A job
                 # inserted by a racing caller is returned through the normal
