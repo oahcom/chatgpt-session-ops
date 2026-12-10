@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import time
 import unittest
 
 from src.session_ops.hardening import (
@@ -204,6 +205,33 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(dual_messages[1]["raw_text"], raw_assistant)
         self.assertEqual(dual_messages[1]["raw_sha256"], compute_reply_sha256(raw_assistant))
         self.assertEqual(dual_messages[1]["display_text"], "OK Repository is clean.")
+
+    def test_adversarial_redos_recursion_and_large_truncation_perf(self) -> None:
+        # P0: _JSX_TAG_RE ReDoS and P1-2: _DISPLAY_BUTTON_PAIR_RE quadratic backtracking
+        for payload in (
+            "<box" + " " * 10000,
+            '<button type="primary">' * 2000,
+            "<button" + " " * 2000 + 'type="primary"',
+        ):
+            t0 = time.perf_counter()
+            cleaned, count = strip_display_jsx_tags(payload)
+            self.assertLess(time.perf_counter() - t0, 0.5)
+            self.assertEqual(count, 0)
+            self.assertTrue(cleaned)
+
+        # P1-1: deep nested JSON must not raise RecursionError
+        deep_json = "[" * 1000 + "]" * 1000
+        self.assertFalse(is_raw_tool_json_payload(deep_json))
+        self.assertTrue(self.sanitizer.sanitize_assistant_reply(deep_json).accepted)
+
+        # P1-2: linear whole-line subset truncation check on large text
+        prev_lines = [f"line-{i:04d} payload content" for i in range(2000)]
+        large_prev = "\n".join(prev_lines)
+        middle_cand = "\n".join(prev_lines[600:1400])
+        t0 = time.perf_counter()
+        self.assertTrue(is_truncated_regression(middle_cand, large_prev))
+        self.assertFalse(is_truncated_regression(middle_cand + "\nextra-line", large_prev))
+        self.assertLess(time.perf_counter() - t0, 0.5)
 
 
 if __name__ == "__main__":
