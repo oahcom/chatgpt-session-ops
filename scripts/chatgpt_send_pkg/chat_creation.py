@@ -159,8 +159,13 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
                         s, name, "HTTP 429 submit cooldown persistence failed",
                         cooldown_seconds,
                     )
-                st.update(mutate_rotation(_fallback_failed))
-                fallback_quarantined = True
+                updated = mutate_rotation(_fallback_failed)
+                if isinstance(updated, dict):
+                    st.update(updated)
+                fallback_quarantined = (
+                    isinstance(updated, dict)
+                    and bool((updated.get("unavailable") or {}).get(name))
+                )
             except OSError:
                 fallback_quarantined = False
             LAST_CREATE_FAILURE = {
@@ -457,7 +462,9 @@ def create_chat_rotating(
                         "result": "failed",
                         "terminal": True,
                         "terminal_cause": "COOLDOWN_PERSISTENCE_FAILED",
-                        "remote_post_submitted": False,
+                        "remote_post_submitted": bool(
+                            (LAST_CREATE_FAILURE or {}).get("submitted", False)
+                        ),
                         "attempts": attempts,
                     },
                     ensure_ascii=False,

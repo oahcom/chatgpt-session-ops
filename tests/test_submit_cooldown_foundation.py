@@ -146,7 +146,7 @@ def test_submit_cli_cooldown_rejects_missing_store_and_account(tmp_path):
     assert sender._persist_cli_submit_cooldown(tmp_path / "x.sqlite3", "acct1", "bad") is False
 
 
-@pytest.mark.parametrize("mode", ("returns_false", "raises"))
+@pytest.mark.parametrize("mode", ("returns_false", "raises", "lock_timeout"))
 def test_work_item_create_429_callback_failure_falls_back_to_rotation_quarantine(mode):
     api = RequirementsFailureAPI(429, "rate limited", retry_after=75)
     state = {"failures": {}, "unavailable": {}}
@@ -158,6 +158,8 @@ def test_work_item_create_429_callback_failure_falls_back_to_rotation_quarantine
         return 429, None, None
 
     def fake_mutate(fn):
+        if mode == "lock_timeout":
+            return {"failures": {}, "unavailable": {}}
         fn(state)
         return state
 
@@ -174,5 +176,6 @@ def test_work_item_create_429_callback_failure_falls_back_to_rotation_quarantine
             work_item_context={"on_rate_limited": failing_cb},
         )
     assert (status, conv) == ("COOLDOWN_PERSISTENCE_FAILED", None)
-    assert attempts[0]["fallback_quarantined"] is True
-    assert "acct1" in state["unavailable"]
+    expected_q = mode != "lock_timeout"
+    assert attempts[0]["fallback_quarantined"] is expected_q
+    assert ("acct1" in state["unavailable"]) is expected_q
