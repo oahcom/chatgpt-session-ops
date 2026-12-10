@@ -151,14 +151,28 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             cooldown_persisted = False
         attempts[-1]["cooldown_persisted"] = cooldown_persisted
         if not cooldown_persisted:
+            fallback_quarantined = False
+            try:
+                def _fallback_failed(s):
+                    s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
+                    mark_unavailable(
+                        s, name, "HTTP 429 submit cooldown persistence failed",
+                        cooldown_seconds,
+                    )
+                st.update(mutate_rotation(_fallback_failed))
+                fallback_quarantined = True
+            except OSError:
+                fallback_quarantined = False
             LAST_CREATE_FAILURE = {
                 "account": name, "stage": failure_stage,
                 "submitted": failure_submitted, "status": 429,
                 "cooldown_persisted": False,
+                "fallback_quarantined": fallback_quarantined,
                 "cooldown_seconds": cooldown_seconds,
                 "detail": "HTTP 429 submit cooldown persistence failed",
             }
             attempts[-1]["status"] = "COOLDOWN_PERSISTENCE_FAILED"
+            attempts[-1]["fallback_quarantined"] = fallback_quarantined
             return "COOLDOWN_PERSISTENCE_FAILED", None
 
     if failure_stage == "requirements" and status not in (401, 403, 429):

@@ -7,11 +7,11 @@ def _persist_cli_submit_cooldown(store, account, cooldown_seconds):
     """Persist explicit CLI 429 cooldown in the shared submit-only namespace."""
     if store is None or not account:
         return False
-    deadline = time.strftime(
-        "%Y-%m-%dT%H:%M:%SZ",
-        time.gmtime(time.time() + max(5.0, min(float(cooldown_seconds), 3600.0))),
-    )
     try:
+        deadline = time.strftime(
+            "%Y-%m-%dT%H:%M:%SZ",
+            time.gmtime(time.time() + max(5.0, min(float(cooldown_seconds), 3600.0))),
+        )
         conn = (
             store._connect()
             if callable(getattr(store, "_connect", None))

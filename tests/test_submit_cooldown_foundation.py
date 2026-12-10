@@ -140,6 +140,39 @@ def test_explicit_cli_429_helper_persists_submit_cooldown(tmp_path):
     assert acct2 is not None and acct2[0]
 
 
-def test_submit_cli_cooldown_rejects_missing_store_and_account():
+def test_submit_cli_cooldown_rejects_missing_store_and_account(tmp_path):
     assert sender._persist_cli_submit_cooldown(None, "acct1", 75) is False
     assert sender._persist_cli_submit_cooldown(":memory:", "", 75) is False
+    assert sender._persist_cli_submit_cooldown(tmp_path / "x.sqlite3", "acct1", "bad") is False
+
+
+@pytest.mark.parametrize("mode", ("returns_false", "raises"))
+def test_work_item_create_429_callback_failure_falls_back_to_rotation_quarantine(mode):
+    api = RequirementsFailureAPI(429, "rate limited", retry_after=75)
+    state = {"failures": {}, "unavailable": {}}
+    attempts = []
+
+    def fake_send_prompt(*args, **kwargs):
+        api.last_failure_stage = "requirements"
+        api.last_failure_submitted = False
+        return 429, None, None
+
+    def fake_mutate(fn):
+        fn(state)
+        return state
+
+    def failing_cb(account, seconds):
+        if mode == "raises":
+            raise RuntimeError("sqlite down")
+        return False
+
+    with mock.patch.object(sender, "ChatGPTAPI", return_value=api), \
+            mock.patch.object(sender, "send_prompt", side_effect=fake_send_prompt), \
+            mock.patch.object(sender, "mutate_rotation", side_effect=fake_mutate):
+        status, conv = sender._attempt_create(
+            state, "acct1", "prompt.md", attempts,
+            work_item_context={"on_rate_limited": failing_cb},
+        )
+    assert (status, conv) == ("COOLDOWN_PERSISTENCE_FAILED", None)
+    assert attempts[0]["fallback_quarantined"] is True
+    assert "acct1" in state["unavailable"]
