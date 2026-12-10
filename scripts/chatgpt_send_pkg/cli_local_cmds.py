@@ -1,8 +1,8 @@
 # Generated Wave 6 implementation module.
 # Executed in the compatibility facade's shared globals.
 
-def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account):
-    if args and args[0] == "--check-send-log":
+class _LocalCmds:
+    def check_send_log(self, args):
         rest, prompt_arg, positional = args[1:], None, []
         i = 0
         while i < len(rest):
@@ -36,7 +36,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         # 0 = 已送达/仍在飞（不许重投），1 = NOT_SENT（可重投），3 = 已发但截断。
         return {"SENT": 0, "IN_FLIGHT": 0, "NOT_SENT": 1, "TRUNCATED": 3}[verdict["verdict"]]
     # ---- 交付正文托管（纯本地，不触网；A1/A2/A4）----
-    if args and args[0] == "--extract":
+    def extract(self, args):
         rest, begin, end, fence, out, positional = args[1:], None, None, None, None, []
         i = 0
         while i < len(rest):
@@ -48,23 +48,25 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                     return 2
                 begin, end = rest[i + 1], rest[i + 2]
                 i += 3
-            elif a == "--fence":
+                continue
+            if a == "--fence":
                 if i + 1 >= len(rest):
                     print(json.dumps({"result": "error", "error": "--fence 需要一个序号"},
                                      ensure_ascii=False))
                     return 2
                 fence = rest[i + 1]
                 i += 2
-            elif a == "--out":
+                continue
+            if a == "--out":
                 if i + 1 >= len(rest):
                     print(json.dumps({"result": "error", "error": "--out 需要一个路径"},
                                      ensure_ascii=False))
                     return 2
                 out = rest[i + 1]
                 i += 2
-            else:
-                positional.append(a)
-                i += 1
+                continue
+            positional.append(a)
+            i += 1
         if len(positional) != 1:
             print(json.dumps({"result": "error",
                               "error": "--extract 需要且只需要一个源文件（收到 %d 个）" % len(positional)},
@@ -81,7 +83,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         except OSError as e:
             print(json.dumps({"result": "error", "error": "io: %s" % e}, ensure_ascii=False))
             return 2
-    if args and args[0] == "--verify-copy":
+    def verify_copy(self, args):
         if len(args) != 3:
             print(json.dumps({"result": "error", "error": "--verify-copy 需要两个文件路径"},
                              ensure_ascii=False))
@@ -95,7 +97,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         # 不一致即禁止回灌（A4）：退 2 而不是 1，这是「参数/前置不成立」不是业务失败
         return 0 if res["equal"] else 2
     # ---- 调度口径校验（纯本地；B1/B10/B11）----
-    if args and args[0] == "--check-name":
+    def check_name(self, args):
         if len(args) < 2:
             print(json.dumps({"result": "error", "error": "--check-name 需要 automation 名称"},
                              ensure_ascii=False))
@@ -115,7 +117,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         except ScheduleError as e:
             print(json.dumps({"result": "error", "error": str(e)}, ensure_ascii=False))
             return 2
-    if args and args[0] == "--check-schedule":
+    def check_schedule(self, args):
         if len(args) < 2:
             print(json.dumps({"result": "error", "error": "--check-schedule 需要 rrule"},
                              ensure_ascii=False))
@@ -126,7 +128,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         except ScheduleError as e:
             print(json.dumps({"result": "error", "error": str(e)}, ensure_ascii=False))
             return 2
-    if args and args[0] == "--check-oneshot":
+    def check_oneshot(self, args):
         if len(args) < 2:
             print(json.dumps({"result": "error", "error": "--check-oneshot 需要 scheduledAt"},
                              ensure_ascii=False))
@@ -139,12 +141,12 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
             return 2
     # ---- 出口代理（API / 浏览器 / 自启动共用同一个出口）----
 
-    if args and args[0] == "--proxy-url":
+    def proxy_url(self, args):
         # 给 shell 用：只输出 URL（解析不到就空行 + exit 1），便于 git 等外部动作对齐出口
         url = resolve_proxy()
         print(url)
         return 0 if url else 1
-    if args and args[0] in ("--proxy", "--proxy-show"):
+    def proxy_show(self, args):
         info = resolve_proxy_info(refresh=True)
         print(json.dumps({"proxy": info["url"] or None,
                           "source": info["source"] or None,
@@ -154,7 +156,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                           "candidates": list(PROXY_AUTODETECT_PORTS)},
                          ensure_ascii=False, indent=2))
         return 0 if info["url"] else 1
-    if len(args) == 2 and args[0] == "--proxy-set":
+    def proxy_set(self, args):
         try:
             url = normalize_proxy(args[1])
         except ValueError as e:
@@ -165,17 +167,21 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                           "next": "用 --proxy-check 验证出口；浏览器需重启才会换代理"},
                          ensure_ascii=False))
         return 0
-    if args and args[0] == "--proxy-clear":
+    def proxy_clear(self, args):
         save_proxy_config("")
         print(json.dumps({"result": "ok", "proxy": None, "config_file": PROXY_FILE},
                          ensure_ascii=False))
         return 0
-    if args and args[0] == "--proxy-check":
+    def proxy_check(self, args):
         info = resolve_proxy_info(refresh=True)
         res = check_egress(info["url"])
         res["source"] = info["source"] or None
         # A26：量到 IP 不等于能用；必须再验一次目标站
         res["site"] = probe_site(info["url"])
+        self._probe_proxy_browser(args, info, res)
+        return self._finalize_proxy_check(args, res)
+
+    def _probe_proxy_browser(self, args, info, res):
         if "--browser" in args[1:] and info["url"]:
             # 浏览器侧出口：单独开一次性标签页量，避免污染正在续聊的 /uc/<id>
             br = AnonBrowser()
@@ -191,6 +197,8 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 res["webrtc"] = {"status": "unverified", "error": str(e), "ips": []}
             if res.get("browser_ip") and res.get("proxy_ip"):
                 res["browser_match"] = res["browser_ip"] == res["proxy_ip"]
+
+    def _finalize_proxy_check(self, args, res):
         site = res.get("site") or {}
         ok = bool(res.get("proxy_ip")) and not res.get("same") and bool(site.get("ok"))
         if not site.get("ok"):
@@ -198,6 +206,9 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                    % (site.get("verdict"), site.get("note") or ""))[:240]
             prev = res.get("verdict") or ""
             res["verdict"] = (prev + "；" + msg) if prev and prev != "代理生效" else msg
+        return self._finish_proxy_reasons(args, res, ok)
+
+    def _finish_proxy_reasons(self, args, res, ok):
         reasons = []
         if res.get("verdict") and res["verdict"] != "代理生效":
             reasons.append(res["verdict"])
@@ -221,11 +232,11 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         # 出口不满足 → 3（未满足联网条件），不是业务失败（A24 语义）
         return 0 if ok else 3
     # ---- 轮转管理（纯本地状态，不触网）----
-    if args and args[0] in ("--rotation", "--rotation-status"):
+    def rotation_status(self, args):
         print(json.dumps(rotation_summary(), ensure_ascii=False, indent=2))
         return 0
     # ---- 注册表只读审计（DECISION-145 Q3）----
-    if args and args[0] == "--registry-audit":
+    def registry_audit(self, args):
         res = registry_audit()
         if "--json" in args[1:]:
             print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -233,7 +244,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
             print(format_registry_audit(res))
         # 只读命令：可读性不一致不算脚本失败，但仍用非零码提示需要人工看
         return 0 if res["consistency"] == "CONSISTENT" else 4
-    if len(args) == 2 and args[0] in ("--rotation-enable", "--rotation-disable"):
+    def rotation_toggle(self, args):
         name = args[1]
         if name != "nologin" and not _is_account_identity(name):
             print("usage: %s acctN|nologin" % args[0], flush=True)
@@ -253,7 +264,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         mutate_rotation(mutate)
         print(json.dumps(rotation_summary(), ensure_ascii=False, indent=2))
         return 0
-    if args and args[0] == "--rotation-reset":
+    def rotation_reset(self, args):
         def reset(s):
             s["cursor"] = 0
             s["fallback_uses"] = 0
@@ -264,12 +275,12 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         mutate_rotation(reset)
         print(json.dumps(rotation_summary(), ensure_ascii=False, indent=2))
         return 0
-    if len(args) == 2 and args[0] == "--owner":
+    def owner(self, args):
         payload, exit_code = conversation_owner_cli_result(args[1])
         print(json.dumps(payload, ensure_ascii=False))
         return exit_code
     # ---- 匿名会话 id 对照表 ----
-    if args and args[0] == "--anon-list":
+    def anon_list(self, args):
         data = load_anon_sessions()
         live_ids = set()
         try:
@@ -301,11 +312,11 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                                    "device_known=false 说明没有该设备的本地快照，读取会 404"),
                           }, ensure_ascii=False, indent=2))
         return 0
-    if args and args[0] == "--anon-devices":
+    def anon_devices(self, args):
         print(json.dumps(device_summary(), ensure_ascii=False, indent=2))
         return 0
     # ---- 会话日志检索（纯本地，不触网）----
-    if args and args[0] in ("--log-search", "--log-list", "--log-show"):
+    def _parse_log_args(self, args):
         conv = None
         limit = 20
         as_json = "--json" in args
@@ -316,23 +327,28 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         if only_pending and only_unassigned:
             print("ERROR: --pending 与 --unassigned 不能同时指定（要两者用 --unresolved）",
                   flush=True)
-            return 2
+            return None
         i = 1
         while i < len(args):
             a = args[i]
             if a == "--conv" and i + 1 < len(args):
                 conv = args[i + 1]
                 i += 2
-            elif a == "--limit" and i + 1 < len(args):
+                continue
+            if a == "--limit" and i + 1 < len(args):
                 limit = _as_int(args[i + 1], 20) or 20
                 i += 2
-            elif a in ("--json", "--pending", "--unassigned", "--unresolved"):
+                continue
+            if a in ("--json", "--pending", "--unassigned", "--unresolved"):
                 i += 1
-            else:
-                if term is None:
-                    term = a
-                i += 1
+                continue
+            if term is None:
+                term = a
+            i += 1
+        return (conv, limit, as_json, term, only_pending, only_unassigned, only_unresolved)
 
+    class _LogCmds:
+        @staticmethod
         def _bucket_of(fp):
             parent = os.path.dirname(os.path.abspath(fp))
             for label, d in (("conversations", log_dir()),
@@ -342,6 +358,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                     return label
             return "other"
 
+        @staticmethod
         def _turns_in(fp):
             """单文件的 begin/end 合并（与 iter_turns 同语义，但只读一个文件）。"""
             merged, order = {}, []
@@ -359,10 +376,10 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 slot = merged[key]
                 phase = rec.get("phase") or "turn"
                 if phase == "begin":
-                    for k, v in rec.items():      # 同 iter_turns：begin 不覆盖回复侧
-                        if k not in ("reply", "reply_chars", "reply_sha256",
-                                     "reply_state", "reply_file", "status", "error"):
-                            slot[k] = v
+                    # 同 iter_turns：begin 不覆盖回复侧
+                    slot.update({k: v for k, v in rec.items()
+                                 if k not in ("reply", "reply_chars", "reply_sha256",
+                                              "reply_state", "reply_file", "status", "error")})
                 elif phase == "end":
                     slot.update({k: v for k, v in rec.items()
                                  if k not in ("prompt", "prompt_chars", "prompt_sha256")})
@@ -377,23 +394,27 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
             slot.setdefault("error", "")
             return [merged[k] for k in order]
 
-        if args[0] == "--log-list":
+        @staticmethod
+        def _resolve_filter(only_pending, only_unassigned, only_unresolved):
             if only_pending:
-                want = ("pending",)
-            elif only_unassigned:
-                want = ("unassigned",)
-            elif only_unresolved:
-                want = ("pending", "unassigned")
-            else:
-                want = None      # 默认：全部三桶（行为与之前一致）
+                return ("pending",), "pending"
+            if only_unassigned:
+                return ("unassigned",), "unassigned"
+            if only_unresolved:
+                return ("pending", "unassigned"), "unresolved"
+            return None, "all"      # 默认：全部三桶（行为与之前一致）
 
+        @classmethod
+        def log_list(cls, only_pending, only_unassigned, only_unresolved):
+            want, filter_label = cls._resolve_filter(
+                only_pending, only_unassigned, only_unresolved)
             rows, incomplete, files = [], [], {}
             for fp in _all_log_files():
-                bucket = _bucket_of(fp)
+                bucket = cls._bucket_of(fp)
                 if want is not None and bucket not in want:
                     continue
                 files[bucket] = files.get(bucket, 0) + 1
-                recs = _turns_in(fp)
+                recs = cls._turns_in(fp)
                 if not recs:
                     continue
                 states = sorted({r.get("reply_state") or "unrecorded" for r in recs})
@@ -420,16 +441,15 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 "count": len(rows),
                 "logs": rows,
                 "incomplete": incomplete,
-                "filter": ("pending" if only_pending else
-                           "unassigned" if only_unassigned else
-                           "unresolved" if only_unresolved else "all"),
+                "filter": filter_label,
                 "note": ("pending=新会话尚未确认 conv_id 的暂存轮次；"
                          "unassigned=身份不可用且无法归属（按原始标识分文件，不合并）；"
                          "incomplete=存在非 captured 回复状态的记录（含只有 begin 的未完成轮）"),
             }, ensure_ascii=False, indent=2))
             return 0
 
-        if args[0] == "--log-show":
+        @classmethod
+        def log_show(cls, term, as_json):
             if not term:
                 print("usage: --log-show <conv_id> [--json]", flush=True)
                 return 1
@@ -438,7 +458,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 for d in (log_pending_dir(), log_unassigned_dir()):
                     cand = os.path.join(d, term + ".jsonl")
                     if os.path.exists(cand):
-                        recs = _turns_in(cand)
+                        recs = cls._turns_in(cand)
                         break
             if as_json:
                 print(json.dumps({"conv_id": term, "turns": len(recs), "records": recs},
@@ -465,6 +485,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 print()
             return 0
 
+    def _cmd_log_search(self, term, conv, limit, as_json):
         if not term:
             print("usage: --log-search <关键词> [--conv <id>] [--limit N] [--json]", flush=True)
             return 1
@@ -488,7 +509,19 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                      "" if state == "captured" else "  reply_state=%s" % state))
             print("    " + _log_excerpt(text, term))
         return 0
-    if len(args) == 3 and args[0] == "--anon-relink":
+
+    def log_cmd(self, args):
+        parsed = self._parse_log_args(args)
+        if parsed is None:
+            return 2
+        conv, limit, as_json, term, only_pending, only_unassigned, only_unresolved = parsed
+        if args[0] == "--log-list":
+            return self._LogCmds.log_list(only_pending, only_unassigned, only_unresolved)
+        if args[0] == "--log-show":
+            return self._LogCmds.log_show(term, as_json)
+        return self._cmd_log_search(term, conv, limit, as_json)
+
+    def anon_relink(self, args):
         cid = cli_id(args[1])
         if cid is None:
             return 2
@@ -504,7 +537,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         record_anon_session(cid, device=did)
         print(json.dumps({"conv_id": cid, "device": did, "relinked": True}, ensure_ascii=False))
         return 0
-    if len(args) == 2 and args[0] == "--anon-restore":
+    def anon_restore(self, args):
         try:
             did = safe_id(args[1], "device")
         except ValueError as e:
@@ -520,7 +553,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                                    "注意别在仍存活的 /uc/ 标签页上刷新——那会毁掉该会话的可写通道")},
                          ensure_ascii=False))
         return 0 if n else 1
-    if len(args) == 2 and args[0] == "--anon-read":
+    def anon_read(self, args):
         cid = cli_id(args[1])
         if cid is None:
             return 2
@@ -545,7 +578,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
             out["hint"] = "限速（通道问题，不代表会话丢失），等几分钟重试"
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if status == 200 else 1
-    if len(args) == 3 and args[0] == "--anon-send":
+    def anon_send(self, args, thinking_flag):
         cid = cli_id(args[1])
         if cid is None:
             return 2
@@ -571,7 +604,7 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         print(json.dumps(out, ensure_ascii=False))
         return _send_exit_code(status, conv)
     # ---- 会话清单 ----
-    if args and args[0] == "--list-all":
+    def list_all(self, args):
         allowed_flags = {"--apply", "--include-nologin"}
         supplied_flags = set(args[1:])
 
@@ -591,7 +624,14 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         configured_accounts = list(_rotation_primary())
         if include_nologin:
             configured_accounts.append("nologin")
+        combined, errors, quota, enumeration_results = self._enum_accounts(configured_accounts)
+        registry_snapshot, registry_read_failed = self._read_registry(errors)
+        reconciliation = self._reconcile_list_all(
+            enumeration_results, registry_snapshot, registry_read_failed,
+            configured_accounts, apply_changes, errors)
+        return self._format_list_all(combined, quota, errors, reconciliation, apply_changes)
 
+    def _enum_accounts(self, configured_accounts):
         combined = []
         errors = []
         quota = {}
@@ -660,7 +700,9 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 )
                 if status == 429:
                     stopped_by_rate_limit = True
+        return combined, errors, quota, enumeration_results
 
+    def _read_registry(self, errors):
         registry_snapshot = None
         registry_read_failed = False
 
@@ -682,7 +724,10 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
         ):
             registry_read_failed = True
             errors.append("registry: invalid registry structure")
+        return registry_snapshot, registry_read_failed
 
+    def _reconcile_list_all(self, enumeration_results, registry_snapshot,
+                            registry_read_failed, configured_accounts, apply_changes, errors):
         reconciliation = reconcile_conversation_ownership(
             enumeration_results,
             registry_snapshot if not registry_read_failed else {},
@@ -724,7 +769,9 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
                 )
                 reconciliation["registered"] = []
                 reconciliation["added_count"] = 0
+        return reconciliation
 
+    def _format_list_all(self, combined, quota, errors, reconciliation, apply_changes):
         by_account = {}
         for conversation in combined:
             if (
@@ -773,4 +820,37 @@ def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account)
 
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 1 if errors else 0
-    return None
+
+
+_LOCAL_CMDS = _LocalCmds()
+_CLI_LOCAL_CMD_ROUTES = {
+    "--check-send-log": (None, "check_send_log"), "--extract": (None, "extract"),
+    "--verify-copy": (None, "verify_copy"), "--check-name": (None, "check_name"),
+    "--check-schedule": (None, "check_schedule"), "--check-oneshot": (None, "check_oneshot"),
+    "--proxy-url": (None, "proxy_url"), "--proxy": (None, "proxy_show"),
+    "--proxy-show": (None, "proxy_show"), "--proxy-set": (2, "proxy_set"),
+    "--proxy-clear": (None, "proxy_clear"), "--proxy-check": (None, "proxy_check"),
+    "--rotation": (None, "rotation_status"), "--rotation-status": (None, "rotation_status"),
+    "--registry-audit": (None, "registry_audit"), "--rotation-enable": (2, "rotation_toggle"),
+    "--rotation-disable": (2, "rotation_toggle"), "--rotation-reset": (None, "rotation_reset"),
+    "--owner": (2, "owner"), "--anon-list": (None, "anon_list"),
+    "--anon-devices": (None, "anon_devices"), "--log-search": (None, "log_cmd"),
+    "--log-list": (None, "log_cmd"), "--log-show": (None, "log_cmd"),
+    "--anon-relink": (3, "anon_relink"), "--anon-restore": (2, "anon_restore"),
+    "--anon-read": (2, "anon_read"), "--list-all": (None, "list_all"),
+}
+
+
+def _dispatch_cli_local_commands(args, thinking_flag, account, explicit_account):
+    if not args:
+        return None
+    cmd = args[0]
+    if cmd == "--anon-send":
+        return _LOCAL_CMDS.anon_send(args, thinking_flag) if len(args) == 3 else None
+    route = _CLI_LOCAL_CMD_ROUTES.get(cmd)
+    if route is None:
+        return None
+    expected_len, method_name = route
+    if expected_len is not None and len(args) != expected_len:
+        return None
+    return getattr(_LOCAL_CMDS, method_name)(args)
