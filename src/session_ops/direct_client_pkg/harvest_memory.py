@@ -279,16 +279,17 @@ class HarvestMemoryMixin:
         count_matched: bool,
         base_asst_count,
         submitted_raw,
+        raw: str | None = None,
     ):
         if is_session_create:
-            return timed_msgs
+            return self._scope_to_target_turn(timed_msgs, raw)
         sub_ep = self._cli.parse_utc_epoch(submitted_raw) if submitted_raw else None
         post = [
             m for m in timed_msgs
             if sub_ep is not None and (ep := self._cli.parse_utc_epoch(m[0])) is not None and ep >= sub_ep
         ]
         if post:
-            return post
+            return self._scope_to_target_turn(post, raw)
         if count_matched and base_asst_count is not None:
             sliced = timed_msgs[max(0, int(base_asst_count)):]
             fresh = (
@@ -296,8 +297,126 @@ class HarvestMemoryMixin:
                 if sub_ep is not None
                 else sliced
             )
-            return fresh or timed_msgs[-1:]
-        return timed_msgs[-1:]
+            return self._scope_to_target_turn(fresh or timed_msgs[-1:], raw)
+        return self._scope_to_target_turn(timed_msgs[-1:], raw)
+
+    def _scope_to_target_turn(self, candidates, raw: str | None):
+        """Restrict candidate assistant blocks to the single turn of candidates[0]."""
+        if not candidates or not isinstance(raw, str) or not raw:
+            return candidates
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return candidates
+        mapping = data.get("mapping") if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            return candidates
+
+        def _nearest_user_ancestor(node_id: str) -> str | None:
+            cur = node_id
+            seen: set[str] = set()
+            while isinstance(cur, str) and cur not in seen:
+                seen.add(cur)
+                node = mapping.get(cur)
+                if not isinstance(node, dict):
+                    return None
+                parent = node.get("parent")
+                if not isinstance(parent, str):
+                    return None
+                pnode = mapping.get(parent)
+                if isinstance(pnode, dict):
+                    pmsg = pnode.get("message")
+                    pauthor = pmsg.get("author") if isinstance(pmsg, dict) else None
+                    if isinstance(pauthor, dict) and pauthor.get("role") == "user":
+                        return parent
+                cur = parent
+            return None
+
+        user_times: list[float] = []
+        extracted: list[tuple[float, str, str | None]] = []
+        for nid, node in mapping.items():
+            if not isinstance(node, dict):
+                continue
+            msg = node.get("message")
+            if not isinstance(msg, dict):
+                continue
+            author = msg.get("author")
+            if not isinstance(author, dict):
+                continue
+            role = author.get("role")
+            if role == "user":
+                ok_u, ut = self._cli._as_ctime(msg.get("create_time"))
+                if ok_u:
+                    user_times.append(ut)
+                continue
+            if role != "assistant":
+                continue
+            if "status" in msg and msg.get("status") != "finished_successfully":
+                continue
+            if "end_turn" in msg and msg.get("end_turn") is not True:
+                continue
+            recipient = msg.get("recipient")
+            if recipient is not None and recipient != "all":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, dict):
+                continue
+            ctype = content.get("content_type")
+            if ctype in ("thoughts", "reasoning_recap"):
+                continue
+            parts = content.get("parts")
+            if parts is None:
+                if ctype in ("code", "text") and isinstance(content.get("text"), str):
+                    parts = [content["text"]]
+                else:
+                    parts = []
+            elif not isinstance(parts, list):
+                continue
+            texts, structured, malformed = self._cli._split_parts(parts)
+            if malformed or structured:
+                continue
+            text = self._cli._assistant_text(texts)
+            if not text:
+                continue
+            _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
+            extracted.append((ctime, text, _nearest_user_ancestor(nid)))
+        if not extracted:
+            return candidates
+        extracted.sort(key=lambda item: item[0])
+        user_times.sort()
+
+        target_uid: str | None = None
+        next_user_ep: float | None = None
+        scoped = []
+        pos = 0
+        for m in candidates:
+            m_ep = self._cli.parse_utc_epoch(m[0])
+            m_txt = m[1]
+            found = False
+            matched_uid = None
+            for j in range(pos, len(extracted)):
+                e_ct, e_txt, e_uid = extracted[j]
+                if e_txt == m_txt and (m_ep is None or abs(e_ct - m_ep) < 1e-6):
+                    matched_uid = e_uid
+                    pos = j + 1
+                    found = True
+                    break
+            if not found:
+                return candidates
+            if not scoped:
+                target_uid = matched_uid
+                if target_uid is None and m_ep is not None:
+                    next_user_ep = next((ut for ut in user_times if ut > m_ep), None)
+                scoped.append(m)
+            elif target_uid is not None:
+                if matched_uid != target_uid:
+                    break
+                scoped.append(m)
+            elif next_user_ep is not None and m_ep is not None and m_ep >= next_user_ep:
+                break
+            else:
+                scoped.append(m)
+        return scoped or candidates
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
@@ -581,6 +700,7 @@ class HarvestMemoryMixin:
                         count_matched=count_matched,
                         base_asst_count=base_asst_count,
                         submitted_raw=submitted_raw,
+                        raw=raw,
                     )
                     reply = "\n\n".join(m[1] for m in turn_msgs if m[1]) or timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)

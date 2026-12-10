@@ -243,3 +243,54 @@ def test_harvest_select_turn_messages_post_excludes_prior_turn_within_5s_window(
     )
     assert [x[0] for x in got] == [205.0, 210.0]
     assert [x[1] for x in got] == ["curr_part_1", "curr_part_2"]
+
+
+def test_harvest_select_turn_messages_truncates_at_subsequent_user_turn(tmp_path):
+    """Cross-turn guard: keep current multi-block turn, exclude old and later turns."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    mapping = {
+        "root": _node("root", None, ["u0"]),
+        "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old prompt"])),
+        "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"])),
+        "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", 200.0, ["current prompt"])),
+        "a1": _node("a1", "u1", ["th1"], _msg("a1", "assistant", 205.0, ["Current block 1"])),
+        "th1": _node("th1", "a1", ["a2"], _msg("th1", "assistant", 207.0, [], ctype="thoughts")),
+        "a2": _node("a2", "th1", ["u2"], _msg("a2", "assistant", 210.0, ["Current block 2"])),
+        "u2": _node("u2", "a2", ["a3"], _msg("u2", "user", 250.0, ["later unrelated prompt"])),
+        "a3": _node("a3", "u2", ["a4"], _msg("a3", "assistant", 255.0, ["Later turn block 1"])),
+        "a4": _node("a4", "a3", [], _msg("a4", "assistant", 260.0, ["Later turn block 2"])),
+    }
+    raw = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+    timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+        raw, require_complete=True
+    )
+    assert complete is True and len(timed_msgs) == 5
+    turn_msgs = client._select_turn_messages(
+        timed_msgs,
+        is_session_create=False,
+        count_matched=True,
+        base_asst_count=1,
+        submitted_raw=200.0,
+        raw=raw,
+    )
+    assert [m[1] for m in turn_msgs] == ["Current block 1", "Current block 2"]
+    assert "\n\n".join(m[1] for m in turn_msgs if m[1]) == "Current block 1\n\nCurrent block 2"
+    # Verify 5s clock-skew fallback also truncates at the subsequent user turn.
+    skew_msgs = client._select_turn_messages(
+        timed_msgs[:3],
+        is_session_create=False,
+        count_matched=True,
+        base_asst_count=1,
+        submitted_raw=212.0,
+        raw=raw,
+    )
+    assert [m[1] for m in skew_msgs] == ["Current block 2"]
