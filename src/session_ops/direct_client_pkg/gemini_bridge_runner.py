@@ -44,7 +44,7 @@ def _http_json(path,*,method="GET",body=None,timeout=200,base_url=DEFAULT_GEMINI
  return p
 def _ik(h,u):
  if h.get("instanceId"):return f"id:{h['instanceId']}"
- if "port" in h and "clients" in h:return f"h:{uparse.urlparse(u).hostname}:p:{h['port']}:c:{h['clients']}"
+ if "port" in h:return f"h:{uparse.urlparse(u).hostname}:p:{h['port']}"
  return f"url:{u}"
 def list_healthy_gemini_bridges(base_url=None):
  ok,seen,last=[],set(),None
@@ -102,18 +102,21 @@ def _cr(cl,jid,nxt,prev=None):
   if prev and r["state"] not in prev:raise SOE(_OU,"",retryable=False)
   e(f"UPDATE {_CR} SET state=?,account=COALESCE(account,'gemini') {_W} AND state=?",(nxt,jid,aid,r["state"]))
 def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=False):
- now=_now()
+ now,link=_now(),None
  with cl._db_lock,cl._connect() as c:
   e=c.execute;ensure_gemini_schema(c);ms=_t2m(cid,ts,now) if ts else _am(c,cid,*(app or ("","")),now)
   e(f"INSERT OR REPLACE INTO {_T} VALUES(?,?,?,?,?,?,?,?,?,?)",(cid,gid,gu,tab,_s(ac),tid,pid,now,now,_s(bu)))
   e("INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,'gemini',?)",(cid,tid,pid,now))
   cl._upsert_conversation_snapshot_in_conn(c,conversation_id=cid,tenant_id=tid,principal_id=pid,account="gemini",messages=ms,complete=True,source="gemini_bridge",source_job_id=jid,captured_at=now)
   if fin and jid:
-   j=e(f"SELECT active_attempt_id FROM {_J} WHERE job_id=?",(jid,)).fetchone()
+   j=e(f"SELECT * FROM {_J} WHERE job_id=?",(jid,)).fetchone()
+   if j is not None:link=cl._auto_link_work_item_locked(c,current_job=j,conversation_id=cid,linked_at=now)
    if j and j["active_attempt_id"]:
-    aid,ap,raw=j["active_attempt_id"],cl.runtime_dir/f"g-{jid}.json",json.dumps(ms).encode();ap.write_bytes(raw)
+    aid,ap,raw=j["active_attempt_id"],cl.runtime_dir/f"g-{jid}.json",json.dumps(ms).encode()
+    tp=ap.with_suffix(".tmp");tp.write_bytes(raw);os.replace(tp,ap)
     e(f"UPDATE {_CR} SET state='SUBMITTED',submitted_at=?,http_status=200 {_W} AND state='POST_STARTED'",(now,jid,aid))
     e(f"UPDATE {_CR} SET state='FINALIZED',{_C}=?,archive_path=?,archive_sha256=?,archive_size=? {_W} AND state='SUBMITTED'",(cid,str(ap),hashlib.sha256(raw).hexdigest(),len(raw),jid,aid))
+ return link
 _res=lambda cid,gid,gu,tab,r,rep:dict(conversation_id=cid,account="gemini",provider="gemini",gemini_conv_id=gid,gemini_url=gu,tab_id=tab,model=r.get("model"),mode=r.get("mode"),_harvest_reply=rep)
 def _rt(cl,cid,tid,pid,jid=None):
  with cl._connect() as c:ensure_gemini_schema(c);rt=c.execute(f"SELECT * FROM {_T} WHERE {_C}=?",(cid,)).fetchone()
@@ -137,8 +140,11 @@ def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
  try:
   r=_send_with_retry(bu,_body(pt,newChat=True,mode="task"));gu,tab,rep,ts=_pr(r);gid=_extract_gemini_conv_id(gu,tab)
   cid=str(uuid.uuid4() if gid.startswith("ephemeral-") else uuid.uuid5(uuid.NAMESPACE_URL,f"gemini:{tenant_id}:{principal_id}:{gid}"))
-  _persist(client,jid,tenant_id,principal_id,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=True)
-  return _res(cid,gid,gu,tab,r,rep)
+  link=_persist(client,jid,tenant_id,principal_id,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=True)
+  out=_res(cid,gid,gu,tab,r,rep)
+  if link is not None:out["work_item_link"]=link
+  return out
+ # Option A trigger forbids POST_STARTED->NOT_SUBMITTED; fail closed to OUTCOME_UNKNOWN.
  except Exception as e:_cr(client,jid,_OU);raise SOE(_OU,str(e),retryable=False) from e
 def run_gemini_session_send(client,row,*,tenant_id,principal_id,conversation_id,prompt_text):
  jid,cid,pt=row["job_id"],conversation_id,prompt_text;rt=_rt(client,cid,tenant_id,principal_id,jid);gid,ae=rt["gemini_conv_id"],rt["account_email"]

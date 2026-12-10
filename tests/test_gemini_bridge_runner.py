@@ -83,5 +83,8 @@ class TestGemini(unittest.TestCase):
    self._cr(cl2,jc);assert _st(cl2,jc,CR)==PS;cl3=self._re()
    for x in (j1,jc):self._ou(cl3,x);assert _st(cl3,x,CR)==OU
    jf=_ec(cl3,"3")["job_id"]
-   with _S():cl3._execute_job(jf)
-   assert _st(cl3,jf,CR)=="FINALIZED"
+   with po(cl3,"_auto_link_work_item_locked",return_value={"linked":True,"work_item_id":"w1"}) as ml,_S():cl3._execute_job(jf)
+   assert _st(cl3,jf,CR)=="FINALIZED" and ml.call_count==1 and cl3.get_job(job_id=jf,**KW)["result"]["work_item_link"]["linked"]
+   jcp=_ec(cl3,"pre")["job_id"]
+   with ps(side_effect=g._classify_bridge_error("EXTENSION_DISCONNECTED","d")):cl3._execute_job(jcp)
+   self._ou(cl3,jcp);assert _st(cl3,jcp,CR)==OU
