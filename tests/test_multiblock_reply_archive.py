@@ -215,6 +215,11 @@ def test_harvest_select_turn_messages_overcount_undercount_skew_and_fallbacks():
     got_f = m._select_turn_messages(timed, is_session_create=True, count_matched=True, base_asst_count=2, submitted_raw=200.0)
     assert [x[1] for x in got_f] == ["pong", "B1", "B2"]
 
+    # (g) rapid back-to-back turn (prev within 5s before submit) must not bleed into current turn
+    rapid = [(198.0, "prev_turn"), (205.0, "curr_turn")]
+    got_g = m._select_turn_messages(rapid, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0)
+    assert [x[1] for x in got_g] == ["curr_turn"]
+
     # ISO timestamp strings work identically
     iso_timed = [("2026-12-10T10:00:00Z", "old"), ("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]
     got_iso = m._select_turn_messages(iso_timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw="2026-12-10T10:05:00Z")
