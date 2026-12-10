@@ -188,6 +188,11 @@ class OperationRunnerMixin:
                     # not mutate process-global environment for other callers.
                     previous = (self._cli.load_rotation().get("last") or {}).get("conv_id")
                     import inspect
+                    def _handle_post_429(acct, mid, open_new):
+                        aid = self.mark_session_create_post_429_not_submitted(job_id, acct, mid, attempt_id=row["active_attempt_id"], open_new_attempt=bool(open_new))
+                        if aid is not None and isinstance(row, dict): row["active_attempt_id"] = aid
+                        return aid is not None
+
                     create_kwargs = {
                         "result_out": create_result,
                         "work_item_context": {
@@ -197,6 +202,7 @@ class OperationRunnerMixin:
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
                                 job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
                             ),
+                            "on_post_429": _handle_post_429,
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
                             ),
@@ -500,6 +506,9 @@ class OperationRunnerMixin:
                         "all eligible ChatGPT accounts were rate-limited before conversation POST",
                         retryable=True,
                     )
+                non_none = [s for s in attempted_statuses if s is not None]
+                if non_none and all(s == 429 for s in non_none):
+                    raise SessionOpsError("RESOURCE_EXHAUSTED", "attempted accounts returned HTTP 429", retryable=True)
                 if attempted_statuses and all(status == 401 for status in attempted_statuses):
                     raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
                 # A 403 is retryable only when the CLI explicitly

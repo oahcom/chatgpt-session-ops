@@ -122,7 +122,7 @@ class JobExecutionMixin:
                     claimed_row = dict(row)
                     claimed_row["_work_item_attempt"] = attempt_context
                     return claimed_row
-                return row
+                return dict(row) if queued["operation"] == "session.create" else row
         if prompt_to_cleanup:
             if self._cleanup_prompt_file(prompt_to_cleanup):
                 with self._db_lock, self._connect() as conn:
@@ -503,6 +503,9 @@ class JobExecutionMixin:
                     # PREPARED proves that the durable before_post boundary was
                     # never crossed. Preserve the caller's authoritative
                     # pre-submit retry classification (e.g. requirements 5xx/429).
+                elif state == "NOT_SUBMITTED":
+                    final_code = "NOT_SUBMITTED" if final_code == "OUTCOME_UNKNOWN" else final_code
+                    outcome_unknown = False
                 elif state in ("POST_STARTED", "SUBMITTED", "OUTCOME_UNKNOWN"):
                     conn.execute(
                         "UPDATE chatgpt_session_create_receipts SET state='OUTCOME_UNKNOWN' "

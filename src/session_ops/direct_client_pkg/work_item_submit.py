@@ -170,6 +170,9 @@ class WorkItemSubmitMixin:
                 else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
             )
             if code == "NOT_SUBMITTED":
+                if context.get("attempt_id"):
+                    with self._db_lock, self._connect() as conn:
+                        conn.execute("UPDATE chatgpt_work_item_submit_receipts SET state='NOT_SUBMITTED',http_status=429 WHERE attempt_id=? AND state='POST_STARTED' AND submitted_at IS NULL", (context["attempt_id"],))
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
                     detail,
