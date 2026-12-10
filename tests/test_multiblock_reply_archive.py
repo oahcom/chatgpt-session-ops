@@ -68,7 +68,7 @@ def test_reconcile_work_item_submit_preserves_multiblock_reply(tmp_path):
         }},
         "a1": {"id": "a1", "parent": "u1", "children": ["tool1"], "message": {
             "id": a1_id, "author": {"role": "assistant"}, "create_time": 101.0,
-            "status": "finished_successfully", "end_turn": True, "recipient": "all",
+            "status": "finished_successfully", "end_turn": False, "recipient": "all",
             "content": {"content_type": "text", "parts": ["Part A"]},
         }},
         "tool1": {"id": "tool1", "parent": "a1", "children": ["a2"], "message": {

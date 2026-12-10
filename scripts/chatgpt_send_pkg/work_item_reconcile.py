@@ -154,11 +154,14 @@ def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply, assi
         )
     lineage_msgs.reverse()
     blocks = []
+    terminal_msg = lineage_msgs[-1] if lineage_msgs else None
     for msg in lineage_msgs:
         role = msg.get("author", {}).get("role") if isinstance(msg.get("author"), dict) else None
         if role != "assistant":
             continue
-        if ("status" in msg and msg.get("status") != "finished_successfully") or ("end_turn" in msg and msg.get("end_turn") is not True):
+        if "status" in msg and msg.get("status") != "finished_successfully":
+            continue
+        if msg is terminal_msg and "end_turn" in msg and msg.get("end_turn") is not True:
             continue
         if msg.get("recipient") not in (None, "all"):
             continue
