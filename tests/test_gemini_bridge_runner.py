@@ -57,8 +57,7 @@ class T(unittest.TestCase):
      assert _st(cl3,jf,CR)=="FINALIZED" and ml.called and _j(cl3,jf)["result"]["work_item_link"]
      jcp,jcd=_ec(cl3,"p",ik2)[JI],_ec(cl3,"e")[JI]
      _x(cl3,jcp,SB);_x(cl3,jcd,ED)
-     pj=_j(cl3,jcp);assert _st(cl3,jcp,CR)==NS and not pj[OK] and pj[ER][RT] and pj[ER]["code"]=="TRANSIENT_FAILURE" and _ec(cl3,"p",ik2)[ST]=="queued"
-     ou(cl3,jcd,CR)
+     ou(cl3,jcp,CR);ou(cl3,jcd,CR);assert _ec(cl3,"p",ik2)[ST]=="failed"
    finally:cs[-1].stop()
  def test_timeout_code_not_hijacked_by_send_button_msg(s):
   msg="Send button click timed out after dispatch"
@@ -103,3 +102,35 @@ class T(unittest.TestCase):
    assert fb.code=="TRANSIENT_FAILURE" and fb.retryable and "[SEND_BUTTON_NOT_READY]" in str(fb)
   unmatched=cb("   ","unexpected upstream failure")
   assert unmatched.code=="DEPENDENCY_UNAVAILABLE" and unmatched.retryable and "[BRIDGE_ERROR]" in str(unmatched)
+ def test_unknown_code_with_bracketed_marker_never_retries_and_fails_closed(s):
+  import json,sqlite3
+  bad=json.dumps({"ok":False,"errorCode":"UNKNOWN_FATAL","error":"boom [SEND_BUTTON_NOT_READY] after click"}).encode()
+  with tf.TemporaryDirectory() as td:
+   cl=_cli(Path(td))
+   try:
+    with pg("check_gemini_bridge_health",return_value={BU:U2}),po(g.time,"sleep") as msl:
+     ik=uu();jid=_ec(cl,"hi",ik)[JI]
+     with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)) as mu:
+      xj(cl,jid)
+     assert mu.call_count==1 and not msl.called
+     x=_j(cl,jid)
+     assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
+     assert _ec(cl,"hi",ik)[ST]=="failed"
+     with ps(return_value=_R()):cid=_rc(cl,"j_s","q")[CI]
+     js=_es(cl,cid,"follow")
+     with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)) as mu2:
+      xj(cl,js)
+     assert mu2.call_count==1 and not msl.called
+     xs=_j(cl,js)
+     assert xs[ST]=="failed" and xs[OK] and xs[ER]["code"]==OU and not xs[ER][RT] and _st(cl,js)==OU
+     # Verify real SEND_BUTTON_NOT_READY still retries as designed
+     sbnr=json.dumps({"ok":False,"errorCode":SB,"error":"Send button not ready"}).encode()
+     ok_resp=json.dumps({"ok":True,**_R("done")}).encode()
+     with po(U,"urlopen",side_effect=[io.BytesIO(sbnr),io.BytesIO(ok_resp)]) as mu3:
+      res=g._send_with_retry(U2,{PR:"retry-me"})
+     assert mu3.call_count==2 and msl.call_count==1 and res["reply"]=="done"
+     # Verify DB trigger forbids POST_STARTED -> NOT_SUBMITTED rollback
+     jtrg=_ec(cl,"trg")[JI]
+     cl._claim_job(jtrg);g._cr(cl,jtrg,"POST_STARTED",("PREPARED",))
+     with s.assertRaises(sqlite3.IntegrityError):g._cr(cl,jtrg,NS)
+   finally:cl.stop()
