@@ -160,6 +160,110 @@ class MCPEventDispatcher:
                 break
         return delivered, had_error
 
+    def _run_cleanup_step(
+        self, stop_event: threading.Event, last_cleanup: float
+    ) -> tuple[float, bool, bool]:
+        now = time.monotonic()
+        if now - last_cleanup < self.cleanup_interval_seconds:
+            return last_cleanup, False, False
+        try:
+            with self._operation_lock:
+                if stop_event.is_set():
+                    return last_cleanup, False, True
+                if self.retention_seconds is None:
+                    cleanup_stats = self.events_store.cleanup_expired()
+                else:
+                    cleanup_stats = self.events_store.cleanup_expired(
+                        retention_seconds=self.retention_seconds
+                    )
+            if isinstance(cleanup_stats, dict):
+                counts = tuple(
+                    int(cleanup_stats.get(k, 0) or 0)
+                    for k in ("expired_subscriptions", "deleted_deliveries", "deleted_events", "deleted_subscriptions", "deleted_verifications")
+                )
+                if any(counts):
+                    logging.info(
+                        "MCP event retention cleanup: expired_subscriptions=%d deleted_deliveries=%d deleted_events=%d deleted_subscriptions=%d deleted_verifications=%d",
+                        *counts,
+                    )
+        except Exception as exc:
+            self._record_error(exc)
+            logging.error(
+                "MCP event retention cleanup failed; exception_category=%s",
+                type(exc).__name__,
+            )
+            backoff_cleanup = now - self.cleanup_interval_seconds + min(
+                60.0, self.cleanup_interval_seconds
+            )
+            return backoff_cleanup, True, False
+        return now, False, False
+
+    def _run_delivery_step(
+        self, executor: ThreadPoolExecutor, stop_event: threading.Event
+    ) -> tuple[int, bool, bool]:
+        try:
+            with self._operation_lock:
+                if stop_event.is_set():
+                    return 0, False, True
+                delivered, delivery_error = self._deliver_batch(executor, stop_event)
+                return delivered, delivery_error, False
+        except Exception as exc:
+            self._record_error(exc)
+            logging.error(
+                "MCP webhook delivery loop failed; exception_category=%s",
+                type(exc).__name__,
+            )
+            return 0, True, False
+
+    def _run_consumer_step(self, stop_event: threading.Event) -> tuple[int, bool]:
+        if self.consumer is None or stop_event.is_set():
+            return 0, False
+        try:
+            return int(self.consumer()), False
+        except Exception as exc:
+            self._record_error(exc)
+            logging.error(
+                "MCP WorkItem event consumption failed; exception_category=%s",
+                type(exc).__name__,
+            )
+            return 0, True
+
+    def _run_reconcile_step(
+        self, stop_event: threading.Event, last_reconcile: float
+    ) -> tuple[int, float, bool]:
+        now = time.monotonic()
+        if (
+            self.reconciler is None
+            or stop_event.is_set()
+            or now - last_reconcile < self.reconcile_interval_seconds
+        ):
+            return 0, last_reconcile, False
+        try:
+            return int(self.reconciler()), now, False
+        except Exception as exc:
+            self._record_error(exc)
+            logging.error(
+                "MCP GET-only Job reconciliation failed; exception_category=%s",
+                type(exc).__name__,
+            )
+            backoff_reconcile = now - self.reconcile_interval_seconds + min(
+                60.0, self.reconcile_interval_seconds
+            )
+            return 0, backoff_reconcile, True
+
+    def _wait_for_next_scan(self, observed_generation: int) -> int:
+        with self._wakeup_condition:
+            current_generation = self._wakeup_generation
+            if current_generation != observed_generation:
+                # A commit was announced during/after this scan.
+                # Consume the generation and immediately rescan.
+                return current_generation
+            # Condition.wait atomically releases the lock. A
+            # producer cannot notify in a gap between predicate
+            # check and actually entering the wait.
+            self._wakeup_condition.wait(self.poll_seconds)
+            return self._wakeup_generation
+
     def _run(self, stop_event: threading.Event) -> None:
         last_cleanup = float("-inf")
         last_reconcile = float("-inf")
@@ -172,97 +276,23 @@ class MCPEventDispatcher:
             thread_name_prefix="mcp-event-delivery",
         ) as executor:
             while not stop_event.is_set():
-                had_error = False
-                delivered = 0
-                consumed = 0
-                reconciled = 0
-                now = time.monotonic()
-
-                if now - last_cleanup >= self.cleanup_interval_seconds:
-                    try:
-                        with self._operation_lock:
-                            if stop_event.is_set():
-                                break
-                            if self.retention_seconds is None:
-                                cleanup_stats = self.events_store.cleanup_expired()
-                            else:
-                                cleanup_stats = self.events_store.cleanup_expired(
-                                    retention_seconds=self.retention_seconds
-                                )
-                        if isinstance(cleanup_stats, dict):
-                            counts = tuple(
-                                int(cleanup_stats.get(k, 0) or 0)
-                                for k in ("expired_subscriptions", "deleted_deliveries", "deleted_events", "deleted_subscriptions", "deleted_verifications")
-                            )
-                            if any(counts):
-                                logging.info(
-                                    "MCP event retention cleanup: expired_subscriptions=%d deleted_deliveries=%d deleted_events=%d deleted_subscriptions=%d deleted_verifications=%d",
-                                    *counts,
-                                )
-                    except Exception as exc:
-                        had_error = True
-                        self._record_error(exc)
-                        logging.error(
-                            "MCP event retention cleanup failed; exception_category=%s",
-                            type(exc).__name__,
-                        )
-                        last_cleanup = now - self.cleanup_interval_seconds + min(
-                            60.0, self.cleanup_interval_seconds
-                        )
-                    else:
-                        last_cleanup = now
-
-                if stop_event.is_set():
+                last_cleanup, had_error, stopped = self._run_cleanup_step(
+                    stop_event, last_cleanup
+                )
+                if stopped or stop_event.is_set():
                     break
-
-                try:
-                    with self._operation_lock:
-                        if stop_event.is_set():
-                            break
-                        delivered, delivery_error = self._deliver_batch(
-                            executor, stop_event
-                        )
-                        had_error = had_error or delivery_error
-                except Exception as exc:
-                    had_error = True
-                    self._record_error(exc)
-                    logging.error(
-                        "MCP webhook delivery loop failed; exception_category=%s",
-                        type(exc).__name__,
-                    )
-
-                if self.consumer is not None and not stop_event.is_set():
-                    try:
-                        consumed = int(self.consumer())
-                    except Exception as exc:
-                        had_error = True
-                        self._record_error(exc)
-                        logging.error(
-                            "MCP WorkItem event consumption failed; exception_category=%s",
-                            type(exc).__name__,
-                        )
-
-                now = time.monotonic()
-                if (
-                    self.reconciler is not None
-                    and not stop_event.is_set()
-                    and now - last_reconcile >= self.reconcile_interval_seconds
-                ):
-                    try:
-                        reconciled = int(self.reconciler())
-                    except Exception as exc:
-                        had_error = True
-                        self._record_error(exc)
-                        logging.error(
-                            "MCP GET-only Job reconciliation failed; exception_category=%s",
-                            type(exc).__name__,
-                        )
-                        last_reconcile = now - self.reconcile_interval_seconds + min(
-                            60.0, self.reconcile_interval_seconds
-                        )
-                    else:
-                        last_reconcile = now
-
+                delivered, delivery_error, stopped = self._run_delivery_step(
+                    executor, stop_event
+                )
+                if stopped:
+                    break
+                had_error = had_error or delivery_error
+                consumed, consume_error = self._run_consumer_step(stop_event)
+                had_error = had_error or consume_error
+                reconciled, last_reconcile, reconcile_error = self._run_reconcile_step(
+                    stop_event, last_reconcile
+                )
+                had_error = had_error or reconcile_error
                 self._record_loop(delivered, had_error, consumed, reconciled)
                 if (
                     delivered == 0
@@ -270,18 +300,7 @@ class MCPEventDispatcher:
                     and reconciled == 0
                     and not stop_event.is_set()
                 ):
-                    with self._wakeup_condition:
-                        current_generation = self._wakeup_generation
-                        if current_generation != observed_generation:
-                            # A commit was announced during/after this scan.
-                            # Consume the generation and immediately rescan.
-                            observed_generation = current_generation
-                            continue
-                        # Condition.wait atomically releases the lock. A
-                        # producer cannot notify in a gap between predicate
-                        # check and actually entering the wait.
-                        self._wakeup_condition.wait(self.poll_seconds)
-                        observed_generation = self._wakeup_generation
+                    observed_generation = self._wait_for_next_scan(observed_generation)
 
         if callable(set_wakeup):
             set_wakeup(None)
