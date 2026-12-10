@@ -271,14 +271,29 @@ class HarvestMemoryMixin:
                     (state, memory_id, _now(), item["job_id"])).rowcount
         return changed
 
-    def _filter_turn_after_submit(self, turn_msgs, *, is_session_create: bool, submitted_raw):
-        if is_session_create or not submitted_raw:
-            return turn_msgs
-        sub_ep = self._cli.parse_utc_epoch(submitted_raw)
-        if sub_ep is None:
-            return turn_msgs
-        fresh = [m for m in turn_msgs if (ep := self._cli.parse_utc_epoch(m[0])) is None or ep >= sub_ep - 5.0]
-        return fresh or turn_msgs
+    def _select_turn_messages(
+        self,
+        timed_msgs,
+        *,
+        is_session_create: bool,
+        count_matched: bool,
+        base_asst_count,
+        submitted_raw,
+    ):
+        if is_session_create:
+            return timed_msgs
+        if submitted_raw:
+            sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+            if sub_ep is not None:
+                fresh = [
+                    m for m in timed_msgs
+                    if (ep := self._cli.parse_utc_epoch(m[0])) is not None and ep >= sub_ep - 5.0
+                ]
+                if fresh:
+                    return fresh
+        if count_matched and base_asst_count is not None:
+            return timed_msgs[max(0, int(base_asst_count)):]
+        return timed_msgs[-1:]
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
@@ -556,22 +571,13 @@ class HarvestMemoryMixin:
                         count_matched = False
                         time_matched = False
                 if complete and timed_msgs and (count_matched or time_matched):
-                    if count_matched and base_asst_count is not None:
-                        turn_msgs = self._filter_turn_after_submit(
-                            timed_msgs[max(0, int(base_asst_count)):],
-                            is_session_create=is_session_create,
-                            submitted_raw=submitted_raw,
-                        )
-                    elif is_session_create:
-                        turn_msgs = timed_msgs
-                    elif submitted_raw:
-                        sub_ep = self._cli.parse_utc_epoch(submitted_raw)
-                        turn_msgs = [
-                            m for m in timed_msgs
-                            if sub_ep is None or (self._cli.parse_utc_epoch(m[0]) or 0.0) > sub_ep
-                        ] or timed_msgs[-1:]
-                    else:
-                        turn_msgs = timed_msgs[-1:]
+                    turn_msgs = self._select_turn_messages(
+                        timed_msgs,
+                        is_session_create=is_session_create,
+                        count_matched=count_matched,
+                        base_asst_count=base_asst_count,
+                        submitted_raw=submitted_raw,
+                    )
                     reply = "\n\n".join(m[1] for m in turn_msgs if m[1]) or timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
                     result = {
