@@ -164,9 +164,10 @@ class T(unittest.TestCase):
       "BEGIN SELECT RAISE(ABORT, 'invalid session.create receipt state transition'); END"
      )
    finally:cl.stop()
-   cl2=_cli(tp)
-   try:
-    jtrg=_ec(cl2,"trg-upgrade")[JI]
-    cl2._claim_job(jtrg);g._cr(cl2,jtrg,"POST_STARTED",("PREPARED",))
-    with s.assertRaises(sqlite3.IntegrityError):g._cr(cl2,jtrg,NS)
-   finally:cl2.stop()
+   with pg("check_gemini_bridge_health",return_value={BU:U2}):
+    cl2=_cli(tp)
+    try:
+     jtrg=_ec(cl2,"trg-upgrade")[JI]
+     cl2._claim_job(jtrg);g._cr(cl2,jtrg,"POST_STARTED",("PREPARED",))
+     with s.assertRaises(sqlite3.IntegrityError):g._cr(cl2,jtrg,NS)
+    finally:cl2.stop()
