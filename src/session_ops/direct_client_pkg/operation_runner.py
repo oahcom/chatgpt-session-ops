@@ -143,7 +143,7 @@ class OperationRunnerMixin:
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
         job_args = json.loads(row["arguments_json"] or "{}") if "arguments_json" in row.keys() else {}
-        provider = (job_args.get("provider") or "chatgpt").lower()
+        provider = str(job_args.get("provider") or "chatgpt").strip().lower()
         if provider == "gemini" or (
             row["operation"] == "session.send"
             and self._is_gemini_conversation(row["conversation_id"])

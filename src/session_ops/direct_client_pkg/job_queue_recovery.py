@@ -399,7 +399,7 @@ class JobQueueRecoveryMixin:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
-                    if dict(arguments or {}).get("provider") == "gemini":
+                    if str(dict(arguments or {}).get("provider") or "").strip().lower() == "gemini":
                         from src.session_ops.direct_client_pkg.gemini_bridge_runner import check_gemini_bridge_health
                         check_gemini_bridge_health()
                     else:

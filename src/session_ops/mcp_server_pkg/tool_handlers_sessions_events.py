@@ -217,7 +217,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
-        create_prompt = args.get('prompt') or 'ping'
+        create_prompt = (args.get('prompt') or 'ping') if str(args.get('provider') or 'chatgpt').strip().lower() == 'gemini' else 'ping'
         work_item_id = args.get('work_item_id')
         resolved_repository = args.get('repository')
         if work_item_id is not None:

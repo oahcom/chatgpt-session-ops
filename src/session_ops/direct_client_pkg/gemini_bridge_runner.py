@@ -1,48 +1,44 @@
-"""Gemini second-provider bridge runner for so-mcp (Scheme A)."""
-
+"""Gemini second-provider bridge runner for so-mcp."""
 from __future__ import annotations
 
-import json
-import os
-import re
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import uuid
+import json, logging, os, re, time, uuid
 from datetime import datetime, timezone
 from typing import Any
-
+from urllib import error as uerr, parse as uparse, request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError
 
-DEFAULT_GEMINI_BRIDGE_URLS = [
-    u.strip().rstrip("/")
-    for u in os.environ.get("GEMINI_BRIDGE_URLS", "http://127.0.0.1:3392,http://127.0.0.1:3391,http://127.0.0.1:3399").split(",")
-    if u.strip()
-]
+_FALLBACK_URLS = ("http://127.0.0.1:3392", "http://127.0.0.1:3391", "http://127.0.0.1:3399")
+_LOG, _CONV_RE = logging.getLogger("so-mcp"), re.compile(r"/app/([A-Za-z0-9_-]+)")
+_ERR_RULES = (
+    (("TAB_NOT_FOUND",), r"No tab with id|Tab \d+ not found", "NOT_FOUND", "TAB_NOT_FOUND", False),
+    (("SEND_BUTTON_NOT_READY",), r"Send button not found or remained disabled", "TRANSIENT_FAILURE", "SEND_BUTTON_NOT_READY", True),
+    (("BRIDGE_ACTION_TIMEOUT", "GEMINI_REPLY_TIMEOUT"), r"Timeout waiting for extension action|Timed out waiting for Gemini reply", "TIMEOUT", "", False),
+    (("EXTENSION_DISCONNECTED",), r"not connected|disconnected", "DEPENDENCY_UNAVAILABLE", "EXTENSION_DISCONNECTED", True),
+)
+
+
+def _parse_bridge_urls(raw: str | None) -> list[str]:
+    return [u.strip().rstrip("/") for u in (raw or "").split(",") if u.strip()] or list(_FALLBACK_URLS)
+
+
+DEFAULT_GEMINI_BRIDGE_URLS = _parse_bridge_urls(os.environ.get("GEMINI_BRIDGE_URLS"))
 DEFAULT_GEMINI_BRIDGE_URL = DEFAULT_GEMINI_BRIDGE_URLS[0]
-_GEMINI_CONV_RE = re.compile(r"/app/([A-Za-z0-9_-]+)")
 
 
-def _now_iso() -> str:
+def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _err(code: str, tag: str, msg: str, retryable: bool) -> SessionOpsError:
+    return SessionOpsError(code, f"gemini-bridge [{tag}]: {msg}", retryable=retryable)
 
 
 def ensure_gemini_schema(conn: Any) -> None:
     conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS gemini_session_routes (
-            conversation_id TEXT PRIMARY KEY,
-            gemini_conv_id TEXT NOT NULL,
-            gemini_url TEXT NOT NULL,
-            tab_id INTEGER,
-            account_email TEXT NOT NULL DEFAULT '',
-            tenant_id TEXT NOT NULL,
-            principal_id TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )
-        """
+        "CREATE TABLE IF NOT EXISTS gemini_session_routes("
+        "conversation_id TEXT PRIMARY KEY,gemini_conv_id TEXT NOT NULL,gemini_url TEXT NOT NULL,"
+        "tab_id INTEGER,account_email TEXT NOT NULL DEFAULT '',tenant_id TEXT NOT NULL,"
+        "principal_id TEXT NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)"
     )
 
 
@@ -50,332 +46,187 @@ def is_gemini_route(conn: Any, conversation_id: str | None) -> bool:
     if not conversation_id:
         return False
     ensure_gemini_schema(conn)
-    row = conn.execute(
-        "SELECT 1 FROM gemini_session_routes WHERE conversation_id=? LIMIT 1",
-        (conversation_id,),
-    ).fetchone()
-    return row is not None
+    return conn.execute("SELECT 1 FROM gemini_session_routes WHERE conversation_id=? LIMIT 1", (conversation_id,)).fetchone() is not None
 
 
 def _classify_bridge_error(error_code: str, err_msg: str) -> SessionOpsError:
-    code = (error_code or "").upper()
-    msg = err_msg or "unknown gemini-bridge error"
-    if code == "TAB_NOT_FOUND" or re.search(r"No tab with id|Tab \d+ not found", msg, re.I):
-        return SessionOpsError("NOT_FOUND", f"gemini-bridge [TAB_NOT_FOUND]: {msg}", retryable=False)
-    if code == "SEND_BUTTON_NOT_READY" or re.search(r"Send button not found or remained disabled", msg, re.I):
-        return SessionOpsError("TRANSIENT_FAILURE", f"gemini-bridge [SEND_BUTTON_NOT_READY]: {msg}", retryable=True)
-    if code in ("BRIDGE_ACTION_TIMEOUT", "GEMINI_REPLY_TIMEOUT") or re.search(
-        r"Timeout waiting for extension action|Timed out waiting for Gemini reply", msg, re.I
-    ):
-        resolved_code = code or ("BRIDGE_ACTION_TIMEOUT" if "extension action" in msg else "GEMINI_REPLY_TIMEOUT")
-        return SessionOpsError("TIMEOUT", f"gemini-bridge [{resolved_code}]: {msg}", retryable=True)
-    if code == "EXTENSION_DISCONNECTED" or re.search(r"not connected|disconnected", msg, re.I):
-        return SessionOpsError("DEPENDENCY_UNAVAILABLE", f"gemini-bridge [EXTENSION_DISCONNECTED]: {msg}", retryable=True)
-    return SessionOpsError("DEPENDENCY_UNAVAILABLE", f"gemini-bridge [{code or 'BRIDGE_ERROR'}]: {msg}", retryable=True)
+    c, m = (error_code or "").upper(), err_msg or "unknown gemini-bridge error"
+    for codes, pat, ec, tag, ret in _ERR_RULES:
+        if c in codes or re.search(pat, m, re.I):
+            t = tag or c or ("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT")
+            return _err(ec, t, m, ret)
+    return _err("DEPENDENCY_UNAVAILABLE", c or "BRIDGE_ERROR", m, True)
 
 
-def _http_json(
-    path: str,
-    *,
-    method: str = "GET",
-    body: dict[str, Any] | None = None,
-    timeout: int = 200,
-    base_url: str = DEFAULT_GEMINI_BRIDGE_URL,
-) -> dict[str, Any]:
-    url = f"{base_url}{path}"
-    data = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json; charset=utf-8"} if body is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+def _http_json(path: str, *, method: str = "GET", body=None, timeout: int = 200, base_url: str = DEFAULT_GEMINI_BRIDGE_URL) -> dict[str, Any]:
+    data = json.dumps(body, ensure_ascii=False).encode() if body is not None else None
+    hdr = {"Content-Type": "application/json; charset=utf-8"} if body is not None else {}
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        err_code = ""
+        with ureq.urlopen(ureq.Request(f"{base_url}{path}", data=data, headers=hdr, method=method), timeout=timeout) as r:
+            p = json.loads(r.read().decode())
+    except uerr.HTTPError as e:
+        raw, code = e.read().decode("utf-8", errors="replace"), ""
         try:
-            parsed = json.loads(raw)
-            err_msg = parsed.get("error") or f"HTTP {exc.code}"
-            err_code = str(parsed.get("errorCode") or "")
+            d = json.loads(raw)
+            msg, code = d.get("error") or f"HTTP {e.code}", str(d.get("errorCode") or "")
         except Exception:
-            err_msg = f"HTTP {exc.code}: {raw[:200]}"
-        raise _classify_bridge_error(err_code, err_msg) from exc
-    except urllib.error.URLError as exc:
-        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", f"gemini-bridge unreachable at {base_url}: {exc.reason}", retryable=True) from exc
-    if not isinstance(payload, dict) or payload.get("ok") is False:
-        err_msg = str(payload.get("error") if isinstance(payload, dict) else "invalid gemini-bridge response")
-        err_code = str(payload.get("errorCode") or "") if isinstance(payload, dict) else ""
-        raise _classify_bridge_error(err_code, err_msg)
-    return payload
+            msg = f"HTTP {e.code}: {raw[:200]}"
+        raise _classify_bridge_error(code, msg) from e
+    except uerr.URLError as e:
+        raise SessionOpsError("DEPENDENCY_UNAVAILABLE", f"gemini-bridge unreachable at {base_url}: {e.reason}", retryable=True) from e
+    if not isinstance(p, dict) or p.get("ok") is False:
+        d = p if isinstance(p, dict) else {}
+        raise _classify_bridge_error(str(d.get("errorCode") or ""), str(d.get("error") or "invalid gemini-bridge response"))
+    return p
 
 
-def _bridge_instance_key(health: dict[str, Any], url: str) -> str:
-    if health.get("instanceId"):
-        return f"id:{health['instanceId']}"
-    if health.get("port") is not None and health.get("clients") is not None:
-        return f"port:{health['port']}:clients:{health['clients']}"
+def _bridge_instance_key(h: dict[str, Any], url: str) -> str:
+    if h.get("instanceId"):
+        return f"id:{h['instanceId']}"
+    if h.get("port") is not None and h.get("clients") is not None:
+        return f"host:{uparse.urlparse(url).hostname or ''}:port:{h['port']}:clients:{h['clients']}"
     return f"url:{url}"
 
 
+def _health(url: str):
+    try:
+        h = _http_json("/health", timeout=5, base_url=url)
+    except SessionOpsError as e:
+        return None, e
+    return (h if h.get("extensionConnected") else None), None
+
+
 def list_healthy_gemini_bridges(base_url: str | None = None) -> list[dict[str, Any]]:
-    urls = [base_url] if base_url else DEFAULT_GEMINI_BRIDGE_URLS
-    healthy: list[dict[str, Any]] = []
-    seen_instances: set[str] = set()
-    last_err: SessionOpsError | None = None
-    for url in urls:
-        try:
-            health = _http_json("/health", timeout=5, base_url=url)
-            if health.get("extensionConnected"):
-                inst_key = _bridge_instance_key(health, url)
-                if inst_key in seen_instances:
-                    continue
-                seen_instances.add(inst_key)
-                healthy.append({"bridge_url": url, **health})
-        except SessionOpsError as exc:
-            last_err = exc
-    if healthy:
-        return healthy
-    if last_err is not None:
-        raise last_err
-    raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "no gemini-bridge node has connected extensions", retryable=True)
+    ok, seen, last = [], set(), None
+    for url in ([base_url] if base_url else DEFAULT_GEMINI_BRIDGE_URLS):
+        h, e = _health(url)
+        if e is not None:
+            last = e
+        elif h is not None and (k := _bridge_instance_key(h, url)) not in seen:
+            seen.add(k)
+            ok.append({"bridge_url": url, **h})
+    if ok:
+        return ok
+    raise last or SessionOpsError("DEPENDENCY_UNAVAILABLE", "no gemini-bridge node has connected extensions", retryable=True)
 
 
 def check_gemini_bridge_health(base_url: str | None = None) -> dict[str, Any]:
     return list_healthy_gemini_bridges(base_url)[0]
 
 
-def _pick_healthy_bridge_url() -> str:
-    return check_gemini_bridge_health()["bridge_url"]
-
-
-def _probe_state_diag(bridge_url: str, conv: str | None = None) -> str:
+def _diag(url: str, conv: str | None) -> str:
     if not conv:
         return ""
     try:
-        q = urllib.parse.urlencode({"conv": conv})
-        st = _http_json(f"/state?{q}", timeout=6, base_url=bridge_url)
-        parts = [
-            f"ui={st.get('uiVariant')}",
-            f"turns={len(st.get('turns') or [])}",
-            f"generating={st.get('isGenerating')}",
-        ]
-        pa = st.get("pendingApproval") or {}
-        if pa.get("hasPending"):
-            parts.append(f"pendingApproval={pa.get('buttons')}")
+        st = _http_json(f"/state?{uparse.urlencode({'conv': conv})}", timeout=6, base_url=url)
+        ps = [f"ui={st.get('uiVariant')}", f"turns={len(st.get('turns') or [])}", f"generating={st.get('isGenerating')}"]
+        if (pa := st.get("pendingApproval") or {}).get("hasPending"):
+            ps.append(f"pendingApproval={pa.get('buttons')}")
         if st.get("errorBanner"):
-            parts.append(f"errorBanner={str(st['errorBanner'])[:120]}")
-        return " (" + ", ".join(parts) + ")"
+            ps.append(f"errorBanner={str(st['errorBanner'])[:120]}")
+        return f" ({', '.join(ps)})"
     except Exception:
         return ""
 
 
+def _on_send_err(url: str, body: dict[str, Any], e: SessionOpsError, i: int, delays: tuple[float, ...]) -> bool:
+    if "[SEND_BUTTON_NOT_READY]" in str(e) and i < len(delays):
+        time.sleep(delays[i])
+        return True
+    if e.code == "TIMEOUT" and (d := _diag(url, body.get("conv"))):
+        raise SessionOpsError(e.code, f"{e}{d}", retryable=e.retryable) from e
+    raise e
+
+
 def _send_with_retry(bridge_url: str, body: dict[str, Any], timeout: int = 200) -> dict[str, Any]:
-    backoff_delays = (1.5, 3.0)
-    attempt = 0
+    delays, i = (1.5, 3.0), 0
     while True:
         try:
             return _http_json("/send", method="POST", body=body, timeout=timeout, base_url=bridge_url)
-        except SessionOpsError as exc:
-            msg = str(exc)
-            if "[SEND_BUTTON_NOT_READY]" in msg and attempt < len(backoff_delays):
-                time.sleep(backoff_delays[attempt])
-                attempt += 1
-                continue
-            if exc.code == "TIMEOUT":
-                diag = _probe_state_diag(bridge_url, body.get("conv"))
-                if diag:
-                    raise SessionOpsError(exc.code, f"{msg}{diag}", retryable=exc.retryable) from exc
-            raise
+        except SessionOpsError as e:
+            if _on_send_err(bridge_url, body, e, i, delays):
+                i += 1
 
 
-def _gemini_uuid(gemini_conv_id: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"gemini:{gemini_conv_id}"))
-
-
-def _extract_gemini_conv_id(url: str, fallback_tab_id: Any = None) -> str:
-    m = _GEMINI_CONV_RE.search(url or "")
-    if m:
+def _extract_gemini_conv_id(url: str, tab_id: Any = None) -> str:
+    if m := _CONV_RE.search(url or ""):
         return m.group(1)
-    return f"tab-{fallback_tab_id}"
+    eph = f"ephemeral-{uuid.uuid4().hex}"
+    _LOG.warning("gemini-bridge missing /app/<id> url=%r tab=%r; using %s", url, tab_id, eph)
+    return eph
 
 
-def _persist_gemini_state(
-    client: Any,
-    *,
-    job_id: str,
-    tenant_id: str,
-    principal_id: str,
-    conv_uuid: str,
-    gemini_conv_id: str,
-    gemini_url: str,
-    tab_id: Any,
-    account_email: str,
-    turns: list[dict[str, Any]],
-) -> None:
-    now_ts = _now_iso()
-    normalized_msgs = []
-    for idx, t in enumerate(turns or []):
-        role = "assistant" if str(t.get("role", "")).lower() in ("model", "assistant") else "user"
-        normalized_msgs.append(
-            {
-                "message_id": f"{conv_uuid}_{idx}",
-                "role": role,
-                "content": str(t.get("text") or ""),
-                "created_at": now_ts,
-            }
-        )
-    messages_json = json.dumps(normalized_msgs, ensure_ascii=False)
+def _append_msgs(client, cid: str, prompt: str, reply: str, now: str) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = []
+    with client._connect() as conn:
+        snap = conn.execute("SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (cid,)).fetchone()
+    if snap and snap["messages_json"]:
+        try:
+            p = json.loads(snap["messages_json"])
+            msgs = list(p) if isinstance(p, list) else []
+        except Exception:
+            msgs = []
+    seen, i = {str(m.get("message_id") or "") for m in msgs if isinstance(m, dict)}, len(msgs)
+    for role, text in (("user", prompt), ("assistant", reply)):
+        if not text:
+            continue
+        while f"{cid}_{i}" in seen:
+            i += 1
+        seen.add(f"{cid}_{i}")
+        msgs.append({"message_id": f"{cid}_{i}", "role": role, "content": text, "created_at": now})
+        i += 1
+    return msgs
+
+
+def _persist(client, job_id, tid, pid, cid, gid, gurl, tab_id, acct, turns, msgs=None) -> None:
+    now = _now()
+    if msgs is None:
+        msgs = [{"message_id": f"{cid}_{i}", "role": "assistant" if str(t.get("role", "")).lower() in ("model", "assistant") else "user", "content": str(t.get("text") or ""), "created_at": now} for i, t in enumerate(turns or [])]
     with client._db_lock, client._connect() as conn:
         ensure_gemini_schema(conn)
         conn.execute(
-            """
-            INSERT INTO gemini_session_routes
-                (conversation_id, gemini_conv_id, gemini_url, tab_id, account_email, tenant_id, principal_id, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-                gemini_conv_id=excluded.gemini_conv_id,
-                gemini_url=excluded.gemini_url,
-                tab_id=excluded.tab_id,
-                account_email=CASE WHEN excluded.account_email != '' THEN excluded.account_email ELSE gemini_session_routes.account_email END,
-                updated_at=excluded.updated_at
-            """,
-            (conv_uuid, gemini_conv_id, gemini_url, tab_id, account_email or "", tenant_id, principal_id, now_ts, now_ts),
+            "INSERT INTO gemini_session_routes VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
+            "gemini_conv_id=excluded.gemini_conv_id,gemini_url=excluded.gemini_url,tab_id=excluded.tab_id,"
+            "account_email=CASE WHEN excluded.account_email!='' THEN excluded.account_email ELSE account_email END,updated_at=excluded.updated_at",
+            (cid, gid, gurl, tab_id, acct or "", tid, pid, now, now),
         )
+        conn.execute("INSERT INTO chatgpt_session_owners(conversation_id,tenant_id,principal_id,account,created_at) VALUES(?,?,?,'gemini',?) ON CONFLICT(conversation_id) DO NOTHING", (cid, tid, pid, now))
         conn.execute(
-            """
-            INSERT INTO chatgpt_session_owners (conversation_id, tenant_id, principal_id, account, created_at)
-            VALUES (?, ?, ?, 'gemini', ?)
-            ON CONFLICT(conversation_id) DO NOTHING
-            """,
-            (conv_uuid, tenant_id, principal_id, now_ts),
-        )
-        conn.execute(
-            """
-            INSERT INTO chatgpt_conversation_snapshots
-                (conversation_id, tenant_id, principal_id, account, schema_version, snapshot_epoch, snapshot_seq, messages_json, complete, source, source_job_id, captured_at)
-            VALUES (?, ?, ?, 'gemini', 1, 1, 1, ?, 1, 'gemini_bridge', ?, ?)
-            ON CONFLICT(conversation_id) DO UPDATE SET
-                snapshot_seq=chatgpt_conversation_snapshots.snapshot_seq + 1,
-                messages_json=excluded.messages_json,
-                complete=1,
-                source='gemini_bridge',
-                source_job_id=excluded.source_job_id,
-                captured_at=excluded.captured_at
-            """,
-            (conv_uuid, tenant_id, principal_id, messages_json, job_id, now_ts),
+            "INSERT INTO chatgpt_conversation_snapshots(conversation_id,tenant_id,principal_id,account,schema_version,snapshot_epoch,snapshot_seq,messages_json,complete,source,source_job_id,captured_at) "
+            "VALUES(?,?,?,'gemini',1,1,1,?,1,'gemini_bridge',?,?) ON CONFLICT(conversation_id) DO UPDATE SET "
+            "snapshot_seq=snapshot_seq+1,messages_json=excluded.messages_json,complete=1,source='gemini_bridge',source_job_id=excluded.source_job_id,captured_at=excluded.captured_at",
+            (cid, tid, pid, json.dumps(msgs, ensure_ascii=False), job_id, now),
         )
 
 
-def run_gemini_session_create(
-    client: Any,
-    row: Any,
-    *,
-    tenant_id: str,
-    principal_id: str,
-    prompt_text: str,
-) -> dict[str, Any]:
-    bridge_url = _pick_healthy_bridge_url()
-    res = _send_with_retry(
-        bridge_url,
-        {
-            "prompt": prompt_text,
-            "newChat": True,
-            "model": "neon",
-            "mode": "task",
-            "wait": True,
-            "timeoutMs": 180000,
-        },
-        timeout=200,
-    )
-    gemini_url = str(res.get("url") or "")
-    tab_id = res.get("tabId")
-    gemini_conv_id = _extract_gemini_conv_id(gemini_url, tab_id)
-    conv_uuid = _gemini_uuid(gemini_conv_id)
-    account_email = str(res.get("account") or "")
-    reply = str(res.get("reply") or "")
-    turns = res.get("turns") or [{"index": 0, "role": "user", "text": prompt_text}, {"index": 1, "role": "model", "text": reply}]
-    _persist_gemini_state(
-        client,
-        job_id=row["job_id"],
-        tenant_id=tenant_id,
-        principal_id=principal_id,
-        conv_uuid=conv_uuid,
-        gemini_conv_id=gemini_conv_id,
-        gemini_url=gemini_url,
-        tab_id=tab_id,
-        account_email=account_email,
-        turns=turns,
-    )
-    return {
-        "conversation_id": conv_uuid,
-        "account": "gemini",
-        "provider": "gemini",
-        "gemini_conv_id": gemini_conv_id,
-        "gemini_url": gemini_url,
-        "tab_id": tab_id,
-        "model": res.get("model"),
-        "mode": res.get("mode"),
-        "_harvest_reply": reply,
-    }
+def _res(cid, gid, gurl, tab_id, r, reply) -> dict[str, Any]:
+    return {"conversation_id": cid, "account": "gemini", "provider": "gemini", "gemini_conv_id": gid, "gemini_url": gurl, "tab_id": tab_id, "model": r.get("model"), "mode": r.get("mode"), "_harvest_reply": reply}
 
 
-def run_gemini_session_send(
-    client: Any,
-    row: Any,
-    *,
-    tenant_id: str,
-    principal_id: str,
-    conversation_id: str,
-    prompt_text: str,
-) -> dict[str, Any]:
+def run_gemini_session_create(client: Any, row: Any, *, tenant_id: str, principal_id: str, prompt_text: str) -> dict[str, Any]:
+    r = _send_with_retry(check_gemini_bridge_health()["bridge_url"], {"prompt": prompt_text, "newChat": True, "model": "neon", "mode": "task", "wait": True, "timeoutMs": 180000})
+    gurl, tab_id, reply = str(r.get("url") or ""), r.get("tabId"), str(r.get("reply") or "")
+    gid = _extract_gemini_conv_id(gurl, tab_id)
+    cid = str(uuid.uuid4()) if gid.startswith("ephemeral-") else str(uuid.uuid5(uuid.NAMESPACE_URL, f"gemini:{gid}"))
+    turns = r.get("turns") or [{"index": 0, "role": "user", "text": prompt_text}, {"index": 1, "role": "model", "text": reply}]
+    _persist(client, row["job_id"], tenant_id, principal_id, cid, gid, gurl, tab_id, str(r.get("account") or ""), turns)
+    return _res(cid, gid, gurl, tab_id, r, reply)
+
+
+def run_gemini_session_send(client: Any, row: Any, *, tenant_id: str, principal_id: str, conversation_id: str, prompt_text: str) -> dict[str, Any]:
     with client._connect() as conn:
         ensure_gemini_schema(conn)
-        route = conn.execute(
-            "SELECT gemini_conv_id, gemini_url, tab_id, account_email, tenant_id, principal_id FROM gemini_session_routes WHERE conversation_id=?",
-            (conversation_id,),
-        ).fetchone()
-    if route is None:
+        rt = conn.execute("SELECT gemini_conv_id,gemini_url,tab_id,account_email,tenant_id,principal_id FROM gemini_session_routes WHERE conversation_id=?", (conversation_id,)).fetchone()
+    if rt is None:
         raise SessionOpsError("NOT_FOUND", f"Gemini route not found for conversation {conversation_id}")
-    if route["tenant_id"] != tenant_id or route["principal_id"] != principal_id:
+    if rt["tenant_id"] != tenant_id or rt["principal_id"] != principal_id:
         raise SessionOpsError("PERMISSION_DENIED", "Gemini conversation is not owned by this principal")
-
-    send_body: dict[str, Any] = {
-        "prompt": prompt_text,
-        "conv": route["gemini_conv_id"],
-        "newChat": False,
-        "model": "neon",
-        "wait": True,
-        "timeoutMs": 180000,
-    }
-    if route["account_email"]:
-        send_body["account"] = route["account_email"]
-
-    bridge_url = _pick_healthy_bridge_url()
-    res = _send_with_retry(bridge_url, send_body, timeout=200)
-    gemini_url = str(res.get("url") or route["gemini_url"] or "")
-    tab_id = res.get("tabId") or route["tab_id"]
-    account_email = str(res.get("account") or route["account_email"] or "")
-    reply = str(res.get("reply") or "")
-    turns = res.get("turns") or [{"index": 0, "role": "model", "text": reply}]
-    _persist_gemini_state(
-        client,
-        job_id=row["job_id"],
-        tenant_id=tenant_id,
-        principal_id=principal_id,
-        conv_uuid=conversation_id,
-        gemini_conv_id=route["gemini_conv_id"],
-        gemini_url=gemini_url,
-        tab_id=tab_id,
-        account_email=account_email,
-        turns=turns,
-    )
-    return {
-        "conversation_id": conversation_id,
-        "account": "gemini",
-        "provider": "gemini",
-        "gemini_conv_id": route["gemini_conv_id"],
-        "gemini_url": gemini_url,
-        "tab_id": tab_id,
-        "model": res.get("model"),
-        "mode": res.get("mode"),
-        "_harvest_reply": reply,
-    }
+    body: dict[str, Any] = {"prompt": prompt_text, "conv": rt["gemini_conv_id"], "newChat": False, "model": "neon", "wait": True, "timeoutMs": 180000}
+    if rt["account_email"]:
+        body["account"] = rt["account_email"]
+    r = _send_with_retry(check_gemini_bridge_health()["bridge_url"], body)
+    gurl, tab_id, reply = str(r.get("url") or rt["gemini_url"] or ""), r.get("tabId") or rt["tab_id"], str(r.get("reply") or "")
+    turns = r.get("turns") or []
+    msgs = None if turns else _append_msgs(client, conversation_id, prompt_text, reply, _now())
+    _persist(client, row["job_id"], tenant_id, principal_id, conversation_id, rt["gemini_conv_id"], gurl, tab_id, str(r.get("account") or rt["account_email"] or ""), turns, msgs)
+    return _res(conversation_id, rt["gemini_conv_id"], gurl, tab_id, r, reply)

@@ -535,6 +535,7 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
                 cached = cached_fallback()
                 if cached is not None:
                     return cached
+                raise SessionOpsError("NOT_FOUND", f"Gemini session snapshot unavailable for {conversation_id}", retryable=False)
         if self.execution_mode == "gateway":
             with self._connect() as conn:
                 snap_row = conn.execute(
