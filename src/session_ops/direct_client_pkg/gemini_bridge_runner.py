@@ -23,13 +23,14 @@ def is_gemini_route(c,cid):
  if not cid:return False
  ensure_gemini_schema(c);return bool(c.execute(f"SELECT 1 FROM {_T} WHERE {_C}=?",(cid,)).fetchone())
 def _classify_bridge_error(code,msg):
- c,m=_s(code).upper(),_s(msg,"?")
+ c,m=_s(code).strip().upper(),_s(msg,"?")
  if c:
   for ks,_,ec,ret in _RULES:
    if c in ks:return _err(ec,c if ec=="TIMEOUT" else ks[0],m,ret)
+  return _err(_OU,c,m,0)
  for ks,pat,ec,ret in _RULES:
-  if re.search(pat,m,re.I):return _err(ec,(c or ("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT")) if ec=="TIMEOUT" else ks[0],m,ret)
- return _err(_DU,_s(c,"BRIDGE_ERROR"),m,1)
+  if re.search(pat,m,re.I):return _err(ec,("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT") if ec=="TIMEOUT" else ks[0],m,ret)
+ return _err(_DU,"BRIDGE_ERROR",m,1)
 def _he(e):
  raw=e.read().decode(errors="replace")
  try:d=json.loads(raw);return _classify_bridge_error(_s(d.get("errorCode")),_s(d.get("error"),f"HTTP {e.code}"))

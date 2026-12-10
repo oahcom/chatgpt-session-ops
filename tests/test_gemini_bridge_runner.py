@@ -79,3 +79,27 @@ class T(unittest.TestCase):
      assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
      assert _ec(cl,"hi",ik)[ST]=="failed"
    finally:cl.stop()
+ def test_unknown_code_fails_closed_and_empty_code_uses_msg_regex(s):
+  msg="Send button not ready after submit"
+  err=cb("UNKNOWN_FATAL",msg)
+  assert err.code==OU and not err.retryable and "[UNKNOWN_FATAL]" in str(err) and "[SEND_BUTTON_NOT_READY]" not in str(err)
+  with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
+   with s.assertRaises(E) as cm:g._send_with_retry(U1,{PR:"hi"})
+   assert cm.exception.code==OU and not cm.exception.retryable and mh.call_count==1
+  with tf.TemporaryDirectory() as td:
+   cl=_cli(Path(td))
+   try:
+    with pg("check_gemini_bridge_health",return_value={BU:U2}):
+     ik=uu();jid=_ec(cl,"hi",ik)[JI]
+     with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
+      xj(cl,jid)
+     assert mh.call_count==1
+     x=_j(cl,jid)
+     assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
+     assert _ec(cl,"hi",ik)[ST]=="failed"
+   finally:cl.stop()
+  for blank in ("","   ",None):
+   fb=cb(blank,msg)
+   assert fb.code=="TRANSIENT_FAILURE" and fb.retryable and "[SEND_BUTTON_NOT_READY]" in str(fb)
+  unmatched=cb("   ","unexpected upstream failure")
+  assert unmatched.code=="DEPENDENCY_UNAVAILABLE" and unmatched.retryable and "[BRIDGE_ERROR]" in str(unmatched)
