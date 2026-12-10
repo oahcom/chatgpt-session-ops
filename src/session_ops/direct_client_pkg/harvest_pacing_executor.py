@@ -378,8 +378,6 @@ class HarvestPacingExecutorMixin:
 
     def _get_submit_cooldown_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()
-        with self._harvest_rate_limit_lock:
-            mem_until = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
         if account and hasattr(self, "_connect"):
             try:
                 with self._connect() as conn:
@@ -396,7 +394,7 @@ class HarvestPacingExecutorMixin:
                             mem_until = max(cur, db_until)
                             if mem_until > cur:
                                 self._submit_account_cooldowns[account] = mem_until
-                        return max(mem_until, db_until)
+                        return mem_until
             except Exception as exc:
                 if "no such table" not in str(exc).lower():
                     logger.warning(
@@ -404,8 +402,11 @@ class HarvestPacingExecutorMixin:
                         account,
                         type(exc).__name__,
                     )
-                    return max(mem_until, time.time() + 5.0)
-        return mem_until
+                    with self._harvest_rate_limit_lock:
+                        cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+                    return max(cur, time.time() + 5.0)
+        with self._harvest_rate_limit_lock:
+            return float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
 
     def _get_harvest_cooldown_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()

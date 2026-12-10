@@ -122,3 +122,39 @@ class TestSubmitCooldownFoundation(unittest.TestCase):
                 self.assertIs(att[0]["fallback_quarantined"], exp_q)
                 self.assertIs(("acct1" in st_map["unavailable"]), exp_q)
                 self.assertIs(sender.LAST_CREATE_FAILURE["submitted"], sub)
+
+    def test_get_submit_cooldown_until_reacquires_lock_on_all_db_paths(self):
+        for mode in ("empty", "invalid", "error"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as d:
+                c = make_client(Path(d) / mode)
+                try:
+                    newer = time.time() + 240.0
+                    if mode == "invalid":
+                        with c._connect() as conn:
+                            conn.execute(
+                                "INSERT INTO chatgpt_submit_account_cooldowns(account, cooldown_until, updated_at) VALUES (?, ?, ?)",
+                                ("acct1", "not-an-iso-ts", time.time()),
+                            )
+                    orig_connect = c._connect
+
+                    class RaceConn:
+                        def __enter__(self):
+                            self._cm = orig_connect()
+                            return self._cm.__enter__()
+
+                        def __exit__(self, *a):
+                            try:
+                                return self._cm.__exit__(*a)
+                            finally:
+                                with c._harvest_rate_limit_lock:
+                                    c._submit_account_cooldowns["acct1"] = newer
+
+                    def fail_after_update():
+                        with c._harvest_rate_limit_lock:
+                            c._submit_account_cooldowns["acct1"] = newer
+                        raise RuntimeError("io")
+
+                    c._connect = fail_after_update if mode == "error" else (lambda: RaceConn())
+                    self.assertGreaterEqual(c._get_submit_cooldown_until("acct1"), newer - 1.0)
+                finally:
+                    c.stop()
