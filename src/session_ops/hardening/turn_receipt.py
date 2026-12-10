@@ -237,6 +237,7 @@ class TurnReceiptVerifier:
         tv: int, code: str, ts: str, exp: str | None, obs: str | None,
     ) -> ReceiptVerificationResult:
         err_json = _dumps_json_strict({
+            "code": code,
             "error_code": code,
             "receipt_durable": False,
             "expected_prompt_sha256": exp,

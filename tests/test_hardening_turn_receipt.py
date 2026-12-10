@@ -170,6 +170,8 @@ class TestTurnReceiptVerifier(unittest.TestCase):
             ):
                 _seed(conn, jid, conv=cid, prompt=p)
                 self.assertEqual(self.verifier.verify_and_commit_receipt(conn, TENANT, cid, jid, turns).error_code, code)
+                row = conn.execute("SELECT error_json FROM chatgpt_jobs WHERE job_id=?", (jid,)).fetchone()
+                assert json.loads(row["error_json"])["code"] == code
         finally:
             conn.close()
 
