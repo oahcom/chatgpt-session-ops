@@ -359,8 +359,6 @@ class HarvestMemoryMixin:
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
                 continue
-            if "end_turn" in msg and msg.get("end_turn") is not True:
-                continue
             recipient = msg.get("recipient")
             if recipient is not None and recipient != "all":
                 continue

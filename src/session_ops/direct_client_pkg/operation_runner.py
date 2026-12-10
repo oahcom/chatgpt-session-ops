@@ -44,19 +44,47 @@ class OperationRunnerMixin:
             ]
             return fallback, bool(complete)
 
-        completed: list[tuple[float, str]] = []
-        for node in mapping.values():
+        def _nearest_user_ancestor(node_id: str) -> str | None:
+            cur = node_id
+            seen: set[str] = set()
+            while isinstance(cur, str) and cur not in seen:
+                seen.add(cur)
+                node = mapping.get(cur)
+                if not isinstance(node, dict):
+                    return None
+                parent = node.get("parent")
+                if not isinstance(parent, str):
+                    return None
+                pnode = mapping.get(parent)
+                if isinstance(pnode, dict):
+                    pmsg = pnode.get("message")
+                    pauthor = pmsg.get("author") if isinstance(pmsg, dict) else None
+                    if isinstance(pauthor, dict) and pauthor.get("role") == "user":
+                        return parent
+                cur = parent
+            return None
+
+        has_parent_links = False
+        user_count = 0
+        raw_blocks: list[tuple[float, str, bool, str | None]] = []
+        for nid, node in mapping.items():
             if not isinstance(node, dict):
                 continue
+            if isinstance(node.get("parent"), str):
+                has_parent_links = True
             msg = node.get("message")
             if not isinstance(msg, dict):
                 continue
             author = msg.get("author")
-            if not isinstance(author, dict) or author.get("role") != "assistant":
+            if not isinstance(author, dict):
+                continue
+            role = author.get("role")
+            if role == "user":
+                user_count += 1
+                continue
+            if role != "assistant":
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
-                continue
-            if "end_turn" in msg and msg.get("end_turn") is not True:
                 continue
             recipient = msg.get("recipient")
             if recipient is not None and recipient != "all":
@@ -82,7 +110,27 @@ class OperationRunnerMixin:
             if not text:
                 continue
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
-            completed.append((ctime, text))
+            end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
+            raw_blocks.append((ctime, text, end_turn_ok, _nearest_user_ancestor(nid)))
+        completed: list[tuple[float, str]] = []
+        by_user: dict[str, list[tuple[float, str, bool]]] = {}
+        unlinked: list[tuple[float, str, bool]] = []
+        for ct, txt, et_ok, uid in raw_blocks:
+            if uid is not None:
+                by_user.setdefault(uid, []).append((ct, txt, et_ok))
+            else:
+                unlinked.append((ct, txt, et_ok))
+        for grp in by_user.values():
+            grp.sort(key=lambda item: item[0])
+            if grp[-1][2]:
+                completed.extend((ct, txt) for ct, txt, _ in grp)
+        if unlinked:
+            unlinked.sort(key=lambda item: item[0])
+            if not has_parent_links and user_count <= 1:
+                if unlinked[-1][2]:
+                    completed.extend((ct, txt) for ct, txt, _ in unlinked)
+            else:
+                completed.extend((ct, txt) for ct, txt, et_ok in unlinked if et_ok)
         completed.sort(key=lambda item: item[0])
         return completed, bool(complete)
 

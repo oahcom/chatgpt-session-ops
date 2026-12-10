@@ -390,3 +390,58 @@ def test_harvest_select_turn_messages_broken_lineage_and_timeless_next_user_fail
         assert unmatched == []
     finally:
         client.stop()
+
+
+def test_harvest_preserves_intermediate_end_turn_false_block_straddling_submitted_at(tmp_path):
+    """Intermediate end_turn=False block at sub_ep-3s + terminal end_turn=True at sub_ep+3s must both survive harvest."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        sub_ep = 200.0
+        incomplete_mapping = {
+            "root": _node("root", None, ["u0"]),
+            "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old prompt"])),
+            "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"], end_turn=True)),
+            "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", sub_ep - 4.0, ["current prompt"])),
+            "a1": _node("a1", "u1", [], _msg("a1", "assistant", sub_ep - 3.0, ["Intermediate block"], end_turn=False)),
+        }
+        inc_raw = json.dumps({"conversation_id": _u("8"), "mapping": incomplete_mapping})
+        inc_msgs, inc_complete = client._extract_completed_assistant_replies_with_times(
+            inc_raw, require_complete=True
+        )
+        assert inc_complete is True
+        assert [m[1] for m in inc_msgs] == ["Old reply"]
+
+        complete_mapping = {
+            **incomplete_mapping,
+            "a1": _node("a1", "u1", ["tool1"], _msg("a1", "assistant", sub_ep - 3.0, ["Intermediate block"], end_turn=False)),
+            "tool1": _node("tool1", "a1", ["a2"], _msg("tool1", "assistant", sub_ep - 1.0, None, ctype="code", end_turn=False, recipient="python", extra_content={"text": "print(1)"})),
+            "a2": _node("a2", "tool1", ["u2"], _msg("a2", "assistant", sub_ep + 3.0, ["Terminal block"], end_turn=True)),
+            "u2": _node("u2", "a2", ["a3"], _msg("u2", "user", 250.0, ["later prompt"])),
+            "a3": _node("a3", "u2", [], _msg("a3", "assistant", 255.0, ["Later turn block"], end_turn=True)),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": complete_mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+            raw, require_complete=True
+        )
+        assert complete is True and len(timed_msgs) == 4
+        turn_msgs = client._select_turn_messages(
+            timed_msgs,
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=1,
+            submitted_raw=sub_ep,
+            raw=raw,
+        )
+        assert [m[1] for m in turn_msgs] == ["Intermediate block", "Terminal block"]
+        assert [m[0] for m in turn_msgs] == [sub_ep - 3.0, sub_ep + 3.0]
+    finally:
+        client.stop()
