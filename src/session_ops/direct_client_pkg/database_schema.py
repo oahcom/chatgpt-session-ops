@@ -333,6 +333,7 @@ class DatabaseSchemaMixin:
             # Reinstall the legacy-column-safe transition guard here; the
             # accepted-checkpoint extension is installed after its additive
             # columns have been migrated below.
+            conn.executescript("DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition;CREATE TRIGGER trg_session_create_receipt_state_transition BEFORE UPDATE OF state ON chatgpt_session_create_receipts WHEN NOT (OLD.state=NEW.state OR (OLD.state='PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED')) OR (OLD.state='POST_STARTED' AND NEW.state IN ('SUBMITTED','OUTCOME_UNKNOWN','NOT_SUBMITTED')) OR (OLD.state='SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN')) OR (OLD.state='OUTCOME_UNKNOWN' AND NEW.state='FINALIZED')) BEGIN SELECT RAISE(ABORT,'invalid session.create receipt state transition'); END;")
             conn.execute("DROP TRIGGER IF EXISTS trg_work_item_submit_receipt_state_transition")
             conn.execute(
                 "CREATE TRIGGER trg_work_item_submit_receipt_state_transition "
