@@ -60,3 +60,21 @@ class T(unittest.TestCase):
      pj=_j(cl3,jcp);assert _st(cl3,jcp,CR)==NS and not pj[OK] and pj[ER][RT] and pj[ER]["code"]=="TRANSIENT_FAILURE" and _ec(cl3,"p",ik2)[ST]=="queued"
      ou(cl3,jcd,CR)
    finally:cs[-1].stop()
+ def test_timeout_code_not_hijacked_by_send_button_msg(s):
+  msg="Send button click timed out after dispatch"
+  err=cb("BRIDGE_ACTION_TIMEOUT",msg)
+  assert err.code=="TIMEOUT" and not err.retryable and "[BRIDGE_ACTION_TIMEOUT]" in str(err) and "[SEND_BUTTON_NOT_READY]" not in str(err)
+  with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
+   with s.assertRaises(E) as cm:g._send_with_retry(U1,{PR:"hi"})
+   assert cm.exception.code=="TIMEOUT" and not cm.exception.retryable and mh.call_count==1
+  with tf.TemporaryDirectory() as td:
+   cl=_cli(Path(td))
+   try:
+    ik=uu();jid=_ec(cl,"hi",ik)[JI]
+    with pg("check_gemini_bridge_health",return_value={BU:U2}),pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
+     xj(cl,jid)
+    assert mh.call_count==1
+    x=_j(cl,jid)
+    assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
+    assert _ec(cl,"hi",ik)[ST]=="failed"
+   finally:cl.stop()

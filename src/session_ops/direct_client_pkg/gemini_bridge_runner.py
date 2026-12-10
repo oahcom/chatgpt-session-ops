@@ -6,7 +6,7 @@ _FB=tuple(f"http://127.0.0.1:339{x}" for x in "3129")
 _LOG,_RE=logging.getLogger("so-mcp"),re.compile(r"/app/([A-Za-z0-9_-]+)")
 _DU,_OU,_NS,_PS,_PR,_FN,_GM,_T,_CR,_J,_C,_W="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","NOT_SUBMITTED","POST_STARTED","PREPARED","FINALIZED","gemini","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?"
 _PRE=("[TAB_NOT_FOUND]","[SEND_BUTTON_NOT_READY]")
-_RULES=((("TAB_NOT_FOUND",),r"No tab|Tab \d+","NOT_FOUND",0),(("SEND_BUTTON_NOT_READY",),r"Send button","TRANSIENT_FAILURE",1),(("BRIDGE_ACTION_TIMEOUT","GEMINI_REPLY_TIMEOUT"),r"extension action|Gemini reply","TIMEOUT",0),(("EXTENSION_DISCONNECTED",),r"disconnected|not connected",_DU,1))
+_RULES=((("TAB_NOT_FOUND",),r"No tab|Tab \d+","NOT_FOUND",0),(("BRIDGE_ACTION_TIMEOUT","GEMINI_REPLY_TIMEOUT"),r"extension action|Gemini reply","TIMEOUT",0),(("SEND_BUTTON_NOT_READY",),r"Send button","TRANSIENT_FAILURE",1),(("EXTENSION_DISCONNECTED",),r"disconnected|not connected",_DU,1))
 _parse_bridge_urls=lambda raw:[u.strip().rstrip("/") for u in (raw or "").split(",") if u.strip()] or list(_FB)
 DEFAULT_GEMINI_BRIDGE_URLS=_parse_bridge_urls(os.getenv("GEMINI_BRIDGE_URLS"))
 DEFAULT_GEMINI_BRIDGE_URL=DEFAULT_GEMINI_BRIDGE_URLS[0]
@@ -24,8 +24,11 @@ def is_gemini_route(c,cid):
  ensure_gemini_schema(c);return bool(c.execute(f"SELECT 1 FROM {_T} WHERE {_C}=?",(cid,)).fetchone())
 def _classify_bridge_error(code,msg):
  c,m=_s(code).upper(),_s(msg,"?")
+ if c:
+  for ks,_,ec,ret in _RULES:
+   if c in ks:return _err(ec,c if ec=="TIMEOUT" else ks[0],m,ret)
  for ks,pat,ec,ret in _RULES:
-  if c in ks or re.search(pat,m,re.I):return _err(ec,(c or ("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT")) if ec=="TIMEOUT" else ks[0],m,ret)
+  if re.search(pat,m,re.I):return _err(ec,(c or ("BRIDGE_ACTION_TIMEOUT" if "extension action" in m.lower() else "GEMINI_REPLY_TIMEOUT")) if ec=="TIMEOUT" else ks[0],m,ret)
  return _err(_DU,_s(c,"BRIDGE_ERROR"),m,1)
 def _he(e):
  raw=e.read().decode(errors="replace")
