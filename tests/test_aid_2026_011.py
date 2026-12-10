@@ -532,34 +532,32 @@ class AID2026011Tests(unittest.TestCase):
                 )
             self.assertEqual(raised.exception.status, 429)
 
-            rl_none = AmbiguousAPI()
-            rl_none.status, rl_none.certainty = 429, None
-            self.assertEqual(m._send_prompt_impl(rl_none, None, prompt, new_chat=True, thinking=False), (429, None, None))
-            self.assertEqual((rl_none.last_send_certainty, rl_none.last_failure_stage), ("NOT_SUBMITTED", "conversation_post"))
+            r = AmbiguousAPI(); r.status, r.certainty = 429, None
+            self.assertEqual(m._send_prompt_impl(r, None, prompt, new_chat=True, thinking=False), (429, None, None))
+            self.assertEqual((r.last_send_certainty, r.last_failure_stage), ("NOT_SUBMITTED", "conversation_post"))
 
     def test_post_429_rotation_retry_after_and_oserror(self):
-        rc, created = m.ChatGPTAPI, []
+        rc, cs, eq, P, bp, A1, ST = m.ChatGPTAPI, [], self.assertEqual, mock.patch.object, mock.patch("builtins.print"), "acct1", "conversation_post"
         class FA:
-            def __init__(self, account):
-                self.account, self.is_anon, self.last_status, self.last_body, self.last_headers, self.last_send_certainty = account, False, 200, "", {}, None
+            is_anon, last_status, last_body, last_send_certainty = False, 200, "", None
             _rate_seconds_from, _retry_after = staticmethod(rc._rate_seconds_from), rc._retry_after
+            def __init__(s, a): s.account, s.last_headers = a, {}
             def requirements(self): return "t", "p"
-            def send(self, *a, **k):
-                if self.account == "acct1":
-                    self.last_status, self.last_body, self.last_send_certainty = 429, '{"detail":{"rate_limit":{"resets_in":75}}}', "NOT_SUBMITTED"
-                    return 429, self.last_body
-                self.last_status, self.last_send_certainty = 200, "SUBMITTED"; return 200, "ok"
-        mk = lambda account: created.append(FA(account)) or created[-1]
-        sp = lambda api, *a, **k: m._send_prompt_impl(api, None, "p.md", new_chat=True, thinking=False, text="b") if api.account == "acct1" else (200, None, m.ConvRef("c2"))
-        with mock.patch.object(m, "ChatGPTAPI", side_effect=mk), mock.patch.object(m, "send_prompt", side_effect=sp), mock.patch("builtins.print"):
-            res = {}
-            self.assertEqual(m.create_chat_rotating("p.md", result_out=res), 0)
+            def send(s, *a, **k):
+                if s.account == A1:
+                    s.last_status, s.last_body, s.last_send_certainty = 429, '{"detail":{"rate_limit":{"resets_in":75}}}', "NOT_SUBMITTED"
+                    return 429, s.last_body
+                s.last_status, s.last_send_certainty = 200, "SUBMITTED"; return 200, "ok"
+        mk = lambda account: cs.append(FA(account)) or cs[-1]
+        sp = lambda x, *a, **k: m._send_prompt_impl(x, None, "p.md", new_chat=True, thinking=False, text="b") if x.account == A1 else (200, None, m.ConvRef("c2"))
+        p1, p2 = P(m, "ChatGPTAPI", side_effect=mk), P(m, "send_prompt", side_effect=sp)
+        with p1, p2, bp: res = {}; eq(m.create_chat_rotating("p.md", result_out=res), 0)
         s = self.read_rotation()
-        self.assertEqual(([a.account for a in created], created[0].last_failure_stage, created[0].last_failure_retry_after, res["account"], s["unavailable"]["acct1"]["ttl"], s["cursor"]), (["acct1", "acct2"], "conversation_post", 75.0, "acct2", 75, 2))
-        created.clear()
-        with mock.patch.object(m, "ChatGPTAPI", side_effect=mk), mock.patch.object(m, "send_prompt", side_effect=sp), mock.patch.object(m, "mutate_rotation", side_effect=OSError("disk")), mock.patch.object(m, "load_rotation", return_value={"cursor": 0, "created": {}, "failures": {}, "unavailable": {}}), mock.patch("builtins.print"):
-            er = {}; self.assertEqual(m.create_chat_rotating("p.md", result_out=er), 5)
-        self.assertEqual((er["terminal_cause"], [a.account for a in created], m.LAST_CREATE_FAILURE["stage"], m.LAST_CREATE_FAILURE["cooldown_seconds"]), ("COOLDOWN_PERSISTENCE_FAILED", ["acct1"], "conversation_post", 75))
+        eq(([a.account for a in cs], cs[0].last_failure_stage, cs[0].last_failure_retry_after, res["account"], s["unavailable"][A1]["ttl"], s["cursor"]), ([A1, "acct2"], ST, 75.0, "acct2", 75, 2))
+        cs.clear()
+        with p1, p2, P(m, "mutate_rotation", side_effect=OSError("disk")), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), bp:
+            er = {}; eq(m.create_chat_rotating("p.md", result_out=er), 5)
+        f = m.LAST_CREATE_FAILURE; eq((er["terminal_cause"], [a.account for a in cs], f["stage"], f["cooldown_seconds"]), ("COOLDOWN_PERSISTENCE_FAILED", [A1], ST, 75))
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""

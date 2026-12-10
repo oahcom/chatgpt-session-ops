@@ -3838,38 +3838,35 @@ def test_session_create_v0_migration_interruption_rolls_back_schema_and_history(
 
 
 def test_mcp_session_create_post_429_e2e(tmp_path, monkeypatch):
-    c = make_client(tmp_path)
+    c, A1, A2, NS, ts = make_client(tmp_path), "acct1", "acct2", "NOT_SUBMITTED", "2026-01-01T00:00:00Z"
     try:
         with patch.object(c, "_execute_job"):
-            j1, j2, j3 = [c.enqueue(principal_id="p", tenant_id="t", operation="session.create", arguments={"account": a, "prompt": k}, idempotency_key=k)["job_id"] for a, k in (("auto", "k1"), ("auto", "k2"), ("acct1", "k3"))]
-        cli, rc, calls, rl = c._cli, c._cli.ChatGPTAPI, [], {"acct1"}
+            j1, j2, j3 = [c.enqueue(principal_id="p", tenant_id="t", operation="session.create", arguments={"account": a, "prompt": k}, idempotency_key=k)["job_id"] for a, k in (("auto", "k1"), ("auto", "k2"), (A1, "k3"))]
+        cli, rc, cs, rl = c._cli, c._cli.ChatGPTAPI, [], {A1}
         class FA:
-            def __init__(self, account="acct1"):
-                self.account, self.is_anon, self.base_dir, self.last_status, self.last_body, self.last_headers, self.last_send_certainty = account, False, str(c.runtime_dir), 200, "", {}, None
+            is_anon, last_status, last_body, last_send_certainty = False, 200, "", None
             _rate_seconds_from, extract_reply_sse_checked, _retry_after, send = staticmethod(rc._rate_seconds_from), staticmethod(rc.extract_reply_sse_checked), rc._retry_after, rc.send
-            def requirements(self): calls.append(("req", self.account)); return "t", "p"
-            def req(self, *a, **kw):
-                calls.append(("post", self.account))
-                if self.account in rl:
-                    self.last_status, self.last_headers, self.last_body = 429, {"retry-after": "80"}, "{}"; return 429, "{}"
-                self.last_status = 200
-                if callable(kw.get("on_response_headers")): kw["on_response_headers"](200, {})
-                return 200, ""
+            def __init__(s, account=A1): s.account, s.base_dir, s.last_headers = account, str(c.runtime_dir), {}
+            def requirements(s): cs.append(("req", s.account)); return "t", "p"
+            def req(s, *a, **kw):
+                cs.append(("post", s.account))
+                if s.account in rl: s.last_status, s.last_headers, s.last_body = 429, {"retry-after": "80"}, "{}"; return 429, "{}"
+                s.last_status = 200; cb = kw.get("on_response_headers"); cb and cb(200, {}); return 200, ""
         for k, v in (("ChatGPTAPI", FA), ("log_begin", lambda *a, **k: ("t", "/tmp/b")), ("log_end", lambda *a, **k: None)): monkeypatch.setattr(cli, k, v)
         c._execute_job(j1)
-        assert calls == [("req", "acct1"), ("post", "acct1"), ("req", "acct2"), ("post", "acct2")]
+        assert cs == [("req", A1), ("post", A1), ("req", A2), ("post", A2)]
         q = lambda cn, j: ([tuple(r) for r in cn.execute("SELECT account,state,http_status FROM chatgpt_session_create_receipts WHERE job_id=? ORDER BY created_at", (j,))], tuple(cn.execute("SELECT status,phase,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?", (j,)).fetchone()))
-        with c._connect() as cn: r1, row1 = q(cn, j1)
-        assert (r1, row1[:3], cli.load_rotation()["unavailable"]["acct1"]["ttl"], cli.load_rotation()["cursor"]) == ([("acct1", "NOT_SUBMITTED", 429), ("acct2", "SUBMITTED", 200)], ("running", "RECONCILE_PENDING", 0), 80, 2)
-        rl.add("acct2")
-        cli.mutate_rotation(lambda s: s["unavailable"].clear() or s.update(cursor=0))
-        c._execute_job(j2)
-        with c._connect() as cn:
-            r2, row2 = q(cn, j2)
-            cn.execute("UPDATE chatgpt_jobs SET status='running',started_at='2026-01-01T00:00:00Z' WHERE job_id=?", (j3,))
-        assert (r2, row2[0], row2[2], json.loads(row2[3])) == ([("acct1", "NOT_SUBMITTED", 429), ("acct2", "NOT_SUBMITTED", 429)], "failed", 0, {"code": "RESOURCE_EXHAUSTED", "retryable": True})
-        c.mark_session_create_post_started(j3, "acct1", "123e4567-e89b-42d3-a456-426614174088", allowed_accounts=("acct1",))
-        with c._connect() as cn, pytest.raises(sqlite3.IntegrityError, match="invalid session.create"):
-            cn.execute("UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED',http_status=500 WHERE job_id=?", (j3,))
+        with c._connect() as cn: r1, w1 = q(cn, j1); rot = cli.load_rotation()
+        assert (r1, w1[:3], rot["unavailable"][A1]["ttl"], rot["cursor"]) == ([(A1, NS, 429), (A2, "SUBMITTED", 200)], ("running", "RECONCILE_PENDING", 0), 80, 2)
+        rl.add(A2); cli.mutate_rotation(lambda s: s["unavailable"].clear() or s.update(cursor=0)); c._execute_job(j2)
+        with c._connect() as cn: r2, w2 = q(cn, j2); cn.execute("UPDATE chatgpt_jobs SET status='running',started_at=? WHERE job_id=?", (ts, j3))
+        assert (r2, w2[0], w2[2], json.loads(w2[3])) == ([(A1, NS, 429), (A2, NS, 429)], "failed", 0, {"code": "RESOURCE_EXHAUSTED", "retryable": True})
+        c.mark_session_create_post_started(j3, A1, "123e4567-e89b-42d3-a456-426614174088", allowed_accounts=(A1,))
+        er = lambda m: pytest.raises(sqlite3.IntegrityError, match=m)
+        for s in (f"state='{NS}',http_status=500", f"state='{NS}'"):
+            with c._connect() as cn, er("invalid session.create"): cn.execute(f"UPDATE chatgpt_session_create_receipts SET {s} WHERE job_id=?", (j3,))
+        with sqlite3.connect(c.database_path) as cn:
+            cn.execute("INSERT INTO chatgpt_work_item_submit_receipts(attempt_id,job_id,work_item_id,tenant_id,principal_id,account,conversation_id,session_link_id,state,created_at,post_started_at) VALUES('a','j','w','t','p',?,'c','s','POST_STARTED',?,?)", (A1, ts, ts))
+            with er("invalid WorkItem"): cn.execute(f"UPDATE chatgpt_work_item_submit_receipts SET state='{NS}' WHERE attempt_id='a'")
     finally:
         c.stop()
