@@ -121,7 +121,7 @@ class HarvestPacingExecutorMixin:
                 if math.isfinite(retry_after_seconds):
                     cooldown_seconds = max(
                         cooldown_seconds,
-                        min(180.0, max(0.0, retry_after_seconds)),
+                        min(3600.0, max(0.0, retry_after_seconds)),
                     )
             except (TypeError, ValueError, OverflowError):
                 pass
