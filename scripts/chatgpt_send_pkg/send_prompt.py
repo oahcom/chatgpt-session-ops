@@ -273,21 +273,26 @@ def _send_prompt_impl(
             send_kwargs["return_after_submitted"] = True
         st, resp = api.send(conv_id, text, tail, req_token, proof, **send_kwargs)
         send_certainty = getattr(api, "last_send_certainty", None)
-        if st == 429 and send_certainty in (None, "UNKNOWN"):
-            send_certainty = "NOT_SUBMITTED"
-            api.last_send_certainty = "NOT_SUBMITTED"
-        elif send_certainty is None:
+        if send_certainty is None:
             send_certainty = (
                 "NOT_SUBMITTED"
                 if st in (400, 401, 403, 404, 413, 422, 429)
                 else "UNKNOWN"
             )
+            api.last_send_certainty = send_certainty
         if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
             raise RemoteSendOutcomeUnknown(
                 "ChatGPT conversation POST did not return an authoritative response "
                 "(status=%s); do not retry or rotate accounts" % st,
                 status=st,
             )
+        if st == 429 and send_certainty == "NOT_SUBMITTED":
+            api.last_failure_stage, api.last_failure_submitted, api.last_failure_status = getattr(api, "last_failure_stage", None) or "conversation_post", False, 429
+            ra = getattr(api, "last_failure_retry_after", None)
+            if not (isinstance(ra, (int, float)) and not isinstance(ra, bool) and math.isfinite(ra) and ra > 0):
+                try: fn = getattr(api, "_retry_after", None); ra = float(fn(COOLDOWN_429, resp)) if callable(fn) else None
+                except (AttributeError, TypeError, ValueError, OverflowError): ra = None
+                api.last_failure_retry_after = ra if ra and math.isfinite(ra) and ra > 0 else None
         if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
             pending_drain = getattr(api, "_pending_sse_drain", None)
             if pending_drain is not None:

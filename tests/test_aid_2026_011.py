@@ -308,7 +308,6 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        # HTTP 429 on conversation POST is a rate-limit rejection (not submitted).
         self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
@@ -527,85 +526,40 @@ class AID2026011Tests(unittest.TestCase):
             rate_limited = AmbiguousAPI()
             rate_limited.status = 429
             rate_limited.certainty = "UNKNOWN"
-            self.assertEqual(
+            with self.assertRaises(m.RemoteSendOutcomeUnknown) as raised:
                 m._send_prompt_impl(
                     rate_limited, None, prompt, new_chat=True, thinking=False
-                ),
-                (429, None, None),
-            )
-            self.assertEqual(rate_limited.last_send_certainty, "NOT_SUBMITTED")
-
-            rate_limited_none = AmbiguousAPI()
-            rate_limited_none.status = 429
-            rate_limited_none.certainty = None
-            self.assertEqual(
-                m._send_prompt_impl(
-                    rate_limited_none, None, prompt, new_chat=True, thinking=False
-                ),
-                (429, None, None),
-            )
-            self.assertEqual(rate_limited_none.last_send_certainty, "NOT_SUBMITTED")
-
-    def test_conversation_post_429_rotates_to_next_healthy_account_and_advances_cursor(self):
-        created = []
-
-        class Post429ThenSuccessAPI:
-            def __init__(self, account):
-                self.account = account
-                self.is_anon = False
-                self.last_status = 200
-                self.last_body = ""
-                self.last_send_certainty = None
-
-            def requirements(self):
-                return "token", "proof"
-
-            def send(self, *args, **kwargs):
-                if self.account == "acct1":
-                    self.last_status = 429
-                    self.last_body = '{"detail":"rate limited"}'
-                    # Simulate adapter leaving certainty as UNKNOWN on POST 429.
-                    self.last_send_certainty = "UNKNOWN"
-                    return 429, self.last_body
-                self.last_status = 200
-                self.last_send_certainty = "SUBMITTED"
-                return 200, "ok"
-
-        def make_api(account):
-            api = Post429ThenSuccessAPI(account)
-            created.append(api)
-            return api
-
-        def send_prompt(api, *_args, **_kwargs):
-            if api.account == "acct1":
-                return m._send_prompt_impl(
-                    api,
-                    None,
-                    "prompt.md",
-                    new_chat=True,
-                    thinking=False,
-                    text="task body",
                 )
-            return 200, None, m.ConvRef("conv-from-acct2")
+            self.assertEqual(raised.exception.status, 429)
 
-        with (
-            mock.patch.object(m, "ChatGPTAPI", side_effect=make_api),
-            mock.patch.object(m, "send_prompt", side_effect=send_prompt),
-            mock.patch("builtins.print"),
-        ):
-            result = {}
-            rc = m.create_chat_rotating("prompt.md", result_out=result)
+            rl_none = AmbiguousAPI()
+            rl_none.status, rl_none.certainty = 429, None
+            self.assertEqual(m._send_prompt_impl(rl_none, None, prompt, new_chat=True, thinking=False), (429, None, None))
+            self.assertEqual((rl_none.last_send_certainty, rl_none.last_failure_stage), ("NOT_SUBMITTED", "conversation_post"))
 
-        self.assertEqual(rc, 0)
-        self.assertEqual([api.account for api in created], ["acct1", "acct2"])
-        self.assertEqual(created[0].last_send_certainty, "NOT_SUBMITTED")
-        self.assertEqual(result["terminal_cause"], "SUCCESS")
-        self.assertEqual(result["account"], "acct2")
-        saved = self.read_rotation()
-        self.assertEqual(saved["unavailable"]["acct1"]["reason"], "HTTP 429 限速冷却")
-        self.assertEqual(saved["unavailable"]["acct1"]["ttl"], m.COOLDOWN_429)
-        self.assertEqual(saved["cursor"], 2)
-        self.assertEqual(saved["last"]["account"], "acct2")
+    def test_post_429_rotation_retry_after_and_oserror(self):
+        rc, created = m.ChatGPTAPI, []
+        class FA:
+            def __init__(self, account):
+                self.account, self.is_anon, self.last_status, self.last_body, self.last_headers, self.last_send_certainty = account, False, 200, "", {}, None
+            _rate_seconds_from, _retry_after = staticmethod(rc._rate_seconds_from), rc._retry_after
+            def requirements(self): return "t", "p"
+            def send(self, *a, **k):
+                if self.account == "acct1":
+                    self.last_status, self.last_body, self.last_send_certainty = 429, '{"detail":{"rate_limit":{"resets_in":75}}}', "NOT_SUBMITTED"
+                    return 429, self.last_body
+                self.last_status, self.last_send_certainty = 200, "SUBMITTED"; return 200, "ok"
+        mk = lambda account: created.append(FA(account)) or created[-1]
+        sp = lambda api, *a, **k: m._send_prompt_impl(api, None, "p.md", new_chat=True, thinking=False, text="b") if api.account == "acct1" else (200, None, m.ConvRef("c2"))
+        with mock.patch.object(m, "ChatGPTAPI", side_effect=mk), mock.patch.object(m, "send_prompt", side_effect=sp), mock.patch("builtins.print"):
+            res = {}
+            self.assertEqual(m.create_chat_rotating("p.md", result_out=res), 0)
+        s = self.read_rotation()
+        self.assertEqual(([a.account for a in created], created[0].last_failure_stage, created[0].last_failure_retry_after, res["account"], s["unavailable"]["acct1"]["ttl"], s["cursor"]), (["acct1", "acct2"], "conversation_post", 75.0, "acct2", 75, 2))
+        created.clear()
+        with mock.patch.object(m, "ChatGPTAPI", side_effect=mk), mock.patch.object(m, "send_prompt", side_effect=sp), mock.patch.object(m, "mutate_rotation", side_effect=OSError("disk")), mock.patch.object(m, "load_rotation", return_value={"cursor": 0, "created": {}, "failures": {}, "unavailable": {}}), mock.patch("builtins.print"):
+            er = {}; self.assertEqual(m.create_chat_rotating("p.md", result_out=er), 5)
+        self.assertEqual((er["terminal_cause"], [a.account for a in created], m.LAST_CREATE_FAILURE["stage"], m.LAST_CREATE_FAILURE["cooldown_seconds"]), ("COOLDOWN_PERSISTENCE_FAILED", ["acct1"], "conversation_post", 75))
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""
