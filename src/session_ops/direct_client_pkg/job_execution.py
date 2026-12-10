@@ -362,6 +362,7 @@ class JobExecutionMixin:
                         "gemini_bridge" if result.get("provider") == "gemini" else "upstream_cli",
                     )
                     result.setdefault("receipt_durable", True)
+                    result.setdefault("archive_durable", bool(archive_path))
                     if archive_path and not result.get("archive_path"):
                         result["archive_path"] = archive_path
                         result["archive_sha256"] = reply_sha

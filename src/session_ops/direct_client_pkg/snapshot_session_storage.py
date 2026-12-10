@@ -321,8 +321,15 @@ class SnapshotSessionStorageMixin:
         if not safe_id:
             return None, digest
         archive_dir = Path(runtime_dir) / "reply_archives"
+        created_dir = not archive_dir.exists()
         archive_dir.mkdir(parents=True, exist_ok=True)
         dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if created_dir:
+            parent_fd = os.open(str(archive_dir.parent), dir_flags)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
         dir_fd = os.open(str(archive_dir), dir_flags)
         try:
             st = os.fstat(dir_fd)
@@ -353,11 +360,13 @@ class SnapshotSessionStorageMixin:
                         with os.fdopen(efd, "rb") as efh:
                             efd = None
                             existing_digest = hashlib.sha256(efh.read()).hexdigest()
+                            os.fsync(efh.fileno())
                     finally:
                         if efd is not None:
                             os.close(efd)
                     if existing_digest != digest:
                         raise SessionOpsError("CONFLICT", f"immutable reply archive digest mismatch for job {safe_id}")
+                    os.fsync(dir_fd)
             finally:
                 if fd is not None:
                     os.close(fd)

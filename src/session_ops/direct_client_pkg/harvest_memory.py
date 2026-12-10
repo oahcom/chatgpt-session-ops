@@ -558,6 +558,7 @@ class HarvestMemoryMixin:
                         "reply_state": "captured",
                         "reply_source": "async_harvest",
                         "receipt_durable": True,
+                        "archive_durable": bool(archive_path),
                     }
                     if archive_path:
                         result["archive_path"] = archive_path

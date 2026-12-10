@@ -49,6 +49,7 @@ def test_durable_reply_archive_and_sync_receipt_fields(tmp_path):
         assert row["status"] == "succeeded"
         res = json.loads(row["result_json"])
         assert res["reply_state"] == "captured" and res["receipt_durable"] is True
+        assert res["archive_durable"] is True
         assert res["reply_source"] == "gemini_bridge" and res["response_chars"] == len(reply_text)
         assert res["reply_sha256"] == sha and res["archive_sha256"] == sha
         assert Path(res["archive_path"]).read_text(encoding="utf-8") == reply_text
@@ -91,12 +92,15 @@ def test_write_reply_archive_create_once_immutability_and_concurrent_writers(tmp
         with mock.patch("os.fsync", side_effect=_spy_fsync):
             path1, sha1 = c._write_reply_archive("cgj_immut_1", first_reply)
         assert path1 is not None
-        assert len(fsync_fds) >= 2  # file fd + parent dir_fd
+        assert len(fsync_fds) >= 3  # parent runtime_dir + file fd + archive dir_fd
         ino1 = Path(path1).stat().st_ino
 
-        path_dup, sha_dup = c._write_reply_archive("cgj_immut_1", first_reply)
+        dup_fsync_fds = []
+        with mock.patch("os.fsync", side_effect=lambda fd: (dup_fsync_fds.append(fd), real_fsync(fd))):
+            path_dup, sha_dup = c._write_reply_archive("cgj_immut_1", first_reply)
         assert path_dup == path1 and sha_dup == sha1
         assert Path(path1).stat().st_ino == ino1
+        assert len(dup_fsync_fds) >= 2  # existing file fd + archive dir_fd
 
         # 2. Conflicting rewrite with different content fails closed without mutating archive.
         with pytest.raises(SessionOpsError) as exc_info:
