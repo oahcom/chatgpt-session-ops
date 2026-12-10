@@ -23,10 +23,10 @@ _TOOL_JSON_KEYS: frozenset[str] = frozenset({
 })
 
 _JSX_TAG_RE = re.compile(
-    rf"</?(?:{'|'.join(DISPLAY_JSX_TAGS)})(?:\s+[^<>]*?)?\s*/?>", re.IGNORECASE
+    rf"</?(?:{'|'.join(DISPLAY_JSX_TAGS)})(?:\s[^<>]*|/?)>", re.IGNORECASE
 )
 _DISPLAY_BUTTON_PAIR_RE = re.compile(
-    r"<button\s+(?=[^<>]*(?:type=[\"\']primary[\"\']|variant=))[^<>]*>(.*?)</button\s*>",
+    r"<button\s(?=[^<>]*(?:type=[\"\']primary[\"\']|variant=))[^<>]*>(.*?)</button\s*>",
     re.IGNORECASE | re.DOTALL,
 )
 _OPEN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
@@ -111,7 +111,7 @@ def is_raw_tool_json_payload(text: str) -> bool:
             return False
         try:
             parsed, next_pos = decoder.raw_decode(stripped, pos)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             return False
         is_container, has_tool_keys = _is_tool_json_value(parsed)
         if not is_container:
@@ -175,7 +175,10 @@ def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, in
     ):
         return segment, 0
 
-    cleaned, button_pairs = _DISPLAY_BUTTON_PAIR_RE.subn(lambda match: match.group(1), segment)
+    if "</button" in segment.lower():
+        cleaned, button_pairs = _DISPLAY_BUTTON_PAIR_RE.subn(lambda match: match.group(1), segment)
+    else:
+        cleaned, button_pairs = segment, 0
     cleaned, count = _JSX_TAG_RE.subn("", cleaned)
     count += button_pairs * 2
     cleaned = _INLINE_SPACE_RE.sub(" ", cleaned)
@@ -231,15 +234,7 @@ def is_truncated_regression(candidate: str, previous_full: str | None) -> bool:
         return False
     if norm_prev.startswith(norm_cand) or norm_prev.endswith(norm_cand):
         return True
-
-    prev_lines, cand_lines = norm_prev.split("\n"), norm_cand.split("\n")
-    span = len(cand_lines)
-    if span <= len(prev_lines):
-        return any(
-            prev_lines[i : i + span] == cand_lines
-            for i in range(len(prev_lines) - span + 1)
-        )
-    return False
+    return f"\n{norm_cand}\n" in f"\n{norm_prev}\n"
 
 
 is_truncated_tail_regression = is_truncated_regression
