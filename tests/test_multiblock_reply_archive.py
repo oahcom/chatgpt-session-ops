@@ -203,8 +203,9 @@ def test_harvest_select_turn_messages_overcount_undercount_skew_and_fallbacks():
     got_c = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=0, submitted_raw=200.0)
     assert [x[1] for x in got_c] == ["B1", "B2"]
 
-    # (d) slight clock rollback within -5.0s margin preserves B1 & B2
-    got_d = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=206.0)
+    # (d) genuine clock drift (post empty, replies within -5.0s margin) preserves B1 & B2
+    skewed = [(100.0, "pong"), (203.0, "B1"), (205.0, "B2")]
+    got_d = m._select_turn_messages(skewed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=206.0)
     assert [x[1] for x in got_d] == ["B1", "B2"]
 
     # (e) missing submitted_raw safely falls back to base_asst_count slice
@@ -224,3 +225,21 @@ def test_harvest_select_turn_messages_overcount_undercount_skew_and_fallbacks():
     iso_timed = [("2026-12-10T10:00:00Z", "old"), ("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]
     got_iso = m._select_turn_messages(iso_timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw="2026-12-10T10:05:00Z")
     assert [x[1] for x in got_iso] == ["a", "b"]
+
+
+def test_harvest_select_turn_messages_post_excludes_prior_turn_within_5s_window():
+    from scripts import chatgpt_send as cs
+    from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
+
+    m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
+    m._cli = SimpleNamespace(parse_utc_epoch=cs.parse_utc_epoch)
+    timed_msgs = [(198.0, "prior_turn"), (205.0, "curr_part_1"), (210.0, "curr_part_2")]
+    got = m._select_turn_messages(
+        timed_msgs,
+        is_session_create=False,
+        count_matched=True,
+        base_asst_count=0,
+        submitted_raw=200.0,
+    )
+    assert [x[0] for x in got] == [205.0, 210.0]
+    assert [x[1] for x in got] == ["curr_part_1", "curr_part_2"]

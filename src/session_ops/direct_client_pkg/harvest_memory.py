@@ -285,8 +285,10 @@ class HarvestMemoryMixin:
         sub_ep = self._cli.parse_utc_epoch(submitted_raw) if submitted_raw else None
         post = [
             m for m in timed_msgs
-            if sub_ep is not None and (ep := self._cli.parse_utc_epoch(m[0])) is not None and ep > sub_ep
+            if sub_ep is not None and (ep := self._cli.parse_utc_epoch(m[0])) is not None and ep >= sub_ep
         ]
+        if post:
+            return post
         if count_matched and base_asst_count is not None:
             sliced = timed_msgs[max(0, int(base_asst_count)):]
             fresh = (
@@ -294,10 +296,8 @@ class HarvestMemoryMixin:
                 if sub_ep is not None
                 else sliced
             )
-            if len(post) > len(fresh):
-                return post
-            return fresh or post or timed_msgs[-1:]
-        return post or timed_msgs[-1:]
+            return fresh or timed_msgs[-1:]
+        return timed_msgs[-1:]
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
