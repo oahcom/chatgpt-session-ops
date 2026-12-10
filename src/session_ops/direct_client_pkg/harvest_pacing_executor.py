@@ -393,7 +393,9 @@ class HarvestPacingExecutorMixin:
                         db_until = parsed.timestamp()
                         if db_until > mem_until:
                             with self._harvest_rate_limit_lock:
-                                self._submit_account_cooldowns[account] = db_until
+                                cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+                                mem_until = max(cur, db_until)
+                                self._submit_account_cooldowns[account] = mem_until
                         return max(mem_until, db_until)
             except Exception as exc:
                 if "no such table" not in str(exc).lower():

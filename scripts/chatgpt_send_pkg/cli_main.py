@@ -472,13 +472,17 @@ def _main_impl():
                         # rotation quarantine as the fail-closed fallback.
                         def mark(s):
                             mark_unavailable(s, rotation_account, "HTTP 429 submit cooldown persistence failed", COOLDOWN_429)
-                        mutate_rotation(mark)
+                        updated = mutate_rotation(mark)
+                        if not (isinstance(updated, dict) and (updated.get("unavailable") or {}).get(rotation_account)):
+                            print("WARN: %s fallback quarantine failed" % rotation_account, flush=True)
                 else:
                     # Without a configured direct-client DB, preserve the
                     # standalone CLI's existing fail-closed rotation record.
                     def mark(s):
                         mark_unavailable(s, rotation_account, "HTTP 429 限速冷却", COOLDOWN_429)
-                    mutate_rotation(mark)
+                    updated = mutate_rotation(mark)
+                    if not (isinstance(updated, dict) and (updated.get("unavailable") or {}).get(rotation_account)):
+                        print("WARN: %s quarantine failed" % rotation_account, flush=True)
                 return 1
             return _send_exit_code(status, conv)
         # 默认：动态发现有效 acctN 均分轮转；WorkItem 调用禁用匿名兜底
