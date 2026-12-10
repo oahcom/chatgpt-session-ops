@@ -207,16 +207,19 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(dual_messages[1]["display_text"], "OK Repository is clean.")
 
     def test_adversarial_redos_recursion_and_large_truncation_perf(self) -> None:
-        # P0: _JSX_TAG_RE ReDoS and P1-2: _DISPLAY_BUTTON_PAIR_RE quadratic backtracking
-        for payload in (
-            "<box" + " " * 10000,
-            '<button type="primary">' * 2000,
-            "<button" + " " * 2000 + 'type="primary"',
+        # P0/P1: O(N) guards for JSX tags, display buttons, and inline backtick spans
+        for payload, expected_count in (
+            ("<box" + " " * 10000, 0),
+            ('<button type="primary">' * 2000, 0),
+            ("<button" + " " * 2000 + 'type="primary"', 0),
+            ('<button type="primary">' * 2000 + "</button", 0),
+            ('<button type="primary">ok</button>' + '<button type="primary">' * 2000, 2),
+            (" ".join("`" * i + "x" for i in range(1, 200)), 0),
         ):
             t0 = time.perf_counter()
             cleaned, count = strip_display_jsx_tags(payload)
             self.assertLess(time.perf_counter() - t0, 0.5)
-            self.assertEqual(count, 0)
+            self.assertEqual(count, expected_count)
             self.assertTrue(cleaned)
 
         # P1-1: deep nested JSON must not raise RecursionError
