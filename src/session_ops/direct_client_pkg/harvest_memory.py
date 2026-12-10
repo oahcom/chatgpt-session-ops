@@ -547,7 +547,19 @@ class HarvestMemoryMixin:
                         count_matched = False
                         time_matched = False
                 if complete and timed_msgs and (count_matched or time_matched):
-                    reply = timed_msgs[-1][1]
+                    if count_matched and base_asst_count is not None:
+                        turn_msgs = timed_msgs[max(0, int(base_asst_count)):]
+                    elif is_session_create:
+                        turn_msgs = timed_msgs
+                    elif submitted_raw:
+                        sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+                        turn_msgs = [
+                            m for m in timed_msgs
+                            if sub_ep is None or (self._cli.parse_utc_epoch(m[0]) or 0.0) > sub_ep
+                        ] or timed_msgs[-1:]
+                    else:
+                        turn_msgs = timed_msgs[-1:]
+                    reply = "\n\n".join(m[1] for m in turn_msgs if m[1]) or timed_msgs[-1][1]
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
                     result = {
                         "conversation_id": conversation_id,

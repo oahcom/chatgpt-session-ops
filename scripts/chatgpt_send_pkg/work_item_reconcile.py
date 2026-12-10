@@ -103,6 +103,45 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             os.close(archive_fd)
         if directory_fd is not None:
             os.close(directory_fd)
+def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply):
+    """Join all completed user-facing assistant blocks in the user_message_id turn."""
+    if not isinstance(mapping, dict):
+        return fallback_reply
+    ordered = []
+    for order, node in enumerate(mapping.values()):
+        msg = node.get("message") if isinstance(node, dict) else None
+        role = msg.get("author", {}).get("role") if isinstance(msg, dict) and isinstance(msg.get("author"), dict) else None
+        if role not in ("user", "assistant"):
+            continue
+        ok, ct = _as_ctime(msg.get("create_time"))
+        if not ok:
+            return fallback_reply
+        ordered.append((ct, order, role, msg))
+    ordered.sort(key=lambda item: (item[0], item[1]))
+    start_idx = next((i for i, (_, _, r, m) in enumerate(ordered) if r == "user" and m.get("id") == user_message_id), None)
+    if start_idx is None:
+        return fallback_reply
+    blocks = []
+    for _, _, role, msg in ordered[start_idx + 1:]:
+        if role == "user":
+            break
+        if ("status" in msg and msg.get("status") != "finished_successfully") or ("end_turn" in msg and msg.get("end_turn") is not True):
+            continue
+        if msg.get("recipient") not in (None, "all"):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, dict) or content.get("content_type") in ("thoughts", "reasoning_recap"):
+            continue
+        parts = content.get("parts")
+        if parts is None:
+            parts = [content["text"]] if content.get("content_type") in ("code", "text") and isinstance(content.get("text"), str) else []
+        if not isinstance(parts, list):
+            continue
+        texts, structured, malformed = _split_parts(parts)
+        txt = "" if (malformed or structured) else _assistant_text(texts)
+        if txt:
+            blocks.append(txt)
+    return "\n\n".join(blocks) if blocks else fallback_reply
 def _verify_work_item_mapping(
     raw_body, user_message_id, prompt_text, assistant_digest, reply, expected_conversation_id
 ):
@@ -568,7 +607,8 @@ def reconcile_session_create(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
             )
-        matches.append((candidate_id, reply))
+        full_reply = _collect_turn_assistant_reply(mapping, user_message_id, reply)
+        matches.append((candidate_id, full_reply, assistant_message_id))
         if len(matches) > 1:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create message identity appears in multiple conversations", True, status=200
@@ -577,7 +617,7 @@ def reconcile_session_create(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True, status=200
         )
-    matched_conversation_id, matched_reply = matches[0]
+    matched_conversation_id, matched_reply, matched_assistant_id = matches[0]
     api._last_reply_text = matched_reply
     prompt_label = os.path.basename(os.fspath(prompt_file))
     archive_path = api.save_reply(matched_conversation_id, prompt_label, matched_reply, archive_key=archive_key) if archive_key is not None else api.save_reply(matched_conversation_id, prompt_label, matched_reply)
@@ -591,6 +631,8 @@ def reconcile_session_create(
     return {
         "conversation_id": matched_conversation_id, "account": account,
         "reply_state": "captured", "receipt_durable": True,
+        "reply": matched_reply,
+        "assistant_message_id": matched_assistant_id,
         **archive,
     }
 def reconcile_work_item_submit(
@@ -702,14 +744,16 @@ def reconcile_work_item_submit(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem reconciliation", True
             )
+        full_reply = _collect_turn_assistant_reply(mapping_nodes, user_message_id, reply)
+        full_reply_sha256 = hashlib.sha256(full_reply.encode("utf-8")).hexdigest()
         prompt_label = os.path.basename(os.fspath(prompt_file))
-        archive_path = api.save_reply(conv_id, prompt_label, reply)
+        archive_path = api.save_reply(conv_id, prompt_label, full_reply)
         if not archive_path:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "verified reply could not be archived during reconciliation", True
             )
         archive = _read_work_item_reply_archive(
-            api, archive_path, conv_id, prompt_label, reply
+            api, archive_path, conv_id, prompt_label, full_reply
         )
     except WorkItemSubmitEvidenceError:
         raise
@@ -718,7 +762,7 @@ def reconcile_work_item_submit(
             "OUTCOME_UNKNOWN", "accepted WorkItem reconciliation failed: %s" % exc, True
         ) from exc
 
-    api._last_reply_text = reply
+    api._last_reply_text = full_reply
     return {
         "evidence_version": 1,
         "attempt_operation": "work_item.submit.v1",
@@ -737,8 +781,8 @@ def reconcile_work_item_submit(
         "reply_state": "captured",
         "prompt_chars": len(prompt_text),
         "prompt_sha256": hashlib.sha256(prompt_text.encode("utf-8")).hexdigest(),
-        "reply_chars": len(reply),
-        "reply_sha256": reply_sha256,
+        "reply_chars": len(full_reply),
+        "reply_sha256": full_reply_sha256,
         "mapping_sha256": hashlib.sha256(_as_text(mapping_body).encode("utf-8")).hexdigest(),
         **archive,
     }

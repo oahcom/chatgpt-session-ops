@@ -194,7 +194,7 @@ def _scan_sse(raw_text):
     角色属正常多模态内容，不算坏事件；assistant 角色的结构化 part 意味着
     「抽出来的文本只是投影」，按不完整处理。
     """
-    last = ""
+    blocks = []
     bad = 0
     saw_done = False
     for line in _as_text(raw_text).splitlines():
@@ -249,8 +249,30 @@ def _scan_sse(raw_text):
             bad += 1                   # F-19：assistant 回复含非文本内容 → 文本是投影
             continue
         txt = "".join(texts)
+        if role == "user":
+            blocks.clear()
+            continue
         if role == "assistant" and txt.strip():
-            last = txt
+            recipient = msg.get("recipient")
+            if recipient is not None and recipient != "all":
+                continue
+            ctype = content.get("content_type") if isinstance(content, dict) else None
+            if ctype in ("thoughts", "reasoning_recap"):
+                continue
+            mid = msg.get("id")
+            if isinstance(mid, str) and mid:
+                for idx, (existing_id, _) in enumerate(blocks):
+                    if existing_id == mid:
+                        blocks[idx] = (mid, txt)
+                        break
+                else:
+                    blocks.append((mid, txt))
+            else:
+                if blocks and blocks[-1][0] is None:
+                    blocks[-1] = (None, txt)
+                else:
+                    blocks.append((None, txt))
+    last = "\n\n".join(t for _, t in blocks) if blocks else ""
     detail = "坏事件 %d 个、%s" % (bad, "见到 [DONE]" if saw_done else "未见 [DONE]")
     return last, (bad == 0 and saw_done), detail
 def _sse_conv_ids(raw_text):
