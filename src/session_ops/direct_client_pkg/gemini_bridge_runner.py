@@ -3,7 +3,7 @@ import hashlib,json,logging,os,re,time,uuid
 from urllib import error as uerr,parse as uparse,request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
-_FB=tuple(f"http://127.0.0.1:339{x}" for x in "219")
+_FB=tuple(f"http://127.0.0.1:339{x}" for x in "2139")
 _LOG,_RE=logging.getLogger("so-mcp"),re.compile(r"/app/([A-Za-z0-9_-]+)")
 _DU,_OU,_T,_CR,_J,_C,_W="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?"
 _PRE=("[TAB_NOT_FOUND]","[SEND_BUTTON_NOT_READY]","[EXTENSION_DISCONNECTED]")
