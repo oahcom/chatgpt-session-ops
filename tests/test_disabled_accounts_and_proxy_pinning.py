@@ -79,8 +79,25 @@ def test_env_disabled_accounts_excluded_from_rotation_and_proxy_pool(monkeypatch
 
 def test_env_disabled_accounts_fail_closed_on_malformed_entry(monkeypatch):
     monkeypatch.setenv("SO_MCP_DISABLED_ACCOUNTS", "acct2,invalid_acct")
-    with pytest.raises(ValueError, match="invalid account identity"):
+    with pytest.raises(ValueError, match="invalid account identity") as exc_info:
         cli._env_disabled_accounts()
+    assert "invalid_acct" not in str(exc_info.value)
+
+
+def test_resolve_proxy_info_fails_closed_on_malformed_disabled_accounts(monkeypatch, tmp_path):
+    _write_fake_creds(str(tmp_path), ["acct2", "acct5"])
+    rot_file = tmp_path / "account-rotation.json"
+    rot_file.write_text(json.dumps({"order": ["acct2", "acct5"], "cursor": 0}), encoding="utf-8")
+    monkeypatch.setattr(cli, "AUTH_BASE", str(tmp_path))
+    monkeypatch.setattr(cli, "BASE", str(tmp_path))
+    monkeypatch.setattr(cli, "ROTATION_FILE", str(rot_file))
+    monkeypatch.setattr(cli, "ROTATION_PRIMARY", None)
+    monkeypatch.setenv("SO_MCP_DISABLED_ACCOUNTS", "acct2,secret_bad_token")
+    monkeypatch.setenv("CHATGPT_PROXY_PORT_POOL", "http://127.0.0.1:7901-7916")
+    cli._invalidate_proxy_cache()
+    with pytest.raises(ValueError, match="invalid account identity") as exc_info:
+        cli.resolve_proxy_info(account="acct5")
+    assert "secret_bad_token" not in str(exc_info.value)
 
 
 def test_env_disabled_account_rejected_by_validate_and_send(monkeypatch, tmp_path):
