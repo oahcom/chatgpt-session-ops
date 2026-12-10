@@ -263,9 +263,7 @@ class HarvestPacingExecutorMixin:
                         effective_cooldown
                     )
 
-        # _persist_account_cooldown() intentionally absorbs SQLite errors and
-        # has a None return contract. Verify the durable row rather than
-        # interpreting that return value as a persistence result.
+        # Verify durable row since _persist_account_cooldown() absorbs errors.
         self._persist_account_cooldown(account, effective_cooldown)
         persisted = False
         try:
@@ -284,11 +282,7 @@ class HarvestPacingExecutorMixin:
         except Exception:
             persisted = False
         if not persisted and callable(getattr(self, "_quarantine_account", None)):
-            self._quarantine_account(
-                account,
-                "harvest 429 cooldown persistence failed",
-                cooldown_seconds=cooldown_seconds,
-            )
+            self._quarantine_account(account, "harvest 429 cooldown persistence failed", cooldown_seconds=cooldown_seconds)
         if return_persisted:
             return effective_cooldown, cooldown_seconds, persisted
         return effective_cooldown, cooldown_seconds
@@ -347,33 +341,24 @@ class HarvestPacingExecutorMixin:
         self._ensure_harvest_rate_limit_state()
         with self._harvest_rate_limit_lock:
             prev = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
-            if cooldown_until > prev:
-                self._submit_account_cooldowns[account] = float(cooldown_until)
+            effective_until = max(prev, float(cooldown_until))
+            self._submit_account_cooldowns[account] = effective_until
         if not account or not hasattr(self, "_connect"):
             return False
         try:
             with self._db_lock, self._connect() as conn:
                 conn.execute(
-                    """INSERT INTO chatgpt_submit_account_cooldowns(
-                           account, cooldown_until, updated_at
-                       ) VALUES(?, ?, ?)
-                       ON CONFLICT(account) DO UPDATE SET
-                           cooldown_until=CASE
-                               WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL
-                                 OR chatgpt_submit_account_cooldowns.cooldown_until < excluded.cooldown_until
-                               THEN excluded.cooldown_until
-                               ELSE chatgpt_submit_account_cooldowns.cooldown_until
-                           END,
-                           updated_at=excluded.updated_at""",
-                    (account, self._format_harvest_after(cooldown_until), _now()),
+                    "INSERT INTO chatgpt_submit_account_cooldowns(account,cooldown_until,updated_at) VALUES(?,?,?) "
+                    "ON CONFLICT(account) DO UPDATE SET cooldown_until=CASE "
+                    "WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL "
+                    "OR chatgpt_submit_account_cooldowns.cooldown_until<excluded.cooldown_until "
+                    "THEN excluded.cooldown_until ELSE chatgpt_submit_account_cooldowns.cooldown_until END,"
+                    "updated_at=excluded.updated_at",
+                    (account, self._format_harvest_after(effective_until), _now()),
                 )
             return True
         except Exception:
-            logger.warning(
-                "chatgpt_submit_cooldown_persist_failed account=%s",
-                account,
-                exc_info=True,
-            )
+            logger.warning("chatgpt_submit_cooldown_persist_failed account=%s", account, exc_info=True)
             return False
 
     def _get_submit_cooldown_until(self, account: str) -> float:
@@ -396,15 +381,10 @@ class HarvestPacingExecutorMixin:
                                 self._submit_account_cooldowns[account] = mem_until
                         return mem_until
             except Exception as exc:
-                if "no such table" not in str(exc).lower():
-                    logger.warning(
-                        "chatgpt_submit_cooldown_read_failed account=%s exc=%s",
-                        account,
-                        type(exc).__name__,
-                    )
-                    with self._harvest_rate_limit_lock:
-                        cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
-                    return max(cur, time.time() + 5.0)
+                logger.warning("chatgpt_submit_cooldown_read_failed account=%s exc=%s", account, type(exc).__name__)
+                with self._harvest_rate_limit_lock:
+                    cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+                return max(cur, time.time() + 5.0)
         with self._harvest_rate_limit_lock:
             return float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
 

@@ -18,35 +18,25 @@ def _persist_cli_submit_cooldown(store, account, cooldown_seconds):
             else sqlite3.connect(os.fspath(store))
         )
         try:
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns (
-                    account TEXT PRIMARY KEY,
-                    cooldown_until TEXT,
-                    updated_at TEXT NOT NULL
-                )
-            """)
-            conn.execute("""
-                INSERT INTO chatgpt_submit_account_cooldowns(
-                    account, cooldown_until, updated_at
-                ) VALUES(?, ?, ?)
-                ON CONFLICT(account) DO UPDATE SET
-                    cooldown_until=CASE
-                        WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL
-                          OR chatgpt_submit_account_cooldowns.cooldown_until < excluded.cooldown_until
-                        THEN excluded.cooldown_until
-                        ELSE chatgpt_submit_account_cooldowns.cooldown_until
-                    END,
-                    updated_at=excluded.updated_at
-            """, (account, deadline, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns("
+                "account TEXT PRIMARY KEY,cooldown_until TEXT,updated_at TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_submit_account_cooldowns(account,cooldown_until,updated_at) VALUES(?,?,?) "
+                "ON CONFLICT(account) DO UPDATE SET cooldown_until=CASE "
+                "WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL "
+                "OR chatgpt_submit_account_cooldowns.cooldown_until<excluded.cooldown_until "
+                "THEN excluded.cooldown_until ELSE chatgpt_submit_account_cooldowns.cooldown_until END,"
+                "updated_at=excluded.updated_at",
+                (account, deadline, time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+            )
             conn.commit()
         finally:
             conn.close()
         return True
     except Exception as exc:
-        print(
-            "CRITICAL: explicit CLI HTTP 429 submit cooldown persistence failed: %s" % type(exc).__name__,
-            file=sys.stderr, flush=True,
-        )
+        print("CRITICAL: CLI 429 submit cooldown persist failed: %s" % type(exc).__name__, file=sys.stderr, flush=True)
         return False
 
 
@@ -465,24 +455,15 @@ def _main_impl():
                     cli_database if cli_database and cli_database != ":memory:" else None
                 )
                 if cooldown_store is not None:
-                    if not _persist_cli_submit_cooldown(
+                    _persist_cli_submit_cooldown(
                         cooldown_store, rotation_account, COOLDOWN_429
-                    ):
-                        # Durable submit state failed: retain the legacy
-                        # rotation quarantine as the fail-closed fallback.
-                        def mark(s):
-                            mark_unavailable(s, rotation_account, "HTTP 429 submit cooldown persistence failed", COOLDOWN_429)
-                        updated = mutate_rotation(mark)
-                        if not (isinstance(updated, dict) and (updated.get("unavailable") or {}).get(rotation_account)):
-                            print("WARN: %s fallback quarantine failed" % rotation_account, flush=True)
-                else:
-                    # Without a configured direct-client DB, preserve the
-                    # standalone CLI's existing fail-closed rotation record.
-                    def mark(s):
-                        mark_unavailable(s, rotation_account, "HTTP 429 限速冷却", COOLDOWN_429)
-                    updated = mutate_rotation(mark)
-                    if not (isinstance(updated, dict) and (updated.get("unavailable") or {}).get(rotation_account)):
-                        print("WARN: %s quarantine failed" % rotation_account, flush=True)
+                    )
+                # Keep rotation quarantine until submit-cooldown consumers land.
+                def mark(s):
+                    mark_unavailable(s, rotation_account, "HTTP 429 限速冷却", COOLDOWN_429)
+                updated = mutate_rotation(mark)
+                if not (isinstance(updated, dict) and (updated.get("unavailable") or {}).get(rotation_account)):
+                    print("WARN: %s quarantine failed" % rotation_account, flush=True)
                 return 1
             return _send_exit_code(status, conv)
         # 默认：动态发现有效 acctN 均分轮转；WorkItem 调用禁用匿名兜底
