@@ -70,11 +70,12 @@ class T(unittest.TestCase):
   with tf.TemporaryDirectory() as td:
    cl=_cli(Path(td))
    try:
-    ik=uu();jid=_ec(cl,"hi",ik)[JI]
-    with pg("check_gemini_bridge_health",return_value={BU:U2}),pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
-     xj(cl,jid)
-    assert mh.call_count==1
-    x=_j(cl,jid)
-    assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
-    assert _ec(cl,"hi",ik)[ST]=="failed"
+    with pg("check_gemini_bridge_health",return_value={BU:U2}):
+     ik=uu();jid=_ec(cl,"hi",ik)[JI]
+     with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):
+      xj(cl,jid)
+     assert mh.call_count==1
+     x=_j(cl,jid)
+     assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,jid,CR)==OU
+     assert _ec(cl,"hi",ik)[ST]=="failed"
    finally:cl.stop()
