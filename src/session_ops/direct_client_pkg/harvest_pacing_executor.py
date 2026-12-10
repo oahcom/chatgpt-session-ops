@@ -391,10 +391,10 @@ class HarvestPacingExecutorMixin:
                     parsed = self._parse_iso_utc(row["cooldown_until"])
                     if parsed is not None:
                         db_until = parsed.timestamp()
-                        if db_until > mem_until:
-                            with self._harvest_rate_limit_lock:
-                                cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
-                                mem_until = max(cur, db_until)
+                        with self._harvest_rate_limit_lock:
+                            cur = float(self._submit_account_cooldowns.get(account, 0.0) or 0.0)
+                            mem_until = max(cur, db_until)
+                            if mem_until > cur:
                                 self._submit_account_cooldowns[account] = mem_until
                         return max(mem_until, db_until)
             except Exception as exc:
