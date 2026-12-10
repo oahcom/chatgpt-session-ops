@@ -64,25 +64,23 @@ class OperationRunnerMixin:
                 cur = parent
             return None
 
-        has_parent_links = False
-        user_count = 0
-        raw_blocks: list[tuple[float, str, bool, str | None]] = []
+        active_depth: dict[str, int] = {}
+        cur_active = data.get("current_node") if isinstance(data, dict) else None
+        while isinstance(cur_active, str) and cur_active not in active_depth:
+            anode = mapping.get(cur_active)
+            if not isinstance(anode, dict):
+                break
+            active_depth[cur_active] = len(active_depth)
+            cur_active = anode.get("parent")
+
+        visible: dict[str, tuple[float, str, bool]] = {}
+        by_user: dict[str, list[str]] = {}
         for nid, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            if isinstance(node.get("parent"), str):
-                has_parent_links = True
-            msg = node.get("message")
+            msg = node.get("message") if isinstance(node, dict) else None
             if not isinstance(msg, dict):
                 continue
             author = msg.get("author")
-            if not isinstance(author, dict):
-                continue
-            role = author.get("role")
-            if role == "user":
-                user_count += 1
-                continue
-            if role != "assistant":
+            if not isinstance(author, dict) or author.get("role") != "assistant":
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
                 continue
@@ -90,47 +88,43 @@ class OperationRunnerMixin:
             if recipient is not None and recipient != "all":
                 continue
             content = msg.get("content")
-            if not isinstance(content, dict):
-                continue
-            ctype = content.get("content_type")
-            if ctype in ("thoughts", "reasoning_recap"):
+            if not isinstance(content, dict) or content.get("content_type") in ("thoughts", "reasoning_recap"):
                 continue
             parts = content.get("parts")
             if parts is None:
-                if ctype in ("code", "text") and isinstance(content.get("text"), str):
-                    parts = [content["text"]]
-                else:
-                    parts = []
+                ctype = content.get("content_type")
+                parts = [content["text"]] if ctype in ("code", "text") and isinstance(content.get("text"), str) else []
             elif not isinstance(parts, list):
                 continue
             texts, structured, malformed = self._cli._split_parts(parts)
             if malformed or structured:
                 continue
             text = self._cli._assistant_text(texts)
-            if not text:
+            uid = _nearest_user_ancestor(nid) if text else None
+            if not text or uid is None:
                 continue
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
             end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
-            raw_blocks.append((ctime, text, end_turn_ok, _nearest_user_ancestor(nid)))
+            visible[nid] = (ctime, text, end_turn_ok)
+            by_user.setdefault(uid, []).append(nid)
         completed: list[tuple[float, str]] = []
-        by_user: dict[str, list[tuple[float, str, bool]]] = {}
-        unlinked: list[tuple[float, str, bool]] = []
-        for ct, txt, et_ok, uid in raw_blocks:
-            if uid is not None:
-                by_user.setdefault(uid, []).append((ct, txt, et_ok))
-            else:
-                unlinked.append((ct, txt, et_ok))
-        for grp in by_user.values():
-            grp.sort(key=lambda item: item[0])
-            if grp[-1][2]:
-                completed.extend((ct, txt) for ct, txt, _ in grp)
-        if unlinked:
-            unlinked.sort(key=lambda item: item[0])
-            if not has_parent_links and user_count <= 1:
-                if unlinked[-1][2]:
-                    completed.extend((ct, txt) for ct, txt, _ in unlinked)
-            else:
-                completed.extend((ct, txt) for ct, txt, et_ok in unlinked if et_ok)
+        for uid, nids in by_user.items():
+            in_active = [n for n in nids if n in active_depth]
+            terms = [n for n in (in_active or nids) if visible[n][2]]
+            if not terms:
+                continue
+            term_nid = min(terms, key=lambda n: active_depth[n]) if in_active else max(terms, key=lambda n: visible[n][0])
+            chain: list[tuple[float, str]] = []
+            cur, seen = term_nid, set()
+            while isinstance(cur, str) and cur != uid and cur not in seen:
+                seen.add(cur)
+                if cur in visible:
+                    chain.append((visible[cur][0], visible[cur][1]))
+                cnode = mapping.get(cur)
+                cur = cnode.get("parent") if isinstance(cnode, dict) else None
+            if cur == uid:
+                chain.reverse()
+                completed.extend(chain)
         completed.sort(key=lambda item: item[0])
         return completed, bool(complete)
 

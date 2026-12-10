@@ -337,25 +337,23 @@ class HarvestMemoryMixin:
                 cur = parent
             return None
 
-        has_parent_links = False
-        user_count = 0
-        extracted: list[tuple[float, str, str | None]] = []
+        active_depth: dict[str, int] = {}
+        cur_active = data.get("current_node") if isinstance(data, dict) else None
+        while isinstance(cur_active, str) and cur_active not in active_depth:
+            anode = mapping.get(cur_active)
+            if not isinstance(anode, dict):
+                break
+            active_depth[cur_active] = len(active_depth)
+            cur_active = anode.get("parent")
+
+        visible: dict[str, tuple[float, str, bool, str]] = {}
+        extracted: list[tuple[float, str, str, str]] = []
         for nid, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            if isinstance(node.get("parent"), str):
-                has_parent_links = True
-            msg = node.get("message")
+            msg = node.get("message") if isinstance(node, dict) else None
             if not isinstance(msg, dict):
                 continue
             author = msg.get("author")
-            if not isinstance(author, dict):
-                continue
-            role = author.get("role")
-            if role == "user":
-                user_count += 1
-                continue
-            if role != "assistant":
+            if not isinstance(author, dict) or author.get("role") != "assistant":
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
                 continue
@@ -375,45 +373,57 @@ class HarvestMemoryMixin:
             if malformed or structured:
                 continue
             text = self._cli._assistant_text(texts)
-            if not text:
+            uid = _nearest_user_ancestor(nid) if text else None
+            if not text or uid is None:
                 continue
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
-            extracted.append((ctime, text, _nearest_user_ancestor(nid)))
+            end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
+            visible[nid] = (ctime, text, end_turn_ok, uid)
+            extracted.append((ctime, text, nid, uid))
         if not extracted:
             return []
         extracted.sort(key=lambda item: item[0])
 
         full_msgs = all_timed_msgs if all_timed_msgs is not None else candidates
-        aligned: list[tuple[Any, bool, str | None]] = []
+        aligned: list[tuple[Any, bool, str | None, str | None]] = []
         pos = 0
         for m in full_msgs:
             m_ep = self._cli.parse_utc_epoch(m[0])
             m_txt = m[1]
-            found = False
-            matched_uid = None
+            found, matched_nid, matched_uid = False, None, None
             for j in range(pos, len(extracted)):
-                e_ct, e_txt, e_uid = extracted[j]
+                e_ct, e_txt, e_nid, e_uid = extracted[j]
                 if e_txt == m_txt and (m_ep is None or abs(e_ct - m_ep) < 1e-6):
-                    matched_uid = e_uid
+                    matched_nid, matched_uid = e_nid, e_uid
                     pos = j + 1
                     found = True
                     break
-            aligned.append((m, found, matched_uid))
+            aligned.append((m, found, matched_nid, matched_uid))
 
         anchor = candidates[0]
-        anchor_idx = next((i for i, (m, _, _) in enumerate(aligned) if m is anchor), None)
+        anchor_idx = next((i for i, (m, _, _, _) in enumerate(aligned) if m is anchor), None)
         if anchor_idx is None:
-            anchor_idx = next((i for i, (m, _, _) in enumerate(aligned) if m == anchor), None)
+            anchor_idx = next((i for i, (m, _, _, _) in enumerate(aligned) if m == anchor), None)
         if anchor_idx is None:
             return []
-        _, anchor_found, target_uid = aligned[anchor_idx]
-        if not anchor_found:
+        _, anchor_found, _anchor_nid, target_uid = aligned[anchor_idx]
+        if not anchor_found or target_uid is None:
             return []
-        if target_uid is not None:
-            return [m for m, ok, uid in aligned if ok and uid == target_uid]
-        if not has_parent_links and user_count <= 1:
-            return candidates
-        return []
+        nids = [nid for nid, (_, _, _, uid) in visible.items() if uid == target_uid]
+        in_active = [n for n in nids if n in active_depth]
+        terms = [n for n in (in_active or nids) if visible[n][2]]
+        if not terms:
+            return []
+        term_nid = min(terms, key=lambda n: active_depth[n]) if in_active else max(terms, key=lambda n: visible[n][0])
+        lineage: set[str] = set()
+        cur = term_nid
+        while isinstance(cur, str) and cur != target_uid and cur not in lineage:
+            lineage.add(cur)
+            cnode = mapping.get(cur)
+            cur = cnode.get("parent") if isinstance(cnode, dict) else None
+        if cur != target_uid:
+            return []
+        return [m for m, ok, nid, _uid in aligned if ok and nid in lineage]
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]

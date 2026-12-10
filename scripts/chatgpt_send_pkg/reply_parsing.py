@@ -260,21 +260,27 @@ def _scan_sse(raw_text):
             if ctype in ("thoughts", "reasoning_recap"):
                 continue
             mid = msg.get("id")
+            end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
             if isinstance(mid, str) and mid:
-                for idx, (existing_id, _) in enumerate(blocks):
+                for idx, (existing_id, _, _) in enumerate(blocks):
                     if existing_id == mid:
-                        blocks[idx] = (mid, txt)
+                        blocks[idx] = (mid, txt, end_turn_ok)
                         break
                 else:
-                    blocks.append((mid, txt))
+                    blocks.append((mid, txt, end_turn_ok))
             else:
                 if blocks and blocks[-1][0] is None:
-                    blocks[-1] = (None, txt)
+                    blocks[-1] = (None, txt, end_turn_ok)
                 else:
-                    blocks.append((None, txt))
-    last = "\n\n".join(t for _, t in blocks) if blocks else ""
-    detail = "坏事件 %d 个、%s" % (bad, "见到 [DONE]" if saw_done else "未见 [DONE]")
-    return last, (bad == 0 and saw_done), detail
+                    blocks.append((None, txt, end_turn_ok))
+    last = "\n\n".join(t for _, t, _ in blocks) if blocks else ""
+    end_turn_complete = not blocks or blocks[-1][2]
+    detail = "坏事件 %d 个、%s%s" % (
+        bad,
+        "见到 [DONE]" if saw_done else "未见 [DONE]",
+        "" if end_turn_complete else "、末段未 end_turn",
+    )
+    return last, (bad == 0 and saw_done and end_turn_complete), detail
 def _sse_conv_ids(raw_text):
     """按出现顺序取出 SSE 里的 conversation_id。
 

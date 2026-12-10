@@ -368,9 +368,9 @@ def test_harvest_select_turn_messages_broken_lineage_and_timeless_next_user_fail
         timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
             raw, require_complete=True
         )
-        assert complete is True and len(timed_msgs) == 2
+        assert complete is True and [m[1] for m in timed_msgs] == ["Next turn assistant reply"]
         turn_msgs = client._select_turn_messages(
-            timed_msgs,
+            [(205.0, "Broken lineage block"), (210.0, "Next turn assistant reply")],
             is_session_create=False,
             count_matched=True,
             base_asst_count=0,
@@ -445,3 +445,100 @@ def test_harvest_preserves_intermediate_end_turn_false_block_straddling_submitte
         assert [m[0] for m in turn_msgs] == [sub_ep - 3.0, sub_ep + 3.0]
     finally:
         client.stop()
+
+
+def test_harvest_excludes_sibling_branch_and_fails_closed_without_parent_lineage(tmp_path):
+    """Same-user sibling branch must never be concatenated; orphan blocks without parent links fail closed."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        mapping = {
+            "root": _node("root", None, ["u1"]),
+            "u1": _node("u1", "root", ["a1", "sib1"], _msg("u1", "user", 200.0, ["prompt"])),
+            "a1": _node("a1", "u1", ["a2"], _msg("a1", "assistant", 205.0, ["Block A1"], end_turn=False)),
+            "a2": _node("a2", "a1", [], _msg("a2", "assistant", 210.0, ["Block A2"], end_turn=True)),
+            "sib1": _node("sib1", "u1", [], _msg("sib1", "assistant", 215.0, ["SIBLING BRANCH"], end_turn=True)),
+        }
+        raw_active = json.dumps({"conversation_id": _u("8"), "current_node": "a2", "mapping": mapping})
+        timed_active, complete = client._extract_completed_assistant_replies_with_times(raw_active, require_complete=True)
+        assert complete is True
+        assert [m[1] for m in timed_active] == ["Block A1", "Block A2"]
+        scoped_active = client._select_turn_messages(
+            [(205.0, "Block A1"), (210.0, "Block A2"), (215.0, "SIBLING BRANCH")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw_active,
+        )
+        assert [m[1] for m in scoped_active] == ["Block A1", "Block A2"]
+
+        # Without current_node, terminal end_turn=True lineage must still exclude sibling branch.
+        raw_no_cur = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_no_cur, complete_nc = client._extract_completed_assistant_replies_with_times(raw_no_cur, require_complete=True)
+        assert complete_nc is True
+        assert [m[1] for m in timed_no_cur] == ["SIBLING BRANCH"]
+        scoped_no_cur = client._select_turn_messages(
+            [(205.0, "Block A1"), (210.0, "Block A2"), (215.0, "SIBLING BRANCH")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw_no_cur,
+        )
+        assert [m[1] for m in scoped_no_cur] == ["SIBLING BRANCH"]
+
+        # No parent links at all (even with user_count <= 1) must fail closed in both extract and scope.
+        orphan_mapping = {
+            "u1": _node("u1", None, [], _msg("u1", "user", 200.0, ["prompt"])),
+            "a1": _node("a1", None, [], _msg("a1", "assistant", 205.0, ["Orphan block"], end_turn=True)),
+        }
+        orphan_raw = json.dumps({"conversation_id": _u("8"), "mapping": orphan_mapping})
+        orphan_timed, orphan_complete = client._extract_completed_assistant_replies_with_times(
+            orphan_raw, require_complete=True
+        )
+        assert orphan_complete is True
+        assert orphan_timed == []
+        orphan_scoped = client._select_turn_messages(
+            [(205.0, "Orphan block")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=orphan_raw,
+        )
+        assert orphan_scoped == []
+    finally:
+        client.stop()
+
+
+def test_scan_sse_end_turn_completion_contract():
+    """SSE [DONE] with trailing end_turn=False must report complete=False; missing or True end_turn reports True."""
+    from scripts import chatgpt_send as cs
+
+    sse_incomplete = "\n".join([
+        'data: {"message": {"id": "a1", "author": {"role": "assistant"}, "recipient": "all", "end_turn": false, "content": {"content_type": "text", "parts": ["Partial"]}}}',
+        "data: [DONE]",
+    ])
+    assert cs.ChatGPTAPI.extract_reply_sse_checked(sse_incomplete)[:2] == ("Partial", False)
+
+    sse_complete_true = "\n".join([
+        'data: {"message": {"id": "a1", "author": {"role": "assistant"}, "recipient": "all", "end_turn": false, "content": {"content_type": "text", "parts": ["Part 1"]}}}',
+        'data: {"message": {"id": "a2", "author": {"role": "assistant"}, "recipient": "all", "end_turn": true, "content": {"content_type": "text", "parts": ["Part 2"]}}}',
+        "data: [DONE]",
+    ])
+    assert cs.ChatGPTAPI.extract_reply_sse_checked(sse_complete_true)[:2] == ("Part 1\n\nPart 2", True)
+
+    sse_missing_end_turn = "\n".join([
+        'data: {"message": {"id": "a1", "author": {"role": "assistant"}, "recipient": "all", "content": {"content_type": "text", "parts": ["Legacy reply"]}}}',
+        "data: [DONE]",
+    ])
+    assert cs.ChatGPTAPI.extract_reply_sse_checked(sse_missing_end_turn)[:2] == ("Legacy reply", True)
