@@ -64,3 +64,63 @@ def test_durable_reply_archive_and_sync_receipt_fields(tmp_path):
             c._write_reply_archive("cgj_sym", "secret")
     finally:
         c.stop()
+
+
+def test_write_reply_archive_create_once_immutability_and_concurrent_writers(tmp_path):
+    import concurrent.futures
+    from src.session_ops.direct_client_pkg.common import SessionOpsError
+
+    ad, rd = tmp_path / "accounts", tmp_path / "runtime"
+    (ad / "acct1").mkdir(parents=True)
+    (ad / "acct1" / "cookies.json").write_text("[]", encoding="utf-8")
+    rd.mkdir()
+    c = ChatGPTDirectClient(
+        tmp_path / "work.sqlite3", repository_root=Path.cwd(),
+        accounts_dir=ad, runtime_dir=rd, execution_mode="all",
+    )
+    try:
+        # 1. Idempotent retry with identical reply succeeds and preserves inode.
+        first_reply = "VERDICT: APPROVE\nfirst"
+        fsync_fds = []
+        real_fsync = os.fsync
+
+        def _spy_fsync(fd):
+            fsync_fds.append(fd)
+            real_fsync(fd)
+
+        with mock.patch("os.fsync", side_effect=_spy_fsync):
+            path1, sha1 = c._write_reply_archive("cgj_immut_1", first_reply)
+        assert path1 is not None
+        assert len(fsync_fds) >= 2  # file fd + parent dir_fd
+        ino1 = Path(path1).stat().st_ino
+
+        path_dup, sha_dup = c._write_reply_archive("cgj_immut_1", first_reply)
+        assert path_dup == path1 and sha_dup == sha1
+        assert Path(path1).stat().st_ino == ino1
+
+        # 2. Conflicting rewrite with different content fails closed without mutating archive.
+        with pytest.raises(SessionOpsError) as exc_info:
+            c._write_reply_archive("cgj_immut_1", "VERDICT: REJECT\nreplacement")
+        assert exc_info.value.code == "CONFLICT"
+        assert hashlib.sha256(Path(path1).read_bytes()).hexdigest() == sha1
+        assert [f.name for f in Path(path1).parent.iterdir() if f.name.endswith(".tmp")] == []
+
+        # 3. Concurrent writers for the same job_id: first wins, losers fail closed.
+        replies = [f"VERDICT: APPROVE worker-{i}" for i in range(8)]
+        ok_results = []
+        conflicts = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(c._write_reply_archive, "cgj_race_1", r) for r in replies]
+            for f in futs:
+                try:
+                    ok_results.append(f.result())
+                except SessionOpsError as exc:
+                    conflicts.append(exc)
+        assert len(ok_results) == 1
+        assert len(conflicts) == 7
+        assert all(e.code == "CONFLICT" for e in conflicts)
+        win_path, win_sha = ok_results[0]
+        assert win_path is not None
+        assert hashlib.sha256(Path(win_path).read_bytes()).hexdigest() == win_sha
+    finally:
+        c.stop()
