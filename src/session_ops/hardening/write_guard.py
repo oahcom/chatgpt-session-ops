@@ -128,6 +128,18 @@ class SendGuardDecision:
 def _make_decision(ok: bool, error_code: str | None=None, *, retryable: bool=False, job_id: str | None=None, active_ids: tuple[str, ...]=(), prompt_sha256: str | None=None, idempotent_replay: bool=False, unknown_ids: tuple[str, ...]=()) -> SendGuardDecision:
     return SendGuardDecision(ok=ok, error_code=error_code, retryable=retryable, job_id=job_id, unresolved_job_count=len(active_ids), active_job_ids=active_ids, prompt_sha256=prompt_sha256, idempotent_replay=idempotent_replay, has_unresolved_outcome_unknown=bool(unknown_ids), outcome_unknown_job_ids=unknown_ids)
 
+def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, req_acct: str | None, args: Mapping[str, Any] | None) -> SendGuardDecision | None:
+    row = conn.execute('SELECT account FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?', (conv, tid, pid)).fetchone()
+    if row is None:
+        conn.execute('ROLLBACK')
+        return _make_decision(False, 'NOT_FOUND')
+    arg_acct = args.get('account') if isinstance(args, Mapping) else None
+    accts = [a for a in (req_acct, arg_acct) if a is not None]
+    if (len(accts) == 2 and accts[0] != accts[1]) or any(a not in ('auto', row[0]) for a in accts):
+        conn.execute('ROLLBACK')
+        return _make_decision(False, 'CONFLICT')
+    return None
+
 class SessionWriteGuard:
 
     def __init__(self, table_name: str=DEFAULT_JOBS_TABLE, *, stale_lease_seconds: int=900) -> None:
@@ -147,38 +159,37 @@ class SessionWriteGuard:
         payload_hash = hashlib.sha256(_encode_utf8_strict(_dumps_json_strict({'operation': texts[5], 'arguments': request}))).hexdigest()
         return (prompt_hash, _dumps_json_strict(request), payload_hash)
 
-    def _fetch_unknown_ids(self, conn: sqlite3.Connection, tenant_id: str, conversation_id: str) -> tuple[str, ...]:
-        rows = conn.execute(f"SELECT job_id FROM {self.table_name} WHERE tenant_id = ? AND conversation_id = ? AND status = 'failed' AND outcome_unknown = 1 ORDER BY created_at ASC, job_id ASC", (tenant_id, conversation_id)).fetchall()
-        return tuple((str(row[0]) for row in rows))
+    def _fetch_unknown_ids(self, conn: sqlite3.Connection, tid: str, conv: str) -> tuple[str, ...]:
+        rows = conn.execute(f"SELECT job_id FROM {self.table_name} WHERE tenant_id=? AND conversation_id=? AND status='failed' AND outcome_unknown=1 ORDER BY created_at ASC,job_id ASC", (tid, conv)).fetchall()
+        return tuple(str(r[0]) for r in rows)
 
-    def _check_idempotent_replay(self, conn: sqlite3.Connection, tenant_id: str, principal_id: str, operation: str, idempotency_key: str, conversation_id: str, prompt_hash: str, payload_hash: str, unknown_ids: tuple[str, ...]) -> SendGuardDecision | None:
-        row = conn.execute(f'SELECT job_id, conversation_id, status, error_json, outcome_unknown, payload_hash FROM {self.table_name} WHERE tenant_id = ? AND principal_id = ? AND operation = ? AND idempotency_key = ?', (tenant_id, principal_id, operation, idempotency_key)).fetchone()
+    def _check_idempotent_replay(self, conn: sqlite3.Connection, tid: str, pid: str, op: str, key: str, conv: str, ph: str, payh: str, unk: tuple[str, ...]) -> SendGuardDecision | None:
+        row = conn.execute(f'SELECT job_id,operation,conversation_id,status,error_json,outcome_unknown,payload_hash FROM {self.table_name} WHERE tenant_id=? AND principal_id=? AND idempotency_key=?', (tid, pid, key)).fetchone()
         if row is None:
             return None
-        existing_job_id, existing_conv_id, existing_status = (str(row[0]), row[1], str(row[2]))
+        jid, eop, econv, est = str(row[0]), row[1], row[2], str(row[3])
         conn.execute('ROLLBACK')
-        if existing_conv_id != conversation_id or row[5] != payload_hash:
-            return _make_decision(False, 'IDEMPOTENCY_KEY_CONFLICT', job_id=existing_job_id, prompt_sha256=prompt_hash, unknown_ids=unknown_ids)
-        if existing_status == 'failed':
-            err_code, err_retryable = _extract_error_meta(row[3], bool(row[4]))
-            merged_unknown = unknown_ids or ((existing_job_id,) if bool(row[4]) else ())
-            return _make_decision(False, err_code, retryable=err_retryable, job_id=existing_job_id, prompt_sha256=prompt_hash, idempotent_replay=True, unknown_ids=merged_unknown)
-        return _make_decision(True, job_id=existing_job_id, prompt_sha256=prompt_hash, idempotent_replay=True, unknown_ids=unknown_ids)
+        if eop != op or econv != conv or row[6] != payh:
+            return _make_decision(False, 'CONFLICT', job_id=jid, prompt_sha256=ph, unknown_ids=unk)
+        if est == 'failed':
+            code, retr = _extract_error_meta(row[4], bool(row[5]))
+            return _make_decision(False, code, retryable=retr, job_id=jid, prompt_sha256=ph, idempotent_replay=True, unknown_ids=unk or ((jid,) if bool(row[5]) else ()))
+        return _make_decision(True, job_id=jid, prompt_sha256=ph, idempotent_replay=True, unknown_ids=unk)
 
-    def _expire_stale_leases(self, conn: sqlite3.Connection, tenant_id: str, conversation_id: str, timestamp: str, cutoff_dt: datetime) -> tuple[bool, bool]:
-        rows = conn.execute(f'SELECT job_id, status, terminal_version, created_at, started_at FROM {self.table_name} WHERE tenant_id = ? AND conversation_id = ? AND status IN ({_ACTIVE_PLACEHOLDERS}) ORDER BY created_at ASC, job_id ASC', (tenant_id, conversation_id, *ACTIVE_JOB_STATUSES)).fetchall()
-        recovered_any, recovered_running = (False, False)
-        for row in rows:
-            job_status = str(row[1])
-            lease_dt = parse_utc_iso(row[3] if job_status == 'queued' else row[4] if row[4] is not None else row[3])
-            if lease_dt is None or lease_dt > cutoff_dt:
+    def _expire_stale_leases(self, conn: sqlite3.Connection, tid: str, conv: str, ts: str, cutoff: datetime) -> tuple[bool, bool]:
+        rows = conn.execute(f'SELECT job_id,status,terminal_version,created_at,started_at FROM {self.table_name} WHERE tenant_id=? AND conversation_id=? AND status IN ({_ACTIVE_PLACEHOLDERS}) ORDER BY created_at ASC,job_id ASC', (tid, conv, *ACTIVE_JOB_STATUSES)).fetchall()
+        rec_any = rec_run = False
+        for r in rows:
+            st = str(r[1])
+            dt = parse_utc_iso(r[3] if st == 'queued' else r[4] if r[4] is not None else r[3])
+            if dt is None or dt > cutoff:
                 continue
-            is_running = job_status == 'running'
-            err_json = _build_error_json('STALE_JOB_LEASE_EXPIRED', retryable=not is_running, outcome_unknown=is_running, message='Stale running job lease expired; outcome unknown' if is_running else 'Stale queued job lease expired')
-            cur = conn.execute(f"UPDATE {self.table_name} SET status = 'failed', completed_at = ?, error_json = ?, outcome_unknown = ?, terminal_version = terminal_version + 1 WHERE job_id = ? AND tenant_id = ? AND conversation_id = ? AND status = ? AND terminal_version = ?", (timestamp, err_json, int(is_running), row[0], tenant_id, conversation_id, job_status, int(row[2])))
-            recovered_any = recovered_any or cur.rowcount > 0
-            recovered_running = recovered_running or (cur.rowcount > 0 and is_running)
-        return (recovered_any, recovered_running)
+            run = st == 'running'
+            ej = _build_error_json('STALE_JOB_LEASE_EXPIRED', retryable=not run, outcome_unknown=run, message='Stale running job lease expired; outcome unknown' if run else 'Stale queued job lease expired')
+            cur = conn.execute(f"UPDATE {self.table_name} SET status='failed',completed_at=?,error_json=?,outcome_unknown=?,terminal_version=terminal_version+1 WHERE job_id=? AND tenant_id=? AND conversation_id=? AND status=? AND terminal_version=?", (ts, ej, int(run), r[0], tid, conv, st, int(r[2])))
+            rec_any = rec_any or cur.rowcount > 0
+            rec_run = rec_run or (cur.rowcount > 0 and run)
+        return (rec_any, rec_run)
 
     def acquire_send(self, conn: sqlite3.Connection, tenant_id: str, principal_id: str, conversation_id: str, job_id: str, prompt: str, idempotency_key: str, *, operation: str=DEFAULT_SEND_OPERATION, requested_account: str | None=None, resolved_account: str | None=None, prompt_path: str | None=None, arguments: Mapping[str, Any] | None=None, block_on_outcome_unknown: bool=True, now: datetime | None=None) -> SendGuardDecision:
         _require_non_empty_texts((('tenant_id', tenant_id), ('principal_id', principal_id), ('conversation_id', conversation_id), ('job_id', job_id), ('idempotency_key', idempotency_key), ('operation', operation)))
@@ -190,10 +201,9 @@ class SessionWriteGuard:
             return _make_decision(False, 'INVALID_UTF8_SURROGATE')
         _begin_immediate(conn)
         try:
-            owner = conn.execute('SELECT 1 FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?', (conversation_id, tenant_id, principal_id)).fetchone()
-            if owner is None:
-                conn.execute('ROLLBACK')
-                return _make_decision(False, 'NOT_FOUND')
+            denied = _check_owner(conn, tenant_id, principal_id, conversation_id, requested_account, arguments)
+            if denied is not None:
+                return denied
             unknown_ids = self._fetch_unknown_ids(conn, tenant_id, conversation_id)
             replay = self._check_idempotent_replay(conn, tenant_id, principal_id, operation, idempotency_key, conversation_id, prompt_hash, payload_hash, unknown_ids)
             if replay is not None:
