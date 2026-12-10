@@ -55,7 +55,7 @@ def list_healthy_gemini_bridges(base_url=None):
  if ok:return ok
  raise last or SOE(_DU,"",retryable=True)
 def check_gemini_bridge_health(base_url=None):
- hs=list_healthy_gemini_bridges(base_url);return next((h for h in hs if h.get("idleClients",1)>0),hs[0])
+ hs=list_healthy_gemini_bridges(base_url);return next((h for h in hs if not (isinstance(v:=h.get("idleClients"),(int,float)) and not isinstance(v,bool) and v<=0)),hs[0])
 def _diag(u,conv):
  if not conv:return ""
  try:
