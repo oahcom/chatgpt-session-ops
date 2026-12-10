@@ -237,3 +237,14 @@ def test_reconcile_lineage_excludes_sibling_branch_and_fails_closed_on_structure
     with pytest.raises(cs.WorkItemSubmitEvidenceError) as exc_direct:
         cs._collect_turn_assistant_reply(mapping, user_mid, "Part B", assistant_message_id=a2_id)
     assert exc_direct.value.code == "OUTCOME_UNKNOWN"
+
+
+def test_harvest_stale_base_asst_count_filters_prev_turn():
+    from datetime import datetime
+    from types import SimpleNamespace
+    from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
+    m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
+    m._cli = SimpleNamespace(parse_utc_epoch=lambda s: datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp() if s else None)
+    timed = [("2026-12-10T10:00:00Z", "old"), ("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]
+    got = m._filter_turn_after_submit(timed, is_session_create=False, submitted_raw="2026-12-10T10:05:00Z")
+    assert [x[1] for x in got] == ["a", "b"]

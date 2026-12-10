@@ -271,6 +271,15 @@ class HarvestMemoryMixin:
                     (state, memory_id, _now(), item["job_id"])).rowcount
         return changed
 
+    def _filter_turn_after_submit(self, turn_msgs, *, is_session_create: bool, submitted_raw):
+        if is_session_create or not submitted_raw:
+            return turn_msgs
+        sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+        if sub_ep is None:
+            return turn_msgs
+        fresh = [m for m in turn_msgs if (ep := self._cli.parse_utc_epoch(m[0])) is None or ep >= sub_ep - 5.0]
+        return fresh or turn_msgs
+
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
@@ -548,7 +557,11 @@ class HarvestMemoryMixin:
                         time_matched = False
                 if complete and timed_msgs and (count_matched or time_matched):
                     if count_matched and base_asst_count is not None:
-                        turn_msgs = timed_msgs[max(0, int(base_asst_count)):]
+                        turn_msgs = self._filter_turn_after_submit(
+                            timed_msgs[max(0, int(base_asst_count)):],
+                            is_session_create=is_session_create,
+                            submitted_raw=submitted_raw,
+                        )
                     elif is_session_create:
                         turn_msgs = timed_msgs
                     elif submitted_raw:
