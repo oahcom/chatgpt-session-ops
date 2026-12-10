@@ -134,11 +134,13 @@ def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, req_ac
     if row is None:
         conn.execute('ROLLBACK')
         return _dec(False, 'NOT_FOUND')
+    owner = row[0] if isinstance(row[0], str) else ''
+    if not owner.strip() or owner == 'auto' or res_acct not in (None, owner):
+        conn.execute('ROLLBACK')
+        return _dec(False, 'CONFLICT')
     arg_acct = args.get('account') if isinstance(args, Mapping) else None
-    allowed = {'auto', row[0]} - {''}
-    bad_pair = req_acct is not None and arg_acct is not None and req_acct != arg_acct
-    bad_acct = any(a is not None and a not in allowed for a in (req_acct, arg_acct, res_acct))
-    if bad_pair or bad_acct:
+    bad_pair = req_acct not in (None, arg_acct) and arg_acct is not None
+    if bad_pair or any(a not in (None, 'auto', owner) for a in (req_acct, arg_acct)):
         conn.execute('ROLLBACK')
         return _dec(False, 'CONFLICT')
     return None

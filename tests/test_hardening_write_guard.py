@@ -150,18 +150,20 @@ def test_idempotency_key_cross_operation_reuse_rejected(db):
 def test_owner_account_mismatch_and_contradiction_rejected(db):
     wg = SessionWriteGuard()
     with _conn(db) as c:
-        assert send(wg, c, "c-acc", "j1", "x", "ka1", requested_account="acct2").error_code == "CONFLICT"
-        assert send(wg, c, "c-acc", "j2", "x", "ka2", arguments={"account": "acct2"}).error_code == "CONFLICT"
-        assert send(wg, c, "c-acc", "j3", "x", "ka3", requested_account="acct1", arguments={"account": "acct2"}).error_code == "CONFLICT"
-        assert send(wg, c, "c-acc", "j4", "x", "ka4", requested_account="auto", arguments={"account": "acct1"}).error_code == "CONFLICT"
+        for i, (ra, ag) in enumerate((("acct2", None), (None, "acct2"), ("acct1", "acct2"), ("auto", "acct1"))):
+            assert send(wg, c, "c-acc", f"j{i}", "x", f"ka{i}", requested_account=ra, arguments={"account": ag} if ag else None).error_code == "CONFLICT"
         assert send(wg, c, "c-acc", "j5", "x", "ka5", requested_account="acct1", arguments={"account": "acct1"}).ok is True
         assert send(wg, c, "c-acc2", "j6", "x", "ka6", requested_account="auto").ok is True
 
 def test_resolved_account_must_match_owner(db):
     wg = SessionWriteGuard()
     with _conn(db) as c:
-        for i, kw in enumerate(({"requested_account": "auto", "resolved_account": "acct2"}, {"resolved_account": "acct2"}, {"requested_account": "auto", "resolved_account": ""}, {"requested_account": "acct1", "resolved_account": "acct2"})):
-            assert send(wg, c, "c-res", f"jr{i}", "x", f"kr{i}", **kw).error_code == "CONFLICT"
+        for i, (ra, rs) in enumerate((("auto", "acct2"), (None, "acct2"), ("auto", ""), ("acct1", "acct2"), ("acct1", "auto"), (None, "auto"))):
+            assert send(wg, c, "c-res", f"jr{i}", "x", f"kr{i}", requested_account=ra, resolved_account=rs).error_code == "CONFLICT"
         assert c.execute("SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id='c-res'").fetchone()[0] == 0
         assert send(wg, c, "c-res", "jr5", "x", "kr5", requested_account="auto", resolved_account="acct1").ok is True
-        assert c.execute("SELECT COUNT(*) FROM chatgpt_jobs WHERE conversation_id='c-res'").fetchone()[0] == 1
+        assert c.execute("SELECT resolved_account FROM chatgpt_jobs WHERE conversation_id='c-res'").fetchall() == [("acct1",)]
+        for cid, own in (("c-e", ""), ("c-b", " "), ("c-a", "auto")):
+            c.execute("INSERT INTO chatgpt_session_owners VALUES(?,?,?,?,?)", (cid, "t1", "p1", own, "2026-01-01T00:00:00Z"))
+            for i, req in enumerate((None, "auto")):
+                assert wg.acquire_send(c, "t1", "p1", cid, f"j{cid}{i}", "x", f"k{cid}{i}", requested_account=req).error_code == "CONFLICT"
