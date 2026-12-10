@@ -308,7 +308,7 @@ class AID2026011Tests(unittest.TestCase):
         api.req = lambda *args, **kwargs: (429, "rate limited")
         status, _body = api.send(None, "prompt", None, "token", "proof")
         self.assertEqual(status, 429)
-        self.assertEqual(api.last_send_certainty, "NOT_SUBMITTED")
+        self.assertEqual(api.last_send_certainty, "UNKNOWN")
 
     def test_anonymous_status_zero_retains_long_cooldown(self):
         with (
@@ -533,10 +533,12 @@ class AID2026011Tests(unittest.TestCase):
             self.assertEqual(raised.exception.status, 429)
 
             r = AmbiguousAPI(); r.status, r.certainty = 429, None
-            self.assertEqual(m._send_prompt_impl(r, None, prompt, new_chat=True, thinking=False), (429, None, None))
-            self.assertEqual((r.last_send_certainty, r.last_failure_stage), ("NOT_SUBMITTED", "conversation_post"))
+            with self.assertRaises(m.RemoteSendOutcomeUnknown) as raised_none:
+                m._send_prompt_impl(r, None, prompt, new_chat=True, thinking=False)
+            self.assertEqual(raised_none.exception.status, 429)
+            self.assertEqual((r.last_send_certainty, r.last_failure_stage), ("UNKNOWN", "conversation_post"))
 
-    def test_post_429_rotation_retry_after_and_oserror(self):
+    def test_post_429_stops_rotation_cools_account_and_advances_cursor(self):
         rc, cs, eq, P, bp, A1, ST = m.ChatGPTAPI, [], self.assertEqual, mock.patch.object, mock.patch("builtins.print"), "acct1", "conversation_post"
         class FA:
             is_anon, last_status, last_body, last_send_certainty = False, 200, "", None
@@ -545,19 +547,23 @@ class AID2026011Tests(unittest.TestCase):
             def requirements(self): return "t", "p"
             def send(s, *a, **k):
                 if s.account == A1:
-                    s.last_status, s.last_body, s.last_send_certainty = 429, '{"detail":{"rate_limit":{"resets_in":75}}}', "NOT_SUBMITTED"
+                    s.last_status, s.last_body, s.last_send_certainty = 429, '{"detail":{"rate_limit":{"resets_in":75}}}', "UNKNOWN"
                     return 429, s.last_body
                 s.last_status, s.last_send_certainty = 200, "SUBMITTED"; return 200, "ok"
         mk = lambda account: cs.append(FA(account)) or cs[-1]
         sp = lambda x, *a, **k: m._send_prompt_impl(x, None, "p.md", new_chat=True, thinking=False, text="b") if x.account == A1 else (200, None, m.ConvRef("c2"))
         p1, p2 = P(m, "ChatGPTAPI", side_effect=mk), P(m, "send_prompt", side_effect=sp)
-        with p1, p2, bp: res = {}; eq(m.create_chat_rotating("p.md", result_out=res), 0)
+        with p1, p2, bp: res = {}; eq(m.create_chat_rotating("p.md", result_out=res), 2)
         s = self.read_rotation()
-        eq(([a.account for a in cs], cs[0].last_failure_stage, cs[0].last_failure_retry_after, res["account"], s["unavailable"][A1]["ttl"], s["cursor"]), ([A1, "acct2"], ST, 75.0, "acct2", 75, 2))
+        eq(([a.account for a in cs], cs[0].last_failure_stage, cs[0].last_failure_retry_after, res["terminal_cause"], s["unavailable"][A1]["ttl"], s["cursor"]), ([A1], ST, 75.0, "OUTCOME_UNKNOWN", 75, 1))
+        # Subsequent independent create skips cooled acct1 and succeeds on acct2 without deadlock.
+        cs.clear()
+        with p1, p2, bp: res2 = {}; eq(m.create_chat_rotating("p.md", result_out=res2), 0)
+        eq(([a.account for a in cs], res2["account"]), (["acct2"], "acct2"))
         cs.clear()
         with p1, p2, P(m, "mutate_rotation", side_effect=OSError("disk")), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), bp:
-            er = {}; eq(m.create_chat_rotating("p.md", result_out=er), 5)
-        f = m.LAST_CREATE_FAILURE; eq((er["terminal_cause"], [a.account for a in cs], f["stage"], f["cooldown_seconds"]), ("COOLDOWN_PERSISTENCE_FAILED", [A1], ST, 75))
+            er = {}; eq(m.create_chat_rotating("p.md", result_out=er), 2)
+        f = m.LAST_CREATE_FAILURE; eq((er["terminal_cause"], [a.account for a in cs], f["stage"], f["cooldown_seconds"]), ("OUTCOME_UNKNOWN", [A1], ST, 75))
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""

@@ -532,30 +532,6 @@ class SessionCreateReconciliationMixin:
             )
             conn.execute("COMMIT")
 
-    def mark_session_create_post_429_not_submitted(self, job_id, account, user_message_id, *, attempt_id=None, open_new_attempt=False):
-        self._canonical_uuid4(user_message_id, "user_message_id")
-        with self._db_lock, self._connect() as conn:
-            ex = conn.execute
-            ex("BEGIN IMMEDIATE")
-            job = ex("SELECT status,operation,tenant_id,principal_id,requested_account,active_attempt_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-            exp = attempt_id or (job["active_attempt_id"] if job else None)
-            if not job or job["operation"] != "session.create" or job["status"] != "running" or job["active_attempt_id"] != exp:
-                raise SessionOpsError("CONFLICT", "Attempt not active")
-            r = ex("SELECT state,account,user_message_id,submitted_at FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?", (job_id, exp)).fetchone()
-            if not r or tuple(r) != ("POST_STARTED", account, user_message_id, None):
-                raise SessionOpsError("CONFLICT", "receipt not POST_STARTED")
-            if ex("UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED',http_status=429 WHERE job_id=? AND attempt_id=? AND state='POST_STARTED' AND submitted_at IS NULL", (job_id, exp)).rowcount != 1:
-                raise SessionOpsError("CONFLICT", "receipt changed")
-            new_aid = None
-            if open_new_attempt:
-                ts, new_aid = _now(), "sca_" + uuid.uuid4().hex
-                ex("INSERT INTO chatgpt_session_create_attempts(attempt_id,job_id,created_at) VALUES(?,?,?)", (new_aid, job_id, ts))
-                ex("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)", (new_aid, job_id, job["tenant_id"], job["principal_id"], job["requested_account"], ts))
-                if ex("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=? AND status='running' AND active_attempt_id=?", (new_aid, job_id, exp)).rowcount != 1:
-                    raise SessionOpsError("CONFLICT", "fresh Attempt conflict")
-            ex("COMMIT")
-            return new_aid
-
     def mark_session_create_submitted(
         self, job_id, account, user_message_id, http_status, *, attempt_id=None, initial_probe_delay_seconds=0.0
     ):
