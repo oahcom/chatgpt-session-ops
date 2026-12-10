@@ -65,11 +65,10 @@ class WorkItemSubmitMixin:
                     "OUTCOME_UNKNOWN",
                     "accepted WorkItem checkpoint is incomplete; refusing another POST",
                 )
-            if self._get_harvest_cooldown_until(context["account"]) > time.time():
-                raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "accepted WorkItem POST is awaiting reconciliation; Harvest GET cooldown is active and no resend is permitted",
-                    retryable=False,
+            cd = self._get_harvest_cooldown_until(context["account"])
+            if cd > time.time():
+                return self._defer_work_item_reconciliation(
+                    row, context, next_probe_at=cd
                 )
             return self._reconcile_work_item_submit_get(api, context, row)
         if self._get_submit_cooldown_until(context["account"]) > time.time():
@@ -127,11 +126,14 @@ class WorkItemSubmitMixin:
             context["submitted_at"] = accepted["submitted_at"]
             context["http_status"] = accepted["http_status"]
             # Collector-error recovery is another GET-only entrypoint.
-            if self._get_harvest_cooldown_until(context["account"]) > time.time():
+            if context["http_status"] != 200 or not context["user_message_id"]:
                 raise SessionOpsError(
-                    "OUTCOME_UNKNOWN",
-                    "accepted WorkItem POST is awaiting reconciliation; Harvest GET cooldown is active and no resend is permitted",
-                    retryable=False,
+                    "OUTCOME_UNKNOWN", "incomplete WorkItem checkpoint"
+                )
+            cd = self._get_harvest_cooldown_until(context["account"])
+            if cd > time.time():
+                return self._defer_work_item_reconciliation(
+                    row, context, next_probe_at=cd
                 )
             return self._reconcile_work_item_submit_get(api, context, row)
 
@@ -471,3 +473,20 @@ class WorkItemSubmitMixin:
                 context["user_message_id"],
                 context["http_status"],
             )
+
+    def _defer_work_item_reconciliation(self, row, ctx, *, next_probe_at):
+        jid, now_ts = row["job_id"], _now()
+        probe_at = self._format_harvest_after(max(float(next_probe_at), time.time() + 5.0))
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (jid,)).fetchone()
+            rec = conn.execute("SELECT state FROM chatgpt_job_reconciliations WHERE job_id=?", (jid,)).fetchone()
+            if not job or job["status"] != "running" or (rec and rec["state"] in ("completed", "outcome_unknown")):
+                conn.execute("ROLLBACK")
+                raise SessionOpsError("OUTCOME_UNKNOWN", "cannot defer WorkItem reconciliation", retryable=False)
+            conn.execute("UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING',resolved_account=? WHERE job_id=? AND status='running'", (ctx["account"], jid))
+            conn.execute("INSERT OR IGNORE INTO chatgpt_job_reconciliations(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) VALUES(?,?,?,?,200,'pending',?,?)", (jid, ctx["account"], ctx["user_message_id"], ctx["submitted_at"], probe_at, now_ts))
+            conn.execute("UPDATE chatgpt_job_reconciliations SET next_probe_at=MAX(next_probe_at,?),updated_at=? WHERE job_id=? AND state='pending'", (probe_at, now_ts, jid))
+            conn.execute("COMMIT")
+        self._harvest_wakeup.set()
+        return {"_reconcile_pending": True, "account": ctx["account"], "conversation_id": ctx["conversation_id"]}
