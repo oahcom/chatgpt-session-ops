@@ -107,7 +107,7 @@ def is_raw_tool_json_payload(text: str) -> bool:
             return False
         try:
             parsed, next_pos = decoder.raw_decode(stripped, pos)
-        except (json.JSONDecodeError, RecursionError):
+        except (ValueError, RecursionError):
             return False
         is_container, has_tool_keys = _is_tool_json_value(parsed)
         if not is_container:
@@ -208,7 +208,7 @@ def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, in
     """Strip JSX tags and collapse inline repeated spaces."""
     try:
         xml_root = ET.fromstring(segment.strip())
-    except ET.ParseError:
+    except (ET.ParseError, UnicodeEncodeError):
         xml_root = None
     if xml_root is not None and any(
         element.tag.rsplit("}", 1)[-1].lower() not in DISPLAY_JSX_TAGS

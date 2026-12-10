@@ -207,7 +207,6 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(dual_messages[1]["display_text"], "OK Repository is clean.")
 
     def test_adversarial_redos_recursion_and_large_truncation_perf(self) -> None:
-        # P0/P1: O(N) guards for JSX tags, display buttons, and inline backtick spans
         for payload, expected_count in (
             ("<box" + " " * 10000, 0),
             ('<button type="primary">' * 2000, 0),
@@ -222,12 +221,12 @@ class TestHarvestSanitizer(unittest.TestCase):
             self.assertEqual(count, expected_count)
             self.assertTrue(cleaned)
 
-        # P1-1: deep nested JSON must not raise RecursionError
         deep_json = "[" * 1000 + "]" * 1000
         self.assertFalse(is_raw_tool_json_payload(deep_json))
         self.assertTrue(self.sanitizer.sanitize_assistant_reply(deep_json).accepted)
+        self.assertFalse(is_raw_tool_json_payload('{"tool_name":"x","n":' + "9" * 5000 + "}"))
+        self.assertEqual(strip_display_jsx_tags("hello \ud800 world"), ("hello \ud800 world", 0))
 
-        # P1-2: linear whole-line subset truncation check on large text
         prev_lines = [f"line-{i:04d} payload content" for i in range(2000)]
         large_prev = "\n".join(prev_lines)
         middle_cand = "\n".join(prev_lines[600:1400])
