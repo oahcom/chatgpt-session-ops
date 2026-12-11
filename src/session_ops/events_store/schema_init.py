@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 from urllib.parse import quote
-from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.sqlite_security import apply_sqlite_connection_pragmas, prepare_private_sqlite_path, run_with_sqlite_lock_retry, secure_sqlite_artifacts, sqlite_connect_timeout_seconds
 from src.session_ops.mcp_auth import (
     _PinnedHTTPSHandler,
     _resolve_validated_address,
@@ -134,11 +134,14 @@ class _EventsSchemaInitMixin:
         )
         self._key_check = hmac.digest(encryption_key, _KEY_CHECK_CONTEXT, "sha256")
         prepare_private_sqlite_path(self.database)
+        run_with_sqlite_lock_retry(lambda: self._initialize_events_schema(recover_inflight=recover_inflight))
+
+    def _initialize_events_schema(self, *, recover_inflight: bool) -> None:
         with self._db() as db:
             db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=FULL;
+                PRAGMA synchronous=NORMAL;
                 CREATE TABLE IF NOT EXISTS event_key_metadata (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     key_check BLOB NOT NULL
@@ -688,11 +691,10 @@ class _EventsSchemaInitMixin:
             db.commit()
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database)
-        db = sqlite3.connect(self.database, timeout=10.0)
+        db = sqlite3.connect(self.database, timeout=sqlite_connect_timeout_seconds())
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA busy_timeout=10000")
+            apply_sqlite_connection_pragmas(db)
             secure_sqlite_artifacts(self.database)
             return db
         except BaseException:
@@ -726,11 +728,10 @@ class _EventsSchemaInitMixin:
         # create a missing database. Initialization and writes own those
         # filesystem responsibilities through __init__/_connect/_db.
         database_uri = "file:%s?mode=ro" % quote(self.database, safe="/")
-        db = sqlite3.connect(database_uri, timeout=10.0, uri=True)
+        db = sqlite3.connect(database_uri, timeout=sqlite_connect_timeout_seconds(), uri=True)
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA busy_timeout=10000")
-            db.execute("PRAGMA query_only=ON")
+            apply_sqlite_connection_pragmas(db, foreign_keys=False, read_only=True)
             yield db
         except Exception as exc:
             if isinstance(exc, sqlite3.OperationalError) and (

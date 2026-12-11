@@ -49,8 +49,11 @@ from pathlib import Path
 from typing import Any
 
 from src.session_ops.sqlite_security import (
+    apply_sqlite_connection_pragmas,
     prepare_private_sqlite_path,
+    run_with_sqlite_lock_retry,
     secure_sqlite_artifacts,
+    sqlite_connect_timeout_seconds,
 )
 
 from src.session_ops.reconciliation import (

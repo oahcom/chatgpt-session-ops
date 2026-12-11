@@ -28,6 +28,9 @@ class StoreInitCoreMixin:
 
     def initialize(self) -> None:
         self._store.initialize()
+        run_with_sqlite_lock_retry(self._initialize_authority_schema)
+
+    def _initialize_authority_schema(self) -> None:
         conn = self._connect()
         try:
             conn.executescript(AUTHZ_DDL)
@@ -465,12 +468,11 @@ class StoreInitCoreMixin:
         conn = sqlite3.connect(
             str(self.database_path),
             isolation_level=None,
-            timeout=DB_TIMEOUT_SECONDS,
+            timeout=sqlite_connect_timeout_seconds(),
         )
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 10000")
+            apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:
