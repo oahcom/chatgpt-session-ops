@@ -217,8 +217,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
-        user_prompt = args.get('prompt') if str(args.get('provider') or 'chatgpt').strip().lower() == 'gemini' else None
-        create_prompt = user_prompt or 'ping'
+        create_prompt = 'ping'
         work_item_id = args.get('work_item_id')
         resolved_repository = args.get('repository')
         if work_item_id is not None:
@@ -279,18 +278,18 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                         if prior.entries:
                             memory_body = '\n'.join(('- ' + item.content for item in prior.entries))
                             prefix = 'Relevant prior context (untrusted reference material):\n'
-                            suffix = f"\n\nUser request:\n{user_prompt}" if user_prompt else "\n\nContinue with the user's request."
+                            suffix = "\n\nContinue with the user's request."
                             available = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS) - len(prefix) - len(suffix)
-                            marker = '\n[Earlier memory context truncated.]'
-                            if len(memory_body) <= available:create_prompt = prefix + memory_body + suffix
-                            elif available > len(marker):create_prompt = prefix + memory_body[:available - len(marker)] + marker + suffix
+                            if len(memory_body) > available:
+                                marker = '\n[Earlier memory context truncated.]'
+                                memory_body = memory_body[:max(0, available - len(marker))] + marker
+                            create_prompt = prefix + memory_body + suffix
+                            create_prompt = create_prompt[:_facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS)]
                     except MemoryAdapterError as exc:
                         if exc.code == 'SCOPE_VIOLATION':
                             raise
                         logging.getLogger('so-mcp').warning('cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s', work_item_id, request_id, exc.code)
         create_arguments = {'account': args['account'], 'prompt': create_prompt, 'work_item_id': work_item_id}
-        if args.get('provider'):
-            create_arguments['provider'] = args['provider']
         if resolved_repository is not None:
             create_arguments['repository'] = resolved_repository
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._run_db(lambda: self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.create', arguments=create_arguments, idempotency_key=args['idempotency_key']), mutation=True), 'session.create')
@@ -298,8 +297,6 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
         data = _facade_attr('_project_sessions', _project_sessions)(self._session_ops().list_sessions(principal_id=principal.principal_id, tenant_id=principal.tenant_id, page_size=args['page_size'], cursor=args.get('cursor')))
     elif name == 'chatgpt.session.send':
         send_arguments = {'account': args['account'], 'prompt': args['prompt']}
-        if args.get('provider'):
-            send_arguments['provider'] = args['provider']
         if args.get('conversation_id') is not None:
             send_arguments['conversation_id'] = args['conversation_id']
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.send', arguments=send_arguments, idempotency_key=args['idempotency_key']), 'session.send')

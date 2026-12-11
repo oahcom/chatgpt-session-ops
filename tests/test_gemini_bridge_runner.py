@@ -1,8 +1,7 @@
 import io,tempfile as tf,threading as th,unittest,uuid
-from pathlib import Path;from types import SimpleNamespace as N;from unittest import mock
+from pathlib import Path;from unittest import mock
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient as C,SessionOpsError as E
 from src.session_ops.direct_client_pkg import gemini_bridge_runner as g
-from src.session_ops.mcp_server_pkg import tool_handlers_sessions_events as thse
 OU,NS,CR,BU,CI,JI,ED,PR,ER,RT,SB,ST,OK="OUTCOME_UNKNOWN","NOT_SUBMITTED","create_receipts","bridge_url","conversation_id","job_id","EXTENSION_DISCONNECTED","prompt","error","retryable","SEND_BUTTON_NOT_READY","status","outcome_unknown"
 B="http://127.0.0.1:339";U1,U2,KW,UE,U=B+"1",B+"2",dict(tenant_id="t1",principal_id="p1"),g.ue.URLError,g.ureq
 po,uu,cb,xj=mock.patch.object,lambda:uuid.uuid4().hex,g._classify_bridge_error,lambda c,j:c._execute_job(j)
@@ -27,12 +26,7 @@ class T(unittest.TestCase):
     with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]):
      with pg("_http_json",side_effect=lambda *a,**k:ov[k["base_url"]]):assert h()[BU]==U2
      with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(b"{" if U1 in q.full_url else b'{"extensionConnected":1}')):assert h()[BU]==U2
-    e1,e2,ev,enq=th.Event(),th.Event(),[],[];d=N(database_path=0,enqueue=lambda **k:enq.append(k))
-    sv=N(store=d,memory_adapter_command=1,memory_capability_enabled=0,_session_ops=lambda:d,_run_db=lambda f,**k:k and f(),_memory_client=lambda t:N(retrieve=lambda **k:N(entries=[N(work_item_id="w1",content="c")])))
-    a0=dict(account="auto",provider="gemini",work_item_id="w1")
-    with po(thse,"_facade_attr",side_effect=lambda n,d:(lambda r,o:r) if n[1]=="p" else d):
-     for ik,pr in (("k1","P"),("k2",lp:="Z"*20000),("k3",mp:="Y"*16312)):thse.dispatch_session_event_tool(sv,"chatgpt.session.create",{**a0,PR:pr,"idempotency_key":ik},N(require=str),N(**KW),request_id="r",request_session_id="",started=0,effective_deadline=1e18)
-    a,b,c=(e["arguments"][PR] for e in enq);assert "c" in a and "P" in a and b==lp and c==mp
+    e1,e2,ev=th.Event(),th.Event(),[]
     with pg("check_gemini_bridge_health",return_value={BU:U2}):
      with ps(return_value=_R()):cid=_rc(cl,"j1","q1")[CI]
      def fs(_u,b):
