@@ -2,9 +2,40 @@ import unittest
 from types import SimpleNamespace as N
 from unittest import mock
 from src.session_ops.mcp_server_pkg import schemas, tool_handlers_sessions_events as thse
+from src.session_ops.memory_adapter_client import MemoryAdapterError
 
 
 class TestMCPGeminiProvider(unittest.TestCase):
+    def _make_server(self, enq, retrieve_fn):
+        d = N(database_path=0, enqueue=lambda **k: enq.append(k))
+        return N(
+            store=d,
+            memory_adapter_command=1,
+            memory_capability_enabled=0,
+            _session_ops=lambda: d,
+            _run_db=lambda f, **k: k and f(),
+            _memory_client=lambda t: N(retrieve=retrieve_fn),
+        )
+
+    def _dispatch(self, sv, name, args):
+        kw = {'tenant_id': 't1', 'principal_id': 'p1'}
+        with mock.patch.object(
+            thse,
+            '_facade_attr',
+            side_effect=lambda n, default: (lambda r, o: r) if n == '_project_job_submission' else default,
+        ):
+            thse.dispatch_session_event_tool(
+                sv,
+                name,
+                args,
+                N(require=str),
+                N(**kw),
+                request_id='r',
+                request_session_id='',
+                started=0,
+                effective_deadline=1e18,
+            )
+
     def test_schemas_support_gemini_provider_and_long_prompt(self):
         expected_provider = {'type': 'string', 'enum': ['chatgpt', 'gemini'], 'default': 'chatgpt'}
         create_props = schemas.TOOL_SCHEMAS['chatgpt.session.create']['properties']
@@ -17,65 +48,76 @@ class TestMCPGeminiProvider(unittest.TestCase):
 
     def test_create_memory_budget_and_provider_forwarding(self):
         enq = []
-        d = N(database_path=0, enqueue=lambda **k: enq.append(k))
-        sv = N(
-            store=d,
-            memory_adapter_command=1,
-            memory_capability_enabled=0,
-            _session_ops=lambda: d,
-            _run_db=lambda f, **k: k and f(),
-            _memory_client=lambda t: N(retrieve=lambda **k: N(entries=[N(work_item_id='w1', content='c')])),
-        )
-        kw = {'tenant_id': 't1', 'principal_id': 'p1'}
+        mem_content = {'text': 'c'}
+        sv = self._make_server(enq, lambda **k: N(entries=[N(work_item_id='w1', content=mem_content['text'])]))
         base_create = {'account': 'auto', 'provider': 'gemini', 'work_item_id': 'w1'}
-        lp, mp = 'Z' * 20000, 'Y' * 16312
 
-        with mock.patch.object(
-            thse,
-            '_facade_attr',
-            side_effect=lambda n, default: (lambda r, o: r) if n == '_project_job_submission' else default,
-        ):
-            for ik, pr in (('k1', 'P'), ('k2', lp), ('k3', mp)):
-                thse.dispatch_session_event_tool(
-                    sv,
-                    'chatgpt.session.create',
-                    {**base_create, 'prompt': pr, 'idempotency_key': ik},
-                    N(require=str),
-                    N(**kw),
-                    request_id='r',
-                    request_session_id='',
-                    started=0,
-                    effective_deadline=1e18,
-                )
-            thse.dispatch_session_event_tool(
-                sv,
-                'chatgpt.session.create',
-                {'account': 'auto', 'provider': 'chatgpt', 'prompt': 'ignored', 'idempotency_key': 'k4'},
-                N(require=str),
-                N(**kw),
-                request_id='r',
-                request_session_id='',
-                started=0,
-                effective_deadline=1e18,
-            )
-            thse.dispatch_session_event_tool(
-                sv,
-                'chatgpt.session.send',
-                {'account': 'auto', 'provider': 'gemini', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'k5'},
-                N(require=str),
-                N(**kw),
-                request_id='r',
-                request_session_id='',
-                started=0,
-                effective_deadline=1e18,
-            )
+        # 1) Short prompt injects memory
+        self._dispatch(sv, 'chatgpt.session.create', {**base_create, 'prompt': 'P', 'idempotency_key': 'k1'})
 
+        # 2) Over-budget memory (available > len(marker) and len(memory_body) > available) truncates memory only
+        mem_content['text'] = 'M' * 17000
+        up_trunc = 'U' * 100
+        self._dispatch(sv, 'chatgpt.session.create', {**base_create, 'prompt': up_trunc, 'idempotency_key': 'k2'})
+
+        # 3) Boundary cases where len(memory_body) > available and available <= len(marker):
+        #    available == len(marker) (36), 0 < available < len(marker) (35), and available < 0 (-3687)
+        mem_content['text'] = 'M' * 100
+        up_eq = 'E' * 16277
+        up_lt = 'Y' * 16278
+        up_neg = 'Z' * 20000
+        for ik, pr in (('k3', up_eq), ('k4', up_lt), ('k5', up_neg)):
+            self._dispatch(sv, 'chatgpt.session.create', {**base_create, 'prompt': pr, 'idempotency_key': ik})
+
+        # 4) Default chatgpt provider & session.send provider forwarding
+        self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'provider': 'chatgpt', 'prompt': 'ignored', 'idempotency_key': 'k6'})
+        self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'provider': 'gemini', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'k7'})
+
+        marker = '\n[Earlier memory context truncated.]'
         self.assertIn('c', enq[0]['arguments']['prompt'])
         self.assertIn('P', enq[0]['arguments']['prompt'])
         self.assertEqual(enq[0]['arguments']['provider'], 'gemini')
-        self.assertEqual(enq[1]['arguments']['prompt'], lp)
-        self.assertEqual(enq[2]['arguments']['prompt'], mp)
-        self.assertEqual(enq[3]['arguments']['prompt'], 'ping')
-        self.assertEqual(enq[3]['arguments']['provider'], 'chatgpt')
-        self.assertEqual(enq[4]['operation'], 'session.send')
-        self.assertEqual(enq[4]['arguments']['provider'], 'gemini')
+
+        p_trunc = enq[1]['arguments']['prompt']
+        self.assertEqual(len(p_trunc), thse.MAX_CREATE_MEMORY_CONTEXT_CHARS)
+        self.assertIn(marker, p_trunc)
+        self.assertTrue(p_trunc.endswith(up_trunc))
+
+        self.assertEqual(enq[2]['arguments']['prompt'], up_eq)
+        self.assertEqual(enq[3]['arguments']['prompt'], up_lt)
+        self.assertEqual(enq[4]['arguments']['prompt'], up_neg)
+        for idx in (2, 3, 4):
+            self.assertNotIn(marker, enq[idx]['arguments']['prompt'])
+
+        self.assertEqual(enq[5]['arguments']['prompt'], 'ping')
+        self.assertEqual(enq[5]['arguments']['provider'], 'chatgpt')
+        self.assertEqual(enq[6]['operation'], 'session.send')
+        self.assertEqual(enq[6]['arguments']['provider'], 'gemini')
+
+    def test_memory_adapter_error_scope_violation_vs_fallback(self):
+        enq = []
+        base_create = {'account': 'auto', 'provider': 'gemini', 'work_item_id': 'w1', 'prompt': 'U_fallback'}
+
+        def raise_scope(**k):
+            raise MemoryAdapterError('SCOPE_VIOLATION', None, 'unauthorized scope')
+
+        sv_scope = self._make_server(enq, raise_scope)
+        with self.assertRaises(MemoryAdapterError) as cm:
+            self._dispatch(sv_scope, 'chatgpt.session.create', {**base_create, 'idempotency_key': 'ks1'})
+        self.assertEqual(cm.exception.code, 'SCOPE_VIOLATION')
+        self.assertEqual(enq, [])
+
+        sv_cross = self._make_server(enq, lambda **k: N(entries=[N(work_item_id='other_work_item', content='leak')]))
+        with self.assertRaises(MemoryAdapterError) as cm2:
+            self._dispatch(sv_cross, 'chatgpt.session.create', {**base_create, 'idempotency_key': 'ks2'})
+        self.assertEqual(cm2.exception.code, 'SCOPE_VIOLATION')
+        self.assertEqual(enq, [])
+
+        def raise_transient(**k):
+            raise MemoryAdapterError('DEPENDENCY_UNAVAILABLE', None, 'adapter down')
+
+        sv_ok = self._make_server(enq, raise_transient)
+        self._dispatch(sv_ok, 'chatgpt.session.create', {**base_create, 'idempotency_key': 'ks3'})
+        self.assertEqual(len(enq), 1)
+        self.assertEqual(enq[0]['arguments']['prompt'], 'U_fallback')
+        self.assertEqual(enq[0]['arguments']['provider'], 'gemini')
