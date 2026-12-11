@@ -165,3 +165,13 @@ class T(unittest.TestCase):
      cl2._claim_job(jtrg);g._cr(cl2,jtrg,"POST_STARTED",("PREPARED",))
      with s.assertRaises(sqlite3.IntegrityError):g._cr(cl2,jtrg,NS)
     finally:cl2.stop()
+ def test_health_failover_on_oserror_and_http_exception(s):
+  import http.client as hc
+  ok=b'{"extensionConnected":1}'
+  for exc in (TimeoutError("read"),hc.RemoteDisconnected("closed")):
+   def _open(q,**k):
+    if U1 in q.full_url:raise exc
+    return io.BytesIO(ok)
+   with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]),po(U,"urlopen",side_effect=_open):
+    hs=g.list_healthy_gemini_bridges()
+   assert len(hs)==1 and hs[0][BU]==U2

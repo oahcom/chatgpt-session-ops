@@ -1,4 +1,4 @@
-import hashlib,json,logging,os,re,time,uuid
+import hashlib,http.client as hc,json,logging,os,re,time,uuid
 from urllib import error as ue,parse as up,request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
@@ -40,7 +40,7 @@ def _http_json(path,*,method="GET",body=None,timeout=200,base_url=DEFAULT_GEMINI
  try:
   with ureq.urlopen(ureq.Request(f"{base_url}{path}",data,hdr,method=method),timeout=timeout) as r:p=json.loads(r.read())
  except ue.HTTPError as e:raise _he(e) from e
- except (ue.URLError,ValueError) as e:raise SOE(_DU,f"{base_url}: {e}",retryable=1) from e
+ except (ue.URLError,OSError,hc.HTTPException,ValueError) as e:raise SOE(_DU,f"{base_url}: {e}",retryable=1) from e
  if not isinstance(p,dict) or p.get("ok") is False:
   d=p if isinstance(p,dict) else {};raise _classify_bridge_error(_s(d.get("errorCode")),_s(d.get("error"),"?"))
  return p
