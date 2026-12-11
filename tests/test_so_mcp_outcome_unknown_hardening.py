@@ -785,16 +785,9 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         return api, result
 
     def test_session_send_skips_pre_post_tail_during_account_cooldown(self):
-        # Harvest 429 cooldown is decoupled from submit; skip pre-post tail GET.
-        api, result = self.run_session_send(
-            cooldown_until=time.time() + 120.0,
-            history_status=200,
-        )
+        api, result = self.run_session_send(cooldown_until=time.time() + 120.0, history_status=200)
         api.live_tail_once.assert_not_called()
-        self.assertTrue(getattr(api, "_skip_pre_post_tail", False))
-        self.assertTrue(result["_harvest_pending"])
-
-        # Submit 429 cooldown still fails fast with retryable RESOURCE_EXHAUSTED.
+        self.assertTrue(getattr(api, "_skip_pre_post_tail", False) and result["_harvest_pending"])
         self.client._record_submit_rate_limit("acct1", time.time() + 120.0)
         with self.assertRaises(SessionOpsError) as ctx:
             self.run_session_send(
