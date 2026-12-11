@@ -352,7 +352,7 @@ class Round6FixTests(unittest.TestCase):
             ) as make_client,
             patch.object(
                 mcp_server.time, "monotonic",
-                side_effect=[100.0, 109.9],
+                side_effect=[100.0, 129.9],
             ),
             self.assertLogs("so-mcp", level="WARNING") as logs,
         ):
