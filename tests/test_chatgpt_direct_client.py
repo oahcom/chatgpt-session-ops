@@ -2469,18 +2469,19 @@ def test_unpersistable_emergency_quarantine_interlocks_restart(tmp_path):
     finally:
         client.stop()
 
+    restarted = ChatGPTDirectClient(
+        database_path,
+        repository_root=repository_root,
+        accounts_dir=accounts_dir,
+        runtime_dir=runtime_dir,
+    )
     try:
-        ChatGPTDirectClient(
-            database_path,
-            repository_root=repository_root,
-            accounts_dir=accounts_dir,
-            runtime_dir=runtime_dir,
-        )
-    except SessionOpsError as exc:
-        assert exc.code == "DEPENDENCY_UNAVAILABLE"
-        assert "operator recovery is required" in str(exc)
-    else:
-        raise AssertionError("startup must remain interlocked after unpersistable quarantine")
+        assert not (runtime_dir / ".account-quarantine-fatal").exists()
+        assert restarted._active_accounts() == ("acct2",)
+        state, _ = restarted._account_health("acct1")
+        assert state == "cooldown_persistence_failed"
+    finally:
+        restarted.stop()
 
 
 @pytest.mark.parametrize(

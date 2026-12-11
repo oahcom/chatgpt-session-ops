@@ -760,12 +760,9 @@ class DatabaseSchemaMixin:
         self._emergency_unavailable_accounts = set(deadlines)
 
     def _load_emergency_quarantine(self):
-        """Load emergency state and refuse startup after an unpersistable quarantine."""
+        """Load emergency state and reconcile or refuse startup on fatal marker."""
         if os.path.lexists(self._quarantine_fatal_path):
-            raise SessionOpsError(
-                "DEPENDENCY_UNAVAILABLE",
-                "a prior account quarantine could not be persisted; operator recovery is required",
-            )
+            self._reconcile_quarantine_fatal_marker()
         self._refresh_emergency_quarantine()
 
     def _persist_emergency_quarantine(self):
