@@ -5,6 +5,7 @@ import hmac
 import json
 import logging
 import os
+import random
 import re
 import secrets
 import sqlite3
@@ -67,6 +68,9 @@ from src.session_ops.events_store.transport_types import (
     SESSION_WAKEUP_DEAD,
     SESSION_FAILURE_STATUS,
 )
+
+_LOGGER = logging.getLogger(__name__)
+_STARTUP_LOCK_RETRY_DELAYS: tuple[float, ...] = (0.1, 0.25, 0.5, 1.0, 2.0)
 
 
 class _EventsSchemaInitMixin:
@@ -135,7 +139,7 @@ class _EventsSchemaInitMixin:
         self._key_check = hmac.digest(encryption_key, _KEY_CHECK_CONTEXT, "sha256")
         prepare_private_sqlite_path(self.database)
         with self._db() as db:
-            db.executescript(
+            self._run_sqlite_lock_retry(lambda: db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
                 PRAGMA synchronous=FULL;
@@ -224,11 +228,11 @@ class _EventsSchemaInitMixin:
                         ON DELETE CASCADE
                 );
                 """
-            )
+            ), "schema_ddl")
             # Run all upgrades of an existing database under one explicit
             # transaction. executescript() is limited to the idempotent
             # bootstrap above; it is not used for transactional migrations.
-            db.execute("BEGIN IMMEDIATE")
+            self._run_sqlite_lock_retry(lambda: db.execute("BEGIN IMMEDIATE"), "begin_immediate")
             # Older installations may contain ambiguous bindings created by
             # the legacy registration API. Preserve those rows (the resolver
             # already fails closed for them), but enforce PR uniqueness on
@@ -686,6 +690,35 @@ class _EventsSchemaInitMixin:
                 (EVENT_SCHEMA_VERSION,),
             )
             db.commit()
+
+    @staticmethod
+    def _is_sqlite_lock_error(exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        message = str(exc).lower()
+        return "locked" in message or "busy" in message
+
+    def _run_sqlite_lock_retry(self, operation: Callable[[], Any], label: str) -> None:
+        max_attempts = len(_STARTUP_LOCK_RETRY_DELAYS) + 1
+        for attempt in range(max_attempts):
+            try:
+                operation()
+                return
+            except sqlite3.OperationalError as exc:
+                if not self._is_sqlite_lock_error(exc) or attempt >= len(_STARTUP_LOCK_RETRY_DELAYS):
+                    raise
+                base_delay = _STARTUP_LOCK_RETRY_DELAYS[attempt]
+                delay = base_delay + random.uniform(0.0, base_delay * 0.25)
+                _LOGGER.warning(
+                    "mcp_events_startup_sqlite_locked_retrying step=%s attempt=%d/%d delay_s=%.3f error=%s",
+                    label,
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database)
         db = sqlite3.connect(self.database, timeout=10.0)

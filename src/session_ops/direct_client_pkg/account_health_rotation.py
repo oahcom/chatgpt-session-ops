@@ -75,6 +75,81 @@ class AccountHealthRotationMixin:
                 flush=True,
             )
 
+    def _read_quarantine_fatal_marker(self) -> tuple[str, str]:
+        path = self._quarantine_fatal_path
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            ) from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            )
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            ) from exc
+        account = raw.get("account") if isinstance(raw, dict) else None
+        reason = raw.get("reason") if isinstance(raw, dict) else None
+        if (
+            not isinstance(account, str)
+            or not re.fullmatch(r"acct[1-9][0-9]*", account)
+            or not isinstance(reason, str)
+        ):
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "a prior account quarantine could not be persisted; operator recovery is required",
+            )
+        return account, reason
+
+    def _reconcile_quarantine_fatal_marker(self) -> None:
+        marker = str(self._quarantine_fatal_path)
+        with self._cli._file_lock(marker):
+            if not os.path.lexists(self._quarantine_fatal_path):
+                return
+            account, reason = self._read_quarantine_fatal_marker()
+            lower_reason = reason.lower()
+            if "401" in lower_reason or "auth_unavailable" in lower_reason or "credentials rejected" in lower_reason:
+                state = "auth_unavailable"
+            else:
+                state = "cooldown_persistence_failed"
+            try:
+                with self._db_lock, self._connect() as conn:
+                    conn.execute(
+                        """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
+                           VALUES(?, ?, ?, ?)
+                           ON CONFLICT(account) DO UPDATE SET
+                               state=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                          THEN chatgpt_account_health.state ELSE excluded.state END,
+                               reason=CASE WHEN chatgpt_account_health.state='operator_disabled'
+                                           THEN chatgpt_account_health.reason ELSE excluded.reason END,
+                               updated_at=excluded.updated_at""",
+                        (account, state, reason, _now()),
+                    )
+                self._quarantine_fatal_path.unlink(missing_ok=True)
+            except Exception as exc:
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "a prior account quarantine could not be persisted; operator recovery is required",
+                ) from exc
+            logger.warning(
+                "reconciled_quarantine_fatal_marker account=%s state=%s reason=%s",
+                account,
+                state,
+                reason,
+            )
+
     def _cooldown_bound_account_after_429(
         self, account: str, *, cooldown_seconds=None
     ) -> bool:
