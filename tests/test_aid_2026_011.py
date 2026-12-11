@@ -562,8 +562,12 @@ class AID2026011Tests(unittest.TestCase):
         eq(([a.account for a in cs], res2["account"]), (["acct2"], "acct2"))
         cs.clear()
         with p1, p2, P(m, "mutate_rotation", side_effect=OSError("disk")), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), bp:
-            er = {}; eq(m.create_chat_rotating("p.md", result_out=er), 2)
-        f = m.LAST_CREATE_FAILURE; eq((er["terminal_cause"], [a.account for a in cs], f["stage"], f["cooldown_seconds"]), ("OUTCOME_UNKNOWN", [A1], ST, 75))
+            er = {}; eq(m.create_chat_rotating("p.md", result_out=er), 5)
+        f = m.LAST_CREATE_FAILURE; eq((er["terminal_cause"], [a.account for a in cs], f["stage"], f["cooldown_persisted"], f["cooldown_seconds"]), ("COOLDOWN_PERSISTENCE_FAILED", [A1], ST, False, 75))
+        cs.clear()
+        with p1, p2, P(m, "mutate_rotation", side_effect=OSError("disk")), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), bp:
+            er2 = {}; eq(m.create_chat_rotating("p.md", work_item_context={"on_rate_limited": lambda *_a: True}, result_out=er2), 2)
+        eq((er2["terminal_cause"], m.LAST_CREATE_FAILURE["cooldown_persisted"]), ("OUTCOME_UNKNOWN", True))
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""
