@@ -198,6 +198,13 @@ def _facade_attr(name, default):
         return default
     return getattr(facade, name, default)
 
+def _default_provider() -> str:
+    return 'gemini' if os.getenv('SO_MCP_DEFAULT_PROVIDER', '').strip().lower() == 'gemini' else 'chatgpt'
+
+def _resolve_create_provider(provider: Any) -> str:
+    raw = str(provider).strip().lower() if provider is not None else ''
+    return raw or _default_provider()
+
 def _require_gemini_provider_backend(provider: Any) -> None:
     if str(provider or 'chatgpt').strip().lower() != 'gemini':
         return
@@ -224,8 +231,9 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
-        _require_gemini_provider_backend(args.get('provider'))
-        user_prompt = args.get('prompt') if str(args.get('provider') or 'chatgpt').strip().lower() == 'gemini' else None
+        effective_provider = _resolve_create_provider(args.get('provider'))
+        _require_gemini_provider_backend(effective_provider)
+        user_prompt = args.get('prompt') if effective_provider == 'gemini' else None
         create_prompt = user_prompt or 'ping'
         work_item_id = args.get('work_item_id')
         resolved_repository = args.get('repository')
@@ -297,8 +305,8 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                             raise
                         logging.getLogger('so-mcp').warning('cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s', work_item_id, request_id, exc.code)
         create_arguments = {'account': args['account'], 'prompt': create_prompt, 'work_item_id': work_item_id}
-        if args.get('provider'):
-            create_arguments['provider'] = args['provider']
+        if args.get('provider') or effective_provider == 'gemini':
+            create_arguments['provider'] = effective_provider
         if resolved_repository is not None:
             create_arguments['repository'] = resolved_repository
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._run_db(lambda: self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.create', arguments=create_arguments, idempotency_key=args['idempotency_key']), mutation=True), 'session.create')

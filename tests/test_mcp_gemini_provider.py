@@ -1,3 +1,4 @@
+import os
 import unittest
 from types import SimpleNamespace as N
 from unittest import mock
@@ -139,3 +140,23 @@ class TestMCPGeminiProvider(unittest.TestCase):
         self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'provider': 'chatgpt', 'idempotency_key': 'k_cg1'}, gemini_backend=False)
         self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'k_cg2'}, gemini_backend=False)
         self.assertEqual(len(enq), 2)
+
+    def test_env_default_provider_gemini_on_create_and_explicit_override(self):
+        enq = []
+        sv = self._make_server(enq, lambda **k: N(entries=[]))
+        with mock.patch.dict(os.environ, {'SO_MCP_DEFAULT_PROVIDER': 'gemini'}):
+            # Omitted provider on create defaults to gemini and preserves prompt
+            self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'prompt': 'hello gemini', 'idempotency_key': 'kd1'})
+            # Explicit provider='chatgpt' overrides default back to chatgpt
+            self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'provider': 'chatgpt', 'prompt': 'ignored', 'idempotency_key': 'kd2'})
+            # Omitted provider on session.send does NOT force gemini (preserves route auto-detection)
+            self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'kd3'})
+            # Fail-closed if backend unavailable when default is gemini
+            with self.assertRaises(SessionOpsError) as cm:
+                self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'prompt': 'hi', 'idempotency_key': 'kd4'}, gemini_backend=False)
+            self.assertEqual(cm.exception.code, 'DEPENDENCY_UNAVAILABLE')
+        self.assertEqual(enq[0]['arguments']['provider'], 'gemini')
+        self.assertEqual(enq[0]['arguments']['prompt'], 'hello gemini')
+        self.assertEqual(enq[1]['arguments']['provider'], 'chatgpt')
+        self.assertEqual(enq[1]['arguments']['prompt'], 'ping')
+        self.assertNotIn('provider', enq[2]['arguments'])
