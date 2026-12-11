@@ -147,6 +147,21 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
                     "cooldown_seconds": cooldown_seconds,
                     "detail": "%s: %s" % (type(persist_exc).__name__, persist_exc),
                 }
+                if not cb_ok:
+                    attempts.append({
+                        "account": name,
+                        "status": "COOLDOWN_PERSISTENCE_FAILED",
+                        "http_status": 429,
+                        "stage": LAST_CREATE_FAILURE["stage"],
+                        "cooldown_persisted": False,
+                        "detail": LAST_CREATE_FAILURE["detail"],
+                    })
+                    print(
+                        "CRITICAL: %s %s 429 cooldown could not be persisted; stop account rotation"
+                        % (name, LAST_CREATE_FAILURE["stage"]),
+                        flush=True,
+                    )
+                    return "COOLDOWN_PERSISTENCE_FAILED", None
             attempts.append({
                 "account": name,
                 "status": "OUTCOME_UNKNOWN",
@@ -502,8 +517,9 @@ def create_chat_rotating(
                     st, name, prompt_file, attempts, thinking_requested
                 )
             else:
-                step_ctx = {**work_item_context, "_has_next_candidate": idx + 1 < len(plan)} if isinstance(work_item_context, dict) else work_item_context
-                status, conv = _attempt_create(st, name, prompt_file, attempts, thinking_requested, work_item_context=step_ctx)
+                status, conv = _attempt_create(
+                    st, name, prompt_file, attempts, thinking_requested, work_item_context=work_item_context
+                )
         except LockTimeout as exc:
             if idx + 1 < len(plan):
                 print(

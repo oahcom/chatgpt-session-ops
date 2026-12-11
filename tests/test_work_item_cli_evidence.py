@@ -1000,7 +1000,7 @@ def test_chatgpt_send_explicit_rejection_http_status_sets_not_submitted(status):
     assert api.last_send_certainty == "NOT_SUBMITTED"
 
 
-@pytest.mark.parametrize("status", [500, 418, 0])
+@pytest.mark.parametrize("status", [429, 500, 418, 0])
 def test_chatgpt_send_other_http_status_remains_unknown(status):
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
     api.req = lambda *_args, **_kwargs: (status, "uncertain")
