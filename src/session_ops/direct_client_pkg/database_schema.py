@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+from .account_quarantine_store import (
+    QUARANTINE_BUSY_TIMEOUT_MS,
+    QUARANTINE_LOCK_RETRY_DELAYS,
+    QUARANTINE_MAX_BUDGET_S,
+    is_account_durably_quarantined,
+    is_sqlite_lock_error,
+    mark_account_auth_unavailable,
+)
 from .common import *  # noqa: F401,F403
 
 
@@ -882,129 +890,28 @@ class DatabaseSchemaMixin:
 
         return digest.hexdigest(), max_mtime
 
-    _QUARANTINE_LOCK_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4, 0.8)
+    _QUARANTINE_LOCK_RETRY_DELAYS = QUARANTINE_LOCK_RETRY_DELAYS
+    _QUARANTINE_BUSY_TIMEOUT_MS = QUARANTINE_BUSY_TIMEOUT_MS
+    _QUARANTINE_MAX_BUDGET_S = QUARANTINE_MAX_BUDGET_S
 
     @staticmethod
     def _is_sqlite_lock_error(exc: BaseException) -> bool:
-        if not isinstance(exc, sqlite3.OperationalError):
-            return False
-        message = str(exc).lower()
-        return "locked" in message or "busy" in message
+        return is_sqlite_lock_error(exc)
 
     def _is_account_durably_quarantined(self, account: str) -> bool:
-        try:
-            with self._db_lock, self._connect() as conn:
-                row = conn.execute(
-                    "SELECT state FROM chatgpt_account_health WHERE account = ?",
-                    (account,),
-                ).fetchone()
-            return bool(
-                row is not None
-                and row["state"] in ("auth_unavailable", "operator_disabled")
-            )
-        except Exception:
-            return False
+        return is_account_durably_quarantined(
+            self,
+            account,
+            busy_timeout_ms=self._QUARANTINE_BUSY_TIMEOUT_MS,
+        )
 
     def _mark_account_auth_unavailable(self, account: str, reason: str) -> bool:
         """Durably exclude an account after an authoritative upstream 401."""
-        if not account or not re.fullmatch(r"acct[1-9][0-9]*", str(account)):
-            return False
-        updated_at = _now()
-        try:
-            persisted = False
-            max_attempts = len(self._QUARANTINE_LOCK_RETRY_DELAYS) + 1
-            for attempt in range(max_attempts):
-                try:
-                    with self._db_lock, self._connect() as conn:
-                        conn.execute(
-                            """INSERT INTO chatgpt_account_health(account,state,reason,updated_at)
-                               VALUES(?, 'auth_unavailable', ?, ?)
-                               ON CONFLICT(account) DO UPDATE SET
-                                   state=CASE WHEN chatgpt_account_health.state='operator_disabled'
-                                              THEN chatgpt_account_health.state ELSE 'auth_unavailable' END,
-                                   reason=CASE WHEN chatgpt_account_health.state='operator_disabled'
-                                               THEN chatgpt_account_health.reason ELSE excluded.reason END,
-                                   updated_at=excluded.updated_at""",
-                            (account, reason, updated_at),
-                        )
-                    persisted = True
-                    break
-                except Exception as exc:
-                    if not self._is_sqlite_lock_error(exc):
-                        raise
-                    if attempt < len(self._QUARANTINE_LOCK_RETRY_DELAYS):
-                        delay = self._QUARANTINE_LOCK_RETRY_DELAYS[attempt]
-                        logger.warning(
-                            "chatgpt_account_auth_unavailable_write_locked_retrying "
-                            "account=%s attempt=%d/%d delay_s=%.2f error=%s",
-                            account,
-                            attempt + 1,
-                            max_attempts,
-                            delay,
-                            exc,
-                        )
-                        time.sleep(delay)
-                        continue
-                    if self._is_account_durably_quarantined(account):
-                        logger.warning(
-                            "chatgpt_account_auth_unavailable_write_locked_but_already_persisted "
-                            "account=%s reason=%s",
-                            account,
-                            reason,
-                        )
-                        break
-                    raise
-            if persisted:
-                logger.warning(
-                    "chatgpt_account_marked_auth_unavailable account=%s reason=%s",
-                    account,
-                    reason,
-                )
-            try:
-                rotation_reason = f"HTTP 401 auth_unavailable: {reason}"
-                rotation = self._cli.mutate_rotation(
-                    lambda state: self._cli.mark_unavailable(
-                        state, account, rotation_reason
-                    )
-                )
-                if (
-                    not isinstance(rotation, dict)
-                    or account not in rotation.get("unavailable", {})
-                ):
-                    logger.warning(
-                        "chatgpt_account_rotation_unavailable_sync_failed account=%s",
-                        account,
-                    )
-            except Exception:
-                logger.warning(
-                    "chatgpt_account_rotation_unavailable_sync_failed account=%s",
-                    account,
-                    exc_info=True,
-                )
-
-            try:
-                fp_info = self._credential_fingerprint_with_mtime(account)
-            except Exception:
-                fp_info = None
-
-            if fp_info is not None:
-                with self._auth_recovery_lock:
-                    self._auth_recovery_seen_fingerprints[account] = fp_info[0]
-
-            return True
-        except Exception:
-            # A 401 is authoritative. If the durable health transition cannot
-            # be recorded, fail closed for all future account admissions.
-            self._emergency_unavailable_accounts.add(account)
-            self._quarantine_storage_failed = True
-            try:
-                self._persist_quarantine_fatal_marker(account, reason)
-            except Exception:
-                pass
-            print(
-                "CRITICAL: account auth failure could not be persisted; "
-                "all subsequent ChatGPT account admissions are disabled",
-                file=sys.stderr,
-                flush=True,
-            )
-            return False
+        return mark_account_auth_unavailable(
+            self,
+            account,
+            reason,
+            now_fn=_now,
+            sleep_fn=time.sleep,
+            monotonic_fn=time.monotonic,
+        )

@@ -1,5 +1,7 @@
 import json
 import sqlite3
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import Mock, create_autospec, patch
@@ -547,4 +549,107 @@ class AuthUnavailableAndTransientRetryTests(ClientTestCase):
         self.assertGreater(attempts["writes"], 1)
         self.assertTrue(self.client._quarantine_storage_failed)
         self.assertIn("acct1", self.client._emergency_unavailable_accounts)
+        self.assertTrue(self.client._quarantine_fatal_path.is_file())
+
+    def test_mark_account_auth_unavailable_real_wal_transient_write_lock_succeeds_bounded(self):
+        with self.client._connect() as conn:
+            journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        self.assertEqual(str(journal_mode).lower(), "wal")
+
+        lock_acquired = threading.Event()
+        locker_errors = []
+
+        def _hold_write_lock():
+            locker = sqlite3.connect(
+                str(self.client.database_path),
+                isolation_level=None,
+                timeout=1.0,
+            )
+            try:
+                locker.execute("BEGIN IMMEDIATE")
+                lock_acquired.set()
+                time.sleep(0.35)
+                locker.execute("ROLLBACK")
+            except Exception as exc:
+                locker_errors.append(exc)
+                lock_acquired.set()
+            finally:
+                locker.close()
+
+        thread = threading.Thread(target=_hold_write_lock, daemon=True)
+        thread.start()
+        self.assertTrue(lock_acquired.wait(timeout=2.0))
+
+        started = time.monotonic()
+        result = self.client._mark_account_auth_unavailable(
+            "acct1", "401 real wal transient lock"
+        )
+        elapsed = time.monotonic() - started
+        thread.join(timeout=2.0)
+
+        self.assertEqual(locker_errors, [])
+        self.assertTrue(result)
+        self.assertLess(elapsed, 5.0)
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+        with self.client._connect() as conn:
+            row = conn.execute(
+                "SELECT state, reason FROM chatgpt_account_health WHERE account = ?",
+                ("acct1",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "auth_unavailable")
+        self.assertEqual(row["reason"], "401 real wal transient lock")
+
+    def test_mark_account_auth_unavailable_real_wal_persistent_lock_reads_persisted_quarantine(self):
+        self.assertTrue(self.client._mark_account_auth_unavailable("acct1", "initial 401"))
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+
+        locker = sqlite3.connect(
+            str(self.client.database_path),
+            isolation_level=None,
+            timeout=1.0,
+        )
+        try:
+            locker.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            result = self.client._mark_account_auth_unavailable(
+                "acct1", "repeat 401 under persistent wal lock"
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            try:
+                locker.execute("ROLLBACK")
+            finally:
+                locker.close()
+
+        self.assertTrue(result)
+        self.assertLess(elapsed, 5.0)
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+
+    def test_mark_account_auth_unavailable_real_wal_persistent_lock_unpersisted_fails_closed_bounded(self):
+        locker = sqlite3.connect(
+            str(self.client.database_path),
+            isolation_level=None,
+            timeout=1.0,
+        )
+        try:
+            locker.execute("BEGIN IMMEDIATE")
+            started = time.monotonic()
+            result = self.client._mark_account_auth_unavailable(
+                "acct2", "unpersisted 401 under persistent wal lock"
+            )
+            elapsed = time.monotonic() - started
+        finally:
+            try:
+                locker.execute("ROLLBACK")
+            finally:
+                locker.close()
+
+        self.assertFalse(result)
+        self.assertLess(elapsed, 5.0)
+        self.assertTrue(self.client._quarantine_storage_failed)
+        self.assertIn("acct2", self.client._emergency_unavailable_accounts)
         self.assertTrue(self.client._quarantine_fatal_path.is_file())
