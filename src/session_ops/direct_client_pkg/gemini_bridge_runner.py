@@ -1,4 +1,4 @@
-import hashlib,http.client as hc,json,logging,os,re,time,uuid
+import concurrent.futures as cf,hashlib,http.client as hc,json,logging,os,re,time,uuid
 from urllib import error as ue,parse as up,request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
@@ -48,16 +48,26 @@ def _ik(h,u):
  if h.get("instanceId"):return f"id:{h['instanceId']}"
  if "port" in h:return f"h:{up.urlparse(u).hostname}:p:{h['port']}"
  return f"url:{u}"
+def _prb(u):
+ try:return _http_json("/health",timeout=2,base_url=u),None
+ except SOE as e:return None,e
+def _pall(us):
+ if len(us)<2:return [_prb(u) for u in us]
+ with cf.ThreadPoolExecutor(len(us)) as x:return list(x.map(_prb,us))
 def list_healthy_gemini_bridges(base_url=None):
- ok,seen,last=[],set(),None
- for u in ([base_url] if base_url else DEFAULT_GEMINI_BRIDGE_URLS):
-  try:h=_http_json("/health",timeout=5,base_url=u)
-  except SOE as e:last=e;continue
+ us,ok,seen,last=[base_url] if base_url else DEFAULT_GEMINI_BRIDGE_URLS,[],set(),None
+ for u,(h,e) in zip(us,_pall(us)):
+  if e:last=e;continue
   if h.get("extensionConnected") and (k:=_ik(h,u)) not in seen:seen.add(k);ok.append({"bridge_url":u,**h})
  if ok:return ok
  raise last or SOE(_DU,"",retryable=1)
+def _bkey(i,h):
+ v,f,m=h.get("idleClients"),h.get("inFlight") or 0,h.get("maxConcurrency") or 0
+ nv=type(v) in (int,float)
+ c=m or (f+v if nv and f+v>0 else 0)
+ return (0 if not nv or v>0 else 1,f/c if c else (1. if f else 0.),f,i)
 def check_gemini_bridge_health(base_url=None):
- hs=list_healthy_gemini_bridges(base_url);return next((h for h in hs if not (isinstance(v:=h.get("idleClients"),(int,float)) and not isinstance(v,bool) and v<=0)),hs[0])
+ return min(enumerate(list_healthy_gemini_bridges(base_url)),key=lambda x:_bkey(*x))[1]
 def _diag(u,conv):
  if not conv:return ""
  try:

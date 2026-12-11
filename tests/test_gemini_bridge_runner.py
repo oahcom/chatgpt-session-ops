@@ -182,3 +182,8 @@ class T(unittest.TestCase):
    with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]),po(U,"urlopen",side_effect=_open):
     hs=g.list_healthy_gemini_bridges()
    assert len(hs)==1 and hs[0][BU]==U2
+ def test_lb(s):
+  b=lambda p,i,f=0,m=0:dict(extensionConnected=1,port=p,idleClients=i,inFlight=f,maxConcurrency=m)
+  with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]):
+   for m,ex in (({U1:b(1,6,0,6),U2:b(2,3)},U1),({U1:b(1,5,1,6),U2:b(2,3)},U2),({U1:b(1,5,1,6),U2:b(2,2,1,3)},U1),({U1:b(1,0,0,6),U2:b(2,2,1,3)},U2)):
+    with pg("_http_json",side_effect=lambda *a,m=m,**k:m[k["base_url"]]):assert g.check_gemini_bridge_health()[BU]==ex
