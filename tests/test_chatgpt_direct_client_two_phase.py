@@ -73,7 +73,14 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             harvest_state["calls"] += 1
             if not harvest_state["complete"]:
                 return None, "{}", 200, None
-            return None, '{"ok": true}', 200, None
+            raw = json.dumps({
+                "mapping": {
+                    "u1": {"id": "u1", "parent": None, "children": ["m1"], "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["hello"]}}},
+                    "m1": {"id": "m1", "parent": "u1", "children": [], "message": {"id": "m1", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["FINAL_HARVESTED_REPLY"]}}},
+                },
+                "current_node": "m1",
+            })
+            return None, raw, 200, None
 
         def fake_scan(raw):
             if harvest_state["complete"]:

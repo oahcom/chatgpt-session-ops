@@ -155,7 +155,7 @@ def test_harvest_memory_joins_multiblock_turn(tmp_path):
         timed_msgs, complete = client._extract_completed_assistant_replies_with_times(raw, require_complete=True)
         assert complete is True and len(timed_msgs) == 3
         turn_msgs = client._select_turn_messages(
-            timed_msgs, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0,
+            timed_msgs, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=raw,
         )
         assert "\n\n".join(m[1] for m in turn_msgs if m[1]) == "Block 1\n\nBlock 2"
     finally:
@@ -185,49 +185,86 @@ def test_reconcile_lineage_excludes_sibling_branch_and_fails_closed_on_structure
         cs._collect_turn_assistant_reply(mapping, USER_MID, "Part B", assistant_message_id=A2_ID)
     assert exc_direct.value.code == "OUTCOME_UNKNOWN"
 
+    # Missing lineage endpoints or disconnected single-node parent=None must fail closed.
+    with pytest.raises(cs.WorkItemSubmitEvidenceError) as exc_missing:
+        cs._collect_turn_assistant_reply(mapping, "missing-user-id", "Part B", assistant_message_id=A2_ID)
+    assert exc_missing.value.code == "OUTCOME_UNKNOWN"
+    disconnected = {
+        "u1": _node("u1", None, [], _msg(USER_MID, "user", 100.0, ["prompt"])),
+        "a2": _node("a2", None, [], _msg(A2_ID, "assistant", 103.0, ["Part B"])),
+    }
+    with pytest.raises(cs.WorkItemSubmitEvidenceError) as exc_disc:
+        cs._collect_turn_assistant_reply(disconnected, USER_MID, "Part B", assistant_message_id=A2_ID)
+    assert exc_disc.value.code == "OUTCOME_UNKNOWN"
+
 
 def test_harvest_select_turn_messages_overcount_undercount_skew_and_fallbacks():
     from scripts import chatgpt_send as cs
     from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
 
+    def _raw_turns(turns):
+        mapping = {"root": _node("root", None, [])}
+        prev = "root"
+        for ti, blocks in enumerate(turns):
+            uid = f"u{ti}"
+            mapping[uid] = _node(uid, prev, [], _msg(uid, "user", 0.0, [f"p{ti}"]))
+            mapping[prev]["children"].append(uid)
+            prev = uid
+            for bi, (ts, txt) in enumerate(blocks):
+                aid = f"a{ti}_{bi}"
+                ep = cs.parse_utc_epoch(ts)
+                mapping[aid] = _node(aid, prev, [], _msg(aid, "assistant", ep if ep is not None else 0.0, [txt]))
+                mapping[prev]["children"].append(aid)
+                prev = aid
+        return json.dumps({"conversation_id": _u("8"), "current_node": prev, "mapping": mapping})
+
     m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
-    m._cli = SimpleNamespace(parse_utc_epoch=cs.parse_utc_epoch)
+    m._cli = cs
     timed = [(100.0, "pong"), (205.0, "B1"), (210.0, "B2")]
+    raw_timed = _raw_turns([[(100.0, "pong")], [(205.0, "B1"), (210.0, "B2")]])
+    raw_create = _raw_turns([[(100.0, "pong"), (205.0, "B1"), (210.0, "B2")]])
 
     # (a) base_asst_count overcount with count_matched=True must NOT drop B1
-    got_a = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw=200.0)
+    got_a = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw=200.0, raw=raw_timed)
     assert [x[1] for x in got_a] == ["B1", "B2"]
 
     # (b) base_asst_count overcount with count_matched=False (time_matched=True) must keep B1 & B2
-    got_b = m._select_turn_messages(timed, is_session_create=False, count_matched=False, base_asst_count=3, submitted_raw=200.0)
+    got_b = m._select_turn_messages(timed, is_session_create=False, count_matched=False, base_asst_count=3, submitted_raw=200.0, raw=raw_timed)
     assert [x[1] for x in got_b] == ["B1", "B2"]
 
     # (c) base_asst_count undercount filters pre-submission message
-    got_c = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=0, submitted_raw=200.0)
+    got_c = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=0, submitted_raw=200.0, raw=raw_timed)
     assert [x[1] for x in got_c] == ["B1", "B2"]
 
     # (d) genuine clock drift (post empty, replies within -5.0s margin) preserves B1 & B2
     skewed = [(100.0, "pong"), (203.0, "B1"), (205.0, "B2")]
-    got_d = m._select_turn_messages(skewed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=206.0)
+    raw_skewed = _raw_turns([[(100.0, "pong")], [(203.0, "B1"), (205.0, "B2")]])
+    got_d = m._select_turn_messages(skewed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=206.0, raw=raw_skewed)
     assert [x[1] for x in got_d] == ["B1", "B2"]
 
     # (e) missing submitted_raw safely falls back to base_asst_count slice
-    got_e = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=None)
+    got_e = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=None, raw=raw_timed)
     assert [x[1] for x in got_e] == ["B1", "B2"]
 
     # (f) is_session_create=True preserves full timed_msgs
-    got_f = m._select_turn_messages(timed, is_session_create=True, count_matched=True, base_asst_count=2, submitted_raw=200.0)
+    got_f = m._select_turn_messages(timed, is_session_create=True, count_matched=True, base_asst_count=2, submitted_raw=200.0, raw=raw_create)
     assert [x[1] for x in got_f] == ["pong", "B1", "B2"]
 
     # (g) rapid back-to-back turn (prev within 5s before submit) must not bleed into current turn
     rapid = [(198.0, "prev_turn"), (205.0, "curr_turn")]
-    got_g = m._select_turn_messages(rapid, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0)
+    raw_rapid = _raw_turns([[(198.0, "prev_turn")], [(205.0, "curr_turn")]])
+    got_g = m._select_turn_messages(rapid, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=raw_rapid)
     assert [x[1] for x in got_g] == ["curr_turn"]
 
     # ISO timestamp strings work identically
     iso_timed = [("2026-12-10T10:00:00Z", "old"), ("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]
-    got_iso = m._select_turn_messages(iso_timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw="2026-12-10T10:05:00Z")
+    raw_iso = _raw_turns([[("2026-12-10T10:00:00Z", "old")], [("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]])
+    got_iso = m._select_turn_messages(iso_timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw="2026-12-10T10:05:00Z", raw=raw_iso)
     assert [x[1] for x in got_iso] == ["a", "b"]
+
+    # Missing, empty, non-JSON, or empty-mapping raw must fail closed ([]).
+    for bad_raw in (None, "", "not-json", "{}", '{"mapping": {}}'):
+        assert m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=bad_raw) == []
 
 
 def test_harvest_select_turn_messages_post_excludes_prior_turn_within_5s_window():
@@ -235,14 +272,24 @@ def test_harvest_select_turn_messages_post_excludes_prior_turn_within_5s_window(
     from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
 
     m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
-    m._cli = SimpleNamespace(parse_utc_epoch=cs.parse_utc_epoch)
+    m._cli = cs
     timed_msgs = [(198.0, "prior_turn"), (205.0, "curr_part_1"), (210.0, "curr_part_2")]
+    mapping = {
+        "root": _node("root", None, ["u0"]),
+        "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 190.0, ["p0"])),
+        "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 198.0, ["prior_turn"])),
+        "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", 200.0, ["p1"])),
+        "a1": _node("a1", "u1", ["a2"], _msg("a1", "assistant", 205.0, ["curr_part_1"])),
+        "a2": _node("a2", "a1", [], _msg("a2", "assistant", 210.0, ["curr_part_2"])),
+    }
+    raw = json.dumps({"conversation_id": _u("8"), "current_node": "a2", "mapping": mapping})
     got = m._select_turn_messages(
         timed_msgs,
         is_session_create=False,
         count_matched=True,
         base_asst_count=0,
         submitted_raw=200.0,
+        raw=raw,
     )
     assert [x[0] for x in got] == [205.0, 210.0]
     assert [x[1] for x in got] == ["curr_part_1", "curr_part_2"]
@@ -485,7 +532,7 @@ def test_harvest_excludes_sibling_branch_and_fails_closed_without_parent_lineage
         raw_no_cur = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
         timed_no_cur, complete_nc = client._extract_completed_assistant_replies_with_times(raw_no_cur, require_complete=True)
         assert complete_nc is True
-        assert [m[1] for m in timed_no_cur] == ["SIBLING BRANCH"]
+        assert timed_no_cur == []
         scoped_no_cur = client._select_turn_messages(
             [(205.0, "Block A1"), (210.0, "Block A2"), (215.0, "SIBLING BRANCH")],
             is_session_create=False,
@@ -494,7 +541,7 @@ def test_harvest_excludes_sibling_branch_and_fails_closed_without_parent_lineage
             submitted_raw=200.0,
             raw=raw_no_cur,
         )
-        assert [m[1] for m in scoped_no_cur] == ["SIBLING BRANCH"]
+        assert scoped_no_cur == []
 
         # No parent links at all (even with user_count <= 1) must fail closed in both extract and scope.
         orphan_mapping = {
@@ -542,3 +589,6 @@ def test_scan_sse_end_turn_completion_contract():
         "data: [DONE]",
     ])
     assert cs.ChatGPTAPI.extract_reply_sse_checked(sse_missing_end_turn)[:2] == ("Legacy reply", True)
+
+    # Empty [DONE] stream with no visible assistant block must report complete=False.
+    assert cs.ChatGPTAPI.extract_reply_sse_checked("data: [DONE]\n")[:2] == ("", False)

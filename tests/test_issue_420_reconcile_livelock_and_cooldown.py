@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 from datetime import datetime, timezone
-import os, tempfile, threading, time
+import json, os, tempfile, threading, time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -232,7 +232,14 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
         with c._db_lock, c._connect() as conn:
             conn.execute("UPDATE chatgpt_jobs SET base_asst_count=0 WHERE job_id='h-decay'")
             row = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id='h-decay'").fetchone()
-        api = SimpleNamespace(live_tail_once=lambda *a, **kw: (None, '{"mapping":{}}', 200, None))
+        raw_final = json.dumps({
+            "mapping": {
+                "u1": {"id": "u1", "parent": None, "children": ["asst-1"], "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["p"]}}},
+                "asst-1": {"id": "asst-1", "parent": "u1", "children": [], "message": {"id": "asst-1", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["final"]}}},
+            },
+            "current_node": "asst-1",
+        })
+        api = SimpleNamespace(live_tail_once=lambda *a, **kw: (None, raw_final, 200, None))
         with ExitStack() as st:
             for obj, attr, kw in [
                 (c._cli, "ChatGPTAPI", {"return_value": api}),

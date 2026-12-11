@@ -121,7 +121,9 @@ def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply, assi
         if mid == assistant_message_id:
             terminal_node_key = node_key
     if not terminal_node_key or not user_node_key:
-        return fallback_reply
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "assistant reply lineage endpoints missing from mapping", True
+        )
     lineage_msgs = []
     visited = set()
     cur_key = terminal_node_key
@@ -131,8 +133,6 @@ def _collect_turn_assistant_reply(mapping, user_message_id, fallback_reply, assi
             reached_user = True
             break
         if not isinstance(cur_key, str) or not cur_key or cur_key in visited:
-            if cur_key is None and len(lineage_msgs) == 1:
-                return fallback_reply
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "assistant reply lineage is cyclic or disconnected", True
             )

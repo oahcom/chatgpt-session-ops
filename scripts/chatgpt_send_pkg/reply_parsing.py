@@ -274,7 +274,7 @@ def _scan_sse(raw_text):
                 else:
                     blocks.append((None, txt, end_turn_ok))
     last = "\n\n".join(t for _, t, _ in blocks) if blocks else ""
-    end_turn_complete = not blocks or blocks[-1][2]
+    end_turn_complete = bool(blocks) and blocks[-1][2]
     detail = "坏事件 %d 个、%s%s" % (
         bad,
         "见到 [DONE]" if saw_done else "未见 [DONE]",

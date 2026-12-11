@@ -111,9 +111,9 @@ class OperationRunnerMixin:
         for uid, nids in by_user.items():
             in_active = [n for n in nids if n in active_depth]
             terms = [n for n in (in_active or nids) if visible[n][2]]
-            if not terms:
+            term_nid = resolve_unique_terminal(mapping, uid, terms, in_active, active_depth)
+            if term_nid is None:
                 continue
-            term_nid = min(terms, key=lambda n: active_depth[n]) if in_active else max(terms, key=lambda n: visible[n][0])
             chain: list[tuple[float, str]] = []
             cur, seen = term_nid, set()
             while isinstance(cur, str) and cur != uid and cur not in seen:

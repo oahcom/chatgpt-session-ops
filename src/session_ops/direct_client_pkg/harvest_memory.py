@@ -308,14 +308,14 @@ class HarvestMemoryMixin:
     def _scope_to_target_turn(self, candidates, raw: str | None, *, all_timed_msgs=None):
         """Restrict candidate assistant blocks to the verified user turn of candidates[0]."""
         if not candidates or not isinstance(raw, str) or not raw:
-            return candidates
+            return []
         try:
             data = json.loads(raw)
         except Exception:
-            return candidates
+            return []
         mapping = data.get("mapping") if isinstance(data, dict) else None
         if not isinstance(mapping, dict) or not mapping:
-            return candidates
+            return []
 
         def _nearest_user_ancestor(node_id: str) -> str | None:
             cur = node_id
@@ -412,9 +412,9 @@ class HarvestMemoryMixin:
         nids = [nid for nid, (_, _, _, uid) in visible.items() if uid == target_uid]
         in_active = [n for n in nids if n in active_depth]
         terms = [n for n in (in_active or nids) if visible[n][2]]
-        if not terms:
+        term_nid = resolve_unique_terminal(mapping, target_uid, terms, in_active, active_depth)
+        if term_nid is None:
             return []
-        term_nid = min(terms, key=lambda n: active_depth[n]) if in_active else max(terms, key=lambda n: visible[n][0])
         lineage: set[str] = set()
         cur = term_nid
         while isinstance(cur, str) and cur != target_uid and cur not in lineage:
