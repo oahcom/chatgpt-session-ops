@@ -126,17 +126,24 @@ from src.session_ops.mcp_server_pkg.executors import (
     _CHATGPT_READ_INFLIGHT_LOCK,
     _CHATGPT_READ_SLOTS,
     _CHATGPT_READ_WORKERS,
+    _CHATGPT_JOB_WAIT_EXECUTOR,
+    _CHATGPT_JOB_WAIT_SLOTS,
+    _CHATGPT_JOB_WAIT_WORKERS,
     _DB_EXECUTOR,
     _DB_SLOTS,
     _DeadlineExceeded,
+    _FAST_TOOL_EXECUTOR,
     _IndeterminateOperation,
     _ProtocolError,
     _ResourceExhausted,
     _bounded_chatgpt_read_workers,
+    _bounded_chatgpt_job_wait_workers,
     _chatgpt_read_key,
     _chatgpt_read_log_hashes,
     _run_chatgpt_read,
+    _run_chatgpt_job_wait,
     _submit_chatgpt_read,
+    _submit_chatgpt_job_wait,
     logger,
 )
 
@@ -257,25 +264,31 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
                     read_key = _facade_attr('_chatgpt_read_key', _chatgpt_read_key)(params.name, auth, arguments, request_id)
                     envelope = await _facade_attr('_run_chatgpt_read', _run_chatgpt_read)(dispatch, timeout=max(0.0, request_deadline - time.monotonic()), key=read_key)
                 elif params.name == 'chatgpt.job.wait':
-                    future = loop.run_in_executor(None, dispatch)
-                    envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
+                    envelope = await _facade_attr('_run_chatgpt_job_wait', _run_chatgpt_job_wait)(dispatch, timeout=max(0.0, request_deadline - time.monotonic()))
                 else:
-                    future = loop.run_in_executor(None, dispatch)
+                    fast_tool_executor = _facade_attr('_FAST_TOOL_EXECUTOR', _FAST_TOOL_EXECUTOR)
+                    future = loop.run_in_executor(fast_tool_executor, dispatch)
                     envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
             except asyncio.CancelledError:
                 if params.name == 'chatgpt.session.read':
                     identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
                     _facade_attr('logger', logger).warning('chatgpt_read_waiter_cancelled tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, request_hash, identity_hash, resource_hash)
+                elif params.name == 'chatgpt.job.wait':
+                    _facade_attr('logger', logger).warning('chatgpt_job_wait_waiter_cancelled tool=%s worker_remains_tracked=true', params.name)
                 raise
             except _facade_attr('_ResourceExhausted', _ResourceExhausted) as exc:
                 if params.name == 'chatgpt.session.read':
                     _identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
                     _facade_attr('logger', logger).warning('chatgpt_read_admission_rejected tool=%s request_hash=%s resource_hash=%s reason=%s', params.name, request_hash, resource_hash, str(exc))
+                elif params.name == 'chatgpt.job.wait':
+                    _facade_attr('logger', logger).warning('chatgpt_job_wait_admission_rejected tool=%s reason=%s', params.name, str(exc))
                 envelope = _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', request_id, _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
             except asyncio.TimeoutError:
                 if params.name == 'chatgpt.session.read':
                     identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
                     _facade_attr('logger', logger).warning('chatgpt_read_waiter_timeout tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, request_hash, identity_hash, resource_hash)
+                elif params.name == 'chatgpt.job.wait':
+                    _facade_attr('logger', logger).warning('chatgpt_job_wait_waiter_timeout tool=%s worker_remains_tracked=true', params.name)
                 envelope = _facade_attr('_error', _error)('TIMEOUT', request_id)
         if envelope['ok']:
             text_content = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
