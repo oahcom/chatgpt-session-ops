@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import Mock, create_autospec, patch
@@ -421,3 +422,129 @@ class AuthUnavailableAndTransientRetryTests(ClientTestCase):
             self.client._active_accounts()
 
         self.assertEqual(raised.exception.code, "DEPENDENCY_UNAVAILABLE")
+
+    def test_mark_account_auth_unavailable_retries_transient_sqlite_lock_without_fatal_marker(self):
+        real_connect = self.client._connect
+        attempts = {"writes": 0}
+
+        class _FlakyLockConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
+
+            def execute(self, sql, params=()):
+                if "INSERT INTO chatgpt_account_health" in sql:
+                    attempts["writes"] += 1
+                    if attempts["writes"] <= 2:
+                        raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, params)
+
+        with (
+            patch.object(
+                self.client,
+                "_connect",
+                side_effect=lambda: _FlakyLockConn(real_connect()),
+            ),
+            patch("src.session_ops.direct_client_pkg.database_schema.time.sleep") as mock_sleep,
+        ):
+            result = self.client._mark_account_auth_unavailable("acct1", "401 transient lock")
+
+        self.assertTrue(result)
+        self.assertEqual(attempts["writes"], 3)
+        self.assertGreaterEqual(mock_sleep.call_count, 2)
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+        with real_connect() as conn:
+            row = conn.execute(
+                "SELECT state, reason FROM chatgpt_account_health WHERE account = ?",
+                ("acct1",),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertEqual(row["state"], "auth_unavailable")
+        self.assertEqual(row["reason"], "401 transient lock")
+
+    def test_mark_account_auth_unavailable_lock_exhausted_skips_fatal_when_already_persisted(self):
+        self.assertTrue(self.client._mark_account_auth_unavailable("acct1", "initial 401"))
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+
+        real_connect = self.client._connect
+        attempts = {"writes": 0, "reads": 0}
+
+        class _AlwaysWriteLockedConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
+
+            def execute(self, sql, params=()):
+                if "INSERT INTO chatgpt_account_health" in sql:
+                    attempts["writes"] += 1
+                    raise sqlite3.OperationalError("database is locked")
+                if "SELECT state FROM chatgpt_account_health" in sql:
+                    attempts["reads"] += 1
+                return self._inner.execute(sql, params)
+
+        with (
+            patch.object(
+                self.client,
+                "_connect",
+                side_effect=lambda: _AlwaysWriteLockedConn(real_connect()),
+            ),
+            patch("src.session_ops.direct_client_pkg.database_schema.time.sleep"),
+        ):
+            result = self.client._mark_account_auth_unavailable("acct1", "repeat 401")
+
+        self.assertTrue(result)
+        self.assertGreater(attempts["writes"], 1)
+        self.assertGreaterEqual(attempts["reads"], 1)
+        self.assertFalse(self.client._quarantine_storage_failed)
+        self.assertFalse(self.client._quarantine_fatal_path.exists())
+
+    def test_mark_account_auth_unavailable_unrecoverable_failure_still_fails_closed(self):
+        real_connect = self.client._connect
+        attempts = {"writes": 0}
+
+        class _AlwaysWriteLockedConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
+
+            def execute(self, sql, params=()):
+                if "INSERT INTO chatgpt_account_health" in sql:
+                    attempts["writes"] += 1
+                    raise sqlite3.OperationalError("database is locked")
+                return self._inner.execute(sql, params)
+
+        with (
+            patch.object(
+                self.client,
+                "_connect",
+                side_effect=lambda: _AlwaysWriteLockedConn(real_connect()),
+            ),
+            patch("src.session_ops.direct_client_pkg.database_schema.time.sleep"),
+        ):
+            result = self.client._mark_account_auth_unavailable("acct1", "unpersisted 401")
+
+        self.assertFalse(result)
+        self.assertGreater(attempts["writes"], 1)
+        self.assertTrue(self.client._quarantine_storage_failed)
+        self.assertIn("acct1", self.client._emergency_unavailable_accounts)
+        self.assertTrue(self.client._quarantine_fatal_path.is_file())
