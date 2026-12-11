@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 from .common import *  # noqa: F401,F403
 
 
@@ -24,6 +26,12 @@ class WorkItemSubmitMixin:
                 if isinstance(evidence, dict) and evidence.get("_reconcile_pending"):
                     return evidence
             except Exception as exc:
+                if (
+                    isinstance(exc, SessionOpsError)
+                    and context["submitted_at"] is None
+                    and exc.code == "RESOURCE_EXHAUSTED"
+                ):
+                    raise
                 self._handle_work_item_submit_error(api, context, exc)
 
             # The CLI has returned verified SUBMITTED evidence. From this
@@ -57,7 +65,18 @@ class WorkItemSubmitMixin:
                     "OUTCOME_UNKNOWN",
                     "accepted WorkItem checkpoint is incomplete; refusing another POST",
                 )
+            cd = self._get_harvest_cooldown_until(context["account"])
+            if cd > time.time():
+                return self._defer_work_item_reconciliation(
+                    row, context, next_probe_at=cd
+                )
             return self._reconcile_work_item_submit_get(api, context, row)
+        if self._get_submit_cooldown_until(context["account"]) > time.time():
+            raise SessionOpsError(
+                "RESOURCE_EXHAUSTED",
+                "pinned account is in submit cooldown; conversation POST was not attempted",
+                retryable=True,
+            )
         # Allocate the stable message identity before invoking the
         # callback. Modern CLI passes it to before_post(user_id);
         # legacy/test adapters may invoke before_post() without an
@@ -107,6 +126,15 @@ class WorkItemSubmitMixin:
             context["submitted_at"] = accepted["submitted_at"]
             context["http_status"] = accepted["http_status"]
             # Collector-error recovery is another GET-only entrypoint.
+            if context["http_status"] != 200 or not context["user_message_id"]:
+                raise SessionOpsError(
+                    "OUTCOME_UNKNOWN", "incomplete WorkItem checkpoint"
+                )
+            cd = self._get_harvest_cooldown_until(context["account"])
+            if cd > time.time():
+                return self._defer_work_item_reconciliation(
+                    row, context, next_probe_at=cd
+                )
             return self._reconcile_work_item_submit_get(api, context, row)
 
     def _resolve_429_cooldown_seconds(self, api) -> float:
@@ -163,11 +191,12 @@ class WorkItemSubmitMixin:
             cooldown_persisted = self._cooldown_bound_account_after_429(
                 context["account"],
                 cooldown_seconds=cooldown_seconds,
+                scope="submit",
             )
             detail = (
                 "WorkItem HTTP 429; pinned account cooldown recorded"
                 if cooldown_persisted
-                else "WorkItem HTTP 429; pinned account quarantined because cooldown persistence failed"
+                else "WorkItem HTTP 429; submit cooldown is active in this process but durable persistence failed"
             )
             if code == "NOT_SUBMITTED":
                 raise SessionOpsError(
@@ -423,10 +452,14 @@ class WorkItemSubmitMixin:
         """Run accepted WorkItem GET reconciliation; skips submit flock when fenced by reconcile lease."""
         account = context["account"]
         with (nullcontext() if (skip_submit_lock or account_lock_held) else self._get_account_submit_lock(account)):
-            # Accepted work is pinned to its original account. This check
-            # preserves operator-disable and cooldown behavior immediately
-            # before the read-only remote reconciliation.
-            self._validate_create_account(account)
+            # Accepted work is pinned to its original account. Preserve
+            # operator-disable and health checks before read-only GET
+            # reconciliation without letting POST submit cooldown block GET.
+            validate_fn = self._validate_create_account
+            if "check_submit_cooldown" in inspect.signature(validate_fn).parameters:
+                validate_fn(account, check_submit_cooldown=False)
+            else:
+                validate_fn(account)
             if lease_guard is not None and not lease_guard():
                 raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before WorkItem GET")
             return self._cli.reconcile_work_item_submit(
@@ -440,3 +473,20 @@ class WorkItemSubmitMixin:
                 context["user_message_id"],
                 context["http_status"],
             )
+
+    def _defer_work_item_reconciliation(self, row, ctx, *, next_probe_at):
+        jid, now_ts = row["job_id"], _now()
+        probe_at = self._format_harvest_after(max(float(next_probe_at), time.time() + 5.0))
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            job = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (jid,)).fetchone()
+            rec = conn.execute("SELECT state FROM chatgpt_job_reconciliations WHERE job_id=?", (jid,)).fetchone()
+            if not job or job["status"] != "running" or (rec and rec["state"] in ("completed", "outcome_unknown")):
+                conn.execute("ROLLBACK")
+                raise SessionOpsError("OUTCOME_UNKNOWN", "cannot defer WorkItem reconciliation", retryable=False)
+            conn.execute("UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING',resolved_account=? WHERE job_id=? AND status='running'", (ctx["account"], jid))
+            conn.execute("INSERT OR IGNORE INTO chatgpt_job_reconciliations(job_id,account_id,user_message_id,submitted_at,http_status,state,next_probe_at,updated_at) VALUES(?,?,?,?,200,'pending',?,?)", (jid, ctx["account"], ctx["user_message_id"], ctx["submitted_at"], probe_at, now_ts))
+            conn.execute("UPDATE chatgpt_job_reconciliations SET next_probe_at=MAX(next_probe_at,?),updated_at=? WHERE job_id=? AND state='pending'", (probe_at, now_ts, jid))
+            conn.execute("COMMIT")
+        self._harvest_wakeup.set()
+        return {"_reconcile_pending": True, "account": ctx["account"], "conversation_id": ctx["conversation_id"]}
