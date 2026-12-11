@@ -97,7 +97,6 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
             return 0
         now_ts = _now()
         with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
             due_rows = conn.execute(
                 """SELECT * FROM chatgpt_snapshot_refresh_requests
                    WHERE status='pending'
@@ -106,7 +105,6 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
                    LIMIT 10""",
                 (now_ts,),
             ).fetchall()
-            conn.commit()
 
         processed = 0
         for row in due_rows:

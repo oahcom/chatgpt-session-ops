@@ -1,9 +1,11 @@
 """Authenticated GitHub webhook ASGI ingress; independent of MCP dispatcher startup."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
+import sqlite3
 from typing import Any
 
 from src.session_ops.events_store.transport_types import EventStoreConflictError
@@ -103,6 +105,48 @@ class GitHubWebhookIngress:
             _safe_log_delivery_id(delivery_id),
         )
 
+    @staticmethod
+    def _is_sqlite_lock_error(exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    async def _audit_webhook(
+        self, delivery_id: Any, event_name: Any, outcome: str, reason: str
+    ) -> None:
+        safe_delivery = _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id))
+        safe_event = _safe_audit_header(event_name, _safe_log_event_name(event_name))
+        try:
+            await asyncio.to_thread(
+                self.events_store.audit_github_webhook,
+                safe_delivery,
+                safe_event,
+                outcome,
+                reason,
+            )
+        except sqlite3.OperationalError as exc:
+            if not self._is_sqlite_lock_error(exc):
+                raise
+            logger.warning(
+                "github_webhook_audit_deferred outcome=%s event_name=%s delivery_id=%s error=%s",
+                outcome,
+                _safe_log_event_name(event_name),
+                _safe_log_delivery_id(delivery_id),
+                exc,
+            )
+
+    def _normalize_and_publish(
+        self, event_name: str, payload: dict[str, Any], delivery_id: str
+    ) -> bool:
+        normalized = normalize_github_webhook(
+            event_name,
+            payload,
+            delivery_id,
+            resolve_work_item=self.events_store.resolve_github_work_item,
+        )
+        return self.events_store.publish_github_event(normalized)
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") != "http" or scope.get("path") != self.path:
             await self._respond(send, 404, {"error": "not_found"})
@@ -136,12 +180,7 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "rejected",
-                str(exc),
-            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", str(exc))
             await self._respond(send, 401, {"error": "signature_rejected"})
             return
         if not isinstance(event_name, str) or not event_name.strip():
@@ -152,39 +191,33 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "rejected",
-                reason,
-            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
             return
         if event_name not in SUPPORTED_EVENTS:
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "ignored",
-                "unsupported_event",
-            )
+            await self._audit_webhook(delivery_id, event_name, "ignored", "unsupported_event")
             await self._respond(send, 202, {"status": "ignored", "reason": "unsupported_event"})
             return
         try:
             payload = json.loads(bytes(body).decode("utf-8"))
             if not isinstance(payload, dict):
                 raise WebhookError("webhook JSON root must be an object")
-            normalized = normalize_github_webhook(
-                event_name, payload, delivery_id or "",
-                resolve_work_item=self.events_store.resolve_github_work_item,
+            created = await asyncio.to_thread(
+                self._normalize_and_publish, event_name, payload, delivery_id or ""
             )
-            created = self.events_store.publish_github_event(normalized)
+        except sqlite3.OperationalError as exc:
+            if not self._is_sqlite_lock_error(exc):
+                raise
+            logger.warning(
+                "github_webhook_storage_busy event_name=%s delivery_id=%s error=%s",
+                _safe_log_event_name(event_name),
+                _safe_log_delivery_id(delivery_id),
+                exc,
+            )
+            await self._respond(send, 503, {"error": "temporarily_unavailable"})
+            return
         except WebhookIgnored as exc:
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "ignored",
-                exc.reason,
-            )
+            await self._audit_webhook(delivery_id, event_name, "ignored", exc.reason)
             await self._respond(send, 202, {"status": "ignored", "reason": exc.reason})
             return
         except (EventStoreConflictError, WebhookConflict) as exc:
@@ -205,12 +238,7 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "rejected",
-                reason,
-            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 409, {"error": "webhook_rejected", "reason": reason[:160]})
             return
         except (WebhookError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
@@ -221,18 +249,8 @@ class GitHubWebhookIngress:
                 event_name=event_name,
                 delivery_id=delivery_id,
             )
-            self.events_store.audit_github_webhook(
-                _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-                _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-                "rejected",
-                reason,
-            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason[:160]})
             return
-        self.events_store.audit_github_webhook(
-            _safe_audit_header(delivery_id, _safe_log_delivery_id(delivery_id)),
-            _safe_audit_header(event_name, _safe_log_event_name(event_name)),
-            "accepted",
-            "published" if created else "idempotent_replay",
-        )
+        await self._audit_webhook(delivery_id, event_name, "accepted", "published" if created else "idempotent_replay")
         await self._respond(send, 202, {"status": "accepted" if created else "duplicate"})
