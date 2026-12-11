@@ -13,6 +13,7 @@ import sys
 from datetime import datetime, timezone
 from contextvars import ContextVar
 import asyncio
+import atexit
 import hashlib
 import json
 import math
@@ -131,18 +132,60 @@ _AUTH_VERIFY_MAX_INFLIGHT = 8
 _AUTH_EXECUTOR = ThreadPoolExecutor(max_workers=_AUTH_VERIFY_WORKERS, thread_name_prefix='session-ops-auth')
 _AUTH_VERIFY_SLOTS = threading.BoundedSemaphore(_AUTH_VERIFY_MAX_INFLIGHT)
 
-def _bounded_chatgpt_read_workers() -> int:
-    raw = os.environ.get('SO_MCP_CHATGPT_READ_WORKERS', '4').strip()
+def _bounded_env_workers(env_var: str, *, default: int, minimum: int, maximum: int) -> int:
+    raw = os.environ.get(env_var, str(default)).strip()
     try:
         workers = int(raw)
     except (TypeError, ValueError, OverflowError):
-        workers = 4
-    return max(1, min(16, workers))
+        workers = default
+    return max(minimum, min(maximum, workers))
+
+def _bounded_chatgpt_read_workers() -> int:
+    return _bounded_env_workers('SO_MCP_CHATGPT_READ_WORKERS', default=4, minimum=1, maximum=16)
 _CHATGPT_READ_WORKERS = _bounded_chatgpt_read_workers()
 _CHATGPT_READ_EXECUTOR = ThreadPoolExecutor(max_workers=_CHATGPT_READ_WORKERS, thread_name_prefix='session-ops-chatgpt-read')
 _CHATGPT_READ_SLOTS = threading.BoundedSemaphore(_CHATGPT_READ_WORKERS)
 _CHATGPT_READ_INFLIGHT_LOCK = threading.Lock()
 _CHATGPT_READ_INFLIGHT_KEYS = set()
+
+def _bounded_chatgpt_job_wait_workers() -> int:
+    return _bounded_env_workers('SO_MCP_CHATGPT_JOB_WAIT_WORKERS', default=32, minimum=1, maximum=64)
+_CHATGPT_JOB_WAIT_WORKERS = _bounded_chatgpt_job_wait_workers()
+_CHATGPT_JOB_WAIT_EXECUTOR = ThreadPoolExecutor(max_workers=_CHATGPT_JOB_WAIT_WORKERS, thread_name_prefix='session-ops-job-wait')
+_CHATGPT_JOB_WAIT_SLOTS = threading.BoundedSemaphore(_CHATGPT_JOB_WAIT_WORKERS)
+
+def _bounded_fast_tool_workers() -> int:
+    return _bounded_env_workers('SO_MCP_FAST_TOOL_WORKERS', default=16, minimum=1, maximum=64)
+_FAST_TOOL_WORKERS = _bounded_fast_tool_workers()
+_FAST_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=_FAST_TOOL_WORKERS, thread_name_prefix='session-ops-fast-tool')
+
+def _shutdown_executors(*, wait: bool = False) -> None:
+    """Best-effort, idempotent shutdown of all 5 module-level executors on process exit."""
+    seen: set[int] = set()
+    for attr_name, default_executor in (
+        ('_CHATGPT_JOB_WAIT_EXECUTOR', _CHATGPT_JOB_WAIT_EXECUTOR),
+        ('_FAST_TOOL_EXECUTOR', _FAST_TOOL_EXECUTOR),
+        ('_CHATGPT_READ_EXECUTOR', _CHATGPT_READ_EXECUTOR),
+        ('_AUTH_EXECUTOR', _AUTH_EXECUTOR),
+        ('_DB_EXECUTOR', _DB_EXECUTOR),
+    ):
+        executor = _facade_attr(attr_name, default_executor)
+        if executor is None or id(executor) in seen:
+            continue
+        seen.add(id(executor))
+        shutdown = getattr(executor, 'shutdown', None)
+        if callable(shutdown):
+            try:
+                shutdown(wait=wait, cancel_futures=True)
+            except TypeError:
+                try:
+                    shutdown(wait=wait)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+atexit.register(_shutdown_executors)
 
 class _DeadlineExceeded(Exception):
     pass
@@ -195,6 +238,28 @@ def _chatgpt_read_log_hashes(auth: AuthContext, request_id: str, read_key: Any):
 async def _run_chatgpt_read(function: Any, *, timeout: float, key: Any):
     """Await a read without cancelling its tracked worker thread."""
     concurrent_future = _facade_attr('_submit_chatgpt_read', _submit_chatgpt_read)(function, key=key)
+    async_future = asyncio.wrap_future(concurrent_future)
+    return await asyncio.wait_for(asyncio.shield(async_future), timeout=timeout)
+
+def _submit_chatgpt_job_wait(function: Any):
+    """Submit one bounded chatgpt.job.wait onto its dedicated executor; admission is immediate."""
+    slots = _facade_attr('_CHATGPT_JOB_WAIT_SLOTS', _CHATGPT_JOB_WAIT_SLOTS)
+    if not slots.acquire(blocking=False):
+        raise _facade_attr('_ResourceExhausted', _ResourceExhausted)('ChatGPT job wait capacity is occupied')
+    try:
+        future = _facade_attr('_CHATGPT_JOB_WAIT_EXECUTOR', _CHATGPT_JOB_WAIT_EXECUTOR).submit(function)
+    except BaseException:
+        slots.release()
+        raise
+
+    def release(_future):
+        slots.release()
+    future.add_done_callback(release)
+    return future
+
+async def _run_chatgpt_job_wait(function: Any, *, timeout: float):
+    """Await a chatgpt.job.wait call without cancelling its tracked worker thread."""
+    concurrent_future = _facade_attr('_submit_chatgpt_job_wait', _submit_chatgpt_job_wait)(function)
     async_future = asyncio.wrap_future(concurrent_future)
     return await asyncio.wait_for(asyncio.shield(async_future), timeout=timeout)
 
