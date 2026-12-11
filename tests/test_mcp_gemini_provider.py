@@ -1,6 +1,7 @@
 import unittest
 from types import SimpleNamespace as N
 from unittest import mock
+from src.session_ops.chatgpt_direct_client import SessionOpsError
 from src.session_ops.mcp_server_pkg import schemas, tool_handlers_sessions_events as thse
 from src.session_ops.memory_adapter_client import MemoryAdapterError
 
@@ -17,13 +18,13 @@ class TestMCPGeminiProvider(unittest.TestCase):
             _memory_client=lambda t: N(retrieve=retrieve_fn),
         )
 
-    def _dispatch(self, sv, name, args):
+    def _dispatch(self, sv, name, args, *, gemini_backend=True):
         kw = {'tenant_id': 't1', 'principal_id': 'p1'}
         with mock.patch.object(
             thse,
             '_facade_attr',
             side_effect=lambda n, default: (lambda r, o: r) if n == '_project_job_submission' else default,
-        ):
+        ), mock.patch('importlib.util.find_spec', return_value=object() if gemini_backend else None):
             thse.dispatch_session_event_tool(
                 sv,
                 name,
@@ -121,3 +122,20 @@ class TestMCPGeminiProvider(unittest.TestCase):
         self.assertEqual(len(enq), 1)
         self.assertEqual(enq[0]['arguments']['prompt'], 'U_fallback')
         self.assertEqual(enq[0]['arguments']['provider'], 'gemini')
+
+    def test_gemini_provider_fail_closed_when_backend_unavailable(self):
+        enq = []
+        sv = self._make_server(enq, lambda **k: N(entries=[]))
+        for tool, args in (
+            ('chatgpt.session.create', {'account': 'auto', 'provider': 'gemini', 'prompt': 'hi', 'idempotency_key': 'k_fc1'}),
+            ('chatgpt.session.send', {'account': 'auto', 'provider': 'gemini', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'k_fc2'}),
+        ):
+            with self.assertRaises(SessionOpsError) as cm:
+                self._dispatch(sv, tool, args, gemini_backend=False)
+            self.assertEqual(cm.exception.code, 'DEPENDENCY_UNAVAILABLE')
+            self.assertFalse(cm.exception.retryable)
+        self.assertEqual(enq, [])
+        # Non-gemini providers still proceed when gemini backend is absent
+        self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'provider': 'chatgpt', 'idempotency_key': 'k_cg1'}, gemini_backend=False)
+        self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'k_cg2'}, gemini_backend=False)
+        self.assertEqual(len(enq), 2)

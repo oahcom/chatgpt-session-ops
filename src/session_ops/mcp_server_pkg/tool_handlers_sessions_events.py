@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from contextvars import ContextVar
 import asyncio
 import hashlib
+import importlib.util
 import json
 import math
 import logging
@@ -197,6 +198,12 @@ def _facade_attr(name, default):
         return default
     return getattr(facade, name, default)
 
+def _require_gemini_provider_backend(provider: Any) -> None:
+    if str(provider or 'chatgpt').strip().lower() != 'gemini':
+        return
+    if importlib.util.find_spec('src.session_ops.direct_client_pkg.gemini_bridge_runner') is None:
+        raise SessionOpsError('DEPENDENCY_UNAVAILABLE', 'gemini provider backend is unavailable', retryable=False)
+
 def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id, request_session_id, effective_deadline, started):
     request_deadline = effective_deadline
     if name == 'session.link':
@@ -217,6 +224,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
+        _require_gemini_provider_backend(args.get('provider'))
         user_prompt = args.get('prompt') if str(args.get('provider') or 'chatgpt').strip().lower() == 'gemini' else None
         create_prompt = user_prompt or 'ping'
         work_item_id = args.get('work_item_id')
@@ -297,6 +305,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'chatgpt.session.list':
         data = _facade_attr('_project_sessions', _project_sessions)(self._session_ops().list_sessions(principal_id=principal.principal_id, tenant_id=principal.tenant_id, page_size=args['page_size'], cursor=args.get('cursor')))
     elif name == 'chatgpt.session.send':
+        _require_gemini_provider_backend(args.get('provider'))
         send_arguments = {'account': args['account'], 'prompt': args['prompt']}
         if args.get('provider'):
             send_arguments['provider'] = args['provider']
