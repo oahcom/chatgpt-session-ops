@@ -129,7 +129,9 @@ from src.session_ops.mcp_server_pkg.executors import (
     _DB_EXECUTOR,
     _DB_SLOTS,
     _DeadlineExceeded,
+    _FAST_TOOL_EXECUTOR,
     _IndeterminateOperation,
+    _JOB_WAIT_EXECUTOR,
     _ProtocolError,
     _ResourceExhausted,
     _bounded_chatgpt_read_workers,
@@ -257,10 +259,12 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
                     read_key = _facade_attr('_chatgpt_read_key', _chatgpt_read_key)(params.name, auth, arguments, request_id)
                     envelope = await _facade_attr('_run_chatgpt_read', _run_chatgpt_read)(dispatch, timeout=max(0.0, request_deadline - time.monotonic()), key=read_key)
                 elif params.name == 'chatgpt.job.wait':
-                    future = loop.run_in_executor(None, dispatch)
+                    job_wait_executor = _facade_attr('_JOB_WAIT_EXECUTOR', _JOB_WAIT_EXECUTOR)
+                    future = loop.run_in_executor(job_wait_executor, dispatch)
                     envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
                 else:
-                    future = loop.run_in_executor(None, dispatch)
+                    fast_tool_executor = _facade_attr('_FAST_TOOL_EXECUTOR', _FAST_TOOL_EXECUTOR)
+                    future = loop.run_in_executor(fast_tool_executor, dispatch)
                     envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
             except asyncio.CancelledError:
                 if params.name == 'chatgpt.session.read':

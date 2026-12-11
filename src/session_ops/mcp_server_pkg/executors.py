@@ -13,6 +13,7 @@ import sys
 from datetime import datetime, timezone
 from contextvars import ContextVar
 import asyncio
+import atexit
 import hashlib
 import json
 import math
@@ -143,6 +144,55 @@ _CHATGPT_READ_EXECUTOR = ThreadPoolExecutor(max_workers=_CHATGPT_READ_WORKERS, t
 _CHATGPT_READ_SLOTS = threading.BoundedSemaphore(_CHATGPT_READ_WORKERS)
 _CHATGPT_READ_INFLIGHT_LOCK = threading.Lock()
 _CHATGPT_READ_INFLIGHT_KEYS = set()
+
+def _bounded_job_wait_workers() -> int:
+    raw = os.environ.get('SO_MCP_JOB_WAIT_WORKERS', '32').strip()
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        workers = 32
+    return max(1, min(128, workers))
+
+def _bounded_fast_tool_workers() -> int:
+    raw = os.environ.get('SO_MCP_FAST_TOOL_WORKERS', '16').strip()
+    try:
+        workers = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        workers = 16
+    return max(1, min(64, workers))
+
+_JOB_WAIT_WORKERS = _bounded_job_wait_workers()
+_JOB_WAIT_EXECUTOR = ThreadPoolExecutor(max_workers=_JOB_WAIT_WORKERS, thread_name_prefix='session-ops-job-wait')
+_FAST_TOOL_WORKERS = _bounded_fast_tool_workers()
+_FAST_TOOL_EXECUTOR = ThreadPoolExecutor(max_workers=_FAST_TOOL_WORKERS, thread_name_prefix='session-ops-fast-tool')
+
+def _shutdown_executors() -> None:
+    """Best-effort, idempotent shutdown of module-level executors on process exit."""
+    seen: set[int] = set()
+    for attr_name, default_executor in (
+        ('_JOB_WAIT_EXECUTOR', _JOB_WAIT_EXECUTOR),
+        ('_FAST_TOOL_EXECUTOR', _FAST_TOOL_EXECUTOR),
+        ('_CHATGPT_READ_EXECUTOR', _CHATGPT_READ_EXECUTOR),
+        ('_AUTH_EXECUTOR', _AUTH_EXECUTOR),
+        ('_DB_EXECUTOR', _DB_EXECUTOR),
+    ):
+        executor = _facade_attr(attr_name, default_executor)
+        if executor is None or id(executor) in seen:
+            continue
+        seen.add(id(executor))
+        shutdown = getattr(executor, 'shutdown', None)
+        if callable(shutdown):
+            try:
+                shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                try:
+                    shutdown(wait=False)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+
+atexit.register(_shutdown_executors)
 
 class _DeadlineExceeded(Exception):
     pass
