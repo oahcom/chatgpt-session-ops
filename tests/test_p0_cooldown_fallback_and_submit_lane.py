@@ -141,61 +141,58 @@ def test_dispatch_queued_jobs_does_not_starve_other_accounts_beyond_50_rows(tmp_
         client.stop()
 
 
-def _reopen(c):
-    return ChatGPTDirectClient(
-        c.database_path, repository_root=c.repository_root,
-        accounts_dir=c.accounts_dir, runtime_dir=c.runtime_dir,
-    )
+def _reopen(c, **kw):
+    return ChatGPTDirectClient(c.database_path, repository_root=c.repository_root, accounts_dir=c.accounts_dir, runtime_dir=c.runtime_dir, **kw)
 
 
-def test_harvest_429_sqlite_failure_quarantines_across_restart(tmp_path: Path):
+def test_429_quarantine_across_restart(tmp_path: Path):
     c = _make_client(tmp_path)
     try:
+        t0 = time.time()
+        assert c._cooldown_bound_account_after_429("acct2", cooldown_seconds=600, scope="harvest") is True and c._get_harvest_cooldown_until("acct2") >= t0 + 599
         with c._connect() as conn:
-            conn.execute(
-                "CREATE TRIGGER fail_hc BEFORE INSERT ON chatgpt_account_cooldowns "
-                "BEGIN SELECT RAISE(ABORT, 'injected'); END"
-            )
-        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=75, scope="harvest") is False
-        assert c._get_harvest_cooldown_until("acct1") > time.time()
-        assert c._get_submit_cooldown_until("acct1") <= time.time()
-        assert "acct1" not in c._active_accounts()
+            conn.execute("CREATE TRIGGER f_hc BEFORE INSERT ON chatgpt_account_cooldowns BEGIN SELECT RAISE(ABORT,'x'); END")
+        assert not c._cooldown_bound_account_after_429("acct1", cooldown_seconds=75, scope="harvest")
+        assert c._get_harvest_cooldown_until("acct1") > time.time() and c._get_submit_cooldown_until("acct1") <= time.time() and "acct1" not in c._active_accounts()
         with c._connect() as conn:
             assert conn.execute("SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'").fetchone() is None
-            row = conn.execute("SELECT state FROM chatgpt_account_health WHERE account='acct1'").fetchone()
-        assert row["state"] == "cooldown_persistence_failed"
-    finally:
-        c.stop()
-    r = _reopen(c)
-    try:
-        assert "acct1" not in r._active_accounts()
-        assert r._get_submit_cooldown_until("acct1") <= time.time()
-    finally:
-        r.stop()
-
-
-def test_long_retry_after_quarantine_marker_survives_restart_and_caps_overlimit(tmp_path: Path):
-    c = _make_client(tmp_path)
-    try:
-        with c._connect() as conn:
+            assert conn.execute("SELECT state FROM chatgpt_account_health WHERE account='acct1'").fetchone()["state"] == "cooldown_persistence_failed"
             conn.execute("DROP TABLE chatgpt_submit_account_cooldowns")
-        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=7200, scope="submit") is False
-        deadline = c._emergency_quarantine_deadlines["acct1"]
-        assert time.time() + 3500.0 <= deadline <= time.time() + 3605.0
-    finally:
-        c.stop()
+        assert not c._cooldown_bound_account_after_429("acct2", cooldown_seconds=7200, scope="submit")
+        assert time.time() + 3500.0 <= c._emergency_quarantine_deadlines["acct2"] <= time.time() + 3605.0
+    finally: c.stop()
     r = _reopen(c)
     try:
-        assert "acct1" not in r._active_accounts()
-    finally:
-        r.stop()
+        assert not ({"acct1", "acct2"} & set(r._active_accounts())) and r._get_submit_cooldown_until("acct1") <= time.time()
+    finally: r.stop()
 
 
-def test_harvest_429_honors_long_retry_after(tmp_path: Path):
-    c = _make_client(tmp_path)
+def test_cross_process_quarantine_blocks_send_and_create(tmp_path: Path):
+    import subprocess, sys
+    wa, pp = _make_client(tmp_path), str(tmp_path / "p.txt")
+    wb = lambda a: subprocess.run([sys.executable, "-c", f"from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient as C;c=C({str(wa.database_path)!r},repository_root={str(wa.repository_root)!r},accounts_dir={str(wa.accounts_dir)!r},runtime_dir={str(wa.runtime_dir)!r},execution_mode='gateway');assert not c._cooldown_bound_account_after_429({a!r},cooldown_seconds=90,scope='submit');c.stop()"], check=True)
+    def _blk(fn):
+        try: fn(); raise AssertionError("expected block")
+        except SessionOpsError as e: assert e.code == "RESOURCE_EXHAUSTED" and not e.retryable
     try:
-        before = time.time()
-        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=600, scope="harvest") is True
-        assert c._get_harvest_cooldown_until("acct1") >= before + 599
-    finally:
-        c.stop()
+        with wa._connect() as conn:
+            conn.execute("CREATE TRIGGER f_sc BEFORE INSERT ON chatgpt_submit_account_cooldowns BEGIN SELECT RAISE(ABORT,'x'); END")
+        wa._store_owner("c1", "t1", "p1", "acct1")
+        orig, hit, kw = wa._get_account_submit_lock, set(), dict(tenant_id="t1", principal_id="p1", requested="auto", prompt_path=pp)
+        hook = lambda t, a: lambda x: (hit.add(t) or wb(a) if t not in hit else None, orig(x))[1]
+        sr, cr, pools = {"job_id": "j1", "operation": "session.send", "conversation_id": "c1"}, {"job_id": "j2", "active_attempt_id": "a1"}, []
+        with patch.object(wa, "_get_account_submit_lock", side_effect=hook("s", "acct1")), patch.object(wa._cli, "send_prompt") as ms:
+            _blk(lambda: wa._run_session_send(sr, **kw)); ms.assert_not_called()
+        wa._emergency_quarantine_path.unlink(missing_ok=True); wa._emergency_unavailable_accounts.clear()
+        with patch.object(wa._cli, "send_prompt") as ms:
+            _blk(lambda: wa._run_session_send(sr, **kw)); ms.assert_not_called()
+        with wa._db_lock, wa._connect() as conn:
+            conn.execute("UPDATE chatgpt_account_health SET state='active',reason='' WHERE account='acct1'")
+        with patch.object(wa, "_get_account_submit_lock", side_effect=hook("c", "acct1")), patch.object(wa._cli, "create_chat_rotating", new=lambda _p, primary_pool=None, **kw: pools.append(list(primary_pool or ())) or 4):
+            try: wa._run_session_create(cr, **kw)
+            except SessionOpsError as e: assert e.code == "DEPENDENCY_UNAVAILABLE"
+        assert pools == [["acct2"]]
+        wb("acct2")
+        with patch.object(wa, "_validate_create_account", return_value=("acct1", "acct2")), patch.object(wa._cli, "create_chat_rotating") as mc:
+            _blk(lambda: wa._run_session_create(cr, **kw)); mc.assert_not_called()
+    finally: wa.stop()

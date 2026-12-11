@@ -195,7 +195,7 @@ class OperationRunnerMixin:
                             "tenant_id": tenant_id,
                             "principal_id": principal_id,
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
+                                job_id, account, message_id, allowed_accounts=[a for a in active if self._is_account_admissible(a)], attempt_id=row["active_attempt_id"]
                             ),
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
@@ -221,11 +221,10 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            non_submit_cooled = [
-                                acct for acct in active
-                                if self._get_submit_cooldown_until(acct) <= now_epoch
-                            ]
-                            if not non_submit_cooled:
+                            ok = [a for a in active if self._is_account_admissible(a)]
+                            if not ok: raise SessionOpsError("RESOURCE_EXHAUSTED", "no active logged-in accounts")
+                            non_cooled = [a for a in ok if self._get_submit_cooldown_until(a) <= now_epoch]
+                            if not non_cooled:
                                 if getattr(self, "_db_lock", None) is not None:
                                     raise SessionOpsError(
                                         "RESOURCE_EXHAUSTED",
@@ -233,14 +232,8 @@ class OperationRunnerMixin:
                                         retryable=True,
                                     )
                             else:
-                                non_harvest_cooled = [
-                                    acct for acct in non_submit_cooled
-                                    if self._get_harvest_cooldown_until(acct) <= now_epoch
-                                ]
-                                # Prefer accounts not in harvest GET cooldown,
-                                # but fall back to non-submit-cooled accounts
-                                # rather than deadlocking session.create.
-                                base_pool = non_harvest_cooled or non_submit_cooled
+                                base_pool = [a for a in non_cooled if self._get_harvest_cooldown_until(a) <= now_epoch] or non_cooled
+                        elif requested != "auto" and not self._is_account_admissible(requested): raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested} is unavailable")
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
@@ -333,19 +326,12 @@ class OperationRunnerMixin:
                         "conversation POST was not submitted",
                         cooldown_seconds=cooldown_seconds,
                     )
-                if failure.get("stage") == "requirements" and failure.get("submitted") is False:
-                    detail = (
-                        "ChatGPT requirements returned HTTP 429 before conversation POST; "
-                        "submit cooldown persistence failed, affected account quarantined, "
-                        "and this job will not retry automatically"
-                    )
-                else:
-                    detail = (
-                        "ChatGPT session.create returned HTTP 429; submit cooldown persistence "
-                        "failed, affected account quarantined, and this job will not retry automatically"
-                    )
                 raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED", detail, retryable=False
+                    "RESOURCE_EXHAUSTED",
+                    "ChatGPT requirements returned HTTP 429 before conversation POST; "
+                    "cooldown persistence failed, affected account quarantined, "
+                    "and this job will not retry automatically",
+                    retryable=False,
                 )
             if exit_code == 4:
                 raise SessionOpsError(
@@ -753,13 +739,10 @@ class OperationRunnerMixin:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted() -> None:
             rotation = self._load_rotation_state()
-            emergency_unavailable = getattr(
-                self, "_emergency_unavailable_accounts", ()
-            )
-            if (
-                self._cli.is_unavailable(rotation, account)
-                or account in emergency_unavailable
-                or self._get_submit_cooldown_until(account) > time.time()
+            if not self._is_account_admissible(account): raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+            if self._cli.is_unavailable(rotation, account) or (
+                getattr(self, "_db_lock", None) is not None
+                and self._get_submit_cooldown_until(account) > time.time()
             ):
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
@@ -777,8 +760,8 @@ class OperationRunnerMixin:
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
                 if cooldown_persisted
-                else "upstream rejected send with HTTP 429; submit cooldown is active "
-                     "in this process but durable persistence failed"
+                else "upstream rejected send with HTTP 429; account quarantined "
+                     "because cooldown persistence failed"
             )
             err = SessionOpsError("RESOURCE_EXHAUSTED", detail, retryable=cooldown_persisted)
             if cause is not None:

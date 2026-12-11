@@ -79,8 +79,7 @@ class AccountHealthRotationMixin:
         self, account: str, *, cooldown_seconds=None, scope: str = "legacy"
     ) -> bool:
         """Persist a definitive, bounded 429 cooldown for a pinned account."""
-        if scope not in ("legacy", "harvest", "submit"):
-            raise ValueError("429 cooldown scope must be 'legacy', 'harvest', or 'submit'")
+        if scope not in ("legacy", "harvest", "submit"): raise ValueError("invalid 429 cooldown scope")
         reason = "HTTP 429 限速冷却"
         try:
             cooldown = float(
@@ -93,15 +92,10 @@ class AccountHealthRotationMixin:
         if scope == "submit":
             persisted = self._record_submit_rate_limit(account, time.time() + cooldown)
             if not persisted:
-                self._quarantine_account(
-                    account, "submit 429 cooldown persistence failed",
-                    cooldown_seconds=cooldown,
-                )
+                self._quarantine_account(account, "submit 429 cooldown persistence failed", cooldown_seconds=cooldown)
             return persisted
         if scope == "harvest":
-            _until, _backoff, persisted = self._record_harvest_rate_limit(
-                account, retry_after=cooldown, return_persisted=True
-            )
+            _u, _b, persisted = self._record_harvest_rate_limit(account, retry_after=cooldown, return_persisted=True)
             return persisted
 
         def record_rate_limit(state):
@@ -406,12 +400,15 @@ class AccountHealthRotationMixin:
                     detail += f": {reason}"
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
         if requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
-            raise SessionOpsError(
-                "RESOURCE_EXHAUSTED",
-                f"account {requested_account} is in submit cooldown",
-                retryable=True,
-            )
+            raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested_account} is in submit cooldown", retryable=True)
         return active
+
+    def _is_account_admissible(self, account: str) -> bool:
+        if getattr(self, "_quarantine_storage_failed", False) or (hasattr(self, "_quarantine_fatal_path") and os.path.lexists(self._quarantine_fatal_path)):
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account quarantine persistence failed; sends disabled")
+        if hasattr(self, "_emergency_quarantine_path") and hasattr(getattr(self, "_cli", None), "_file_lock"):
+            self._refresh_emergency_quarantine()
+        return account not in getattr(self, "_emergency_unavailable_accounts", ()) and (not hasattr(self, "database_path") or self._account_health(account)[0] == "active")
 
     def _available_credential_accounts(self):
         self._sync_runtime_accounts()
