@@ -138,10 +138,15 @@ class T(unittest.TestCase):
      with ps(return_value=_R()):cid=_rc(cl,"j_502","q")[CI]
      for payload in ({"ok":False,"errorCode":"","error":msg},{"ok":False,"errorCode":None,"error":msg}):
       js=_es(cl,cid,"follow-502")
+      errs=[]
       def _raise_502(q,**k):
-       raise g.ue.HTTPError(q.full_url,502,"Bad Gateway",{},io.BytesIO(json.dumps(payload).encode()))
-      with po(U,"urlopen",side_effect=_raise_502) as mu:
-       xj(cl,js)
+       e=g.ue.HTTPError(q.full_url,502,"Bad Gateway",{},io.BytesIO(json.dumps(payload).encode()))
+       errs.append(e);raise e
+      try:
+       with po(U,"urlopen",side_effect=_raise_502) as mu:
+        xj(cl,js)
+      finally:
+       for e in errs:e.close()
       assert mu.call_count==1 and not msl.called
       xs=_j(cl,js)
       assert xs[ST]=="failed" and xs[OK] and xs[ER]["code"]==OU and not xs[ER][RT] and _st(cl,js)==OU
