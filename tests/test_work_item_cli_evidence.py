@@ -1084,3 +1084,157 @@ def test_chatgpt_send_sets_unknown_before_invoking_request():
     api.send("conversation-id", "prompt", "parent-id", "req", "proof")
     assert observed == ["UNKNOWN"]
     assert api.last_send_certainty == "UNKNOWN"
+
+
+def test_execute_work_item_submit_rejects_account_drift_after_send(tmp_path, monkeypatch):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+    api = args[0]
+    original_req = api.req
+
+    def drifting_req(method, url, **kwargs):
+        api.account = "acct2"
+        return original_req(method, url, **kwargs)
+
+    api.req = drifting_req
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+    assert "account changed" in str(exc.value)
+
+
+def test_execute_work_item_submit_return_after_submitted_short_circuits_without_log_end(
+    tmp_path, monkeypatch
+):
+    args, observed, expected = _runtime(tmp_path, monkeypatch)
+    api = args[0]
+    req_calls = []
+    api.req = lambda *a, **kw: req_calls.append((a, kw)) or (200, "{}")
+
+    result = sender.execute_work_item_submit(
+        *args,
+        before_post=lambda _message_id: None,
+        return_after_submitted=True,
+    )
+
+    assert result == {
+        "_reconcile_pending": True,
+        "user_message_id": expected["user_message_id"],
+        "http_status": 200,
+    }
+    assert "log_end_target" not in observed
+    assert req_calls == []
+
+
+@pytest.mark.parametrize(
+    "bad_id,expected_msg,expect_cause",
+    [
+        ("not-a-uuid", "submitted user message id is missing or invalid", True),
+        (str(uuid.uuid4()).upper(), "submitted user message id is not a canonical UUIDv4", False),
+    ],
+)
+def test_execute_work_item_submit_rejects_invalid_or_non_canonical_post_send_user_message_id(
+    tmp_path, monkeypatch, bad_id, expected_msg, expect_cause
+):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+    orig_send = sender._send_prompt_impl
+
+    def corrupting_send(api, *a, **kw):
+        res = orig_send(api, *a, **kw)
+        api.last_user_message_id = bad_id
+        return res
+
+    monkeypatch.setattr(sender, "_send_prompt_impl", corrupting_send)
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, before_post=lambda _message_id: None)
+
+    assert exc.value.code == "OUTCOME_UNKNOWN"
+    assert exc.value.outcome_unknown is True
+    assert expected_msg in str(exc.value)
+    assert (exc.value.__cause__ is not None) is expect_cause
+
+
+@pytest.mark.parametrize("stale_id", [None, "not-a-uuid", str(uuid.uuid4()).upper()])
+def test_execute_work_item_submit_replaces_non_canonical_preexisting_user_message_id(
+    tmp_path, monkeypatch, stale_id
+):
+    args, observed, expected = _runtime(tmp_path, monkeypatch)
+    api = args[0]
+    api.last_user_message_id = stale_id
+    seen_before_post = []
+
+    def dynamic_req(_method, _url, **_kwargs):
+        return 200, _mapping(
+            api.last_user_message_id,
+            expected["assistant_message_id"],
+            expected["prompt"],
+            expected["reply"],
+            expected["conversation_id"],
+        )
+
+    api.req = dynamic_req
+    evidence = sender.execute_work_item_submit(
+        *args,
+        before_post=lambda mid: seen_before_post.append(mid),
+    )
+
+    fresh_id = evidence["user_message_id"]
+    assert fresh_id != stale_id
+    assert seen_before_post == [fresh_id]
+    assert observed["_user_message_id"] == fresh_id
+    parsed = uuid.UUID(fresh_id)
+    assert parsed.version == 4 and str(parsed) == fresh_id
+
+
+def test_execute_work_item_submit_log_begin_failure_preserves_api_state(tmp_path, monkeypatch):
+    args, observed, _expected = _runtime(tmp_path, monkeypatch)
+    api = args[0]
+    api._require_secure_reply_archive = False
+    api._last_reply_text = "prior-reply"
+    prior_user_id = api.last_user_message_id
+    api.last_send_certainty = "SUBMITTED"
+    root_err = OSError("disk full")
+    monkeypatch.setattr(sender, "log_begin", lambda *_a, **_kw: (_ for _ in ()).throw(root_err))
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, before_post=lambda _mid: None)
+
+    assert exc.value.code == "NOT_SUBMITTED"
+    assert exc.value.outcome_unknown is False
+    assert exc.value.__cause__ is root_err
+    assert api._require_secure_reply_archive is True
+    assert api._last_reply_text == "prior-reply"
+    assert api.last_user_message_id == prior_user_id
+    assert api.last_send_certainty == "SUBMITTED"
+    assert observed == {}
+
+
+@pytest.mark.parametrize("raise_unknown", [False, True])
+def test_execute_work_item_submit_log_end_failure_preserves_send_classification(
+    tmp_path, monkeypatch, raise_unknown
+):
+    args, _observed, _expected = _runtime(tmp_path, monkeypatch)
+    unknown_err = sender.RemoteSendOutcomeUnknown("post 429 ambiguous", status=429)
+
+    def fake_send(api, *_a, **_kw):
+        if raise_unknown:
+            api.last_send_certainty = "UNKNOWN"
+            raise unknown_err
+        api.last_send_certainty = "NOT_SUBMITTED"
+        return 429, None, None
+
+    monkeypatch.setattr(sender, "_send_prompt_impl", fake_send)
+    monkeypatch.setattr(sender, "log_end", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("log io")))
+
+    with pytest.raises(sender.WorkItemSubmitEvidenceError) as exc:
+        sender.execute_work_item_submit(*args, before_post=lambda _mid: None)
+
+    assert exc.value.status == 429
+    if raise_unknown:
+        assert exc.value.code == "OUTCOME_UNKNOWN"
+        assert exc.value.outcome_unknown is True
+        assert exc.value.__cause__ is unknown_err
+    else:
+        assert exc.value.code == "NOT_SUBMITTED"
+        assert exc.value.outcome_unknown is False
