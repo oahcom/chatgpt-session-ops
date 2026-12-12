@@ -321,6 +321,8 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
             a for a in sorted(set(_rotation_primary()), key=_account_sort_key)
             if a not in disabled
         ]
+    except ValueError:
+        raise
     except Exception:
         return None
     # Keep temporarily unavailable (e.g. 429-cooled) accounts pinned to their
@@ -374,6 +376,8 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
         "_multi_proxy": len(usable) > 1,
     }
 def resolve_proxy_info(refresh=False, account=None):
+    if account is not None:
+        _env_disabled_accounts()
     raw = os.environ.get("CHATGPT_ACCOUNT_PROXY_MAP")
     if account and raw:
         try:
