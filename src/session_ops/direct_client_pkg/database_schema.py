@@ -289,6 +289,7 @@ class DatabaseSchemaMixin:
             # Schema setup is required in every role. Gateway must not run
             # versioned migrations or mutate existing job/receipt state.
             ensure_reconciliation_schema(conn)
+            from .gemini_bridge_runner import ensure_gemini_schema; ensure_gemini_schema(conn)
             if getattr(self, "execution_mode", "all") == "gateway":
                 return
             trg = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_session_create_receipt_state_transition'").fetchone()

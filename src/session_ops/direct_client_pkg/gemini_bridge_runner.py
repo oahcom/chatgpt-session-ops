@@ -1,4 +1,4 @@
-import concurrent.futures as cf,hashlib,http.client as hc,json,logging,os,re,time,uuid
+import concurrent.futures as cf,hashlib,http.client as hc,json,logging,os,re,sqlite3,time,uuid
 from urllib import error as ue,parse as up,request as ureq
 from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
@@ -22,7 +22,8 @@ def ensure_gemini_schema(c):
  if "bridge_url" not in {r[1] for r in c.execute(f"PRAGMA table_info({_T})")}:c.execute(f"ALTER TABLE {_T} ADD COLUMN bridge_url TEXT DEFAULT ''")
 def is_gemini_route(c,cid):
  if not cid:return False
- ensure_gemini_schema(c);return bool(c.execute(f"SELECT 1 FROM {_T} WHERE {_C}=?",(cid,)).fetchone())
+ try:return bool(c.execute(f"SELECT 1 FROM {_T} WHERE {_C}=?",(cid,)).fetchone())
+ except sqlite3.OperationalError:return False
 def _classify_bridge_error(code,msg):
  c,m=_s(code).strip().upper(),_s(msg,"?")
  if c:
@@ -112,7 +113,7 @@ def _cr(cl,jid,nxt,prev=None):
 def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0,out=None):
  now,link,j,done=_now(),None,None,0
  with cl._db_lock,cl._connect() as c:
-  e=c.execute;e("BEGIN IMMEDIATE");ensure_gemini_schema(c);ms=_t2m(cid,ts,now) if ts else _am(c,cid,*(app or ("","")),now)
+  e=c.execute;e("BEGIN IMMEDIATE");ms=_t2m(cid,ts,now) if ts else _am(c,cid,*(app or ("","")),now)
   if e(f"INSERT INTO {_T} VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT({_C}) DO UPDATE SET gemini_conv_id=excluded.gemini_conv_id,gemini_url=excluded.gemini_url,tab_id=excluded.tab_id,account_email=excluded.account_email,updated_at=excluded.updated_at,bridge_url=excluded.bridge_url WHERE {_T}.tenant_id=excluded.tenant_id AND {_T}.principal_id=excluded.principal_id",(cid,gid,gu,tab,_s(ac),tid,pid,now,now,_s(bu))).rowcount!=1:raise SOE("PERMISSION_DENIED",cid)
   e(f"INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,'{_GM}',?)",(cid,tid,pid,now))
   cl._upsert_conversation_snapshot_in_conn(c,conversation_id=cid,tenant_id=tid,principal_id=pid,account=_GM,messages=ms,complete=1,source="gemini_bridge",source_job_id=jid,captured_at=now)
@@ -134,7 +135,7 @@ def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0,out=None):
  return link
 _res=lambda cid,gid,gu,tab,r,rep:dict(conversation_id=cid,account=_GM,provider=_GM,gemini_conv_id=gid,gemini_url=gu,tab_id=tab,model=r.get("model"),mode=r.get("mode"),_harvest_reply=rep)
 def _rt(cl,cid,tid,pid,jid=None):
- with cl._connect() as c:ensure_gemini_schema(c);rt=c.execute(f"SELECT * FROM {_T} WHERE {_C}=?",(cid,)).fetchone()
+ with cl._connect() as c:rt=c.execute(f"SELECT * FROM {_T} WHERE {_C}=?",(cid,)).fetchone()
  if rt is None:_st(cl,jid,_NS);raise SOE("NOT_FOUND",cid)
  if rt["tenant_id"]!=tid or rt["principal_id"]!=pid:_st(cl,jid,_NS);raise SOE("PERMISSION_DENIED","")
  return rt
@@ -144,13 +145,13 @@ def _pr(r,rt=None):
 def _hb(cl,jid,fn,b=None):
  try:return check_gemini_bridge_health(b)["bridge_url"]
  except Exception:fn(cl,jid,_NS);raise
-def _fail(fn,cl,jid,e):
- if isinstance(e,SOE) and getattr(e,"pre_submit",False):fn(cl,jid,_NS);raise
- fn(cl,jid,_OU);raise SOE(_OU,str(e),retryable=0) from e
 def _dp(cl,jid,bu,body):
  _st(cl,jid,"DISPATCH_ARMED")
  try:return _send_with_retry(bu,body)
- except Exception as e:_fail(_st,cl,jid,e)
+ except Exception as e:
+  # session.send allows DISPATCH_ARMED->NOT_SUBMITTED for classified pre_submit errors
+  if isinstance(e,SOE) and getattr(e,"pre_submit",False):_st(cl,jid,_NS);raise
+  _st(cl,jid,_OU);raise SOE(_OU,str(e),retryable=0) from e
 def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
  c,j,t,p,pt=client,row["job_id"],tenant_id,principal_id,prompt_text;bu=_hb(c,j,_cr);_cr(c,j,_PS,(_PR,))
  try:
@@ -160,6 +161,7 @@ def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
   link=_persist(c,j,t,p,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=1,out=out)
   if link is not None:out["work_item_link"]=link
   return out
+ # trg_session_create_receipt_state_transition & job_execution.py forbid POST_STARTED->NOT_SUBMITTED
  except Exception as e:_cr(c,j,_OU);raise SOE(_OU,str(e),retryable=0) from e
 def run_gemini_session_send(client,row,*,tenant_id,principal_id,conversation_id,prompt_text):
  c,j,i,t,p,pt=client,row["job_id"],conversation_id,tenant_id,principal_id,prompt_text;rt=_rt(c,i,t,p,j);gid,ae=rt["gemini_conv_id"],rt["account_email"]

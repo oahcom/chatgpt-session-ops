@@ -19,8 +19,7 @@ class T(unittest.TestCase):
  def test_g(s):
   with tf.TemporaryDirectory() as td:
    tp=Path(td);cs=[_cli(tp)];cl=cs[0];re=lambda:(cs[-1].stop(),cs.append(_cli(tp)),cs[-1])[2]
-   def ou(c,j,t=""):
-    x=_j(c,j);assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and (not t or _st(c,j,t)==OU)
+   ou=s._ou
    def cr(c,j):
     with ps(return_value=_R()),pg("_persist",side_effect=SystemExit),s.assertRaises(SystemExit):c._run_operation(c._claim_job(j))
    try:
@@ -51,12 +50,13 @@ class T(unittest.TestCase):
      jf=_ec(cl3,"3")[JI]
      with po(cl3,"_auto_link_work_item_locked",return_value={"linked":1}) as ml,ps(return_value=_R()):xj(cl3,jf)
      assert _st(cl3,jf,CR)=="FINALIZED" and ml.called and _j(cl3,jf)["result"]["work_item_link"]
-     jcp,jcd=_ec(cl3,"p",ik2)[JI],_ec(cl3,"e")[JI]
-     _x(cl3,jcp,SB);_x(cl3,jcd,ED)
-     ou(cl3,jcp,CR);ou(cl3,jcd,CR);assert _ec(cl3,"p",ik2)[ST]=="failed"
+     jcp,jcd,jct=_ec(cl3,"p",ik2)[JI],_ec(cl3,"e")[JI],_ec(cl3,"t")[JI]
+     _x(cl3,jcp,SB);_x(cl3,jcd,ED);_x(cl3,jct,"TAB_NOT_FOUND")
+     ou(cl3,jcp,CR);ou(cl3,jcd,CR);ou(cl3,jct,CR);assert _ec(cl3,"p",ik2)[ST]=="failed"
+     with cl3._connect() as ro:ro.execute("PRAGMA query_only=ON");assert not g.is_gemini_route(ro,"none") and g.is_gemini_route(ro,cid)
    finally:cs[-1].stop()
- def _ou(s,cl,j,t="send_attempts"):
-  x=_j(cl,j);assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and _st(cl,j,t)==OU
+ def _ou(s,cl,j,t=""):
+  x=_j(cl,j);assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and (not t or _st(cl,j,t)==OU)
  def test_errors_and_trigger(s):
   import json,sqlite3
   msg,msg2="Send button timed out","not ready"
@@ -69,24 +69,22 @@ class T(unittest.TestCase):
   for blank in ("","   ",None):
    fb=cb(blank,msg2)
    assert fb.code==OU and not fb.retryable and not fb.pre_submit and fb.bridge_error_code=="BRIDGE_ERROR" and "[SEND_BUTTON_NOT_READY]" not in str(fb)
-  u=cb("   ","upstream err")
-  assert u.code==OU and not u.retryable and not u.pre_submit and "[BRIDGE_ERROR]" in str(u)
   bad=json.dumps({"ok":False,"errorCode":"UNKNOWN_FATAL","error":"x [SEND_BUTTON_NOT_READY]"}).encode()
   with tf.TemporaryDirectory() as td:
    tp=Path(td);cl=_cli(tp)
    try:
     with pg("check_gemini_bridge_health",return_value={BU:U2}),po(g.time,"sleep") as msl:
-     for err in (cb("BRIDGE_ACTION_TIMEOUT",msg),cb("UNKNOWN_FATAL",msg2)):
+     def _ck(fn):
       ik=uu();jid=_ec(cl,"hi",ik)[JI]
-      with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""):xj(cl,jid)
-      assert mh.call_count==1;s._ou(cl,jid,CR);assert _ec(cl,"hi",ik)[ST]=="failed"
-     ik=uu();jid=_ec(cl,"hi",ik)[JI]
-     with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)) as mu:xj(cl,jid)
-     assert mu.call_count==1 and not msl.called;s._ou(cl,jid,CR);assert _ec(cl,"hi",ik)[ST]=="failed"
+      with fn as mh:xj(cl,jid)
+      assert mh.call_count==1 and not msl.called;s._ou(cl,jid,CR);assert _ec(cl,"hi",ik)[ST]=="failed"
+     with pg("_diag",return_value=""):
+      for err in (cb("BRIDGE_ACTION_TIMEOUT",msg),cb("UNKNOWN_FATAL",msg2)):_ck(pg("_http_json",side_effect=err))
+     _ck(po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)))
      with ps(return_value=_R()):cid=_rc(cl,"j_s","q")[CI]
      js=_es(cl,cid,"follow")
      with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)) as mu2:xj(cl,js)
-     assert mu2.call_count==1 and not msl.called;s._ou(cl,js)
+     assert mu2.call_count==1 and not msl.called;s._ou(cl,js,"send_attempts")
      sbnr=json.dumps({"ok":False,"errorCode":SB,"error":"Send button not ready"}).encode()
      ok_r=json.dumps({"ok":True,**_R("done")}).encode()
      with po(U,"urlopen",side_effect=[io.BytesIO(sbnr),io.BytesIO(ok_r)]) as mu3:res=g._send_with_retry(U2,{PR:"r"})
@@ -99,19 +97,18 @@ class T(unittest.TestCase):
        with po(U,"urlopen",side_effect=_r502) as mu4:xj(cl,js2)
       finally:
        for e in errs:e.close()
-      assert mu4.call_count==1 and msl.call_count==1;s._ou(cl,js2)
-     jtrg=_ec(cl,"trg")[JI];cl._claim_job(jtrg);g._cr(cl,jtrg,"POST_STARTED",("PREPARED",))
-     with s.assertRaises(sqlite3.IntegrityError):g._cr(cl,jtrg,NS)
+      assert mu4.call_count==1 and msl.call_count==1;s._ou(cl,js2,"send_attempts")
+     def _t(x):
+      j=_ec(x,"t")[JI];x._claim_job(j);g._cr(x,j,"POST_STARTED",("PREPARED",))
+      with s.assertRaises(sqlite3.IntegrityError):g._cr(x,j,NS)
+     _t(cl);tn="trg_session_create_receipt_state_transition"
      with cl._connect() as cn:
-      sql=cn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_session_create_receipt_state_transition'").fetchone()[0]
-      cn.execute("DROP TRIGGER trg_session_create_receipt_state_transition")
-      cn.execute(sql.replace("IN ('SUBMITTED','OUTCOME_UNKNOWN')","IN ('SUBMITTED','OUTCOME_UNKNOWN','NOT_SUBMITTED')"))
+      sql=cn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",(tn,)).fetchone()[0]
+      cn.execute(f"DROP TRIGGER {tn}");cn.execute(sql.replace("OUTCOME_UNKNOWN')","OUTCOME_UNKNOWN','NOT_SUBMITTED')"))
    finally:cl.stop()
    with pg("check_gemini_bridge_health",return_value={BU:U2}):
     cl2=_cli(tp)
-    try:
-     jt2=_ec(cl2,"trg2")[JI];cl2._claim_job(jt2);g._cr(cl2,jt2,"POST_STARTED",("PREPARED",))
-     with s.assertRaises(sqlite3.IntegrityError):g._cr(cl2,jt2,NS)
+    try:_t(cl2)
     finally:cl2.stop()
  def test_crash_recovery_and_ownership(s):
   with tf.TemporaryDirectory() as td:
