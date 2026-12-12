@@ -117,6 +117,77 @@ class TestMailParsing(unittest.TestCase):
             "Code: 123456\n")
         self.assertIn("123456", message_text(msg))
 
+    def test_mailbox_wait_code_filters_and_dedupes_seen(self):
+        import email.utils
+        import logging
+        from proton_batch.mailbox import Mailbox, MailError
+
+        now_ts = 1_770_000_000.0
+        old_date = email.utils.formatdate(now_ts - 120, usegmt=True)
+        fresh_date = email.utils.formatdate(now_ts + 5, usegmt=True)
+        raw_msgs = {
+            b"1": f"Message-ID: <old@x>\r\nFrom: noreply@openai.com\r\nSubject: Code\r\nDate: {old_date}\r\n\r\n111111".encode(),
+            b"2": f"Message-ID: <wrong-from@x>\r\nFrom: other@example.com\r\nSubject: Code\r\nDate: {fresh_date}\r\n\r\n222222".encode(),
+            b"3": f"Message-ID: <wrong-subj@x>\r\nFrom: noreply@openai.com\r\nSubject: Newsletter\r\nDate: {fresh_date}\r\n\r\n333333".encode(),
+            b"4": f"Message-ID: <good@x>\r\nFrom: noreply@openai.com\r\nSubject: Your Code\r\nDate: {fresh_date}\r\n\r\nCode: 654321".encode(),
+        }
+        conn = mock.Mock()
+        conn.search.return_value = ("OK", [b"1 2 3 4"])
+        conn.fetch.side_effect = lambda uid, _spec: ("OK", [(b"1 (RFC822)", raw_msgs[uid])])
+
+        mb = Mailbox(
+            {
+                "mail": {
+                    "host": "127.0.0.1",
+                    "port": 1143,
+                    "timeout_sec": 10,
+                    "poll_interval_sec": 1,
+                    "from_contains": "openai.com",
+                    "subject_contains": "code",
+                }
+            },
+            logging.getLogger("test_mailbox"),
+        )
+        mb._connect = mock.Mock(return_value=conn)
+        with mock.patch("proton_batch.mailbox.time.time", side_effect=[now_ts + 1, now_ts + 2, now_ts + 100]), \
+             mock.patch("proton_batch.mailbox.time.sleep"):
+            self.assertEqual(mb.wait_code(since_ts=now_ts), "654321")
+            self.assertIn("<good@x>", mb.seen)
+            with self.assertRaises(MailError):
+                mb.wait_code(since_ts=now_ts)
+        self.assertGreaterEqual(conn.logout.call_count, 2)
+
+    def test_mailbox_wait_code_retries_transient_errors_and_probe(self):
+        import email.utils
+        import imaplib
+        import logging
+        from proton_batch.mailbox import Mailbox
+
+        now_ts = 1_770_000_000.0
+        fresh_date = email.utils.formatdate(now_ts + 2, usegmt=True)
+        raw = f"Message-ID: <ok@x>\r\nFrom: verify@openai.com\r\nSubject: OTP\r\nDate: {fresh_date}\r\n\r\n987654".encode()
+        bad_conn = mock.Mock()
+        bad_conn.search.side_effect = imaplib.IMAP4.error("transient")
+        good_conn = mock.Mock()
+        good_conn.search.return_value = ("OK", [b"10"])
+        good_conn.fetch.return_value = ("OK", [(b"10 (RFC822)", raw)])
+
+        mb = Mailbox(
+            {"mail": {"host": "127.0.0.1", "port": 1143, "timeout_sec": 30, "poll_interval_sec": 1}},
+            logging.getLogger("test_mailbox_retry"),
+        )
+        mb._connect = mock.Mock(side_effect=[OSError("refused"), bad_conn, good_conn, good_conn])
+        with mock.patch("proton_batch.mailbox.time.time", return_value=now_ts + 1), \
+             mock.patch("proton_batch.mailbox.time.sleep"):
+            self.assertEqual(mb.wait_code(since_ts=now_ts), "987654")
+        bad_conn.logout.assert_called_once()
+        good_conn.logout.assert_called_once()
+
+        headers = mb.probe(limit=1)
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(headers[0]["subject"], "OTP")
+        self.assertEqual(good_conn.logout.call_count, 2)
+
 
 class TestProtonVerificationOrder(unittest.TestCase):
     def test_auto_order_stops_after_success(self):

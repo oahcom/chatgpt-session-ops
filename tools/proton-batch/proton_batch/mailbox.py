@@ -14,7 +14,7 @@ import imaplib
 import logging
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import parsedate_to_datetime
 
 
@@ -58,6 +58,20 @@ def _arrival_ts(msg) -> float:
         return 0.0
 
 
+def _safe_logout(conn: imaplib.IMAP4) -> None:
+    try:
+        conn.logout()
+    except Exception:
+        pass
+
+
+def _fetch_message(conn: imaplib.IMAP4, uid: bytes, spec: str):
+    typ, fetched = conn.fetch(uid, spec)
+    if typ != "OK" or not fetched or not isinstance(fetched[0], tuple):
+        return None
+    return email.message_from_bytes(fetched[0][1], policy=email.policy.default)
+
+
 class Mailbox:
     def __init__(self, cfg: dict, logger: logging.Logger):
         self.cfg = cfg["mail"]
@@ -80,6 +94,54 @@ class Mailbox:
 
     # ------------------------------------------------------------ 收码
 
+    def _match_message_code(
+        self,
+        msg,
+        uid: bytes,
+        since_ts: float,
+        from_filter: str,
+        subject_filter: str,
+        pattern: str,
+    ) -> str | None:
+        msg_id = msg.get("Message-ID") or f"uid:{uid.decode()}"
+        if msg_id in self.seen:
+            return None
+        arrival = _arrival_ts(msg)
+        if arrival and arrival < since_ts - 30:
+            return None
+        if from_filter and from_filter not in (msg.get("From") or "").lower():
+            return None
+        if subject_filter and subject_filter not in (msg.get("Subject") or "").lower():
+            return None
+        code = extract_code(message_text(msg), pattern)
+        self.seen.add(msg_id)
+        if code:
+            self.log.info("收到邮件验证码（from=%s）", (msg.get("From") or "")[:60])
+            return code
+        return None
+
+    def _poll_once(
+        self,
+        conn: imaplib.IMAP4,
+        since_date: str,
+        since_ts: float,
+        from_filter: str,
+        subject_filter: str,
+        pattern: str,
+    ) -> str | None:
+        _, data = conn.search(None, f'(SINCE {since_date})')
+        ids = data[0].split() if data and data[0] else []
+        for uid in reversed(ids[-60:]):
+            msg = _fetch_message(conn, uid, "(RFC822)")
+            if msg is None:
+                continue
+            code = self._match_message_code(
+                msg, uid, since_ts, from_filter, subject_filter, pattern
+            )
+            if code:
+                return code
+        return None
+
     def wait_code(self, since_ts: float | None = None,
                   pattern: str | None = None) -> str:
         pattern = pattern or self.cfg.get("code_regex") or r"(?<!\d)(\d{6})(?!\d)"
@@ -101,35 +163,15 @@ class Mailbox:
                 continue
 
             try:
-                typ, data = conn.search(None, f'(SINCE {since_date})')
-                ids = data[0].split() if data and data[0] else []
-                for uid in reversed(ids[-60:]):
-                    typ, fetched = conn.fetch(uid, "(RFC822)")
-                    if typ != "OK" or not fetched or not isinstance(fetched[0], tuple):
-                        continue
-                    msg = email.message_from_bytes(fetched[0][1], policy=email.policy.default)
-                    msg_id = msg.get("Message-ID") or f"uid:{uid.decode()}"
-                    if msg_id in self.seen:
-                        continue
-                    if _arrival_ts(msg) and _arrival_ts(msg) < since_ts - 30:
-                        continue
-                    if from_filter and from_filter not in (msg.get("From") or "").lower():
-                        continue
-                    if subject_filter and subject_filter not in (msg.get("Subject") or "").lower():
-                        continue
-                    code = extract_code(message_text(msg), pattern)
-                    if code:
-                        self.seen.add(msg_id)
-                        self.log.info("收到邮件验证码（from=%s）", (msg.get("From") or "")[:60])
-                        return code
-                    self.seen.add(msg_id)
+                code = self._poll_once(
+                    conn, since_date, since_ts, from_filter, subject_filter, pattern
+                )
+                if code:
+                    return code
             except imaplib.IMAP4.error as exc:
                 self.log.warning("IMAP 读取异常: %s", exc.__class__.__name__)
             finally:
-                try:
-                    conn.logout()
-                except Exception:
-                    pass
+                _safe_logout(conn)
 
             time.sleep(interval)
 
@@ -144,14 +186,15 @@ class Mailbox:
         """
         conn = self._connect()
         try:
-            typ, data = conn.search(None, "ALL")
+            _, data = conn.search(None, "ALL")
             ids = data[0].split() if data and data[0] else []
             out = []
             for uid in reversed(ids[-limit:]):
-                typ, fetched = conn.fetch(uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])")
-                if typ != "OK" or not fetched or not isinstance(fetched[0], tuple):
+                msg = _fetch_message(
+                    conn, uid, "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])"
+                )
+                if msg is None:
                     continue
-                msg = email.message_from_bytes(fetched[0][1], policy=email.policy.default)
                 out.append({
                     "from": str(msg.get("From") or "")[:80],
                     "subject": str(msg.get("Subject") or "")[:80],
@@ -159,7 +202,4 @@ class Mailbox:
                 })
             return out
         finally:
-            try:
-                conn.logout()
-            except Exception:
-                pass
+            _safe_logout(conn)
