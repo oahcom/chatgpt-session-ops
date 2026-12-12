@@ -144,6 +144,9 @@ class Issue380SnapshotFallbackTests(ClientTestCase):
         self.assertEqual(result["messages"][0]["content"], "cached reply")
         with self.client._connect() as conn:
             conn.execute("DELETE FROM chatgpt_conversation_snapshots WHERE conversation_id=?", (CONV,))
+        self.client._harvest_account_cooldowns.clear()
+        self.client._persist_account_cooldown("acct1", None)
+        self.client._clear_harvest_account_get("acct1")
         with self.assertRaises(SessionOpsError) as raised:
             self._read_429()
         self.assertEqual(raised.exception.code, "RESOURCE_EXHAUSTED")

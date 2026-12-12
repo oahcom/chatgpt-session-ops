@@ -130,6 +130,7 @@ class TestHarvestEdfAndStarvationProtection(ClientTestCase):
 
         self.client._harvest_account_cooldowns.clear()
         self.client._harvest_account_last_get.clear()
+        self.client._clear_harvest_account_get("acct1")
         self.client._persist_account_cooldown("acct1", None)
         rinc = self._ins("job-final-inc", now - 1850.0, att=2)
 
