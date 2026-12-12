@@ -73,7 +73,14 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
             harvest_state["calls"] += 1
             if not harvest_state["complete"]:
                 return None, "{}", 200, None
-            return None, '{"ok": true}', 200, None
+            raw = json.dumps({
+                "mapping": {
+                    "u1": {"id": "u1", "parent": None, "children": ["m1"], "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["hello"]}}},
+                    "m1": {"id": "m1", "parent": "u1", "children": [], "message": {"id": "m1", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["FINAL_HARVESTED_REPLY"]}}},
+                },
+                "current_node": "m1",
+            })
+            return None, raw, 200, None
 
         def fake_scan(raw):
             if harvest_state["complete"]:
@@ -208,7 +215,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
 
         def _make_mapping(extra_nodes):
             mapping = {
+                "u_init": {
+                    "parent": None,
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": 99.0,
+                        "content": {"content_type": "text", "parts": ["ping"]},
+                    },
+                },
                 "n_init": {
+                    "parent": "u_init",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -219,6 +235,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                     }
                 },
                 "n_old_tool": {
+                    "parent": "u_init",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -264,7 +281,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
 
         # Snapshot 1: intermediate tool call + streaming 9-char in_progress reply -> MUST NOT succeed.
         snap_streaming = _make_mapping({
+            "u_next": {
+                "parent": "n_init",
+                "message": {
+                    "author": {"role": "user"},
+                    "create_time": 199.0,
+                    "content": {"content_type": "text", "parts": ["write code"]},
+                },
+            },
             "n_tool": {
+                "parent": "u_next",
                 "message": {
                     "author": {"role": "assistant"},
                     "status": "finished_successfully",
@@ -275,6 +301,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 }
             },
             "n_stream": {
+                "parent": "n_tool",
                 "message": {
                     "author": {"role": "assistant"},
                     "status": "in_progress",
@@ -290,7 +317,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         full_code = "open()\n\n" + ("pub fn open() {}\n" * 100)
         future_ts = time.time() + 10.0
         snap_done = _make_mapping({
+            "u_next": {
+                "parent": "n_init",
+                "message": {
+                    "author": {"role": "user"},
+                    "create_time": future_ts - 2.0,
+                    "content": {"content_type": "text", "parts": ["write code"]},
+                },
+            },
             "n_thought": {
+                "parent": "u_next",
                 "message": {
                     "author": {"role": "assistant"},
                     "status": "in_progress",
@@ -301,6 +337,7 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 }
             },
             "n_final": {
+                "parent": "n_thought",
                 "message": {
                     "author": {"role": "assistant"},
                     "status": "finished_successfully",
@@ -375,7 +412,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
 
         snap_old = json.dumps({
             "mapping": {
+                "u1": {
+                    "parent": None,
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch - 31.0,
+                        "content": {"content_type": "text", "parts": ["old prompt"]},
+                    },
+                },
                 "n1": {
+                    "parent": "u1",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -389,7 +435,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         })
         snap_new = json.dumps({
             "mapping": {
+                "u1": {
+                    "parent": None,
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch - 31.0,
+                        "content": {"content_type": "text", "parts": ["old prompt"]},
+                    },
+                },
                 "n1": {
+                    "parent": "u1",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -399,7 +454,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                         "content": {"content_type": "text", "parts": ["older reply"]},
                     }
                 },
+                "u2": {
+                    "parent": "n1",
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch,
+                        "content": {"content_type": "text", "parts": ["new prompt"]},
+                    },
+                },
                 "n2": {
+                    "parent": "u2",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -557,7 +621,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
 
         snap_stale_pong = json.dumps({
             "mapping": {
+                "u1": {
+                    "parent": None,
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch - 11.0,
+                        "content": {"content_type": "text", "parts": ["ping"]},
+                    },
+                },
                 "n1": {
+                    "parent": "u1",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -571,7 +644,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         })
         snap_real_reply = json.dumps({
             "mapping": {
+                "u1": {
+                    "parent": None,
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch - 11.0,
+                        "content": {"content_type": "text", "parts": ["ping"]},
+                    },
+                },
                 "n1": {
+                    "parent": "u1",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",
@@ -581,7 +663,16 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                         "content": {"content_type": "text", "parts": ["Pong. Ready."]},
                     }
                 },
+                "u2": {
+                    "parent": "n1",
+                    "message": {
+                        "author": {"role": "user"},
+                        "create_time": now_epoch,
+                        "content": {"content_type": "text", "parts": ["real prompt"]},
+                    },
+                },
                 "n2": {
+                    "parent": "u2",
                     "message": {
                         "author": {"role": "assistant"},
                         "status": "finished_successfully",

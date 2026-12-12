@@ -17,9 +17,12 @@ def _iso_offset(seconds: float) -> str:
 
 def _make_raw_mapping(messages: list[tuple[str, str, str]], *, base_ts: float = 1700000000.0) -> str:
     mapping = {}
+    prev_mid = None
     for idx, (mid, role, text) in enumerate(messages):
         node = {
             "id": mid,
+            "parent": prev_mid,
+            "children": [],
             "message": {
                 "id": mid,
                 "author": {"role": role},
@@ -29,8 +32,11 @@ def _make_raw_mapping(messages: list[tuple[str, str, str]], *, base_ts: float = 
                 "create_time": base_ts + idx,
             },
         }
+        if prev_mid is not None:
+            mapping[prev_mid]["children"].append(mid)
         mapping[mid] = node
-    return json.dumps({"mapping": mapping})
+        prev_mid = mid
+    return json.dumps({"mapping": mapping, "current_node": prev_mid})
 
 
 class TestPRBReadIsolationAndStallDiagnostics(ClientTestCase):
