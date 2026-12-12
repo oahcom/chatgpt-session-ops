@@ -13,7 +13,7 @@ from src.session_ops.github_issue_ref import (
     GitHubIssueRef,
     validate_github_issue_ref,
 )
-from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.sqlite_security import apply_sqlite_connection_pragmas, prepare_private_sqlite_path, run_with_sqlite_lock_retry, secure_sqlite_artifacts, sqlite_connect_timeout_seconds
 
 from src.session_ops.work_items_schema import (
     ALLOWED_TRANSITIONS,
@@ -57,13 +57,10 @@ class WorkItemStore:
 
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(
-            str(self.database_path), isolation_level=None, timeout=10.0
-        )
+        conn = sqlite3.connect(str(self.database_path), isolation_level=None, timeout=sqlite_connect_timeout_seconds())
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 10000")
+            apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:
@@ -71,6 +68,9 @@ class WorkItemStore:
             raise
 
     def initialize(self) -> None:
+        run_with_sqlite_lock_retry(self._initialize_once)
+
+    def _initialize_once(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode = WAL")

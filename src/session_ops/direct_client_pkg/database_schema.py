@@ -8,6 +8,11 @@ from .common import *  # noqa: F401,F403
 class DatabaseSchemaMixin:
     def _initialize_database(self, legacy_database_path):
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        run_with_sqlite_lock_retry(
+            lambda: self._initialize_database_once(legacy_database_path)
+        )
+
+    def _initialize_database_once(self, legacy_database_path):
         with self._db_lock, self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             secure_sqlite_artifacts(self.database_path)

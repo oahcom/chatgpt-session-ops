@@ -44,7 +44,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Protocol, Sequence, Tuple, Union
 
 
-from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.sqlite_security import DEFAULT_SQLITE_BUSY_TIMEOUT_MS, apply_sqlite_connection_pragmas, prepare_private_sqlite_path, run_with_sqlite_lock_retry, secure_sqlite_artifacts, sqlite_connect_timeout_seconds
 
 
 from src.session_ops.github_issue_ref import (
@@ -160,7 +160,7 @@ MAX_MCP_RESPONSE_BYTES = 65536
 _NO_OPERATION_RECEIPT = object()
 
 
-DB_TIMEOUT_SECONDS = 10.0
+DB_TIMEOUT_SECONDS = DEFAULT_SQLITE_BUSY_TIMEOUT_MS / 1000.0
 
 
 ADAPTER_TIMEOUT_SECONDS = 8.0

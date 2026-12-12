@@ -128,7 +128,7 @@ class Round4FixTests(unittest.TestCase):
             mcp_server.DB_DEADLINE_SECONDS,
             authority.DB_TIMEOUT_SECONDS,
         )
-        self.assertEqual(mcp_server.DB_DEADLINE_SECONDS, 10.0)
+        self.assertEqual(mcp_server.DB_DEADLINE_SECONDS, 30.0)
 
     def test_reconcile_memory_harvests_min_age_skips_fresh_inflight_rows_and_clamps_timeout(self):
         fresh_ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

@@ -38,8 +38,8 @@ class Round5FixTests(unittest.TestCase):
             mcp_server.REQUEST_DEADLINE_SECONDS,
             mcp_server.DB_DEADLINE_SECONDS,
         )
-        self.assertEqual(mcp_server.REQUEST_DEADLINE_SECONDS, 12.0)
-        self.assertEqual(mcp_server.DB_DEADLINE_SECONDS, 10.0)
+        self.assertEqual(mcp_server.REQUEST_DEADLINE_SECONDS, 32.0)
+        self.assertEqual(mcp_server.DB_DEADLINE_SECONDS, 30.0)
 
     def test_run_db_clamps_mutation_timeout_to_active_request_deadline(self):
         future = Mock()
@@ -96,7 +96,7 @@ class Round5FixTests(unittest.TestCase):
                 request_deadline=request_deadline,
             )
 
-        future.result.assert_called_once_with(timeout=7.5)
+        future.result.assert_called_once_with(timeout=27.5)
         future.cancel.assert_called_once()
         self.assertEqual(envelope["error"]["code"], "INDETERMINATE")
         self.assertTrue(
@@ -357,7 +357,7 @@ class Round5FixTests(unittest.TestCase):
             ) as make_client,
             patch.object(
                 mcp_server.time, "monotonic",
-                side_effect=[100.0, 106.0],
+                side_effect=[100.0, 126.0],
             ),
             patch.object(
                 mcp_server, "_project_job_submission",
@@ -383,7 +383,7 @@ class Round5FixTests(unittest.TestCase):
             ) as make_client,
             patch.object(
                 mcp_server.time, "monotonic",
-                side_effect=[100.0, 113.0],
+                side_effect=[100.0, 133.0],
             ),
             patch.object(
                 mcp_server, "_project_job_submission",

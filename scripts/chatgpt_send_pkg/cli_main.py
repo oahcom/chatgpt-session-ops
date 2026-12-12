@@ -12,17 +12,23 @@ def _persist_cli_submit_cooldown(store, account, cooldown_seconds):
             "%Y-%m-%dT%H:%M:%SZ",
             time.gmtime(time.time() + max(5.0, min(float(cooldown_seconds), 3600.0))),
         )
-        conn = (
-            store._connect()
-            if callable(getattr(store, "_connect", None))
-            else sqlite3.connect(os.fspath(store))
-        )
+        if callable(getattr(store, "_connect", None)):
+            conn = store._connect()
+        else:
+            raw = os.environ.get("SO_MCP_SQLITE_BUSY_TIMEOUT_MS", "").strip()
+            t_ms = max(1000, min(int(raw), 300000)) if raw.lstrip("-").isdigit() else 30000
+            conn = sqlite3.connect(os.fspath(store), timeout=t_ms / 1000.0)
+            conn.execute(f"PRAGMA busy_timeout = {t_ms}")
+            conn.execute("PRAGMA synchronous = NORMAL")
         try:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns("
-                "account TEXT PRIMARY KEY,cooldown_until TEXT,updated_at TEXT NOT NULL)"
-            )
-            conn.execute(
+            _sql_exec = conn.execute
+            def _upsert(sql, params):
+                try: return _sql_exec(sql, params)
+                except sqlite3.OperationalError as e:
+                    if "no such table" not in str(e).lower(): raise
+                    _sql_exec("CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns(account TEXT PRIMARY KEY,cooldown_until TEXT,updated_at TEXT NOT NULL)")
+                    return _sql_exec(sql, params)
+            _upsert(
                 "INSERT INTO chatgpt_submit_account_cooldowns(account,cooldown_until,updated_at) VALUES(?,?,?) "
                 "ON CONFLICT(account) DO UPDATE SET cooldown_until=CASE "
                 "WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL "
