@@ -45,6 +45,8 @@ TARGETS = {
     "--rmc": ("RMC", "https://mcp.oachom0831.xyz/mcp"),
     "--so-mcp": ("SO MCP", "https://mcp.oachom0831.xyz/so-mcp"),
 }
+_FORM_RE = re.compile(r'<form[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>', re.S | re.I)
+_API = "/backend-api/aip/connectors/"
 
 
 def _side_file(name):
@@ -118,13 +120,221 @@ def auth_error(text):
     return ""
 
 
-def main():
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _fail(msg, name, tag, cid=""):
+    print(msg, flush=True)
+    return name, "FAIL@" + tag, cid
+
+
+def _conn_url(cid):
+    return cs.API_BASE + _API + urllib.parse.quote(cid, safe="")
+
+
+def _record_link(api, hdr, healthy, link):
+    cid = link.get("connector_id")
+    if not isinstance(cid, str) or not cid:
+        return
+    try:
+        st, out = api.req("GET", _conn_url(cid), None, hdr)
+    except Exception:
+        return
+    if st != 200:
+        return
+    d = json.loads(out)
+    u = d.get("base_url") or ""
+    cand = (cid, d.get("name"), link.get("auth_status"), len(link.get("actions") or []))
+    if healthy.get(u) is None or (cand[2] == "ACTIVE" and cand[3] > 0):
+        healthy[u] = cand
+
+
+def _read_auth(api, hdr, cid):
+    st, out = api.req("GET", _conn_url(cid), None, hdr)
+    if st != 200:
+        return st, out, {}, []
+    try:
+        data = json.loads(out)
+        return st, out, data, [a.get("type") for a in (data.get("supported_auth") or [])]
+    except (TypeError, ValueError, AttributeError):
+        return st, out, {}, []
+
+
+def _verify_conn(api, hdr, name, url, cid, conflict):
+    st, body, data, auths = _read_auth(api, hdr, cid)
+    if st != 200:
+        lbl, tag = ("409 existing", "conflict_readback") if conflict else ("created", "create_readback")
+        return None, _fail("%s connector read-back failed -> %s %s" % (lbl, st, body[:300]), name, tag, cid)
+    bu = data.get("base_url")
+    ok = bu == url and bool(auths) and auths[0] == "OAUTH"
+    if conflict:
+        if not ok:
+            return None, _fail("409 existing connector mismatch: base_url=%r supported_auth=%s; refusing to claim" % (bu, auths), name, "conflict_mismatch", cid)
+        print("409 existing connector verified: cid=%s base_url exact, OAUTH" % cid, flush=True)
+        return cid, None
+    print("created cid=%s readback_base_url=%s supported_auth=%s" % (cid, bu, auths), flush=True)
+    if not ok:
+        print("回读校验失败: base_url 或 supported_auth[0].type 不匹配，删除半成品", flush=True)
+        api.req("DELETE", _conn_url(cid), None, hdr)
+        return None, (name, "FAIL@auth_type", cid)
+    return cid, None
+
+
+def _ensure_conn(api, hdr, post, name, url):
+    st, out = post(_API + "mcp/oauth_config", {"mcp_url": url})
+    if st != 200:
+        return None, _fail("oauth_config -> %s %s" % (st, out[:300]), name, "oauth_config")
+    st, out = post(_API + "mcp", {"name": name, "description": "", "mcp_url": url, "logo_url": None, "auth_request": {"supported_auth": [json.loads(out)["oauth_config"]]}})
+    if st == 409:
+        cid = (json.loads(out).get("detail") or {}).get("existing_connector_id")
+        if not cid:
+            return None, _fail("create -> 409 but existing_connector_id missing: %s" % out[:300], name, "create_conflict")
+        return _verify_conn(api, hdr, name, url, cid, True)
+    if st != 200:
+        return None, _fail("create -> %s %s" % (st, out[:300]), name, "create")
+    parsed = json.loads(out)
+    cid = (parsed.get("connector") or parsed).get("id")
+    if not isinstance(cid, str) or not cid:
+        return None, _fail("create response missing connector id", name, "create_id")
+    return _verify_conn(api, hdr, name, url, cid, False)
+
+
+def _open_retry(op, rq, cur_url):
+    err = None
+    for d in (None, 0.5, 1.0):
+        if d is not None:
+            time.sleep(d)
+        try:
+            with op.open(rq, timeout=90) as r:
+                hdrs, st, raw, loc = r.getheaders(), r.status, r.read(), r.url
+        except urllib.error.HTTPError as e:
+            hdrs, st, raw, loc = e.headers.items(), e.code, e.read(), e.url
+        except urllib.error.URLError as e:
+            err = e
+            continue
+        return st, raw.decode("utf-8", "replace"), loc, [v for k, v in hdrs if k.lower() == "location"]
+    return 0, "URLError: %s" % err.reason, cur_url, None
+
+
+def _fetch(ops, u, m="GET", d=None):
+    op_d, op_p, ua = ops
+    up, u = urllib.parse, checked_url(u)
+    for _ in range(10):
+        op = op_p if up.urlparse(u).hostname.lower().rstrip(".") == "chatgpt.com" else op_d
+        st_, page_, loc, redirs = _open_retry(op, urllib.request.Request(u, data=d, method=m, headers={"User-Agent": ua}), u)
+        if not redirs or st_ not in (301, 302, 303, 307, 308):
+            return st_, page_, loc
+        nxt = up.urljoin(u, redirs[0])
+        try:
+            u = checked_url(nxt)
+        except ValueError as exc:
+            return 0, "redirect rejected: %s" % exc, nxt
+        if st_ in (301, 302, 303):
+            m, d = "GET", None
+    return 0, "redirect loop", u
+
+
+def _post_form(ops, cur, raw_act, fields, name, cid, act_lbl, err_lbl):
+    up = urllib.parse
+    try:
+        action = checked_url(up.urljoin(cur, html.unescape(raw_act)), expected_host=KEYCLOAK_HOST)
+    except ValueError as exc:
+        return None, None, _fail("%s: %s" % (act_lbl, exc), name, "form_action", cid)
+    _, page, cur = _fetch(ops, action, "POST", up.urlencode(fields).encode())
+    diag = auth_error(page + "\n" + cur)
+    if diag:
+        return None, None, _fail("%s: %s" % (err_lbl, diag), name, diag, cid)
+    return page, cur, None
+
+
+def _followups(ops, page, cur, name, cid):
+    for _ in range(3):
+        m2 = _FORM_RE.search(page)
+        if not m2 or "kc-form-login" in m2.group(0):
+            break
+        f2 = hidden_fields(m2.group(2))
+        for b in re.findall(r'<input[^>]*type=["\']submit["\'][^>]*>', m2.group(2), re.I):
+            n = re.search(r'name=["\']([^"\']+)', b)
+            if n:
+                f2.setdefault(n.group(1), "yes")
+        page, cur, err = _post_form(ops, cur, m2.group(1), f2, name, cid, "Keycloak follow-up form action rejected", "Keycloak follow-up error")
+        if err:
+            return None, None, err
+    return page, cur, None
+
+
+def _kc_login(ops, rurl, name, cid, kc_u, kc_p):
+    st, page, cur = _fetch(ops, rurl)
+    diag = auth_error(page + "\n" + cur)
+    if diag:
+        return None, None, _fail("Keycloak/OAuth error: %s" % diag, name, diag, cid)
+    if st == 0 and page.startswith("redirect rejected:"):
+        return None, None, _fail("OAuth redirect rejected: %s" % page, name, "redirect_host", cid)
+    m = _FORM_RE.search(page)
+    if not m:
+        return None, None, _fail("Keycloak 表单未找到 (HTTP %s) final_url=%s 页面开头: %s" % (st, cur[:160], re.sub(r'\s+', ' ', page)[:400]), name, "kc_form", cid)
+    f = hidden_fields(m.group(2))
+    f["username"], f["password"] = kc_u, kc_p
+    page, cur, err = _post_form(ops, cur, m.group(1), f, name, cid, "Keycloak form action rejected", "Keycloak login error")
+    return (None, None, err) if err else _followups(ops, page, cur, name, cid)
+
+
+def _run_oauth(post, name, cid, kc_u, kc_p):
+    st, out = post(_API + "links/oauth", {"connector_id": cid, "name": "Primary", "callback_url": CB})
+    if st != 200:
+        return None, _fail("links/oauth -> %s %s" % (st, out[:300]), name, "links_oauth", cid)
+    rurl = json.loads(out)["redirect_url"]
+    print("redirect_url: %s" % rurl[:160], flush=True)
+    try:
+        checked_url(rurl)
+    except ValueError as exc:
+        return None, _fail("OAuth redirect URL rejected: %s" % exc, name, "redirect_host", cid)
+    cj, ur, px = http.cookiejar.CookieJar(), urllib.request, proxy_url()
+    ops = (ur.build_opener(_NoRedirect, ur.HTTPCookieProcessor(cj)),
+           ur.build_opener(_NoRedirect, ur.ProxyHandler({"http": px, "https": px}), ur.HTTPCookieProcessor(cj)),
+           getattr(cs, "UA", "Mozilla/5.0"))
+    page, cur, err = _kc_login(ops, rurl, name, cid, kc_u, kc_p)
+    if err:
+        return None, err
+    if not urllib.parse.parse_qs(urllib.parse.urlparse(cur).query).get("code"):
+        d = auth_error(page + "\n" + cur)
+        return None, _fail("OAuth 回跳未拿到 code%s，最终 URL: %s" % (" (%s)" % d if d else "", cur[:120]), name, "kc_login", cid)
+    return cur, None
+
+
+def _verify_link(post, name, cid, cur):
+    st, out = post(_API + "links/oauth/callback", {"full_redirect_url": cur})
+    print("callback -> %s" % st, flush=True)
+    if st != 200:
+        d = auth_error(out)
+        return _fail("callback -> %s %s%s" % (st, "(%s) " % d if d else "", out[:300]), name, "callback" + ("_" + d if d else ""), cid)
+    st, out = post(_API + "links/list_accessible", {"principals": []})
+    ok = next((len(l.get("actions") or []) for l in (json.loads(out).get("links", []) if st == 200 else ())
+               if l.get("connector_id") == cid and l.get("auth_status") == "ACTIVE" and (l.get("actions") or [])), None)
+    if ok:
+        print("OK 通了: cid=%s auth_status=ACTIVE actions=%d" % (cid, ok), flush=True)
+        return name, "OK(%d tools)" % ok, cid
+    return _fail("校验未过: link 非 ACTIVE 或 actions 为空", name, "verify", cid)
+
+
+def _parse_cli():
     if len(sys.argv) < 2 or not sys.argv[1].startswith("acct"):
         die("usage: python install_mcp.py <acctN> [--rmc] [--so-mcp]")
-    acct = sys.argv[1]
-    flags = [a for a in sys.argv[2:] if a in TARGETS]
-    if not flags:
-        flags = list(TARGETS)
+    return sys.argv[1], [a for a in sys.argv[2:] if a in TARGETS] or list(TARGETS)
+
+
+def _install_one(api, hdr, post, name, url, kc_u, kc_p):
+    cid, err = _ensure_conn(api, hdr, post, name, url)
+    if err:
+        return err
+    cur, err = _run_oauth(post, name, cid, kc_u, kc_p)
+    return err if err else _verify_link(post, name, cid, cur)
+
+
+def main():
+    acct, flags = _parse_cli()
     api = cs.ChatGPTAPI(account=acct)
     api.warm_cookies()
     tok, proof = api.requirements()
@@ -144,21 +354,7 @@ def main():
     links = json.loads(out).get("links", [])
     healthy = {}
     for l in links:
-        cid = l.get("connector_id")
-        if not isinstance(cid, str) or not cid:
-            continue
-        try:
-            st2, out2 = api.req("GET", cs.API_BASE + "/backend-api/aip/connectors/" + urllib.parse.quote(cid, safe=""), None, hdr)
-        except Exception:
-            continue
-        if st2 != 200:
-            continue
-        d = json.loads(out2)
-        base_url = d.get("base_url") or ""
-        candidate = (cid, d.get("name"), l.get("auth_status"), len(l.get("actions") or []))
-        previous = healthy.get(base_url)
-        if previous is None or (candidate[2] == "ACTIVE" and candidate[3] > 0):
-            healthy[base_url] = candidate
+        _record_link(api, hdr, healthy, l)
 
     results = []
     for flag in flags:
@@ -182,241 +378,7 @@ def main():
             kc_user_name = kc_user()
             print("Keycloak 用户: %s" % kc_user_name, flush=True)
 
-            # ---- 1. oauth_config 发现 ----
-            st, out = post("/backend-api/aip/connectors/mcp/oauth_config", {"mcp_url": url})
-            if st != 200:
-                print("oauth_config -> %s %s" % (st, out[:300]), flush=True)
-                results.append((name, "FAIL@oauth_config", ""))
-                continue
-            cfg = json.loads(out)["oauth_config"]
-
-            # ---- 2. 创建（UI 同款 payload）----
-            body = {"name": name, "description": "", "mcp_url": url, "logo_url": None,
-                    "auth_request": {"supported_auth": [cfg]}}
-            st, out = post("/backend-api/aip/connectors/mcp", body)
-            if st == 409:
-                cid = (json.loads(out).get("detail") or {}).get("existing_connector_id")
-                if not cid:
-                    print("create -> 409 but existing_connector_id missing: %s" % out[:300], flush=True)
-                    results.append((name, "FAIL@create_conflict", ""))
-                    continue
-                st_existing, out_existing = api.req(
-                    "GET", cs.API_BASE + "/backend-api/aip/connectors/" + urllib.parse.quote(cid, safe=""), None, hdr)
-                if st_existing != 200:
-                    print("409 existing connector read-back failed -> %s %s" % (st_existing, out_existing[:300]), flush=True)
-                    results.append((name, "FAIL@conflict_readback", cid))
-                    continue
-                try:
-                    existing = json.loads(out_existing)
-                    existing_auths = [a.get("type") for a in (existing.get("supported_auth") or [])]
-                except (TypeError, ValueError, AttributeError):
-                    existing, existing_auths = {}, []
-                if existing.get("base_url") != url or not existing_auths or existing_auths[0] != "OAUTH":
-                    print("409 existing connector mismatch: base_url=%r supported_auth=%s; refusing to claim" %
-                          (existing.get("base_url"), existing_auths), flush=True)
-                    results.append((name, "FAIL@conflict_mismatch", cid))
-                    continue
-                print("409 existing connector verified: cid=%s base_url exact, OAUTH" % cid, flush=True)
-            elif st != 200:
-                print("create -> %s %s" % (st, out[:300]), flush=True)
-                results.append((name, "FAIL@create", ""))
-                continue
-            else:
-                c = json.loads(out).get("connector") or json.loads(out)
-                cid = c.get("id")
-                if not isinstance(cid, str) or not cid:
-                    print("create response missing connector id", flush=True)
-                    results.append((name, "FAIL@create_id", ""))
-                    continue
-                # The create response is not authoritative: GET the persisted connector
-                # and validate both its exact target URL and effective auth type.
-                st_read, out_read = api.req(
-                    "GET", cs.API_BASE + "/backend-api/aip/connectors/" + urllib.parse.quote(cid, safe=""), None, hdr)
-                if st_read != 200:
-                    print("created connector read-back failed -> %s %s" % (st_read, out_read[:300]), flush=True)
-                    results.append((name, "FAIL@create_readback", cid))
-                    continue
-                try:
-                    created = json.loads(out_read)
-                    auths = [a.get("type") for a in (created.get("supported_auth") or [])]
-                except (TypeError, ValueError, AttributeError):
-                    created, auths = {}, []
-                print("created cid=%s readback_base_url=%s supported_auth=%s" %
-                      (cid, created.get("base_url"), auths), flush=True)
-                if created.get("base_url") != url or not auths or auths[0] != "OAUTH":
-                    print("回读校验失败: base_url 或 supported_auth[0].type 不匹配，删除半成品", flush=True)
-                    api.req("DELETE", cs.API_BASE + "/backend-api/aip/connectors/" + urllib.parse.quote(cid, safe=""), None, hdr)
-                    results.append((name, "FAIL@auth_type", cid))
-                    continue
-
-            # ---- 3. OAuth 链接（同进程连做：code 有时效）----
-            st, out = post("/backend-api/aip/connectors/links/oauth",
-                           {"connector_id": cid, "name": "Primary", "callback_url": CB})
-            if st != 200:
-                print("links/oauth -> %s %s" % (st, out[:300]), flush=True)
-                results.append((name, "FAIL@links_oauth", cid))
-                continue
-            redirect_url = json.loads(out)["redirect_url"]
-            print("redirect_url: %s" % redirect_url[:160], flush=True)
-
-            cj = http.cookiejar.CookieJar()
-            # Keycloak 在自有服务器上走直连（实测 2026-11-27 本地代理隧道到 mcp.oachom0831.xyz TLS 会断）；
-            # chatgpt.com 的任何请求一律走代理（fail-closed 纪律），按 URL 域名分流。
-
-            class _NoRedirect(urllib.request.HTTPRedirectHandler):
-                def redirect_request(self, req, fp, code, msg, headers, newurl):
-                    return None  # 3xx 以 HTTPError 冒出，交给 fetch 手动逐跳处理
-
-            op_direct = urllib.request.build_opener(
-                _NoRedirect, urllib.request.HTTPCookieProcessor(cj))
-            op_proxy = urllib.request.build_opener(
-                _NoRedirect,
-                urllib.request.ProxyHandler({"http": proxy_url(), "https": proxy_url()}),
-                urllib.request.HTTPCookieProcessor(cj),
-            )
-            UA = getattr(cs, "UA", "Mozilla/5.0")
-
-            def fetch(u, method="GET", data=None):
-                # 每一跳都校验精确 hostname，再按 host 选择代理；禁止子串误判和开放重定向。
-                cur_url, cur_method, cur_data = checked_url(u), method, data
-                for _ in range(10):
-                    host = urllib.parse.urlparse(cur_url).hostname.lower().rstrip(".")
-                    op = op_proxy if host == "chatgpt.com" else op_direct
-                    rq = urllib.request.Request(
-                        cur_url, data=cur_data, method=cur_method, headers={"User-Agent": UA})
-                    try:
-                        with op.open(rq, timeout=90) as r:
-                            st_, page_, loc = r.status, r.read().decode("utf-8", "replace"), r.url
-                            redirs = [v for k, v in r.getheaders() if k.lower() == "location"]
-                    except urllib.error.HTTPError as e:
-                        st_, page_, loc = e.code, e.read().decode("utf-8", "replace"), e.url
-                        redirs = [v for k, v in e.headers.items() if k.lower() == "location"]
-                    except urllib.error.URLError as e:
-                        last_err = e
-                        for delay in (0.5, 1.0):
-                            time.sleep(delay)
-                            try:
-                                with op.open(rq, timeout=90) as r:
-                                    st_, page_, loc = (r.status,
-                                                       r.read().decode("utf-8", "replace"), r.url)
-                                    redirs = [v for k, v in r.getheaders()
-                                              if k.lower() == "location"]
-                                break
-                            except urllib.error.HTTPError as e2:
-                                st_, page_, loc = (e2.code,
-                                                   e2.read().decode("utf-8", "replace"), e2.url)
-                                redirs = [v for k, v in e2.headers.items()
-                                          if k.lower() == "location"]
-                                break
-                            except urllib.error.URLError as e2:
-                                last_err = e2
-                        else:
-                            return 0, "URLError: %s" % last_err.reason, cur_url
-                    if st_ in (301, 302, 303, 307, 308) and redirs:
-                        next_url = urllib.parse.urljoin(cur_url, redirs[0])
-                        try:
-                            cur_url = checked_url(next_url)
-                        except ValueError as exc:
-                            return 0, "redirect rejected: %s" % exc, next_url
-                        if st_ in (301, 302, 303):
-                            cur_method, cur_data = "GET", None
-                        continue
-                    return st_, page_, loc
-                return 0, "redirect loop", cur_url
-
-            try:
-                checked_url(redirect_url)
-            except ValueError as exc:
-                print("OAuth redirect URL rejected: %s" % exc, flush=True)
-                results.append((name, "FAIL@redirect_host", cid))
-                continue
-            st, page, cur = fetch(redirect_url)
-            diagnosed = auth_error(page + "\n" + cur)
-            if diagnosed:
-                print("Keycloak/OAuth error: %s" % diagnosed, flush=True)
-                results.append((name, "FAIL@%s" % diagnosed, cid))
-                continue
-            if st == 0 and page.startswith("redirect rejected:"):
-                print("OAuth redirect rejected: %s" % page, flush=True)
-                results.append((name, "FAIL@redirect_host", cid))
-                continue
-            m = re.search(r'<form[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>', page, re.S | re.I)
-            if not m:
-                diag = re.sub(r'\s+', ' ', page)[:400]
-                print("Keycloak 表单未找到 (HTTP %s) final_url=%s 页面开头: %s" % (st, cur[:160], diag), flush=True)
-                results.append((name, "FAIL@kc_form", cid))
-                continue
-            f = hidden_fields(m.group(2))
-            f["username"] = kc_user_name
-            f["password"] = kc_pass
-            try:
-                form_action = checked_url(urllib.parse.urljoin(cur, html.unescape(m.group(1))),
-                                          expected_host=KEYCLOAK_HOST)
-            except ValueError as exc:
-                print("Keycloak form action rejected: %s" % exc, flush=True)
-                results.append((name, "FAIL@form_action", cid))
-                continue
-            st, page, cur = fetch(form_action, "POST", urllib.parse.urlencode(f).encode())
-            diagnosed = auth_error(page + "\n" + cur)
-            if diagnosed:
-                print("Keycloak login error: %s" % diagnosed, flush=True)
-                results.append((name, "FAIL@%s" % diagnosed, cid))
-                continue
-            for _ in range(3):
-                m2 = re.search(r'<form[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>', page, re.S | re.I)
-                if not m2 or "kc-form-login" in m2.group(0):
-                    break
-                f2 = hidden_fields(m2.group(2))
-                for b in re.findall(r'<input[^>]*type=["\']submit["\'][^>]*>', m2.group(2), re.I):
-                    n = re.search(r'name=["\']([^"\']+)', b)
-                    if n:
-                        f2.setdefault(n.group(1), "yes")
-                try:
-                    form_action = checked_url(urllib.parse.urljoin(cur, html.unescape(m2.group(1))),
-                                              expected_host=KEYCLOAK_HOST)
-                except ValueError as exc:
-                    print("Keycloak follow-up form action rejected: %s" % exc, flush=True)
-                    results.append((name, "FAIL@form_action", cid))
-                    break
-                st, page, cur = fetch(form_action, "POST", urllib.parse.urlencode(f2).encode())
-                diagnosed = auth_error(page + "\n" + cur)
-                if diagnosed:
-                    print("Keycloak follow-up error: %s" % diagnosed, flush=True)
-                    results.append((name, "FAIL@%s" % diagnosed, cid))
-                    break
-            if results and results[-1][0] == name and results[-1][1].startswith("FAIL@"):
-                continue
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(cur).query)
-            if not query.get("code"):
-                diagnosed = auth_error(page + "\n" + cur)
-                suffix = " (%s)" % diagnosed if diagnosed else ""
-                print("OAuth 回跳未拿到 code%s，最终 URL: %s" % (suffix, cur[:120]), flush=True)
-                results.append((name, "FAIL@kc_login", cid))
-                continue
-            st, out = post("/backend-api/aip/connectors/links/oauth/callback",
-                           {"full_redirect_url": cur})
-            print("callback -> %s" % st, flush=True)
-            if st != 200:
-                diagnosed = auth_error(out)
-                print("%s%s" % ("callback -> %s " % st,
-                                  "(%s) " % diagnosed if diagnosed else "") + out[:300], flush=True)
-                results.append((name, "FAIL@callback" + ("_" + diagnosed if diagnosed else ""), cid))
-                continue
-
-            # ---- 4. 三项校验 ----
-            st, out = post("/backend-api/aip/connectors/links/list_accessible", {"principals": []})
-            ok = None
-            if st == 200:
-                for l in json.loads(out).get("links", []):
-                    if l.get("connector_id") == cid and l.get("auth_status") == "ACTIVE" and (l.get("actions") or []):
-                        ok = len(l.get("actions") or [])
-                        break
-            if ok:
-                print("OK 通了: cid=%s auth_status=ACTIVE actions=%d" % (cid, ok), flush=True)
-                results.append((name, "OK(%d tools)" % ok, cid))
-            else:
-                print("校验未过: link 非 ACTIVE 或 actions 为空", flush=True)
-                results.append((name, "FAIL@verify", cid))
+            results.append(_install_one(api, hdr, post, name, url, kc_user_name, kc_pass))
 
         except Exception as exc:
             print("目标处理发生未预期异常: %s" % exc, flush=True)
