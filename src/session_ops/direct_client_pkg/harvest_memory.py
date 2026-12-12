@@ -271,6 +271,126 @@ class HarvestMemoryMixin:
                     (state, memory_id, _now(), item["job_id"])).rowcount
         return changed
 
+    def _extract_completed_assistant_reply_for_user_message(
+        self,
+        raw: str,
+        user_message_id: str,
+        *,
+        require_complete: bool = True,
+    ) -> tuple[tuple[float, str] | None, bool]:
+        """Return the completed assistant reply descending directly from user_message_id."""
+        _rows, complete = self._cli._scan_mapping(raw)
+        if require_complete and not complete:
+            return None, False
+        try:
+            data = json.loads(raw) if isinstance(raw, str) else None
+        except Exception:
+            data = None
+        mapping = data.get("mapping") if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            return None, bool(complete)
+
+        user_node_key = None
+        for node_key, node in mapping.items():
+            if not isinstance(node, dict):
+                continue
+            msg = node.get("message")
+            if not isinstance(msg, dict):
+                continue
+            if msg.get("id") == user_message_id or node_key == user_message_id:
+                author = msg.get("author")
+                if isinstance(author, dict) and author.get("role") == "user":
+                    user_node_key = node_key
+                    break
+        if user_node_key is None:
+            logger.warning(
+                "chatgpt_harvest_user_node_missing user_message_id=%s mapping_nodes=%d complete=%s",
+                user_message_id,
+                len(mapping),
+                bool(complete),
+            )
+            return None, bool(complete)
+
+        active_chain: set[str] = set()
+        cur_node = data.get("current_node")
+        while isinstance(cur_node, str) and cur_node and cur_node not in active_chain:
+            node_obj = mapping.get(cur_node)
+            if not isinstance(node_obj, dict):
+                break
+            active_chain.add(cur_node)
+            cur_node = node_obj.get("parent")
+
+        def _descends_from_user_turn(start_key: str, start_node: dict[str, Any]) -> bool:
+            parent_id = start_node.get("parent")
+            visited = {start_key}
+            while isinstance(parent_id, str) and parent_id:
+                if parent_id == user_node_key or parent_id == user_message_id:
+                    return True
+                if parent_id in visited:
+                    return False
+                visited.add(parent_id)
+                parent_node = mapping.get(parent_id)
+                if not isinstance(parent_node, dict):
+                    return False
+                parent_msg = parent_node.get("message")
+                if isinstance(parent_msg, dict):
+                    if parent_msg.get("id") == user_message_id:
+                        return True
+                    parent_author = parent_msg.get("author")
+                    if isinstance(parent_author, dict) and parent_author.get("role") == "user":
+                        return False
+                parent_id = parent_node.get("parent")
+            return False
+
+        matched: list[tuple[float, str]] = []
+        active_matched: list[tuple[float, str]] = []
+        for node_key, node in mapping.items():
+            if not isinstance(node, dict):
+                continue
+            msg = node.get("message")
+            if not isinstance(msg, dict):
+                continue
+            author = msg.get("author")
+            if not isinstance(author, dict) or author.get("role") != "assistant":
+                continue
+            if "status" in msg and msg.get("status") != "finished_successfully":
+                continue
+            if msg.get("end_turn") is False:
+                continue
+            recipient = msg.get("recipient")
+            if recipient is not None and recipient != "all":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, dict):
+                continue
+            ctype = content.get("content_type")
+            if ctype in ("thoughts", "reasoning_recap"):
+                continue
+            parts = content.get("parts")
+            if parts is None:
+                if ctype in ("code", "text") and isinstance(content.get("text"), str):
+                    parts = [content["text"]]
+                else:
+                    parts = []
+            elif not isinstance(parts, list):
+                continue
+            texts, structured, malformed = self._cli._split_parts(parts)
+            if malformed or structured:
+                continue
+            text = self._cli._assistant_text(texts)
+            if not text or not _descends_from_user_turn(node_key, node):
+                continue
+            _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
+            entry = (ctime, text)
+            matched.append(entry)
+            if active_chain and node_key in active_chain:
+                active_matched.append(entry)
+        candidates = active_matched if active_matched else matched
+        if not candidates:
+            return None, bool(complete)
+        candidates.sort(key=lambda item: item[0])
+        return candidates[-1], bool(complete)
+
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
@@ -514,40 +634,56 @@ class HarvestMemoryMixin:
                 )
                 return
             if status == 200 and raw:
-                timed_msgs, complete = self._extract_completed_assistant_replies_with_times(
-                    raw, require_complete=True
+                user_message_id = (
+                    row["user_message_id"]
+                    if "user_message_id" in row.keys()
+                    else None
                 )
-                base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
-                submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
-                if base_asst_count is not None:
-                    try:
-                        count_matched = len(timed_msgs) > int(base_asst_count)
-                    except (TypeError, ValueError):
-                        count_matched = False
-                elif is_session_create:
-                    count_matched = bool(timed_msgs)
+                reply = None
+                if isinstance(user_message_id, str) and user_message_id.strip():
+                    bound_match, complete = self._extract_completed_assistant_reply_for_user_message(
+                        raw,
+                        user_message_id.strip(),
+                        require_complete=True,
+                    )
+                    if complete and bound_match is not None:
+                        reply = bound_match[1]
                 else:
-                    # Fail-Closed: session.send without base_asst_count must prove
-                    # recency strictly via time_matched against submitted_at.
-                    count_matched = False
-                time_matched = False
-                if not count_matched and timed_msgs:
-                    if submitted_raw:
+                    timed_msgs, complete = self._extract_completed_assistant_replies_with_times(
+                        raw, require_complete=True
+                    )
+                    base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
+                    submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
+                    if base_asst_count is not None:
+                        try:
+                            count_matched = len(timed_msgs) > int(base_asst_count)
+                        except (TypeError, ValueError):
+                            count_matched = False
+                    elif is_session_create:
+                        count_matched = bool(timed_msgs)
+                    else:
+                        # Fail-Closed: session.send without base_asst_count must prove
+                        # recency strictly via time_matched against submitted_at.
+                        count_matched = False
+                    time_matched = False
+                    if not count_matched and timed_msgs:
+                        if submitted_raw:
+                            sub_ep = self._cli.parse_utc_epoch(submitted_raw)
+                            reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
+                            if sub_ep is not None and reply_ep is not None and reply_ep > sub_ep:
+                                time_matched = True
+                    # Guardrail against stale local snapshot base_asst_count: if a real
+                    # reply timestamp is strictly older than submitted_at minus a 5s
+                    # clock-skew margin, it is provably stale.
+                    if not is_session_create and timed_msgs and submitted_raw:
                         sub_ep = self._cli.parse_utc_epoch(submitted_raw)
                         reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
-                        if sub_ep is not None and reply_ep is not None and reply_ep > sub_ep:
-                            time_matched = True
-                # Guardrail against stale local snapshot base_asst_count: if a real
-                # reply timestamp is strictly older than submitted_at minus a 5s
-                # clock-skew margin, it is provably stale.
-                if not is_session_create and timed_msgs and submitted_raw:
-                    sub_ep = self._cli.parse_utc_epoch(submitted_raw)
-                    reply_ep = self._cli.parse_utc_epoch(timed_msgs[-1][0])
-                    if sub_ep is not None and reply_ep is not None and reply_ep < sub_ep - 5.0:
-                        count_matched = False
-                        time_matched = False
-                if complete and timed_msgs and (count_matched or time_matched):
-                    reply = timed_msgs[-1][1]
+                        if sub_ep is not None and reply_ep is not None and reply_ep < sub_ep - 5.0:
+                            count_matched = False
+                            time_matched = False
+                    if complete and timed_msgs and (count_matched or time_matched):
+                        reply = timed_msgs[-1][1]
+                if reply is not None:
                     snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
                     result = {
                         "conversation_id": conversation_id,

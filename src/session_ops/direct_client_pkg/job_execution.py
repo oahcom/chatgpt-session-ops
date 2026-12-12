@@ -270,6 +270,7 @@ class JobExecutionMixin:
             elif isinstance(result, dict) and result.get("_harvest_pending"):
                 ack_conv_id = result["conversation_id"]
                 ack_account = result["account"]
+                ack_user_message_id = result.get("user_message_id")
                 now_ts = _now()
                 now_epoch = time.time()
                 cooldown_until = self._get_harvest_cooldown_until(ack_account)
@@ -294,6 +295,7 @@ class JobExecutionMixin:
                                SET phase='harvesting',
                                    conversation_id=COALESCE(?, conversation_id),
                                    resolved_account=?,
+                                   user_message_id=COALESCE(?, user_message_id),
                                    submitted_at=?,
                                    harvest_after=?,
                                    harvest_attempts=COALESCE(harvest_attempts, 0) + 1
@@ -303,6 +305,7 @@ class JobExecutionMixin:
                             (
                                 ack_conv_id,
                                 ack_account,
+                                ack_user_message_id,
                                 now_ts,
                                 harvest_after,
                                 job_id,
@@ -340,10 +343,11 @@ class JobExecutionMixin:
                                SET phase='harvesting',
                                    conversation_id=COALESCE(?, conversation_id),
                                    resolved_account=?,
+                                   user_message_id=COALESCE(?, user_message_id),
                                    submitted_at=?,
                                    harvest_after=?
                                WHERE job_id=? AND status='running'""",
-                            (ack_conv_id, ack_account, now_ts, harvest_after, job_id),
+                            (ack_conv_id, ack_account, ack_user_message_id, now_ts, harvest_after, job_id),
                         )
                 self._harvest_wakeup.set()
                 logger.info(

@@ -898,8 +898,19 @@ class OperationRunnerMixin:
             and getattr(api, "last_fast_submit_acked", False)
             and getattr(conv, "reply_complete", None) is not True
         ):
+            raw_user_message_id = getattr(api, "last_user_message_id", None)
+            user_message_id = (
+                raw_user_message_id.strip()
+                if isinstance(raw_user_message_id, str) and raw_user_message_id.strip()
+                else None
+            )
             self._store_owner(conversation_id, tenant_id, principal_id, account)
-            return {"_harvest_pending": True, "conversation_id": conversation_id, "account": account}
+            return {
+                "_harvest_pending": True,
+                "conversation_id": conversation_id,
+                "account": account,
+                "user_message_id": user_message_id,
+            }
         if self._is_known_not_submitted(api, status):
             # API certainty is lower-level evidence only. Receipt/Attempt state
             # is separately guarded by the Option A transition trigger; a
