@@ -400,7 +400,15 @@ def test_pool_fixed_acct_mapping_no_drift_when_acct2_inactive(monkeypatch, mode)
     monkeypatch.setattr(m, "_tcp_alive", lambda host, port: True)
 
     assert m.resolve_proxy_info(account="acct1")["url"] == "http://127.0.0.1:7901"
-    assert m.resolve_proxy_info(account="acct2")["source"] != "env:CHATGPT_PROXY_PORT_POOL"
+    acct2_info = m.resolve_proxy_info(account="acct2")
+    if mode == "disabled":
+        assert acct2_info["source"] != "env:CHATGPT_PROXY_PORT_POOL"
+    else:
+        # Temporarily unavailable (429-cooled) accounts stay pinned to their
+        # dedicated port so in-flight harvest/read calls do not collapse onto
+        # the shared global proxy.
+        assert acct2_info["source"] == "env:CHATGPT_PROXY_PORT_POOL"
+        assert acct2_info["url"] == "http://127.0.0.1:7902"
     for i in range(3, 13):
         info = m.resolve_proxy_info(account=f"acct{i}")
         assert info["source"] == "env:CHATGPT_PROXY_PORT_POOL"

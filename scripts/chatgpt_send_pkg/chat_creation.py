@@ -7,6 +7,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
     HTTP 413 是本次发送的终止信号，不是账号级故障，
     不增加失败计数，不设置账号冷却。
     """
+    global LAST_CREATE_FAILURE
     try:
         api = ChatGPTAPI(account=name)
     except (ValueError, OSError, json.JSONDecodeError) as e:
@@ -123,6 +124,62 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         attempt_record["submitted"] = failure_submitted
     attempts.append(attempt_record)
 
+    rate_limit_callback = (
+        work_item_context.get("on_rate_limited")
+        if isinstance(work_item_context, dict) else None
+    )
+    if status == 429 and callable(rate_limit_callback):
+        retry_after = getattr(api, "last_failure_retry_after", None)
+        try:
+            retry_after = float(retry_after)
+        except (TypeError, ValueError, OverflowError):
+            retry_after = 0.0
+        if not math.isfinite(retry_after) or retry_after <= 0:
+            retry_after_fn = getattr(api, "_retry_after", None)
+            try:
+                retry_after = float(
+                    retry_after_fn(60) if callable(retry_after_fn) else COOLDOWN_429
+                )
+            except (TypeError, ValueError, OverflowError):
+                retry_after = float(COOLDOWN_429)
+        if not math.isfinite(retry_after) or retry_after <= 0:
+            retry_after = float(COOLDOWN_429)
+        cooldown_seconds = max(5.0, min(retry_after, 3600.0))
+        try:
+            cooldown_persisted = bool(rate_limit_callback(name, cooldown_seconds))
+        except Exception:
+            cooldown_persisted = False
+        attempts[-1]["cooldown_persisted"] = cooldown_persisted
+        if not cooldown_persisted:
+            fallback_quarantined = False
+            try:
+                def _fallback_failed(s):
+                    s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
+                    mark_unavailable(
+                        s, name, "HTTP 429 submit cooldown persistence failed",
+                        cooldown_seconds,
+                    )
+                updated = mutate_rotation(_fallback_failed)
+                if isinstance(updated, dict):
+                    st.update(updated)
+                fallback_quarantined = (
+                    isinstance(updated, dict)
+                    and bool((updated.get("unavailable") or {}).get(name))
+                )
+            except OSError:
+                fallback_quarantined = False
+            LAST_CREATE_FAILURE = {
+                "account": name, "stage": failure_stage,
+                "submitted": failure_submitted, "status": 429,
+                "cooldown_persisted": False,
+                "fallback_quarantined": fallback_quarantined,
+                "cooldown_seconds": cooldown_seconds,
+                "detail": "HTTP 429 submit cooldown persistence failed",
+            }
+            attempts[-1]["status"] = "COOLDOWN_PERSISTENCE_FAILED"
+            attempts[-1]["fallback_quarantined"] = fallback_quarantined
+            return "COOLDOWN_PERSISTENCE_FAILED", None
+
     if failure_stage == "requirements" and status not in (401, 403, 429):
         # This failure happened before /conversation was submitted. It is a
         # shared dependency/proxy failure, not an account-level failure and
@@ -236,14 +293,13 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
 
     def failed(s):
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
-        if reason:
+        if reason and not (status == 429 and callable(rate_limit_callback)):
             mark_unavailable(s, name, reason, ttl)
 
     try:
         st.update(mutate_rotation(failed))
     except OSError as exc:
         if failure_stage == "requirements" and status == 429:
-            global LAST_CREATE_FAILURE
             LAST_CREATE_FAILURE = {
                 "account": name,
                 "stage": "requirements",
@@ -263,7 +319,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
                 "stop account rotation before any conversation POST" % name,
                 flush=True,
             )
-            return "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None
+            return "COOLDOWN_PERSISTENCE_FAILED", None
         raise
 
     print(
@@ -399,14 +455,16 @@ def create_chat_rotating(
             raise
         outcomes[name] = status
 
-        if status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED":
+        if status == "COOLDOWN_PERSISTENCE_FAILED":
             print(
                 json.dumps(
                     {
                         "result": "failed",
                         "terminal": True,
                         "terminal_cause": "COOLDOWN_PERSISTENCE_FAILED",
-                        "remote_post_submitted": False,
+                        "remote_post_submitted": bool(
+                            (LAST_CREATE_FAILURE or {}).get("submitted", False)
+                        ),
                         "attempts": attempts,
                     },
                     ensure_ascii=False,

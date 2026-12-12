@@ -114,7 +114,12 @@ def load_rotation():
     # losing disabled/cooldown entries could re-enable an unavailable account.
     state = _load_json(ROTATION_FILE, {}, fail_closed=True)
     _validate_rotation_admission_state(state)
-    return _normalize_rotation(state)
+    normalized = _normalize_rotation(state)
+    env_disabled = _env_disabled_accounts()
+    if env_disabled:
+        merged = set(normalized.get("operator_disabled", [])) | set(env_disabled)
+        normalized["operator_disabled"] = sorted(merged, key=_account_sort_key)
+    return normalized
 def mutate_rotation(fn):
     """锁内读-改-写轮转状态；fn(st) 就地修改。并发建会话时计数/游标不会互相覆盖。"""
     out = {}
@@ -171,7 +176,7 @@ def rotation_plan(st, primary_pool=None):
         return []
     cur = _as_int(st.get("cursor"), 0) % len(primary)
     seq = [primary[(cur + i) % len(primary)] for i in range(len(primary))]
-    disabled = set(_as_seq(st.get("operator_disabled")))
+    disabled = set(_as_seq(st.get("operator_disabled"))) | set(_env_disabled_accounts())
     seq = [a for a in seq if a not in disabled]
     return [a for a in seq if not is_unavailable(st, a)] + [
         a for a in seq if is_unavailable(st, a)

@@ -12,8 +12,11 @@ from unittest.mock import Mock
 import pytest
 
 import scripts.chatgpt_send as send
+import scripts.chatgpt_send_pkg.chat_creation as chat_creation
 import src.session_ops.chatgpt_direct_client as direct
+import src.session_ops.direct_client_pkg.database_schema as database_schema
 import src.session_ops.mcp_server as mcp
+import scripts.chatgpt_send_pkg.chat_creation as chat_creation
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
 
@@ -168,7 +171,7 @@ def test_p1_1_auth_unavailable_is_single_bool_and_fail_closed(
         tmp_path, monkeypatch):
     client = _make_client(tmp_path)
     try:
-        assert len(_method_nodes(direct, "_mark_account_auth_unavailable")) == 1
+        assert len(_method_nodes(database_schema, "_mark_account_auth_unavailable")) == 1
         method = ChatGPTDirectClient._mark_account_auth_unavailable
         assert method.__annotations__.get("return") in (bool, "bool")
         assert client._mark_account_auth_unavailable("../invalid", "401") is False
@@ -232,7 +235,7 @@ def test_p1_3_proxy_pool_anchor_and_requirements_account(monkeypatch):
         info = send.resolve_proxy_info(account=account)
         assert info["url"].endswith(":" + str(port))
 
-    source = inspect.getsource(send)
+    source = inspect.getsource(chat_creation)
     marker = 'if failure_stage == "requirements" and status == 403'
     assert marker in source
     branch = source[source.index(marker):source.index(marker) + 1200]
