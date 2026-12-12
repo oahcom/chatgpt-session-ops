@@ -336,7 +336,12 @@ class AccountHealthRotationMixin:
         # vault itself must contain real directories and regular files.
         accounts = self._cli.discover_configured_accounts(str(self.accounts_dir.parent))
         rotation = self._load_rotation_state()
-        operator_disabled = set(rotation.get("operator_disabled", []))
+        env_disabled_fn = getattr(self._cli, "_env_disabled_accounts", None)
+        env_disabled = set(env_disabled_fn()) if callable(env_disabled_fn) else set()
+        operator_disabled = (
+            set(rotation.get("operator_disabled", []))
+            | env_disabled
+        )
         with self._connect() as conn:
             health = {row["account"]: row["state"] for row in conn.execute("SELECT account,state FROM chatgpt_account_health")}
         if getattr(self, "_quarantine_storage_failed", False):
@@ -368,7 +373,12 @@ class AccountHealthRotationMixin:
             raise SessionOpsError("INVALID_ARGUMENT", "invalid account")
         if requested_account not in active:
             state, reason = self._account_health(requested_account)
-            operator_disabled = set(self._load_rotation_state().get("operator_disabled", []))
+            env_disabled_fn = getattr(self._cli, "_env_disabled_accounts", None)
+            env_disabled = set(env_disabled_fn()) if callable(env_disabled_fn) else set()
+            operator_disabled = (
+                set(self._load_rotation_state().get("operator_disabled", []))
+                | env_disabled
+            )
             if requested_account in operator_disabled:
                 detail = f"account {requested_account} is operator-disabled"
             elif requested_account not in self._available_credential_accounts():
