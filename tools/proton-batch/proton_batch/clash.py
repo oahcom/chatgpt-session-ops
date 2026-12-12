@@ -34,6 +34,34 @@ def _verge_settings() -> tuple[str | None, str]:
             secret.group(1).strip() if secret else "")
 
 
+def _read_pipe_chunks(pipe_file) -> bytes:
+    buf = b""
+    while True:
+        try:
+            chunk = pipe_file.read(8192)
+        except Exception:
+            break
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+
+def _decode_chunked_payload(payload: bytes) -> bytes:
+    out, rest = [], payload
+    while rest:
+        line, _, rest = rest.partition(b"\r\n")
+        try:
+            n = int(line.strip() or b"0", 16)
+        except ValueError:
+            break
+        if n == 0:
+            break
+        out.append(rest[:n])
+        rest = rest[n + 2:]
+    return b"".join(out)
+
+
 class Clash:
     def __init__(self, cfg: dict, log):
         c = (cfg.get("network") or {}).get("clash") or {}
@@ -57,31 +85,12 @@ class Clash:
                 f"Content-Length: {len(raw_body)}\r\nConnection: close\r\n\r\n").encode()
         with open(self.pipe, "r+b", buffering=0) as f:
             f.write(head + raw_body)
-            buf = b""
-            while True:
-                try:
-                    chunk = f.read(8192)
-                except Exception:
-                    break
-                if not chunk:
-                    break
-                buf += chunk
+            buf = _read_pipe_chunks(f)
         head_end = buf.find(b"\r\n\r\n")
         header = buf[:head_end] if head_end >= 0 else b""
         payload = buf[head_end + 4:] if head_end >= 0 else buf
         if b"chunked" in header.lower():
-            out, rest = [], payload
-            while rest:
-                line, _, rest = rest.partition(b"\r\n")
-                try:
-                    n = int(line.strip() or b"0", 16)
-                except ValueError:
-                    break
-                if n == 0:
-                    break
-                out.append(rest[:n])
-                rest = rest[n + 2:]
-            payload = b"".join(out)
+            payload = _decode_chunked_payload(payload)
         try:
             return json.loads(payload.decode("utf-8", "replace"))
         except json.JSONDecodeError:
