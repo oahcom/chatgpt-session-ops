@@ -203,33 +203,7 @@ class SessionCreateReconciliationMixin:
                     )
 
                 if receipt["state"] == "FINALIZED":
-                    # Recover a crash after archive receipt persistence without a
-                    # second GET. Verify the immutable archive before local finalize.
-                    archive_path = Path(receipt["archive_path"] or "")
-                    try:
-                        fd = os.open(archive_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                        try:
-                            info = os.fstat(fd)
-                            if not stat.S_ISREG(info.st_mode):
-                                raise ValueError("archive is not a regular file")
-                            digest = hashlib.sha256()
-                            size = 0
-                            while True:
-                                chunk = os.read(fd, 1024 * 1024)
-                                if not chunk:
-                                    break
-                                size += len(chunk)
-                                digest.update(chunk)
-                        finally:
-                            os.close(fd)
-                    except (OSError, ValueError) as exc:
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED archive evidence is unavailable") from exc
-                    if size != receipt["archive_size"] or digest.hexdigest() != receipt["archive_sha256"]:
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED archive evidence digest mismatch")
-                    result = {"account": account, "conversation_id": receipt["conversation_id"],
-                              "archive_path": receipt["archive_path"], "archive_sha256": receipt["archive_sha256"],
-                              "archive_size": receipt["archive_size"], "response_chars": 0,
-                              "reply_state": "archive_verified_recovery"}
+                    result = self._verify_finalized_create_archive(receipt, account)
                 else:
                     prompt_path = current_job["prompt_path"]
                     if not prompt_path:
@@ -302,96 +276,11 @@ class SessionCreateReconciliationMixin:
                 if lease_guard is not None and not lease_guard():
                     raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token after GET")
 
-                # Account lock is already held. The only nested lock order
-                # permitted here is acct_lock -> _db_lock.
-                with self._db_lock, self._connect() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    if lease_guard is not None and not lease_guard():
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before finalization")
-                    current_receipt = conn.execute(
-                        "SELECT state,account,user_message_id,submitted_at,http_status,conversation_id,archive_path,archive_sha256,archive_size "
-                        "FROM chatgpt_session_create_receipts "
-                        "WHERE job_id=? AND attempt_id=?",
-                        (job_id, attempt_id),
-                    ).fetchone()
-                    if (
-                        current_receipt is None
-                        or current_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN", "FINALIZED")
-                        or current_receipt["account"] != account
-                        or current_receipt["user_message_id"] != receipt["user_message_id"]
-                        or current_receipt["submitted_at"] != receipt["submitted_at"]
-                        or current_receipt["http_status"] != 200
-                    ):
-                        raise SessionOpsError(
-                            "OUTCOME_UNKNOWN",
-                            "session.create receipt changed before finalization",
-                        )
-                    if current_receipt["state"] == "FINALIZED":
-                        if any(current_receipt[key] != result[key] for key in ("conversation_id", "archive_path", "archive_sha256", "archive_size")):
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED receipt evidence changed")
-                    else:
-                        updated = conn.execute(
-                            "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? "
-                            "WHERE job_id=? AND attempt_id=? AND state=? AND account=? AND user_message_id=? AND submitted_at=? AND http_status=200",
-                            (result["conversation_id"], result["archive_path"], result["archive_sha256"], result["archive_size"],
-                             job_id, attempt_id, current_receipt["state"], account, current_receipt["user_message_id"], current_receipt["submitted_at"]),
-                        )
-                        if updated.rowcount != 1:
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed during finalization")
-                    owner = conn.execute("SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?", (result["conversation_id"],)).fetchone()
-                    if owner and (owner["tenant_id"] != current_job["tenant_id"] or owner["principal_id"] != current_job["principal_id"] or owner["account"] != account):
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "session.create conversation ownership conflicts")
-                    conn.execute("INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,?,?)",
-                                 (result["conversation_id"], current_job["tenant_id"], current_job["principal_id"], account, _now()))
-                    term_at = _now()
-                    link_outcome = self._auto_link_work_item_locked(conn, current_job=current_job, conversation_id=result["conversation_id"], linked_at=term_at)
-                    if link_outcome is not None:
-                        result["work_item_link"] = link_outcome
-                    job_update = conn.execute(
-                        "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
-                        "WHERE job_id=? AND status='running' AND active_attempt_id=?",
-                        (result["conversation_id"], account, json.dumps(result), term_at, job_id, attempt_id),
-                    )
-                    if job_update.rowcount == 1:
-                        reply_text = result.get("reply")
-                        if isinstance(reply_text, str) and reply_text:
-                            self._upsert_conversation_snapshot_in_conn(
-                                conn,
-                                conversation_id=result["conversation_id"],
-                                tenant_id=current_job["tenant_id"],
-                                principal_id=current_job["principal_id"],
-                                account=account,
-                                messages=[{
-                                    "message_id": result.get("assistant_message_id") or f"reconcile-{job_id}",
-                                    "role": "assistant",
-                                    "content": reply_text,
-                                    "created_at": term_at,
-                                }],
-                                complete=False,
-                                source="session_create_reconcile",
-                                source_job_id=job_id,
-                                captured_at=term_at,
-                            )
-                    if job_update.rowcount != 1:
-                        already = conn.execute("SELECT status,conversation_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
-                        if not already or already["status"] != "succeeded" or already["conversation_id"] != result["conversation_id"]:
-                            raise SessionOpsError("CONFLICT", "session.create Job cannot be finalized from receipt")
-                    if reconcile_lease is not None:
-                        valid = conn.execute("SELECT 1 FROM chatgpt_reconcile_leases WHERE account_id=? AND lease_holder=? AND fencing_token=? AND expires_at>?",
-                                             (reconcile_lease.account_id, reconcile_lease.holder, reconcile_lease.fencing_token, _now())).fetchone()
-                        claim = conn.execute("SELECT 1 FROM chatgpt_job_reconciliations WHERE job_id=? AND account_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
-                                             (job_id, reconcile_lease.account_id, reconcile_lease.holder, reconcile_lease.fencing_token)).fetchone()
-                        if not valid or not claim or reconcile_lease.account_id != account:
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
-                        done = conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
-                                            (term_at, job_id, reconcile_lease.holder, reconcile_lease.fencing_token))
-                        if done.rowcount != 1:
-                            raise SessionOpsError("OUTCOME_UNKNOWN", "reconciliation claim changed before completion")
-                    else:
-                        conn.execute("UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state IN ('pending','leased')", (term_at, job_id))
-                    if lease_guard is not None and not lease_guard():
-                        raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
-                    conn.execute("COMMIT")
+                self._finalize_reconciled_create_in_db(
+                    job_id=job_id, attempt_id=attempt_id, account=account,
+                    current_job=current_job, receipt=receipt, result=result,
+                    lease_guard=lease_guard, reconcile_lease=reconcile_lease,
+                )
 
                 if rate_limit_gen is not None:
                     self._record_harvest_incomplete_200(
@@ -424,7 +313,7 @@ class SessionCreateReconciliationMixin:
                     account,
                     "session.create GET reconciliation upstream HTTP 401; credentials rejected",
                 )
-            if status == 0 and self.enable_async_harvest and reconcile_lease is None:
+            if type(status) is int and status == 0 and self.enable_async_harvest and reconcile_lease is None:
                 with self._connect() as conn:
                     db_row = conn.execute(
                         "SELECT harvest_attempts FROM chatgpt_jobs WHERE job_id=?",
@@ -497,6 +386,153 @@ class SessionCreateReconciliationMixin:
             close = getattr(session, "close", None)
             if callable(close):
                 close()
+
+    @staticmethod
+    def _hash_regular_archive_fd(fd: int):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("archive is not a regular file")
+        digest = hashlib.sha256()
+        size = 0
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                return size, digest.hexdigest()
+            size += len(chunk)
+            digest.update(chunk)
+
+    @classmethod
+    def _verify_finalized_create_archive(cls, receipt, account: str):
+        """Verify immutable FINALIZED archive before local recovery without a second GET."""
+        archive_path = Path(receipt["archive_path"] or "")
+        try:
+            fd = os.open(archive_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                size, digest_hex = cls._hash_regular_archive_fd(fd)
+            finally:
+                os.close(fd)
+        except (OSError, ValueError) as exc:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED archive evidence is unavailable") from exc
+        if size != receipt["archive_size"] or digest_hex != receipt["archive_sha256"]:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED archive evidence digest mismatch")
+        return {
+            "account": account, "conversation_id": receipt["conversation_id"],
+            "archive_path": receipt["archive_path"], "archive_sha256": receipt["archive_sha256"],
+            "archive_size": receipt["archive_size"], "response_chars": 0,
+            "reply_state": "archive_verified_recovery",
+        }
+
+    @staticmethod
+    def _finalize_create_receipt_in_tx(conn, *, job_id, attempt_id, account, receipt, result):
+        current_receipt = conn.execute(
+            "SELECT state,account,user_message_id,submitted_at,http_status,conversation_id,archive_path,archive_sha256,archive_size "
+            "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+            (job_id, attempt_id),
+        ).fetchone()
+        if (
+            current_receipt is None
+            or current_receipt["state"] not in ("SUBMITTED", "OUTCOME_UNKNOWN", "FINALIZED")
+            or current_receipt["account"] != account
+            or current_receipt["user_message_id"] != receipt["user_message_id"]
+            or current_receipt["submitted_at"] != receipt["submitted_at"]
+            or current_receipt["http_status"] != 200
+        ):
+            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed before finalization")
+        if current_receipt["state"] == "FINALIZED":
+            if any(current_receipt[k] != result[k] for k in ("conversation_id", "archive_path", "archive_sha256", "archive_size")):
+                raise SessionOpsError("OUTCOME_UNKNOWN", "FINALIZED receipt evidence changed")
+            return
+        updated = conn.execute(
+            "UPDATE chatgpt_session_create_receipts SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=? "
+            "WHERE job_id=? AND attempt_id=? AND state=? AND account=? AND user_message_id=? AND submitted_at=? AND http_status=200",
+            (result["conversation_id"], result["archive_path"], result["archive_sha256"], result["archive_size"],
+             job_id, attempt_id, current_receipt["state"], account, current_receipt["user_message_id"], current_receipt["submitted_at"]),
+        )
+        if updated.rowcount != 1:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create receipt changed during finalization")
+
+    def _finalize_create_job_and_owner_in_tx(self, conn, *, job_id, attempt_id, account, current_job, result, term_at):
+        owner = conn.execute(
+            "SELECT tenant_id,principal_id,account FROM chatgpt_session_owners WHERE conversation_id=?",
+            (result["conversation_id"],),
+        ).fetchone()
+        if owner and (owner["tenant_id"] != current_job["tenant_id"] or owner["principal_id"] != current_job["principal_id"] or owner["account"] != account):
+            raise SessionOpsError("OUTCOME_UNKNOWN", "session.create conversation ownership conflicts")
+        conn.execute(
+            "INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,?,?)",
+            (result["conversation_id"], current_job["tenant_id"], current_job["principal_id"], account, _now()),
+        )
+        link_outcome = self._auto_link_work_item_locked(conn, current_job=current_job, conversation_id=result["conversation_id"], linked_at=term_at)
+        if link_outcome is not None:
+            result["work_item_link"] = link_outcome
+        job_update = conn.execute(
+            "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=?,resolved_account=?,result_json=?,completed_at=?,outcome_unknown=0,error_json=NULL,prompt_path=NULL "
+            "WHERE job_id=? AND status='running' AND active_attempt_id=?",
+            (result["conversation_id"], account, json.dumps(result), term_at, job_id, attempt_id),
+        )
+        reply_text = result.get("reply")
+        if job_update.rowcount == 1 and isinstance(reply_text, str) and reply_text:
+            self._upsert_conversation_snapshot_in_conn(
+                conn, conversation_id=result["conversation_id"], tenant_id=current_job["tenant_id"],
+                principal_id=current_job["principal_id"], account=account,
+                messages=[{"message_id": result.get("assistant_message_id") or f"reconcile-{job_id}",
+                           "role": "assistant", "content": reply_text, "created_at": term_at}],
+                complete=False, source="session_create_reconcile", source_job_id=job_id, captured_at=term_at,
+            )
+        if job_update.rowcount != 1:
+            already = conn.execute("SELECT status,conversation_id FROM chatgpt_jobs WHERE job_id=?", (job_id,)).fetchone()
+            if not already or already["status"] != "succeeded" or already["conversation_id"] != result["conversation_id"]:
+                raise SessionOpsError("CONFLICT", "session.create Job cannot be finalized from receipt")
+
+    @staticmethod
+    def _finalize_create_lease_in_tx(conn, *, job_id, account, reconcile_lease, term_at):
+        if reconcile_lease is None:
+            conn.execute(
+                "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                "WHERE job_id=? AND state IN ('pending','leased')", (term_at, job_id),
+            )
+            return
+        valid = conn.execute(
+            "SELECT 1 FROM chatgpt_reconcile_leases WHERE account_id=? AND lease_holder=? AND fencing_token=? AND expires_at>?",
+            (reconcile_lease.account_id, reconcile_lease.holder, reconcile_lease.fencing_token, _now()),
+        ).fetchone()
+        claim = conn.execute(
+            "SELECT 1 FROM chatgpt_job_reconciliations WHERE job_id=? AND account_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
+            (job_id, reconcile_lease.account_id, reconcile_lease.holder, reconcile_lease.fencing_token),
+        ).fetchone()
+        if not valid or not claim or reconcile_lease.account_id != account:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
+        done = conn.execute(
+            "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+            "WHERE job_id=? AND state='leased' AND lease_holder=? AND lease_fencing_token=?",
+            (term_at, job_id, reconcile_lease.holder, reconcile_lease.fencing_token),
+        )
+        if done.rowcount != 1:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "reconciliation claim changed before completion")
+
+    def _finalize_reconciled_create_in_db(
+        self, *, job_id, attempt_id, account, current_job, receipt, result, lease_guard, reconcile_lease,
+    ):
+        # Account lock is already held. The only nested lock order
+        # permitted here is acct_lock -> _db_lock.
+        with self._db_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if lease_guard is not None and not lease_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before finalization")
+            self._finalize_create_receipt_in_tx(
+                conn, job_id=job_id, attempt_id=attempt_id, account=account, receipt=receipt, result=result,
+            )
+            term_at = _now()
+            self._finalize_create_job_and_owner_in_tx(
+                conn, job_id=job_id, attempt_id=attempt_id, account=account,
+                current_job=current_job, result=result, term_at=term_at,
+            )
+            self._finalize_create_lease_in_tx(
+                conn, job_id=job_id, account=account, reconcile_lease=reconcile_lease, term_at=term_at,
+            )
+            if lease_guard is not None and not lease_guard():
+                raise SessionOpsError("OUTCOME_UNKNOWN", "stale reconciliation fencing token before commit")
+            conn.execute("COMMIT")
 
     def mark_session_create_post_started(self, job_id, account, user_message_id, *, allowed_accounts=None, attempt_id=None):
         """Persist the no-replay boundary and exact message identity before POST."""
