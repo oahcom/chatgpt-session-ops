@@ -57,12 +57,56 @@ def next_node(c: Clash, used: set[str]) -> str | None:
     return None
 
 
+def _find_visible_username_frame(pg):
+    for f in pg.frames:
+        try:
+            el = f.query_selector("#username")
+        except Exception:  # noqa: BLE001
+            continue
+        if el and el.is_visible():
+            return f
+    return None
+
+
+def _submit_proton_attempt(pg, username: str, password: str) -> tuple[str, str]:
+    pg.goto("https://api.ipify.org?format=json", wait_until="domcontentloaded", timeout=60000)
+    page_ip = pg.inner_text("body").strip()
+
+    posts = []
+    pg.on("response", lambda r: posts.append((r.status, r.text()[:160]))
+          if "/api/core/v4/users" in r.url else None)
+
+    pg.goto("https://account.proton.me/signup?plan=free&language=en",
+            wait_until="domcontentloaded", timeout=90000)
+    pg.wait_for_selector("#username", timeout=60000)
+    time.sleep(3)
+    frame = _find_visible_username_frame(pg)
+    if frame is None:
+        return page_ip, "no-username-frame"
+    frame.fill("#username", username)
+    pg.fill("#password", password)
+    time.sleep(0.8)
+    pg.fill("#password-confirm", password)
+    time.sleep(0.5)
+    pg.get_by_role("button", name="Start using Proton Mail now", exact=False).click(timeout=20000)
+    for _ in range(12):
+        time.sleep(2)
+        if posts:
+            break
+    result = posts[0] if posts else ("no-post", "")
+    if not posts:
+        pg.click("#password-confirm")
+        pg.keyboard.press("Enter")
+        time.sleep(6)
+        result = posts[0] if posts else ("no-post", "")
+    return page_ip, f"{result[0]} {result[1][:130]}"
+
+
 def attempt() -> tuple[str, str]:
     """一次完整注册尝试，返回 (页面看到的IP, 提交结果)。"""
     username = "oahcom" + "".join(random.choice("0123456789") for _ in range(6))
     password = "".join(random.choice(ALPHA) for _ in range(14)) + "9!aZ"
     profile = tempfile.mkdtemp(prefix="iso-", dir=TMP)
-    result = ("?", "no-submit")
     try:
         with sync_playwright() as p:
             ctx = p.chromium.launch_persistent_context(
@@ -74,49 +118,11 @@ def attempt() -> tuple[str, str]:
                 viewport={"width": 1280, "height": 900}, locale="en-US",
                 timezone_id="America/New_York")
             pg = ctx.pages[0] if ctx.pages else ctx.new_page()
-
-            pg.goto("https://api.ipify.org?format=json", wait_until="domcontentloaded", timeout=60000)
-            page_ip = pg.inner_text("body").strip()
-
-            posts = []
-            pg.on("response", lambda r: posts.append((r.status, r.text()[:160]))
-                  if "/api/core/v4/users" in r.url else None)
-
-            pg.goto("https://account.proton.me/signup?plan=free&language=en",
-                    wait_until="domcontentloaded", timeout=90000)
-            pg.wait_for_selector("#username", timeout=60000)
-            time.sleep(3)
-            frame = None
-            for f in pg.frames:
-                try:
-                    el = f.query_selector("#username")
-                    if el and el.is_visible():
-                        frame = f
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
-            if frame is None:
-                return page_ip, "no-username-frame"
-            frame.fill("#username", username)
-            pg.fill("#password", password)
-            time.sleep(0.8)
-            pg.fill("#password-confirm", password)
-            time.sleep(0.5)
-            pg.get_by_role("button", name="Start using Proton Mail now", exact=False).click(timeout=20000)
-            for _ in range(12):
-                time.sleep(2)
-                if posts:
-                    break
-            result = posts[0] if posts else ("no-post", "")
-            if not posts:
-                pg.click("#password-confirm")
-                pg.keyboard.press("Enter")
-                time.sleep(6)
-                result = posts[0] if posts else ("no-post", "")
+            page_ip, summary = _submit_proton_attempt(pg, username, password)
             ctx.close()
     finally:
         shutil.rmtree(profile, ignore_errors=True)
-    return page_ip, f"{result[0]} {result[1][:130]}"
+    return page_ip, summary
 
 
 c = Clash(load_config(None), log)
