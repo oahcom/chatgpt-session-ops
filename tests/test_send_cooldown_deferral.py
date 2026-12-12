@@ -283,6 +283,70 @@ class TestSendCooldownDeferral(ClientTestCase):
         self.assertEqual(len(create_calls), 1)
         self.assertEqual(create_calls[0][1], "acct1")
 
+    def test_default_105s_cap_defers_and_admits_90s_cooldown(self):
+        """Default 105.0s cap defers a 90s harvest cooldown and admits session.send."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", None)
+            self.assertEqual(self.client._get_send_cooldown_max_wait_seconds(), 105.0)
+            self.client._harvest_account_cooldowns["acct1"] = time.time() + 90.0
+
+            def sleep_and_expire(seconds: float) -> None:
+                self.slept.append(seconds)
+                self.client._harvest_account_cooldowns["acct1"] = 0.0
+
+            self.client._sleep_fn = sleep_and_expire
+            api = SimpleNamespace(
+                account="acct1",
+                last_fast_submit_acked=False,
+                last_send_certainty="SUBMITTED",
+            )
+            send_calls = []
+
+            class FakeCli(_FakeCliBase):
+                ChatGPTAPI = Mock(return_value=api)
+
+                @staticmethod
+                def send_prompt(_api, conversation_id, _prompt_path):
+                    send_calls.append(conversation_id)
+                    _api.last_fast_submit_acked = True
+                    return 200, None, SimpleNamespace(reply_complete=False, send_truncated=False)
+
+            self.client._cli = FakeCli
+            job_id = self._enqueue_send("default-cap-defer-90s")
+            self.client._execute_job(job_id)
+
+        self.assertEqual(len(self.slept), 1)
+        self.assertGreaterEqual(self.slept[0], 89.0)
+        self.assertLessEqual(self.slept[0], 92.0)
+        self.assertEqual(send_calls, [CONV_ID])
+        job = self.client.get_job(principal_id="p1", tenant_id="t1", job_id=job_id)
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["phase"], "harvesting")
+
+    def test_default_105s_cap_fails_closed_at_120s_cooldown(self):
+        """Default 105.0s cap fails closed with RESOURCE_EXHAUSTED on a 120s cooldown."""
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", None)
+            self.assertEqual(self.client._get_send_cooldown_max_wait_seconds(), 105.0)
+            self.client._harvest_account_cooldowns["acct1"] = time.time() + 120.0
+
+            class FakeCli(_FakeCliBase):
+                ChatGPTAPI = Mock()
+                send_prompt = Mock()
+
+            self.client._cli = FakeCli
+            job_id = self._enqueue_send("default-cap-fail-closed-120s")
+            self.client._execute_job(job_id)
+
+        self.assertEqual(self.slept, [])
+        FakeCli.ChatGPTAPI.assert_not_called()
+        FakeCli.send_prompt.assert_not_called()
+        job = self.client.get_job(principal_id="p1", tenant_id="t1", job_id=job_id)
+        self.assertEqual(job["status"], "failed")
+        self.assertFalse(job["outcome_unknown"])
+        self.assertEqual(job["error"]["code"], "RESOURCE_EXHAUSTED")
+        self.assertTrue(job["error"]["retryable"])
+
 
 if __name__ == "__main__":
     unittest.main()

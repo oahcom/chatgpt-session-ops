@@ -945,7 +945,7 @@ class OperationRunnerMixin:
         raw = getattr(
             self,
             "_send_cooldown_max_wait_seconds",
-            os.getenv("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", "45.0"),
+            os.getenv("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", "105.0"),
         )
         try:
             val = float(raw)
@@ -953,7 +953,7 @@ class OperationRunnerMixin:
                 return val
         except (TypeError, ValueError):
             pass
-        return 45.0
+        return 105.0
 
     def _resolve_deferrable_account_cooldown_until(
         self, account: str, *, include_rotation: bool = True
