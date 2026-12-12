@@ -383,6 +383,8 @@ class DatabaseSchemaMixin:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN submitted_at TEXT")
             if "base_asst_count" not in job_columns:
                 conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN base_asst_count INTEGER")
+            if "user_message_id" not in job_columns:
+                conn.execute("ALTER TABLE chatgpt_jobs ADD COLUMN user_message_id TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_harvest_due "
                 "ON chatgpt_jobs(status, phase, harvest_after, created_at) "
