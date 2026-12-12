@@ -504,12 +504,7 @@ class HarvestConvIsolationTests(unittest.TestCase):
             client.stop()
 
     def test_concurrent_session_sends_same_conv_serialize_end_to_end(self) -> None:
-        client = self._make_client(enable_async_harvest=True, max_workers=2)
-        client._harvest_initial_delay_seconds = 0.0
-        client._harvest_account_min_interval_seconds = 0.0
         conv_id = "6b1d1dbf-e140-43ee-bc33-58f51dfab98b"
-        client._store_owner(conv_id, "t1", "p1", "acct3")
-
         events_lock = threading.Lock()
         send_log: list[tuple[str, str]] = []
         submitted_user_ids: list[str] = []
@@ -568,86 +563,98 @@ class HarvestConvIsolationTests(unittest.TestCase):
                 last_user_message_id=None,
             )
 
-        try:
-            with (
-                patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api),
-                patch.object(client._cli, "send_prompt", side_effect=fake_send_prompt),
-                patch.object(client, "_active_accounts", return_value=["acct3"]),
-                patch.object(client, "_load_rotation_state", return_value={"unavailable": {}}),
-                patch.object(client, "_compute_harvest_backoff_seconds", return_value=0.05),
-            ):
-                j1 = client.enqueue(
-                    principal_id="p1",
-                    tenant_id="t1",
-                    operation="session.send",
-                    arguments={"conversation_id": conv_id, "prompt": "PROMPT_ONE"},
-                    idempotency_key=str(uuid.uuid4()),
-                )
-                # Wait until Job 1 is in harvesting before enqueuing Job 2
-                deadline = time.time() + 5.0
-                while time.time() < deadline:
-                    if self._get_job(j1["job_id"])["phase"] == "harvesting":
-                        break
-                    time.sleep(0.02)
-                self.assertEqual(self._get_job(j1["job_id"])["phase"], "harvesting")
+        def fake_backoff(*_args, **_kwargs) -> float:
+            return 0.05 if job1_harvest_gate.is_set() else 0.5
 
-                j2 = client.enqueue(
-                    principal_id="p1",
-                    tenant_id="t1",
-                    operation="session.send",
-                    arguments={"conversation_id": conv_id, "prompt": "PROMPT_TWO"},
-                    idempotency_key=str(uuid.uuid4()),
-                )
-                # Give Job 2 time to attempt claim while Job 1 is still harvesting.
-                time.sleep(0.15)
-                self.assertEqual(self._get_job(j2["job_id"])["status"], "queued")
-                with events_lock:
-                    self.assertEqual(len(submitted_user_ids), 1)
-
-                # Release Job 1's harvest -> Job 1 completes -> Job 2 automatically wakes & runs!
-                job1_harvest_gate.set()
-                with client._db_lock, client._connect() as conn:
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=?",
-                        (_now_iso(), j1["job_id"]),
+        with patch.object(
+            ChatGPTDirectClient,
+            "_probe_and_recover_auth_unavailable_accounts",
+            return_value=[],
+        ):
+            client = self._make_client(enable_async_harvest=True, max_workers=2)
+            client._harvest_initial_delay_seconds = 0.0
+            client._harvest_account_min_interval_seconds = 0.0
+            client._store_owner(conv_id, "t1", "p1", "acct3")
+            try:
+                with (
+                    patch.object(client._cli, "ChatGPTAPI", side_effect=fake_api),
+                    patch.object(client._cli, "send_prompt", side_effect=fake_send_prompt),
+                    patch.object(client, "_active_accounts", return_value=["acct3"]),
+                    patch.object(client, "_load_rotation_state", return_value={"unavailable": {}}),
+                    patch.object(client, "_compute_harvest_backoff_seconds", side_effect=fake_backoff),
+                ):
+                    j1 = client.enqueue(
+                        principal_id="p1",
+                        tenant_id="t1",
+                        operation="session.send",
+                        arguments={"conversation_id": conv_id, "prompt": "PROMPT_ONE"},
+                        idempotency_key=str(uuid.uuid4()),
                     )
-                client._harvest_wakeup.set()
+                    # Wait until Job 1 is in harvesting before enqueuing Job 2
+                    deadline = time.time() + 5.0
+                    while time.time() < deadline:
+                        if self._get_job(j1["job_id"])["phase"] == "harvesting":
+                            break
+                        time.sleep(0.02)
+                    self.assertEqual(self._get_job(j1["job_id"])["phase"], "harvesting")
 
-                deadline = time.time() + 10.0
-                while time.time() < deadline:
+                    j2 = client.enqueue(
+                        principal_id="p1",
+                        tenant_id="t1",
+                        operation="session.send",
+                        arguments={"conversation_id": conv_id, "prompt": "PROMPT_TWO"},
+                        idempotency_key=str(uuid.uuid4()),
+                    )
+                    # Give Job 2 time to attempt claim while Job 1 is still harvesting.
+                    time.sleep(0.15)
+                    self.assertEqual(self._get_job(j2["job_id"])["status"], "queued")
+                    with events_lock:
+                        self.assertEqual(len(submitted_user_ids), 1)
+
+                    # Release Job 1's harvest -> Job 1 completes -> Job 2 automatically wakes & runs!
+                    job1_harvest_gate.set()
+                    with client._db_lock, client._connect() as conn:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=?",
+                            ("2000-01-01T00:00:00Z", j1["job_id"]),
+                        )
+                    client._harvest_wakeup.set()
+
+                    deadline = time.time() + 10.0
+                    while time.time() < deadline:
+                        r1 = self._get_job(j1["job_id"])
+                        r2 = self._get_job(j2["job_id"])
+                        if r1["status"] == "succeeded" and r2["status"] == "succeeded":
+                            break
+                        time.sleep(0.05)
+
                     r1 = self._get_job(j1["job_id"])
                     r2 = self._get_job(j2["job_id"])
-                    if r1["status"] == "succeeded" and r2["status"] == "succeeded":
-                        break
-                    time.sleep(0.05)
+                    self.assertEqual(r1["status"], "succeeded")
+                    self.assertEqual(r2["status"], "succeeded")
 
-                r1 = self._get_job(j1["job_id"])
-                r2 = self._get_job(j2["job_id"])
-                self.assertEqual(r1["status"], "succeeded")
-                self.assertEqual(r2["status"], "succeeded")
-
-                res1 = json.loads(r1["result_json"])
-                res2 = json.loads(r2["result_json"])
-                self.assertEqual(
-                    res1["reply_sha256"],
-                    hashlib.sha256(b"BOUND_REPLY_1").hexdigest(),
-                )
-                self.assertEqual(
-                    res2["reply_sha256"],
-                    hashlib.sha256(b"BOUND_REPLY_2").hexdigest(),
-                )
-                # Strict serialization: Turn 1 send -> Turn 1 harvest -> Turn 2 send -> Turn 2 harvest
-                self.assertEqual(
-                    send_log,
-                    [
-                        ("send", "PROMPT_ONE"),
-                        ("harvest_ready", "BOUND_REPLY_1"),
-                        ("send", "PROMPT_TWO"),
-                        ("harvest_ready", "BOUND_REPLY_2"),
-                    ],
-                )
-        finally:
-            client.stop()
+                    res1 = json.loads(r1["result_json"])
+                    res2 = json.loads(r2["result_json"])
+                    self.assertEqual(
+                        res1["reply_sha256"],
+                        hashlib.sha256(b"BOUND_REPLY_1").hexdigest(),
+                    )
+                    self.assertEqual(
+                        res2["reply_sha256"],
+                        hashlib.sha256(b"BOUND_REPLY_2").hexdigest(),
+                    )
+                    # Strict serialization: Turn 1 send -> Turn 1 harvest -> Turn 2 send -> Turn 2 harvest
+                    self.assertEqual(
+                        send_log,
+                        [
+                            ("send", "PROMPT_ONE"),
+                            ("harvest_ready", "BOUND_REPLY_1"),
+                            ("send", "PROMPT_TWO"),
+                            ("harvest_ready", "BOUND_REPLY_2"),
+                        ],
+                    )
+            finally:
+                client.stop()
 
     def test_execute_job_non_conv_busy_deferral_does_not_redispatch_spin_loop(self) -> None:
         client = self._make_client(enable_async_harvest=False)
