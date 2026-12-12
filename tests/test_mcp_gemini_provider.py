@@ -1,3 +1,4 @@
+import importlib
 import os
 import unittest
 from types import SimpleNamespace as N
@@ -39,14 +40,23 @@ class TestMCPGeminiProvider(unittest.TestCase):
             )
 
     def test_schemas_support_gemini_provider_and_long_prompt(self):
-        expected_provider = {'type': 'string', 'enum': ['chatgpt', 'gemini'], 'default': 'chatgpt'}
+        expected_create_provider = {'type': 'string', 'enum': ['chatgpt', 'gemini'], 'default': 'chatgpt'}
+        expected_send_provider = {'type': 'string', 'enum': ['chatgpt', 'gemini']}
         create_props = schemas.TOOL_SCHEMAS['chatgpt.session.create']['properties']
         send_props = schemas.TOOL_SCHEMAS['chatgpt.session.send']['properties']
-        self.assertEqual(create_props['provider'], expected_provider)
-        self.assertEqual(send_props['provider'], expected_provider)
+        self.assertEqual(create_props['provider'], expected_create_provider)
+        self.assertEqual(send_props['provider'], expected_send_provider)
         self.assertEqual(create_props['prompt'], {'type': 'string', 'minLength': 1, 'maxLength': 32768})
         self.assertIn("provider='gemini'", schemas.TOOL_DESCRIPTIONS['chatgpt.session.create'])
         self.assertIn("provider='gemini'", schemas.TOOL_DESCRIPTIONS['chatgpt.session.send'])
+        with mock.patch.dict(os.environ, {'SO_MCP_DEFAULT_PROVIDER': 'gemini'}):
+            try:
+                importlib.reload(schemas)
+                self.assertEqual(schemas.TOOL_SCHEMAS['chatgpt.session.create']['properties']['provider']['default'], 'gemini')
+                self.assertEqual(schemas.TOOL_SCHEMAS['chatgpt.session.send']['properties']['provider'], expected_send_provider)
+            finally:
+                os.environ.pop('SO_MCP_DEFAULT_PROVIDER', None)
+                importlib.reload(schemas)
 
     def test_create_memory_budget_and_provider_forwarding(self):
         enq = []
@@ -149,8 +159,8 @@ class TestMCPGeminiProvider(unittest.TestCase):
             self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'prompt': 'hello gemini', 'idempotency_key': 'kd1'})
             # Explicit provider='chatgpt' overrides default back to chatgpt
             self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'provider': 'chatgpt', 'prompt': 'ignored', 'idempotency_key': 'kd2'})
-            # Omitted provider on session.send does NOT force gemini (preserves route auto-detection)
-            self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'kd3'})
+            # Omitted provider on session.send does NOT force gemini (preserves ChatGPT compatibility even if gemini backend is absent)
+            self._dispatch(sv, 'chatgpt.session.send', {'account': 'auto', 'conversation_id': 'c1', 'prompt': 'hi', 'idempotency_key': 'kd3'}, gemini_backend=False)
             # Fail-closed if backend unavailable when default is gemini
             with self.assertRaises(SessionOpsError) as cm:
                 self._dispatch(sv, 'chatgpt.session.create', {'account': 'auto', 'prompt': 'hi', 'idempotency_key': 'kd4'}, gemini_backend=False)
