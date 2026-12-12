@@ -81,29 +81,9 @@ class JobQueueRecoveryMixin:
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                 dir_fd=directory_fd,
             )
-            info = os.fstat(archive_fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) != 0o600
-                or info.st_size != row["archive_size"]
-                or info.st_size <= 0
-                or info.st_size > 32 * 1024 * 1024
-            ):
-                raise SessionOpsError("CONFLICT", "durable WorkItem archive metadata changed")
-            digest = hashlib.sha256()
-            total = 0
-            while True:
-                chunk = os.read(archive_fd, 1024 * 1024)
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > 32 * 1024 * 1024:
-                    raise SessionOpsError("CONFLICT", "durable WorkItem archive exceeds the size limit")
-                digest.update(chunk)
-            if total != row["archive_size"] or digest.hexdigest() != row["archive_sha256"]:
-                raise SessionOpsError("CONFLICT", "durable WorkItem archive digest changed")
+            self._verify_archive_fd_and_digest(
+                archive_fd, row["archive_size"], row["archive_sha256"]
+            )
         except OSError as exc:
             raise SessionOpsError("CONFLICT", "durable WorkItem archive cannot be securely reopened") from exc
         finally:
@@ -112,6 +92,32 @@ class JobQueueRecoveryMixin:
             if directory_fd is not None:
                 os.close(directory_fd)
         return True
+
+    @staticmethod
+    def _verify_archive_fd_and_digest(archive_fd: int, expected_size: int, expected_sha256: str) -> None:
+        info = os.fstat(archive_fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size != expected_size
+            or info.st_size <= 0
+            or info.st_size > 32 * 1024 * 1024
+        ):
+            raise SessionOpsError("CONFLICT", "durable WorkItem archive metadata changed")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = os.read(archive_fd, 1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 32 * 1024 * 1024:
+                raise SessionOpsError("CONFLICT", "durable WorkItem archive exceeds the size limit")
+            digest.update(chunk)
+        if total != expected_size or digest.hexdigest() != expected_sha256:
+            raise SessionOpsError("CONFLICT", "durable WorkItem archive digest changed")
 
     def _finalize_work_item_job(self, job_id, *, lease_guard=None):
         """Finalize an already durable receipt without any remote request."""
@@ -218,6 +224,94 @@ class JobQueueRecoveryMixin:
             )
         return True
 
+    @staticmethod
+    def _maybe_requeue_failed_send_locked(conn, existing):
+        if existing["status"] != "failed" or existing["outcome_unknown"]:
+            return existing
+        has_receipts_table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='so_event_consumer_receipts'"
+        ).fetchone()
+        correlated_event = bool(
+            has_receipts_table
+            and conn.execute(
+                "SELECT 1 FROM so_event_consumer_receipts WHERE job_id=? LIMIT 1",
+                (existing["job_id"],),
+            ).fetchone()
+        )
+        send_attempt = conn.execute(
+            "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+            (existing["job_id"],),
+        ).fetchone()
+        if correlated_event and send_attempt and send_attempt["state"] == "NOT_SUBMITTED":
+            conn.execute(
+                "UPDATE chatgpt_session_send_attempts SET state='PREPARED',updated_at=? WHERE job_id=? AND state='NOT_SUBMITTED'",
+                (_now(), existing["job_id"]),
+            )
+            conn.execute(
+                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,error_json=NULL,outcome_unknown=0 WHERE job_id=? AND status='failed' AND outcome_unknown=0",
+                (existing["job_id"],),
+            )
+            return conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
+            ).fetchone()
+        return existing
+
+    def _reconcile_existing_job_locked(
+        self, conn, existing, *, operation, payload_hash, args, created_prompt_paths
+    ):
+        if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
+            raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+        if operation == "session.send":
+            existing = self._maybe_requeue_failed_send_locked(conn, existing)
+        elif existing["status"] == "failed" and existing["outcome_unknown"]:
+            receipt = conn.execute(
+                "SELECT state,submitted_at,http_status,user_message_id "
+                "FROM chatgpt_session_create_receipts WHERE job_id=? "
+                "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs "
+                "WHERE job_id=chatgpt_session_create_receipts.job_id)",
+                (existing["job_id"],),
+            ).fetchone()
+            if (
+                receipt
+                and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                and receipt["submitted_at"]
+                and receipt["http_status"] == 200
+                and receipt["user_message_id"]
+            ):
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+                    "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
+                    (existing["job_id"],),
+                )
+                existing = conn.execute(
+                    "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
+                ).fetchone()
+        if self._retry_not_submitted_create(
+            conn, existing, args.get("prompt", "ping"),
+            created_prompt_paths=created_prompt_paths,
+            repository=args.get("repository"),
+        ):
+            existing = conn.execute(
+                "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
+            ).fetchone()
+        return self._job_payload(existing)
+
+    def _validate_enqueue_target(
+        self, operation, args, *, tenant_id, principal_id, requested_account, existing_checked
+    ):
+        if operation == "session.create":
+            if not existing_checked:
+                self._validate_create_account(requested_account)
+            return
+        conversation_id = args.get("conversation_id")
+        if not conversation_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id is required")
+        owner = self._owner(conversation_id, tenant_id, principal_id)
+        if requested_account != "auto" and requested_account != owner["account"]:
+            raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
+        if owner["account"] not in self._active_accounts():
+            raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+
     def _enqueue_locked(
         self, conn, *, principal_id, tenant_id, operation, arguments,
         idempotency_key, created_prompt_paths, existing_checked=False,
@@ -249,69 +343,22 @@ class JobQueueRecoveryMixin:
             (tenant_id, principal_id, idempotency_key),
         ).fetchone()
         if existing:
-            if existing["operation"] != operation or existing["payload_hash"] != payload_hash:
-                raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-            if operation == "session.send" and existing["status"] == "failed" and not existing["outcome_unknown"]:
-                correlated_event = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='so_event_consumer_receipts'"
-                ).fetchone()
-                correlated_event = bool(correlated_event and conn.execute(
-                    "SELECT 1 FROM so_event_consumer_receipts WHERE job_id=? LIMIT 1", (existing["job_id"],)
-                ).fetchone()) if correlated_event else False
-                send_attempt = conn.execute(
-                    "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
-                    (existing["job_id"],),
-                ).fetchone()
-                if correlated_event and send_attempt and send_attempt["state"] == "NOT_SUBMITTED":
-                    conn.execute(
-                        "UPDATE chatgpt_session_send_attempts SET state='PREPARED',updated_at=? WHERE job_id=? AND state='NOT_SUBMITTED'",
-                        (_now(), existing["job_id"]),
-                    )
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,error_json=NULL,outcome_unknown=0 WHERE job_id=? AND status='failed' AND outcome_unknown=0",
-                        (existing["job_id"],),
-                    )
-                    existing = conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)).fetchone()
-            if operation == "session.create" and existing["status"] == "failed" and existing["outcome_unknown"]:
-                receipt = conn.execute(
-                    "SELECT state,submitted_at,http_status,user_message_id "
-                    "FROM chatgpt_session_create_receipts WHERE job_id=? "
-                    "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs "
-                    "WHERE job_id=chatgpt_session_create_receipts.job_id)",
-                    (existing["job_id"],),
-                ).fetchone()
-                if (receipt and receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                    and receipt["submitted_at"] and receipt["http_status"] == 200
-                    and receipt["user_message_id"]):
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                        "outcome_unknown=0,error_json=NULL WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                        (existing["job_id"],),
-                    )
-                    existing = conn.execute(
-                        "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                    ).fetchone()
-            if self._retry_not_submitted_create(
-                conn, existing, args.get("prompt", "ping"),
+            return self._reconcile_existing_job_locked(
+                conn,
+                existing,
+                operation=operation,
+                payload_hash=payload_hash,
+                args=args,
                 created_prompt_paths=created_prompt_paths,
-                repository=args.get("repository"),
-            ):
-                existing = conn.execute(
-                    "SELECT * FROM chatgpt_jobs WHERE job_id=?", (existing["job_id"],)
-                ).fetchone()
-            return self._job_payload(existing)
-        if operation == "session.create":
-            if not existing_checked:
-                self._validate_create_account(requested_account)
-        else:
-            conversation_id = args.get("conversation_id")
-            if not conversation_id:
-                raise SessionOpsError("INVALID_ARGUMENT", "conversation_id is required")
-            owner = self._owner(conversation_id, tenant_id, principal_id)
-            if requested_account != "auto" and requested_account != owner["account"]:
-                raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-            if owner["account"] not in self._active_accounts():
-                raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+            )
+        self._validate_enqueue_target(
+            operation,
+            args,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            requested_account=requested_account,
+            existing_checked=existing_checked,
+        )
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
         outstanding = conn.execute(
             "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
@@ -353,47 +400,65 @@ class JobQueueRecoveryMixin:
             "created_at": created, "conversation_id": args.get("conversation_id"),
         }
 
+    def _run_enqueue_transaction(self, fn, **kwargs):
+        with self._db_lock:
+            conn = self._connect()
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = fn(conn, **kwargs)
+                conn.commit()
+                return result
+            except BaseException:
+                if conn.in_transaction:
+                    conn.rollback()
+                raise
+            finally:
+                conn.close()
+
+    def _enqueue_phase1_in_tx(
+        self, conn, *, principal_id, tenant_id, operation, arguments,
+        idempotency_key, created_prompt_paths,
+    ):
+        # Additive migration for legacy databases. This must
+        # happen before _enqueue_locked() inserts arguments_json.
+        job_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+        }
+        if "arguments_json" not in job_columns:
+            conn.execute(
+                "ALTER TABLE chatgpt_jobs "
+                "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
+            )
+        existing = conn.execute(
+            "SELECT 1 FROM chatgpt_jobs "
+            "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (tenant_id, principal_id, idempotency_key),
+        ).fetchone()
+        if not existing:
+            return None
+        return self._enqueue_locked(
+            conn, principal_id=principal_id, tenant_id=tenant_id,
+            operation=operation, arguments=arguments,
+            idempotency_key=idempotency_key,
+            created_prompt_paths=created_prompt_paths,
+            existing_checked=True,
+        )
+
     def enqueue(self, *, principal_id, tenant_id, operation, arguments, idempotency_key):
         created_prompt_paths = []
         try:
             # Phase 1: idempotency lookup under the lock. A hit must not re-run
             # account preflight, and it returns the original job unchanged.
-            result = None
-            with self._db_lock:
-                conn = self._connect()
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    # Additive migration for legacy databases. This must
-                    # happen before _enqueue_locked() inserts arguments_json.
-                    job_columns = {
-                        row["name"]
-                        for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
-                    }
-                    if "arguments_json" not in job_columns:
-                        conn.execute(
-                            "ALTER TABLE chatgpt_jobs "
-                            "ADD COLUMN arguments_json TEXT NOT NULL DEFAULT '{}'"
-                        )
-                    existing = conn.execute(
-                        "SELECT 1 FROM chatgpt_jobs "
-                        "WHERE tenant_id=? AND principal_id=? AND idempotency_key=?",
-                        (tenant_id, principal_id, idempotency_key),
-                    ).fetchone()
-                    if existing:
-                        result = self._enqueue_locked(
-                            conn, principal_id=principal_id, tenant_id=tenant_id,
-                            operation=operation, arguments=arguments,
-                            idempotency_key=idempotency_key,
-                            created_prompt_paths=created_prompt_paths,
-                            existing_checked=True,
-                        )
-                    conn.commit()
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    raise
-                finally:
-                    conn.close()
+            result = self._run_enqueue_transaction(
+                self._enqueue_phase1_in_tx,
+                principal_id=principal_id,
+                tenant_id=tenant_id,
+                operation=operation,
+                arguments=arguments,
+                idempotency_key=idempotency_key,
+                created_prompt_paths=created_prompt_paths,
+            )
 
             if result is None:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
@@ -404,24 +469,16 @@ class JobQueueRecoveryMixin:
                 # Phase 3: recheck idempotency and insert atomically. A job
                 # inserted by a racing caller is returned through the normal
                 # idempotent path instead of being duplicated.
-                with self._db_lock:
-                    conn = self._connect()
-                    try:
-                        conn.execute("BEGIN IMMEDIATE")
-                        result = self._enqueue_locked(
-                            conn, principal_id=principal_id, tenant_id=tenant_id,
-                            operation=operation, arguments=arguments,
-                            idempotency_key=idempotency_key,
-                            created_prompt_paths=created_prompt_paths,
-                            existing_checked=True,
-                        )
-                        conn.commit()
-                    except BaseException:
-                        if conn.in_transaction:
-                            conn.rollback()
-                        raise
-                    finally:
-                        conn.close()
+                result = self._run_enqueue_transaction(
+                    self._enqueue_locked,
+                    principal_id=principal_id,
+                    tenant_id=tenant_id,
+                    operation=operation,
+                    arguments=arguments,
+                    idempotency_key=idempotency_key,
+                    created_prompt_paths=created_prompt_paths,
+                    existing_checked=True,
+                )
         except BaseException:
             for path in created_prompt_paths:
                 Path(path).unlink(missing_ok=True)
