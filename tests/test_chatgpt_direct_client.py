@@ -2140,9 +2140,13 @@ def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pa
             assert replay["job_id"] == first["job_id"]
             assert replay["error"]["code"] == "RESOURCE_EXHAUSTED"
 
-            blocked = client.enqueue(principal_id="principal-a", tenant_id="tenant-a", operation="session.send", arguments=arguments, idempotency_key="known-429-new-key")
-            res = client.wait_jobs(principal_id="principal-a", tenant_id="tenant-a", job_ids=[blocked["job_id"]], timeout_seconds=2)["jobs"][0]
-            assert res["status"] == "failed" and res["error"]["code"] == "RESOURCE_EXHAUSTED"
+            with pytest.raises(SessionOpsError) as blocked:
+                client.enqueue(
+                    principal_id="principal-a", tenant_id="tenant-a",
+                    operation="session.send", arguments=arguments,
+                    idempotency_key="known-429-new-key",
+                )
+            assert blocked.value.code == "RESOURCE_EXHAUSTED"
             assert len(send_calls) == 1
     finally:
         client.stop()

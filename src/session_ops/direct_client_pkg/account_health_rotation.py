@@ -88,6 +88,8 @@ class AccountHealthRotationMixin:
             )
         except (TypeError, ValueError, OverflowError):
             cooldown = float(self._cli.COOLDOWN_429)
+        if not math.isfinite(cooldown):
+            cooldown = float(self._cli.COOLDOWN_429)
         cooldown = max(5.0, min(cooldown, 3600.0))
         if scope == "submit":
             persisted = self._record_submit_rate_limit(account, time.time() + cooldown)
