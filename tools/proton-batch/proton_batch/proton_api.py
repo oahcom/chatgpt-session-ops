@@ -176,6 +176,15 @@ class ProtonClient:
         self._hv_set(details.get("HumanVerificationToken", ""),
                      details.get("HumanVerificationTokenType", "sms"))
 
+    def _run_verification_method(self, method: str) -> None:
+        if method == "captcha":
+            self.solve_captcha()
+            return
+        if method == "email":
+            self.solve_email()
+            return
+        self.solve_sms()
+
     def ensure_human_verification(self, methods: list[str] | None = None) -> None:
         if self.hv:
             return
@@ -194,12 +203,7 @@ class ProtonClient:
             if methods and method not in methods:
                 continue
             try:
-                if method == "captcha":
-                    self.solve_captcha()
-                elif method == "email":
-                    self.solve_email()
-                else:
-                    self.solve_sms()
+                self._run_verification_method(method)
                 if self.hv:
                     return
             except (CaptchaError, MailError, SmsError, ProtonError) as exc:
