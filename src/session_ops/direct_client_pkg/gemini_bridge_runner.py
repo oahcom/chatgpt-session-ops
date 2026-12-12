@@ -23,7 +23,9 @@ def ensure_gemini_schema(c):
 def is_gemini_route(c,cid):
  if not cid:return False
  try:return bool(c.execute(f"SELECT 1 FROM {_T} WHERE {_C}=?",(cid,)).fetchone())
- except sqlite3.OperationalError:return False
+ except sqlite3.OperationalError as e:
+  if "no such table" in str(e).lower():return False
+  raise
 def _classify_bridge_error(code,msg):
  c,m=_s(code).strip().upper(),_s(msg,"?")
  if c:
