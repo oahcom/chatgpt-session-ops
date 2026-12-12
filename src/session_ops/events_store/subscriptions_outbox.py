@@ -168,82 +168,18 @@ class _EventsSubscriptionsOutboxMixin:
         tenant_id, principal_id = self._identity(auth)
         name = params.get("name")
         arguments = params.get("arguments") or {}
-        delivery = params.get("delivery")
-        github_work_item_event = name in {"pr.check_completed", "review.submitted"}
-        if name not in {
-            "chatgpt.job.completed", "chatgpt.job.failed", "chatgpt.job.cancelled",
-            "chatgpt.work_item.completed", "chatgpt.work_item.cancelled",
-            "pr.check_completed", "review.submitted",
-        } or not isinstance(arguments, dict):
-            raise ValueError("unsupported event or invalid arguments")
-        work_item_event = name.startswith("chatgpt.work_item.") or github_work_item_event
-        filter_key = "work_item_id" if work_item_event else "job_id"
-        if set(arguments) - {filter_key} or (
-            filter_key in arguments
-            and (not isinstance(arguments[filter_key], str) or not arguments[filter_key])
-        ):
-            raise ValueError("only an optional %s filter is supported for this event" % filter_key)
-        resource_id = arguments.get(filter_key)
-        if work_item_event and resource_id is not None:
-            # WorkItem terminal events are owner-scoped; delegated writers
-            # cannot subscribe to another owner's terminal notifications.
-            with self._db() as db:
-                authority_schema = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'"
-                ).fetchone()
-                owner = (
-                    db.execute(
-                        "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
-                        (resource_id,),
-                    ).fetchone()
-                    if authority_schema is not None else None
-                )
-            if authority_schema is not None and (
-                owner is None
-                or owner["tenant_id"] != tenant_id
-                or owner["owner_principal_id"] != principal_id
-            ):
-                raise ValueError("work_item_id filter must reference a WorkItem owned by the subscriber")
-        if not isinstance(delivery, dict):
-            raise ValueError("delivery is required")
-        target_kind = delivery.get("mode")
-        callback_url = None
-        secret = None
-        target_account = None
-        target_role = None
-        if target_kind == "webhook":
-            callback_url, secret = delivery.get("url"), delivery.get("secret")
-            if not isinstance(callback_url, str):
-                raise ValueError("delivery.url is required")
-            # _post_public_https resolves and validates under the callback's single
-            # absolute deadline, then pins that address through TCP/TLS/body I/O.
-            _secret_key(secret)
-            target_identity = ["webhook", callback_url]
-        elif target_kind == "session":
-            target_account = delivery.get("account")
-            target_role = delivery.get("target_role")
-            if not isinstance(target_account, str) or not target_account:
-                raise ValueError("delivery.account is required")
-            from src.session_ops.wakeup import VALID_ROLES
-            if type(target_role) is not str or target_role not in VALID_ROLES:
-                raise ValueError("delivery.target_role is not an allowed wakeup role")
-            target_identity = ["session", target_account, target_role]
-        else:
-            raise ValueError("delivery.mode must be webhook or session")
+        filter_key = self._validate_subscribe_event_filter(
+            tenant_id, principal_id, name, arguments
+        )
+        (
+            target_kind, callback_url, secret, target_account, target_role,
+            target_identity, expires_at,
+        ) = self._parse_subscribe_delivery_and_ttl(params)
         canonical_arguments = _canonical_json(arguments)
         identity = _canonical_json([
             tenant_id, principal_id, name, canonical_arguments, target_identity
         ])
         subscription_id = "sub_" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
-        ttl_ms = params.get("ttlMs", "__omitted__")
-        if ttl_ms == "__omitted__":
-            expires_at = int(self.clock()) + DEFAULT_TTL_SECONDS
-        elif ttl_ms is None:
-            expires_at = None
-        else:
-            if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) or not 60_000 <= ttl_ms <= MAX_TTL_SECONDS * 1000:
-                raise ValueError("ttlMs is outside the supported range")
-            expires_at = int(self.clock()) + ttl_ms // 1000
         if target_kind == "webhook":
             self._verify_callback(tenant_id, principal_id, callback_url, secret, subscription_id)
         else:
@@ -319,7 +255,6 @@ class _EventsSubscriptionsOutboxMixin:
                 # event arguments are filters only, never routing instructions.
                 # With no job_id filter, this subscription receives every
                 # completion event for the authenticated principal.
-                filter_key = "work_item_id" if name.startswith("chatgpt.work_item.") else "job_id"
                 if arguments.get(filter_key) not in (None, event_data.get(filter_key)):
                     continue
                 db.execute(
@@ -411,19 +346,14 @@ class _EventsSubscriptionsOutboxMixin:
         This compatibility entry point remains only for authoritative-row
         validation diagnostics; it never writes event_outbox or deliveries.
         """
-        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
-            raise ValueError("an active SQLite transaction is required")
-        main_path = next(
-            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        self._require_shared_transaction(
+            db, "Job terminal event and Job must share the same SQLite database"
         )
-        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
-            raise ValueError("Job terminal event and Job must share the same SQLite database")
-        if status not in ("succeeded", "failed", "cancelled"):
-            raise ValueError("invalid Job terminal status")
-        if type(terminal_version) is not int or terminal_version < 1:
-            raise ValueError("terminal_version must be a positive integer")
-        if not all(isinstance(value, str) and value for value in (tenant_id, principal_id, job_id, completed_at)):
-            raise ValueError("Job terminal event identity and timestamp are required")
+        self._validate_job_terminal_claim_args(
+            status=status, terminal_version=terminal_version,
+            tenant_id=tenant_id, principal_id=principal_id,
+            job_id=job_id, completed_at=completed_at,
+        )
         # The caller owns the transaction.  Validate the authoritative row on
         # this exact connection before looking up idempotency or writing outbox.
         job_columns = {row["name"] for row in db.execute("PRAGMA table_info(chatgpt_jobs)")}
@@ -544,25 +474,12 @@ class _EventsSubscriptionsOutboxMixin:
         source_conversation_ids: list[str] | None = None,
     ) -> str:
         """Persist a WorkItem event with its own identity, never as a Job event."""
-        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
-            raise ValueError("an active SQLite transaction is required")
-        main_path = next(
-            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        self._require_shared_transaction(
+            db, "WorkItem event and WorkItem must share the same SQLite database"
         )
-        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
-            raise ValueError("WorkItem event and WorkItem must share the same SQLite database")
         if not isinstance(work_item_id, str) or not work_item_id:
             raise ValueError("WorkItem identity is required")
-        if source_conversation_ids is not None:
-            if not isinstance(source_conversation_ids, list):
-                raise ValueError("source_conversation_ids must be a list")
-            validated_ids: list[str] = []
-            for conversation_id in source_conversation_ids:
-                if not isinstance(conversation_id, str) or not conversation_id:
-                    raise ValueError("source conversation IDs must be non-empty strings")
-                validated_ids.append(validate_conversation_id(conversation_id))
-            if len(validated_ids) != len(set(validated_ids)):
-                raise ValueError("source conversation IDs must be unique")
+        validated_ids = self._validate_source_conversation_ids(source_conversation_ids)
 
         # Read WorkItem identity and terminal facts on the caller's exact
         # connection. The caller retains transaction ownership and commit.
@@ -659,98 +576,19 @@ class _EventsSubscriptionsOutboxMixin:
         authorize: Any = None,
     ) -> dict[str, Any]:
         """List caller-owned outbox events and delivery snapshots, read-only."""
-        if not isinstance(tenant_id, str) or not tenant_id:
-            raise ValueError("tenant_id is required")
-        if not isinstance(principal_id, str) or not principal_id:
-            raise ValueError("principal_id is required")
-        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 50:
-            raise ValueError("page_size must be in 1..50")
-        if name is not None and (
-            not isinstance(name, str) or not name or len(name) > 128
-        ):
-            raise ValueError("name is invalid")
-        if job_id is not None and (
-            not isinstance(job_id, str) or not job_id or len(job_id) > 128
-        ):
-            raise ValueError("job_id is invalid")
-        if work_item_id is not None and (
-            not isinstance(work_item_id, str)
-            or not work_item_id
-            or len(work_item_id) > 128
-        ):
-            raise ValueError("work_item_id is invalid")
-        if status is not None and status not in (
-            "pending", "sending", "delivered", "failed"
-        ):
-            raise ValueError("status is invalid")
-        if after_created_at is not None and (
-            isinstance(after_created_at, bool)
-            or not isinstance(after_created_at, (int, float))
-            or after_created_at < 0
-        ):
-            raise ValueError("after_created_at must be a non-negative Unix timestamp")
-        if not callable(authorize):
-            raise PermissionError("event listing requires resource authorization")
-
-        filters = {
-            "name": name,
-            "job_id": job_id,
-            "work_item_id": work_item_id,
-            "status": status,
-            "after_created_at": (
-                float(after_created_at) if after_created_at is not None else None
-            ),
-        }
-        last: tuple[float, str, str] | None = None
-        if cursor is not None:
-            payload = _decode_events_cursor(cursor)
-            if (
-                payload.get("v") != 1
-                or payload.get("tenant_id") != tenant_id
-                or payload.get("principal_id") != principal_id
-                or payload.get("filters") != filters
-            ):
-                raise ValueError("events cursor does not match caller or filters")
-            try:
-                last = (
-                    float(payload["last_created_at"]),
-                    str(payload["last_event_id"]),
-                    str(payload["last_subscription_id"]),
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise ValueError("events cursor position is malformed") from exc
-            if (
-                not last[1]
-                or not isinstance(payload.get("last_created_at"), (int, float))
-                or isinstance(payload.get("last_created_at"), bool)
-            ):
-                raise ValueError("events cursor position is malformed")
-
-        where = [
-            "e.tenant_id=?",
-            "e.principal_id=?",
-        ]
-        parameters: list[Any] = [tenant_id, principal_id]
-        if name is not None:
-            where.append("e.name=?")
-            parameters.append(name)
-        if job_id is not None:
-            where.append("json_extract(e.data_json,'$.job_id')=?")
-            parameters.append(job_id)
-        if work_item_id is not None:
-            where.append("json_extract(e.data_json,'$.work_item_id')=?")
-            parameters.append(work_item_id)
-        if status is not None:
-            where.append("d.status=?")
-            parameters.append(status)
-        if after_created_at is not None:
-            where.append("e.created_at>=?")
-            parameters.append(float(after_created_at))
-        if last is not None:
-            where.append(
-                "(e.created_at,e.event_id,COALESCE(d.subscription_id,''))>(?,?,?)"
-            )
-            parameters.extend(last)
+        filters = self._validate_list_events_args(
+            tenant_id=tenant_id, principal_id=principal_id, page_size=page_size,
+            name=name, job_id=job_id, work_item_id=work_item_id,
+            status=status, after_created_at=after_created_at, authorize=authorize,
+        )
+        last = self._decode_list_events_cursor(
+            cursor, tenant_id=tenant_id, principal_id=principal_id, filters=filters
+        )
+        where, parameters = self._build_list_events_where(
+            tenant_id=tenant_id, principal_id=principal_id,
+            name=name, job_id=job_id, work_item_id=work_item_id,
+            status=status, after_created_at=after_created_at, last=last,
+        )
 
         query = (
             "SELECT e.event_id,e.event_key,e.name,e.data_json,e.created_at,"
@@ -851,3 +689,212 @@ class _EventsSubscriptionsOutboxMixin:
             "next_cursor": next_cursor,
             "has_more": has_more,
         }
+
+    def _validate_subscribe_event_filter(
+        self, tenant_id: str, principal_id: str, name: Any, arguments: Any
+    ) -> str:
+        github_work_item_event = name in {"pr.check_completed", "review.submitted"}
+        if name not in {
+            "chatgpt.job.completed", "chatgpt.job.failed", "chatgpt.job.cancelled",
+            "chatgpt.work_item.completed", "chatgpt.work_item.cancelled",
+            "pr.check_completed", "review.submitted",
+        } or not isinstance(arguments, dict):
+            raise ValueError("unsupported event or invalid arguments")
+        work_item_event = name.startswith("chatgpt.work_item.") or github_work_item_event
+        filter_key = "work_item_id" if work_item_event else "job_id"
+        if set(arguments) - {filter_key} or (
+            filter_key in arguments
+            and (not isinstance(arguments[filter_key], str) or not arguments[filter_key])
+        ):
+            raise ValueError("only an optional %s filter is supported for this event" % filter_key)
+        resource_id = arguments.get(filter_key)
+        if work_item_event and resource_id is not None:
+            # WorkItem terminal events are owner-scoped; delegated writers
+            # cannot subscribe to another owner's terminal notifications.
+            with self._db() as db:
+                authority_schema = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_item_owners'"
+                ).fetchone()
+                owner = (
+                    db.execute(
+                        "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
+                        (resource_id,),
+                    ).fetchone()
+                    if authority_schema is not None else None
+                )
+            if authority_schema is not None and (
+                owner is None
+                or owner["tenant_id"] != tenant_id
+                or owner["owner_principal_id"] != principal_id
+            ):
+                raise ValueError("work_item_id filter must reference a WorkItem owned by the subscriber")
+        return filter_key
+
+    def _parse_subscribe_delivery_and_ttl(
+        self, params: Mapping[str, Any]
+    ) -> tuple[str, str | None, str | None, str | None, str | None, list[str], int | None]:
+        delivery = params.get("delivery")
+        if not isinstance(delivery, dict):
+            raise ValueError("delivery is required")
+        target_kind = delivery.get("mode")
+        callback_url = secret = target_account = target_role = None
+        if target_kind == "webhook":
+            callback_url, secret = delivery.get("url"), delivery.get("secret")
+            if not isinstance(callback_url, str):
+                raise ValueError("delivery.url is required")
+            # _post_public_https resolves and validates under the callback's single
+            # absolute deadline, then pins that address through TCP/TLS/body I/O.
+            _secret_key(secret)
+            target_identity = ["webhook", callback_url]
+        elif target_kind == "session":
+            target_account = delivery.get("account")
+            target_role = delivery.get("target_role")
+            if not isinstance(target_account, str) or not target_account:
+                raise ValueError("delivery.account is required")
+            from src.session_ops.wakeup import VALID_ROLES
+            if type(target_role) is not str or target_role not in VALID_ROLES:
+                raise ValueError("delivery.target_role is not an allowed wakeup role")
+            target_identity = ["session", target_account, target_role]
+        else:
+            raise ValueError("delivery.mode must be webhook or session")
+        ttl_ms = params.get("ttlMs", "__omitted__")
+        if ttl_ms == "__omitted__":
+            expires_at = int(self.clock()) + DEFAULT_TTL_SECONDS
+        elif ttl_ms is None:
+            expires_at = None
+        else:
+            if isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int) or not 60_000 <= ttl_ms <= MAX_TTL_SECONDS * 1000:
+                raise ValueError("ttlMs is outside the supported range")
+            expires_at = int(self.clock()) + ttl_ms // 1000
+        return (
+            target_kind, callback_url, secret, target_account, target_role,
+            target_identity, expires_at,
+        )
+
+    def _require_shared_transaction(
+        self, db: sqlite3.Connection, mismatch_message: str
+    ) -> None:
+        if not isinstance(db, sqlite3.Connection) or not db.in_transaction:
+            raise ValueError("an active SQLite transaction is required")
+        main_path = next(
+            (row[2] for row in db.execute("PRAGMA database_list") if row[1] == "main"), ""
+        )
+        if not main_path or os.path.realpath(main_path) != os.path.realpath(self.database):
+            raise ValueError(mismatch_message)
+
+    @staticmethod
+    def _validate_job_terminal_claim_args(
+        *, status: str, terminal_version: int, tenant_id: str,
+        principal_id: str, job_id: str, completed_at: str,
+    ) -> None:
+        if status not in ("succeeded", "failed", "cancelled"):
+            raise ValueError("invalid Job terminal status")
+        if type(terminal_version) is not int or terminal_version < 1:
+            raise ValueError("terminal_version must be a positive integer")
+        if not all(isinstance(value, str) and value for value in (tenant_id, principal_id, job_id, completed_at)):
+            raise ValueError("Job terminal event identity and timestamp are required")
+
+    @staticmethod
+    def _validate_source_conversation_ids(
+        source_conversation_ids: list[str] | None,
+    ) -> list[str] | None:
+        if source_conversation_ids is None:
+            return None
+        if not isinstance(source_conversation_ids, list):
+            raise ValueError("source_conversation_ids must be a list")
+        validated_ids: list[str] = []
+        for conversation_id in source_conversation_ids:
+            if not isinstance(conversation_id, str) or not conversation_id:
+                raise ValueError("source conversation IDs must be non-empty strings")
+            validated_ids.append(validate_conversation_id(conversation_id))
+        if len(validated_ids) != len(set(validated_ids)):
+            raise ValueError("source conversation IDs must be unique")
+        return validated_ids
+
+    @staticmethod
+    def _validate_list_events_args(
+        *, tenant_id: str, principal_id: str, page_size: int,
+        name: str | None, job_id: str | None, work_item_id: str | None,
+        status: str | None, after_created_at: float | None, authorize: Any,
+    ) -> dict[str, Any]:
+        for field_name, value in (("tenant_id", tenant_id), ("principal_id", principal_id)):
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"{field_name} is required")
+        if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 50:
+            raise ValueError("page_size must be in 1..50")
+        for field_name, value in (("name", name), ("job_id", job_id), ("work_item_id", work_item_id)):
+            if value is not None and (not isinstance(value, str) or not value or len(value) > 128):
+                raise ValueError(f"{field_name} is invalid")
+        if status is not None and status not in ("pending", "sending", "delivered", "failed"):
+            raise ValueError("status is invalid")
+        if after_created_at is not None and (
+            isinstance(after_created_at, bool)
+            or not isinstance(after_created_at, (int, float))
+            or after_created_at < 0
+        ):
+            raise ValueError("after_created_at must be a non-negative Unix timestamp")
+        if not callable(authorize):
+            raise PermissionError("event listing requires resource authorization")
+        return {
+            "name": name, "job_id": job_id, "work_item_id": work_item_id,
+            "status": status,
+            "after_created_at": float(after_created_at) if after_created_at is not None else None,
+        }
+
+    @staticmethod
+    def _decode_list_events_cursor(
+        cursor: str | None, *, tenant_id: str, principal_id: str, filters: dict[str, Any],
+    ) -> tuple[float, str, str] | None:
+        if cursor is None:
+            return None
+        payload = _decode_events_cursor(cursor)
+        if (
+            payload.get("v") != 1
+            or payload.get("tenant_id") != tenant_id
+            or payload.get("principal_id") != principal_id
+            or payload.get("filters") != filters
+        ):
+            raise ValueError("events cursor does not match caller or filters")
+        try:
+            last = (
+                float(payload["last_created_at"]),
+                str(payload["last_event_id"]),
+                str(payload["last_subscription_id"]),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("events cursor position is malformed") from exc
+        if (
+            not last[1]
+            or not isinstance(payload.get("last_created_at"), (int, float))
+            or isinstance(payload.get("last_created_at"), bool)
+        ):
+            raise ValueError("events cursor position is malformed")
+        return last
+
+    @staticmethod
+    def _build_list_events_where(
+        *, tenant_id: str, principal_id: str, name: str | None,
+        job_id: str | None, work_item_id: str | None, status: str | None,
+        after_created_at: float | None, last: tuple[float, str, str] | None,
+    ) -> tuple[list[str], list[Any]]:
+        where = ["e.tenant_id=?", "e.principal_id=?"]
+        parameters: list[Any] = [tenant_id, principal_id]
+        if name is not None:
+            where.append("e.name=?")
+            parameters.append(name)
+        if job_id is not None:
+            where.append("json_extract(e.data_json,'$.job_id')=?")
+            parameters.append(job_id)
+        if work_item_id is not None:
+            where.append("json_extract(e.data_json,'$.work_item_id')=?")
+            parameters.append(work_item_id)
+        if status is not None:
+            where.append("d.status=?")
+            parameters.append(status)
+        if after_created_at is not None:
+            where.append("e.created_at>=?")
+            parameters.append(float(after_created_at))
+        if last is not None:
+            where.append("(e.created_at,e.event_id,COALESCE(d.subscription_id,''))>(?,?,?)")
+            parameters.extend(last)
+        return where, parameters
