@@ -19,6 +19,43 @@ def _recv_exact(sock, n):
             raise OSError("SOCKS5 连接被对端关闭")
         buf += chunk
     return buf
+def _socks5_authenticate(sock, cfg):
+    sock.sendall(b"\x05\x02\x00\x02" if cfg["user"] else b"\x05\x01\x00")
+    ver, method = _recv_exact(sock, 2)
+    if ver != 5:
+        raise OSError("SOCKS5 握手失败：版本字节 %d" % ver)
+    if method == 0:
+        return
+    if method != 2:
+        raise OSError("SOCKS5 没有可用的认证方式（method=%d）" % method)
+    if not cfg["user"]:
+        raise OSError("SOCKS5 代理要求用户名密码，但地址里没带")
+    u = cfg["user"].encode("utf-8")
+    pw = cfg["password"].encode("utf-8")
+    sock.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(pw)]) + pw)
+    _v, status = _recv_exact(sock, 2)
+    if status != 0:
+        raise OSError("SOCKS5 认证失败（status=%d）" % status)
+def _socks5_connect_target(sock, cfg, host, dst_port):
+    if cfg["rdns"]:
+        addr, atyp = host.encode("utf-8"), 3
+    else:
+        try:
+            addr, atyp = socket.inet_aton(host), 1
+        except OSError:
+            addr, atyp = host.encode("utf-8"), 3
+    head = bytes([atyp]) if atyp == 1 else bytes([atyp, len(addr)])
+    sock.sendall(b"\x05\x01\x00" + head + addr + struct.pack(">H", dst_port))
+    rep = _recv_exact(sock, 4)
+    if rep[1] != 0:
+        raise OSError("SOCKS5 CONNECT 被拒（code=%d，4=主机不可达 5=连接被拒）" % rep[1])
+    if rep[3] == 1:
+        _recv_exact(sock, 4)
+    elif rep[3] == 3:
+        _recv_exact(sock, _recv_exact(sock, 1)[0])
+    elif rep[3] == 4:
+        _recv_exact(sock, 16)
+    _recv_exact(sock, 2)
 def _socks5_open(cfg, host, port, timeout=None):
     """建立到 host:port 的 SOCKS5 隧道（RFC1928 + 用户名密码认证）。
 
@@ -39,43 +76,8 @@ def _socks5_open(cfg, host, port, timeout=None):
     try:
         if timeout:
             s.settimeout(timeout)
-        if cfg["user"]:
-            s.sendall(b"\x05\x02\x00\x02")
-        else:
-            s.sendall(b"\x05\x01\x00")
-        ver, method = _recv_exact(s, 2)
-        if ver != 5:
-            raise OSError("SOCKS5 握手失败：版本字节 %d" % ver)
-        if method == 2:
-            if not cfg["user"]:
-                raise OSError("SOCKS5 代理要求用户名密码，但地址里没带")
-            u = cfg["user"].encode("utf-8")
-            pw = cfg["password"].encode("utf-8")
-            s.sendall(b"\x01" + bytes([len(u)]) + u + bytes([len(pw)]) + pw)
-            _v, status = _recv_exact(s, 2)
-            if status != 0:
-                raise OSError("SOCKS5 认证失败（status=%d）" % status)
-        elif method != 0:
-            raise OSError("SOCKS5 没有可用的认证方式（method=%d）" % method)
-        if cfg["rdns"]:
-            addr, atyp = host.encode("utf-8"), 3
-        else:
-            try:
-                addr, atyp = socket.inet_aton(host), 1
-            except OSError:
-                addr, atyp = host.encode("utf-8"), 3
-        head = bytes([atyp]) if atyp == 1 else bytes([atyp, len(addr)]) if atyp == 3 else b""
-        s.sendall(b"\x05\x01\x00" + head + addr + struct.pack(">H", dst_port))
-        rep = _recv_exact(s, 4)
-        if rep[1] != 0:
-            raise OSError("SOCKS5 CONNECT 被拒（code=%d，4=主机不可达 5=连接被拒）" % rep[1])
-        if rep[3] == 1:
-            _recv_exact(s, 4)
-        elif rep[3] == 3:
-            _recv_exact(s, _recv_exact(s, 1)[0])
-        elif rep[3] == 4:
-            _recv_exact(s, 16)
-        _recv_exact(s, 2)
+        _socks5_authenticate(s, cfg)
+        _socks5_connect_target(s, cfg, host, dst_port)
         return s
     except Exception:
         try:
@@ -142,20 +144,21 @@ def _http_get_text(url, proxy, timeout=10):
     rq = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/plain"})
     with opener.open(rq, timeout=timeout) as resp:
         return resp.status, resp.read(4096).decode("utf-8", "replace").strip()
+def _webrtc_status(ips, pub, proxy_ip):
+    if not ips:
+        return "clean"                 # 被策略屏蔽，或只拿到 mDNS 名
+    if not pub:
+        return "private_only"
+    if not proxy_ip:
+        return "public_unknown"
+    if proxy_ip in pub:
+        return "via_proxy"
+    return "leaked"
 def _classify_webrtc(ips, proxy_ip=None):
     """ICE 候选 → 泄漏结论（A23 判定口径，纯函数便于回归）。"""
     ips = [str(x) for x in (ips or [])]
     pub = [ip for ip in ips if _is_public_ip(ip)]
-    if not ips:
-        status = "clean"                 # 被策略屏蔽，或只拿到 mDNS 名
-    elif not pub:
-        status = "private_only"
-    elif not proxy_ip:
-        status = "public_unknown"
-    elif proxy_ip in pub:
-        status = "via_proxy"
-    else:
-        status = "leaked"
+    status = _webrtc_status(ips, pub, proxy_ip)
     out = {"status": status, "ips": ips, "public_ips": pub}
     if status == "leaked":
         out["error"] = "WebRTC 泄漏：公网候选 %s 与代理出口 %s 不一致" % (pub, proxy_ip)
@@ -192,6 +195,31 @@ new Promise((resolve) => {
 })
 """
 SITE_PROBE_URL = "https://chatgpt.com/"
+def _fetch_site_probe(url, timeout):
+    opener = build_opener_for(url)
+    rq = urllib.request.Request(SITE_PROBE_URL, headers={
+        "User-Agent": UA, "Accept": "text/html,application/xhtml+xml"})
+    try:
+        with opener.open(rq, timeout=timeout) as resp:
+            return resp.status, resp.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read(65536).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return e.code, body
+def _classify_site_probe(st, body):
+    low = body.lower()
+    if st == 200:
+        return "ok", True, ""
+    if st == 403 and "unable to load site" in low:
+        return "blocked_vpn", False, "出口 IP 被按 VPN 封；换节点，不要在 cookie/PoW 上白折腾"
+    if st == 403 and any(k in low for k in ("just a moment", "challenge-platform",
+                                            "cf_chl", "enable javascript", "cf-mitigated")):
+        return "challenge", True, "CF 挑战页：浏览器侧可过，API 直连仍可能 403"
+    if st == 403:
+        return "forbidden", False, ""
+    return "http_%d" % st, False, ""
 def probe_site(proxy=None, timeout=25):
     """A26：不只量 IP，要验**目标站本身**。量 IP 通但站点回 403 是真实事故形态。
 
@@ -206,79 +234,49 @@ def probe_site(proxy=None, timeout=25):
     url = resolve_proxy() if proxy is None else normalize_proxy(proxy)
     out = {"url": SITE_PROBE_URL, "status": None, "verdict": "", "note": "", "ok": False}
     try:
-        opener = build_opener_for(url)
-        rq = urllib.request.Request(SITE_PROBE_URL, headers={
-            "User-Agent": UA, "Accept": "text/html,application/xhtml+xml"})
-        try:
-            with opener.open(rq, timeout=timeout) as resp:
-                st = resp.status
-                body = resp.read(65536).decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            st = e.code
-            try:
-                body = e.read(65536).decode("utf-8", "replace")
-            except Exception:
-                body = ""
+        st, body = _fetch_site_probe(url, timeout)
     except Exception as e:
         out["verdict"] = "unreachable"
         out["note"] = "%s: %s" % (type(e).__name__, e)
         return out
 
     out["status"] = st
-    low = body.lower()
-    if st == 200:
-        out["verdict"] = "ok"
-        out["ok"] = True
-    elif st == 403 and "unable to load site" in low:
-        out["verdict"] = "blocked_vpn"
-        out["note"] = "出口 IP 被按 VPN 封；换节点，不要在 cookie/PoW 上白折腾"
-    elif st == 403 and any(k in low for k in ("just a moment", "challenge-platform",
-                                              "cf_chl", "enable javascript", "cf-mitigated")):
-        out["verdict"] = "challenge"
-        out["ok"] = True
-        out["note"] = "CF 挑战页：浏览器侧可过，API 直连仍可能 403"
-    elif st == 403:
-        out["verdict"] = "forbidden"
-    else:
-        out["verdict"] = "http_%d" % st
+    out["verdict"], out["ok"], out["note"] = _classify_site_probe(st, body)
     if not out["note"] and not out["ok"]:
         vis = re.sub(r"(?s)<(script|style).*?</\1>", " ", body)
         out["note"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", vis)).strip()[:160]
     return out
+def _probe_egress_endpoints(endpoints, proxy, timeout, label, errors, *, record_http_errors):
+    for ep in endpoints:
+        try:
+            st, txt = _http_get_text(ep, proxy, timeout)
+            if st == 200 and _IP_RE.match(txt):
+                return txt
+            if record_http_errors:
+                errors.append("%s %s -> HTTP %s" % (label, ep, st))
+        except Exception as e:
+            errors.append("%s %s: %s" % (label, ep, e))
+    return None
+def _egress_verdict(url, proxy_ip, direct_ip):
+    if not url:
+        return None, "未配置代理：当前所有动作直连"
+    if not proxy_ip:
+        return None, "代理不可用：请求发不出去（检查地址/认证/服务是否在跑）"
+    if direct_ip and direct_ip == proxy_ip:
+        return True, "代理未生效：代理出口与直连出口是同一个 IP"
+    return False, "代理生效"
 def check_egress(proxy=None, timeout=10):
     """量出口：代理侧 IP vs 直连侧 IP。两者相同即说明代理没生效。"""
     url = resolve_proxy() if proxy is None else normalize_proxy(proxy)
     out = {"proxy": url, "proxy_ip": None, "direct_ip": None, "same": None,
            "verdict": "", "errors": []}
     if url:
-        for ep in IP_ECHO_ENDPOINTS:
-            try:
-                st, txt = _http_get_text(ep, url, timeout)
-                if st == 200 and _IP_RE.match(txt):
-                    out["proxy_ip"] = txt
-                    break
-                out["errors"].append("proxy %s -> HTTP %s" % (ep, st))
-            except Exception as e:
-                out["errors"].append("proxy %s: %s" % (ep, e))
+        out["proxy_ip"] = _probe_egress_endpoints(
+            IP_ECHO_ENDPOINTS, url, timeout, "proxy", out["errors"], record_http_errors=True)
     # 直连对照：超时要短，避免国内环境白等
-    for ep in IP_ECHO_ENDPOINTS[:2]:
-        try:
-            st, txt = _http_get_text(ep, "", min(timeout, 6))
-            if st == 200 and _IP_RE.match(txt):
-                out["direct_ip"] = txt
-                break
-        except Exception as e:
-            out["errors"].append("direct %s: %s" % (ep, e))
-    if not url:
-        out["verdict"] = "未配置代理：当前所有动作直连"
-    elif not out["proxy_ip"]:
-        out["verdict"] = "代理不可用：请求发不出去（检查地址/认证/服务是否在跑）"
-    elif out["direct_ip"] and out["direct_ip"] == out["proxy_ip"]:
-        out["same"] = True
-        out["verdict"] = "代理未生效：代理出口与直连出口是同一个 IP"
-    else:
-        out["same"] = False
-        out["verdict"] = "代理生效"
+    out["direct_ip"] = _probe_egress_endpoints(
+        IP_ECHO_ENDPOINTS[:2], "", min(timeout, 6), "direct", out["errors"], record_http_errors=False)
+    out["same"], out["verdict"] = _egress_verdict(url, out["proxy_ip"], out["direct_ip"])
     return out
 def cookie_header(jar):
     """[{'name','value',...}] → "k=v; k2=v2"（保持顺序，同名只留第一个）。

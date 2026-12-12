@@ -310,5 +310,28 @@ class TestSocksPortGuards(unittest.TestCase):
                     m._socks5_open(cfg, "example.com", 443, 0.2)
 
 
+class TestSiteProbeAndWebRtcClassifiers(unittest.TestCase):
+    """覆盖 _classify_site_probe 与 _classify_webrtc 全部判定分支。"""
+
+    def test_classify_site_probe_verdicts(self):
+        self.assertEqual(m._classify_site_probe(200, "ok"), ("ok", True, ""))
+        v, ok, note = m._classify_site_probe(403, "Unable to load site, turn it off")
+        self.assertEqual((v, ok), ("blocked_vpn", False))
+        self.assertIn("VPN", note)
+        v, ok, _ = m._classify_site_probe(403, "<title>Just a moment...</title>")
+        self.assertEqual((v, ok), ("challenge", True))
+        self.assertEqual(m._classify_site_probe(403, "plain deny"), ("forbidden", False, ""))
+        self.assertEqual(m._classify_site_probe(502, "bad gw"), ("http_502", False, ""))
+
+    def test_classify_webrtc_statuses(self):
+        self.assertEqual(m._classify_webrtc([], "1.1.1.1")["status"], "clean")
+        self.assertEqual(m._classify_webrtc(["192.168.1.5"], "1.1.1.1")["status"], "private_only")
+        self.assertEqual(m._classify_webrtc(["8.8.8.8"], None)["status"], "public_unknown")
+        self.assertEqual(m._classify_webrtc(["8.8.8.8"], "8.8.8.8")["status"], "via_proxy")
+        leaked = m._classify_webrtc(["8.8.8.8"], "1.1.1.1")
+        self.assertEqual(leaked["status"], "leaked")
+        self.assertIn("WebRTC 泄漏", leaked["error"])
+
+
 if __name__ == "__main__":
     unittest.main()
