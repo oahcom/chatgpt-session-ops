@@ -167,7 +167,7 @@ def _build_stuck_job_entry(
         return None
     age_origin, origin_name = _resolve_age_origin(job, created)
     age_seconds = (current - age_origin).total_seconds()
-    if age_seconds < stuck_seconds:
+    if not (age_seconds >= stuck_seconds):
         return None
     return {
         "job_id": job["job_id"],

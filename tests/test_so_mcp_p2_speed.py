@@ -598,6 +598,8 @@ class TestLatencyReport(unittest.TestCase):
     def test_negative_stuck_seconds_and_cli_error_exit(self):
         with self.assertRaises(ValueError):
             self.build(stuck_seconds=-1)
+        nan_report = self.build(stuck_seconds=float("nan"))
+        self.assertEqual(nan_report["stuck_jobs"], [])
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             rc = latency.main(["--db", str(self.db), "--stuck-seconds", "-5"])
