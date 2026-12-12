@@ -155,7 +155,7 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
 
     def test_run_session_send_rejects_account_in_harvest_cooldown(self) -> None:
         pp = self._pp("send.txt")
-        self.client._record_harvest_rate_limit("acct1", retry_after=60.0)
+        self.client._record_harvest_rate_limit("acct1", retry_after=180.0)
         with self._send_stack() as st:
             api = st.enter_context(patch.object(self.client._cli, "ChatGPTAPI"))
             with self.assertRaises(SessionOpsError) as ctx:
