@@ -26,6 +26,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
 
     try:
         before_post = on_submitted = None
+        before_post_called = [False]
         if work_item_context is not None:
             # Allocate the immutable message identity before the POST boundary;
             # callbacks are scoped to the account selected by this rotation step.
@@ -34,7 +35,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             before_callback = work_item_context.get("before_post")
             submitted_callback = work_item_context.get("on_submitted")
             if callable(before_callback):
-                before_post = lambda message_id: before_callback(name, message_id)
+                before_post = lambda mid: (before_callback(name, mid), before_post_called.__setitem__(0, True))[0]
             if callable(submitted_callback):
                 on_submitted = lambda message_id, status, headers: submitted_callback(
                     name, message_id, status, headers
@@ -101,6 +102,80 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         # An exception after entering send_prompt does not prove that the
         # remote POST was never accepted. Stop account rotation: another
         # account could create a duplicate remote session for this intent.
+        if (
+            getattr(e, "status", None) == 429
+            or getattr(api, "last_failure_status", None) == 429
+        ):
+            ttl = getattr(api, "last_failure_retry_after", None)
+            if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not math.isfinite(float(ttl)) or ttl <= 0:
+                retry_after = getattr(api, "_retry_after", None)
+                try:
+                    ttl = float(retry_after(COOLDOWN_429)) if callable(retry_after) else float(COOLDOWN_429)
+                except (TypeError, ValueError, OverflowError):
+                    ttl = float(COOLDOWN_429)
+            if not math.isfinite(float(ttl)) or float(ttl) <= 0:
+                ttl = float(COOLDOWN_429)
+            cooldown_seconds = int(max(5.0, min(float(ttl), 3600.0)))
+            rate_limit_cb = (
+                work_item_context.get("on_rate_limited")
+                if isinstance(work_item_context, dict) else None
+            )
+            cb_ok = False
+            if callable(rate_limit_cb):
+                try:
+                    cb_ok = bool(rate_limit_cb(name, float(cooldown_seconds)))
+                except Exception:
+                    cb_ok = False
+            def _post_429_cooldown(s):
+                s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
+                if not cb_ok:
+                    mark_unavailable(s, name, "HTTP 429 限速冷却", cooldown_seconds)
+                primary = _rotation_primary()
+                if name in primary and s.get("cursor", 0) % len(primary) == primary.index(name):
+                    s["cursor"] = (primary.index(name) + 1) % len(primary)
+            cooldown_persisted = cb_ok
+            try:
+                st.update(mutate_rotation(_post_429_cooldown))
+                cooldown_persisted = True
+            except OSError as persist_exc:
+                LAST_CREATE_FAILURE = {
+                    "account": name,
+                    "stage": getattr(api, "last_failure_stage", None) or "conversation_post",
+                    "submitted": None,
+                    "status": 429,
+                    "cooldown_persisted": cooldown_persisted,
+                    "cooldown_seconds": cooldown_seconds,
+                    "detail": "%s: %s" % (type(persist_exc).__name__, persist_exc),
+                }
+                if not cb_ok:
+                    attempts.append({
+                        "account": name,
+                        "status": "COOLDOWN_PERSISTENCE_FAILED",
+                        "http_status": 429,
+                        "stage": LAST_CREATE_FAILURE["stage"],
+                        "cooldown_persisted": False,
+                        "detail": LAST_CREATE_FAILURE["detail"],
+                    })
+                    print(
+                        "CRITICAL: %s %s 429 cooldown could not be persisted; stop account rotation"
+                        % (name, LAST_CREATE_FAILURE["stage"]),
+                        flush=True,
+                    )
+                    return "COOLDOWN_PERSISTENCE_FAILED", None
+            attempts.append({
+                "account": name,
+                "status": "OUTCOME_UNKNOWN",
+                "http_status": 429,
+                "stage": getattr(api, "last_failure_stage", None) or "conversation_post",
+                "cooldown_persisted": cooldown_persisted,
+                "detail": "%s: %s" % (type(e).__name__, e),
+            })
+            print(
+                "rotate: %s conversation POST 返回 HTTP 429（远端副作用未知）；已记录冷却并推进游标，停止本次轮转"
+                % name,
+                flush=True,
+            )
+            return "OUTCOME_UNKNOWN", None
         attempts.append({
             "account": name,
             "status": "OUTCOME_UNKNOWN",
@@ -242,7 +317,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         reason, ttl = "HTTP 403（PoW/风控，冷却后重试）", COOLDOWN_403
     elif status == 429:
         reason = "HTTP 429 限速冷却"
-        if failure_stage == "requirements":
+        if failure_stage in ("requirements", "conversation_post", None):
             # Prefer the value captured from the original requirements
             # response. Only legacy adapters without that field are parsed
             # here; the canonical parser owns its existing bounds/defaults.
@@ -250,7 +325,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not math.isfinite(float(ttl)) or ttl <= 0:
                 retry_after = getattr(api, "_retry_after", None)
                 try:
-                    ttl = int(retry_after(60)) if callable(retry_after) else COOLDOWN_429
+                    ttl = int(retry_after(60 if failure_stage == "requirements" else COOLDOWN_429)) if callable(retry_after) else COOLDOWN_429
                 except (TypeError, ValueError, OverflowError):
                     ttl = COOLDOWN_429
             ttl = int(ttl)
@@ -295,15 +370,19 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
         if reason and not (status == 429 and callable(rate_limit_callback)):
             mark_unavailable(s, name, reason, ttl)
+        if status == 429:
+            primary = _rotation_primary()
+            if name in primary and s.get("cursor", 0) % len(primary) == primary.index(name):
+                s["cursor"] = (primary.index(name) + 1) % len(primary)
 
     try:
         st.update(mutate_rotation(failed))
     except OSError as exc:
-        if failure_stage == "requirements" and status == 429:
+        if status == 429:
             LAST_CREATE_FAILURE = {
                 "account": name,
-                "stage": "requirements",
-                "submitted": False,
+                "stage": failure_stage or "conversation_post",
+                "submitted": None if before_post_called[0] else False,
                 "status": 429,
                 "cooldown_persisted": False,
                 "cooldown_seconds": ttl if isinstance(ttl, (int, float)) else COOLDOWN_429,
@@ -315,12 +394,15 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
                 "detail": LAST_CREATE_FAILURE["detail"],
             })
             print(
-                "CRITICAL: %s requirements 429 cooldown could not be persisted; "
-                "stop account rotation before any conversation POST" % name,
+                "CRITICAL: %s %s 429 cooldown could not be persisted; stop account rotation" % (name, LAST_CREATE_FAILURE["stage"]),
                 flush=True,
             )
             return "COOLDOWN_PERSISTENCE_FAILED", None
         raise
+
+    if status == 429 and before_post_called[0]:
+        attempts[-1]["status"] = "OUTCOME_UNKNOWN"
+        return "OUTCOME_UNKNOWN", None
 
     print(
         "rotate: %s 建会话失败(st=%s)，切下一身份" % (name, status),
@@ -436,8 +518,7 @@ def create_chat_rotating(
                 )
             else:
                 status, conv = _attempt_create(
-                    st, name, prompt_file, attempts, thinking_requested,
-                    work_item_context=work_item_context,
+                    st, name, prompt_file, attempts, thinking_requested, work_item_context=work_item_context
                 )
         except LockTimeout as exc:
             if idx + 1 < len(plan):

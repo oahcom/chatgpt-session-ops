@@ -500,6 +500,9 @@ class OperationRunnerMixin:
                         "all eligible ChatGPT accounts were rate-limited before conversation POST",
                         retryable=True,
                     )
+                non_none = [s for s in attempted_statuses if s is not None]
+                if non_none and all(s == 429 for s in non_none):
+                    raise SessionOpsError("RESOURCE_EXHAUSTED", "attempted accounts returned HTTP 429", retryable=True)
                 if attempted_statuses and all(status == 401 for status in attempted_statuses):
                     raise SessionOpsError("UNAUTHENTICATED", "all active account credentials are rejected")
                 # A 403 is retryable only when the CLI explicitly
