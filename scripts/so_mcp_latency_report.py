@@ -93,6 +93,94 @@ def _load_jobs(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     ).fetchall()
 
 
+def _normalize_now(now: datetime | None) -> datetime:
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return current.astimezone(timezone.utc)
+
+
+def _optional_row_value(job: sqlite3.Row, key: str) -> Any:
+    return job[key] if key in job.keys() else None
+
+
+def _record_job_latencies(
+    job: sqlite3.Row,
+    created: datetime,
+    status: str,
+    attempts: int,
+    bucket: dict[str, list[float]],
+) -> None:
+    started = job["started_at"]
+    submitted = job["submitted_at"]
+    completed = job["completed_at"]
+    created_iso = created.isoformat()
+
+    # Queue: creation until execution starts.
+    queue_seconds = _duration(created_iso, started)
+    if queue_seconds is not None:
+        bucket["queue"].append(queue_seconds)
+
+    # Submit: execution start until submission acknowledgement.
+    submit_end = submitted
+    if not submit_end and attempts == 0 and status == "succeeded":
+        submit_end = completed
+    submit_seconds = _duration(started, submit_end)
+    if submit_seconds is not None:
+        bucket["submit"].append(submit_seconds)
+
+    # Harvest: submission acknowledgement until terminal completion.
+    if attempts > 0:
+        harvest_seconds = _duration(submitted, completed)
+        if harvest_seconds is not None:
+            bucket["harvest"].append(harvest_seconds)
+
+    # Total: only successfully completed jobs.
+    if status == "succeeded":
+        total_seconds = _duration(created_iso, completed)
+        if total_seconds is not None:
+            bucket["total"].append(total_seconds)
+
+
+def _resolve_age_origin(
+    job: sqlite3.Row,
+    created: datetime,
+) -> tuple[datetime, str]:
+    started_dt = _parse_timestamp(job["started_at"])
+    if started_dt is not None:
+        return started_dt, "started_at"
+    submitted_dt = _parse_timestamp(job["submitted_at"])
+    if submitted_dt is not None:
+        return submitted_dt, "submitted_at"
+    return created, "created_at"
+
+
+def _build_stuck_job_entry(
+    job: sqlite3.Row,
+    created: datetime,
+    status: str,
+    attempts: int,
+    current: datetime,
+    stuck_seconds: float,
+) -> dict[str, Any] | None:
+    if status not in ("running", "queued"):
+        return None
+    age_origin, origin_name = _resolve_age_origin(job, created)
+    age_seconds = (current - age_origin).total_seconds()
+    if age_seconds < stuck_seconds:
+        return None
+    return {
+        "job_id": job["job_id"],
+        "status": status,
+        "phase": _optional_row_value(job, "phase"),
+        "operation": _optional_row_value(job, "operation"),
+        "account": _optional_row_value(job, "resolved_account"),
+        "age_seconds": round(age_seconds, 3),
+        "age_origin": origin_name,
+        "harvest_attempts": attempts,
+    }
+
+
 def build_latency_report(
     db_path: str | Path,
     *,
@@ -106,10 +194,7 @@ def build_latency_report(
     if stuck_seconds < 0:
         raise ValueError("stuck_seconds cannot be negative")
 
-    current = now or datetime.now(timezone.utc)
-    if current.tzinfo is None:
-        current = current.replace(tzinfo=timezone.utc)
-    current = current.astimezone(timezone.utc)
+    current = _normalize_now(now)
     cutoff = current - timedelta(hours=hours) if hours is not None else None
 
     buckets: dict[str, dict[str, list[float]]] = defaultdict(
@@ -125,81 +210,24 @@ def build_latency_report(
 
     for job in jobs:
         created = _parse_timestamp(job["created_at"])
-        if created is None:
-            continue
-        if cutoff is not None and created < cutoff:
+        if created is None or (cutoff is not None and created < cutoff):
             continue
 
         job_count += 1
         hour = created.strftime("%Y-%m-%dT%H:00:00Z")
         status = str(job["status"] or "unknown")
         attempts = max(0, int(job["harvest_attempts"] or 0))
-
         attempts_histogram[(attempts, status)] += 1
 
-        started = job["started_at"]
-        submitted = job["submitted_at"]
-        completed = job["completed_at"]
-
-        # Queue: creation until execution starts.
-        queue_seconds = _duration(created.isoformat(), started)
-        if queue_seconds is not None:
-            buckets[hour]["queue"].append(queue_seconds)
-
-        # Submit: execution start until submission acknowledgement.
-        submit_end = submitted
-        if not submit_end and attempts == 0 and status == "succeeded":
-            submit_end = completed
-
-        submit_seconds = _duration(started, submit_end)
-        if submit_seconds is not None:
-            buckets[hour]["submit"].append(submit_seconds)
-
-        # Harvest: submission acknowledgement until terminal completion.
-        if attempts > 0:
-            harvest_seconds = _duration(submitted, completed)
-            if harvest_seconds is not None:
-                buckets[hour]["harvest"].append(harvest_seconds)
-
-        # Total: only successfully completed jobs.
+        _record_job_latencies(job, created, status, attempts, buckets[hour])
         if status == "succeeded":
             succeeded_count += 1
-            total_seconds = _duration(created.isoformat(), completed)
-            if total_seconds is not None:
-                buckets[hour]["total"].append(total_seconds)
 
-        # Detect stale queued/running jobs.
-        if status in ("running", "queued"):
-            started_dt = _parse_timestamp(started)
-            submitted_dt = _parse_timestamp(submitted)
-
-            if started_dt is not None:
-                age_origin = started_dt
-                origin_name = "started_at"
-            elif submitted_dt is not None:
-                age_origin = submitted_dt
-                origin_name = "submitted_at"
-            else:
-                age_origin = created
-                origin_name = "created_at"
-
-            age_seconds = (current - age_origin).total_seconds()
-            if age_seconds >= stuck_seconds:
-                stuck_jobs.append({
-                    "job_id": job["job_id"],
-                    "status": status,
-                    "phase": job["phase"] if "phase" in job.keys() else None,
-                    "operation": (
-                        job["operation"] if "operation" in job.keys() else None
-                    ),
-                    "account": (
-                        job["resolved_account"]
-                        if "resolved_account" in job.keys() else None
-                    ),
-                    "age_seconds": round(age_seconds, 3),
-                    "age_origin": origin_name,
-                    "harvest_attempts": attempts,
-                })
+        stuck_entry = _build_stuck_job_entry(
+            job, created, status, attempts, current, stuck_seconds
+        )
+        if stuck_entry is not None:
+            stuck_jobs.append(stuck_entry)
 
     hourly = {
         hour: {

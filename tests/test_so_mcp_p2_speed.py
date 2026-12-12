@@ -595,6 +595,55 @@ class TestLatencyReport(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.build(hours=0)
 
+    def test_negative_stuck_seconds_and_cli_error_exit(self):
+        with self.assertRaises(ValueError):
+            self.build(stuck_seconds=-1)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = latency.main(["--db", str(self.db), "--stuck-seconds", "-5"])
+        self.assertEqual(rc, 2)
+        self.assertIn("stuck_seconds cannot be negative", err.getvalue())
+
+    def test_stuck_age_origin_fallbacks_and_minimal_schema(self):
+        minimal_db = Path(self.tmp.name) / "minimal.sqlite3"
+        with sqlite3.connect(minimal_db) as conn:
+            conn.execute("""
+                CREATE TABLE chatgpt_jobs (
+                    job_id TEXT PRIMARY KEY,
+                    status TEXT, created_at TEXT, started_at TEXT,
+                    submitted_at TEXT, completed_at TEXT,
+                    harvest_attempts INTEGER
+                )
+            """)
+            t_created = (self.now - timedelta(seconds=600)).isoformat().replace("+00:00", "Z")
+            t_sub = (self.now - timedelta(seconds=400)).isoformat().replace("+00:00", "Z")
+            conn.execute(
+                "INSERT INTO chatgpt_jobs VALUES ('q-created', 'queued', ?, NULL, NULL, NULL, 0)",
+                (t_created,),
+            )
+            conn.execute(
+                "INSERT INTO chatgpt_jobs VALUES ('r-submitted', 'running', ?, NULL, ?, NULL, 1)",
+                (t_created, t_sub),
+            )
+        report = latency.build_latency_report(
+            minimal_db, now=self.now.replace(tzinfo=None), stuck_seconds=300
+        )
+        by_id = {item["job_id"]: item for item in report["stuck_jobs"]}
+        self.assertEqual(by_id["q-created"]["age_origin"], "created_at")
+        self.assertIsNone(by_id["q-created"]["phase"])
+        self.assertEqual(by_id["r-submitted"]["age_origin"], "submitted_at")
+        self.assertEqual(report["stuck_jobs"][0]["job_id"], "q-created")
+
+    def test_missing_required_columns_and_no_stuck_format(self):
+        bad_db = Path(self.tmp.name) / "bad.sqlite3"
+        with sqlite3.connect(bad_db) as conn:
+            conn.execute("CREATE TABLE chatgpt_jobs (job_id TEXT)")
+        with self.assertRaisesRegex(RuntimeError, "chatgpt_jobs missing columns"):
+            latency.build_latency_report(bad_db, now=self.now)
+
+        output = latency.format_report(self.build(stuck_seconds=10000))
+        self.assertIn("Stuck jobs\n  none", output)
+
 
 if __name__ == "__main__":
     unittest.main()
