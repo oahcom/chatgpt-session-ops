@@ -733,6 +733,73 @@ class TerminalPredicateReviewFixTests(unittest.TestCase):
             finally:
                 sweeper.stop()
 
+    def test_sweeper_handles_keyerror_and_reconcile_exception_per_attempt(self) -> None:
+        from src.session_ops.terminal_predicate import ExecutionReconcileSweeper
+
+        class MixedReconciler:
+            def __init__(self) -> None:
+                self.seen: list[str] = []
+
+            def claim_due(self, now: int, limit: int) -> list[str]:
+                return ["missing-id", "broken-id", "ok-id"]
+
+            def reconcile(self, attempt_id: str, *, observed, owner: str, now: int):
+                self.seen.append(attempt_id)
+                if attempt_id == "missing-id":
+                    raise KeyError(attempt_id)
+                if attempt_id == "broken-id":
+                    raise ValueError("transient reconcile failure")
+                return ("completed", 1)
+
+            def sweep(self, now: int, limit: int) -> int:
+                return 2
+
+        reconciler = MixedReconciler()
+        sweeper = ExecutionReconcileSweeper(reconciler, clock=lambda: 1000.0)
+        sweeper._run_sweep_cycle()
+
+        self.assertEqual(reconciler.seen, ["missing-id", "broken-id", "ok-id"])
+        snap = sweeper.health_snapshot()
+        self.assertEqual(snap["reconciled_total"], 1)
+        self.assertEqual(snap["reconcile_errors"], 1)
+        self.assertEqual(snap["swept_total"], 2)
+        self.assertEqual(snap["consecutive_errors"], 0)
+        self.assertEqual(snap["last_loop_at"], 1000)
+
+    def test_reconcile_observed_failed_and_missing_attempt_boundary(self) -> None:
+        from src.session_ops.terminal_predicate import ExecutionUnknownReconciler
+
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = Path(directory) / "terminal.db"
+            connection_factory = lambda: sqlite3.connect(
+                database_path, isolation_level=None, timeout=3
+            )
+            conn = connection_factory()
+            try:
+                initialize_terminal_schema(conn)
+                conn.execute(
+                    """
+                    INSERT INTO execution_attempts (
+                        attempt_id, work_item_id, operation, state,
+                        lease_token, attempt_count, unknown_since,
+                        next_reconcile_at, deadline_at, created_at,
+                        updated_at, resolution
+                    ) VALUES (?, ?, ?, 'unknown', 0, 0, ?, ?, ?, ?, ?, NULL)
+                    """,
+                    ("att-fail", "wi-fail", "execution.start", 100, 100, 500, 100, 100),
+                )
+            finally:
+                conn.close()
+
+            reconciler = ExecutionUnknownReconciler(connection_factory)
+            with self.assertRaises(KeyError):
+                reconciler.reconcile("nonexistent", observed="failed", owner="w1", now=120)
+
+            state, token = reconciler.reconcile(
+                "att-fail", observed="failed", owner="w1", now=120
+            )
+            self.assertEqual((state, token), ("failed", 1))
+
 
 if __name__ == "__main__":
     unittest.main()
