@@ -79,6 +79,68 @@ class ArchiveLegacySenderStateTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "group or others"):
                 archive(source, destination_dir / "archive.sqlite3")
 
+    def test_rejects_same_source_and_destination(self):
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            source = Path(directory) / "source.sqlite3"
+            sqlite3.connect(source).close()
+            with self.assertRaisesRegex(RuntimeError, "must differ"):
+                archive(source, source)
+
+    def test_rejects_symlink_archive_directory(self):
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.sqlite3"
+            real_dir = root / "real"
+            real_dir.mkdir(mode=0o700)
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            sqlite3.connect(source).close()
+            with self.assertRaisesRegex(RuntimeError, "archive directory must not be a symlink"):
+                archive(source, link_dir / "archive.sqlite3")
+
+    def test_rejects_existing_manifest_without_overwrite(self):
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.sqlite3"
+            dest_dir = root / "out"
+            dest_dir.mkdir(mode=0o700)
+            destination = dest_dir / "archive.sqlite3"
+            manifest = dest_dir / "archive.sqlite3.manifest.json"
+            sqlite3.connect(source).close()
+            manifest.write_text("keep-manifest", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "already exists"):
+                archive(source, destination)
+            self.assertEqual(manifest.read_text(encoding="utf-8"), "keep-manifest")
+
+    def test_archives_minimal_db_without_jobs_or_outbox_tables(self):
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "minimal.sqlite3"
+            destination = root / "out" / "minimal.snapshot.sqlite3"
+            with sqlite3.connect(source) as conn:
+                conn.execute("CREATE TABLE owners (id TEXT PRIMARY KEY)")
+                conn.execute("INSERT INTO owners VALUES ('o1')")
+            report = archive(source, destination)
+            self.assertEqual(report["table_counts"], {"owners": 1})
+            self.assertEqual(report["job_statuses"], {})
+            self.assertEqual(report["outbox_statuses"], {})
+            self.assertEqual(report["nonterminal_jobs"], [])
+
+    def test_unlinks_unvalidated_destination_on_integrity_failure(self):
+        from unittest import mock
+        with __import__("tempfile").TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.sqlite3"
+            destination = root / "out" / "bad.sqlite3"
+            sqlite3.connect(source).close()
+            with mock.patch(
+                "scripts.archive_legacy_sender_state._collect_archive_stats",
+                side_effect=RuntimeError("archive integrity_check failed: corrupt"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "integrity_check failed"):
+                    archive(source, destination)
+            self.assertFalse(destination.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
