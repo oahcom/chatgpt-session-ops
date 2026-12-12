@@ -66,6 +66,23 @@ class MailTm:
         self.log.info("临时邮箱: %s", self.address)
         return self.address
 
+    def _poll_code_once(self, headers: dict[str, str], pattern: str) -> str | None:
+        r = requests.get("https://api.mail.tm/messages", headers=headers,
+                         timeout=self.timeout, proxies=self.proxies)
+        for msg in r.json().get("hydra:member", []):
+            if msg["id"] in self._seen:
+                continue
+            d = requests.get(f"https://api.mail.tm/messages/{msg['id']}",
+                             headers=headers, timeout=self.timeout,
+                             proxies=self.proxies).json()
+            body = " ".join([d.get("subject") or ""]
+                            + (d.get("text") or []) + (d.get("html") or []))
+            hit = re.search(pattern, body)
+            self._seen.add(msg["id"])
+            if hit:
+                return hit.group(1)
+        return None
+
     def wait_code(self, since_ts: float | None = None, pattern: str | None = None,
                   timeout: int = 180) -> str:
         pattern = pattern or r"\b(\d{6})\b"
@@ -74,20 +91,9 @@ class MailTm:
         while time.time() < deadline:
             time.sleep(5)
             try:
-                r = requests.get("https://api.mail.tm/messages", headers=headers,
-                                 timeout=self.timeout, proxies=self.proxies)
-                for msg in r.json().get("hydra:member", []):
-                    if msg["id"] in self._seen:
-                        continue
-                    d = requests.get(f"https://api.mail.tm/messages/{msg['id']}",
-                                     headers=headers, timeout=self.timeout,
-                                     proxies=self.proxies).json()
-                    body = " ".join([d.get("subject") or ""]
-                                    + (d.get("text") or []) + (d.get("html") or []))
-                    hit = re.search(pattern, body)
-                    self._seen.add(msg["id"])
-                    if hit:
-                        return hit.group(1)
+                code = self._poll_code_once(headers, pattern)
+                if code is not None:
+                    return code
             except requests.RequestException:
                 continue
         raise TempMailError(f"临时邮箱 {self.address} 未收到验证码")
