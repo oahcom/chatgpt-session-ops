@@ -21,6 +21,14 @@ CODE_PATTERNS = [
 ]
 
 
+def _extract_code_from_text(text: str, pattern: str | None) -> str | None:
+    for pat in ([pattern] if pattern else CODE_PATTERNS):
+        hit = re.search(pat, text, re.I)
+        if hit:
+            return hit.group(1)
+    return None
+
+
 class ProtonWebMail:
     def __init__(self, cfg: dict, driver: BrowseDriver, logger: logging.Logger,
                  username: str | None = None, password: str | None = None):
@@ -79,10 +87,9 @@ class ProtonWebMail:
             text = self._body_text()
             if text and text != last:
                 last = text
-                for pat in ([pattern] if pattern else CODE_PATTERNS):
-                    hit = re.search(pat, text, re.I)
-                    if hit:
-                        self.log.info("从 Proton 邮件取到验证码")
-                        return hit.group(1)
+                code = _extract_code_from_text(text, pattern)
+                if code:
+                    self.log.info("从 Proton 邮件取到验证码")
+                    return code
             time.sleep(4)
         raise TimeoutError(f"Proton 邮箱 {timeout}s 内未取到验证码")
