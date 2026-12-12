@@ -264,60 +264,59 @@ def _project_job(payload: Any) -> Dict[str, Any]:
     if outcome_unknown and error is not None:
         error['retryable'] = False
     projected = {'job_id': _facade_attr('_require_text', _require_text)(payload, 'job_id', max_chars=64), 'operation': _facade_attr('_require_text', _require_text)(payload, 'operation', max_chars=32), 'status': _facade_attr('_job_status', _job_status)(payload), 'terminal_version': terminal_version, 'conversation_id': _facade_attr('_optional_text', _optional_text)(payload, 'conversation_id', max_chars=64), 'created_at': _facade_attr('_require_text', _require_text)(payload, 'created_at', max_chars=64), 'started_at': _facade_attr('_optional_text', _optional_text)(payload, 'started_at', max_chars=64), 'completed_at': _facade_attr('_optional_text', _optional_text)(payload, 'completed_at', max_chars=64), 'result': result, 'error': error, 'outcome_unknown': outcome_unknown}
+    _apply_job_reply_and_counters(payload, projected)
+    _apply_job_health_fields(payload, projected)
+    return projected
+
+_JOB_NONNEG_INT_FIELDS = ('elapsed_seconds', 'age_seconds', 'harvest_attempts', 'rate_limit_deferrals')
+
+def _apply_job_reply_and_counters(payload: Mapping[str, Any], projected: Dict[str, Any]) -> None:
+    protocol_error = _facade_attr('_ProtocolError', _ProtocolError)
+    optional_text = _facade_attr('_optional_text', _optional_text)
+    optional_int = _facade_attr('_optional_int', _optional_int)
     if 'latest_reply' in payload:
         latest_reply = payload['latest_reply']
         reply_truncated = payload.get('latest_reply_truncated', payload.get('reply_truncated', False))
         if not isinstance(latest_reply, str) or len(latest_reply) > 32768:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job latest_reply is malformed')
+            raise protocol_error('dependency job latest_reply is malformed')
         if not isinstance(reply_truncated, bool):
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job reply_truncated is malformed')
+            raise protocol_error('dependency job reply_truncated is malformed')
         projected['latest_reply'] = latest_reply
         projected['reply_truncated'] = reply_truncated
         projected['latest_reply_truncated'] = reply_truncated
     if 'phase' in payload:
-        projected['phase'] = _facade_attr('_optional_text', _optional_text)(payload, 'phase', max_chars=32)
-    if 'elapsed_seconds' in payload:
-        elapsed_seconds = _facade_attr('_optional_int', _optional_int)(payload, 'elapsed_seconds')
-        if elapsed_seconds is not None and elapsed_seconds < 0:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job elapsed_seconds is malformed')
-        projected['elapsed_seconds'] = elapsed_seconds
-    if 'age_seconds' in payload:
-        age_seconds = _facade_attr('_optional_int', _optional_int)(payload, 'age_seconds')
-        if age_seconds is not None and age_seconds < 0:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job age_seconds is malformed')
-        projected['age_seconds'] = age_seconds
-    if 'harvest_attempts' in payload:
-        harvest_attempts = _facade_attr('_optional_int', _optional_int)(payload, 'harvest_attempts')
-        if harvest_attempts is not None and harvest_attempts < 0:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job harvest_attempts is malformed')
-        projected['harvest_attempts'] = harvest_attempts
-    if 'rate_limit_deferrals' in payload:
-        deferrals = _facade_attr('_optional_int', _optional_int)(payload, 'rate_limit_deferrals')
-        if deferrals is not None and deferrals < 0:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job rate_limit_deferrals is malformed')
-        projected['rate_limit_deferrals'] = deferrals
+        projected['phase'] = optional_text(payload, 'phase', max_chars=32)
+    for field in _JOB_NONNEG_INT_FIELDS:
+        if field not in payload:
+            continue
+        val = optional_int(payload, field)
+        if val is not None and val < 0:
+            raise protocol_error('dependency job %s is malformed' % field)
+        projected[field] = val
     if 'next_harvest_at' in payload:
-        projected['next_harvest_at'] = _facade_attr('_optional_text', _optional_text)(payload, 'next_harvest_at', max_chars=64)
+        projected['next_harvest_at'] = optional_text(payload, 'next_harvest_at', max_chars=64)
+
+def _apply_job_health_fields(payload: Mapping[str, Any], projected: Dict[str, Any]) -> None:
+    protocol_error = _facade_attr('_ProtocolError', _ProtocolError)
     if 'worker_heartbeat_stale' in payload:
         stale = payload['worker_heartbeat_stale']
         if stale is not None and (not isinstance(stale, bool)):
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job worker_heartbeat_stale is malformed')
+            raise protocol_error('dependency job worker_heartbeat_stale is malformed')
         projected['worker_heartbeat_stale'] = stale
     if 'account_cooldown_remaining_seconds' in payload:
         cooldown_rem = payload['account_cooldown_remaining_seconds']
         if cooldown_rem is not None:
             if isinstance(cooldown_rem, bool) or not isinstance(cooldown_rem, (int, float)) or (not math.isfinite(cooldown_rem)) or (cooldown_rem < 0):
-                raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job account_cooldown_remaining_seconds is malformed')
+                raise protocol_error('dependency job account_cooldown_remaining_seconds is malformed')
             cooldown_rem = round(float(cooldown_rem), 1)
         projected['account_cooldown_remaining_seconds'] = cooldown_rem
     if 'stall_warning' in payload:
         stall_warning = payload['stall_warning']
         if not isinstance(stall_warning, bool):
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency job stall_warning is malformed')
+            raise protocol_error('dependency job stall_warning is malformed')
         projected['stall_warning'] = stall_warning
     if 'stall_reason' in payload:
         projected['stall_reason'] = _facade_attr('_optional_text', _optional_text)(payload, 'stall_reason', max_chars=64)
-    return projected
 
 def _project_sessions(payload: Any) -> Dict[str, Any]:
     payload = _facade_attr('_require_object', _require_object)(payload)
@@ -335,36 +334,7 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
     messages = payload.get('messages')
     if not isinstance(messages, list):
         raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message list has no messages')
-    projected = []
-    for message in messages:
-        message = _facade_attr('_require_object', _require_object)(message)
-        role = message.get('role')
-        if role not in _facade_attr('MESSAGE_ROLES', MESSAGE_ROLES):
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message role is invalid')
-        content = message.get('content')
-        if not isinstance(content, str):
-            raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message content is invalid')
-        projected_message = {'message_id': _facade_attr('_require_text', _require_text)(message, 'message_id', max_chars=256), 'role': role, 'content': content, 'created_at': _facade_attr('_optional_text', _optional_text)(message, 'created_at', max_chars=64)}
-        if 'content_truncated' in message:
-            truncated = message['content_truncated']
-            if not isinstance(truncated, bool):
-                raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message content_truncated is malformed')
-            projected_message['content_truncated'] = truncated
-        if 'next_content_offset' in message:
-            next_offset = _facade_attr('_optional_int', _optional_int)(message, 'next_content_offset')
-            if next_offset is None or next_offset <= 0:
-                raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message next_content_offset is malformed')
-            projected_message['next_content_offset'] = next_offset
-        if projected_message.get('content_truncated') and 'next_content_offset' not in projected_message:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('truncated dependency message has no next_content_offset')
-        if 'total_chars' in message:
-            total_chars = _facade_attr('_optional_int', _optional_int)(message, 'total_chars')
-            if total_chars is None or total_chars < 0:
-                raise _facade_attr('_ProtocolError', _ProtocolError)('dependency message total_chars is malformed')
-            projected_message['total_chars'] = total_chars
-        if projected_message.get('content_truncated') and 'total_chars' not in projected_message:
-            raise _facade_attr('_ProtocolError', _ProtocolError)('truncated dependency message has no total_chars')
-        projected.append(projected_message)
+    projected = [_project_single_message(message) for message in messages]
     complete = payload.get('complete')
     if not isinstance(complete, bool):
         raise _facade_attr('_ProtocolError', _ProtocolError)('dependency did not report harvest completeness')
@@ -388,6 +358,38 @@ def _project_messages(payload: Any) -> Dict[str, Any]:
     if 'next_content_offset' in result and ('content_message_id' not in result or 'total_chars' not in result):
         raise _facade_attr('_ProtocolError', _ProtocolError)('content pagination metadata is incomplete')
     return result
+
+def _project_single_message(message: Any) -> Dict[str, Any]:
+    protocol_error = _facade_attr('_ProtocolError', _ProtocolError)
+    message = _facade_attr('_require_object', _require_object)(message)
+    role = message.get('role')
+    if role not in _facade_attr('MESSAGE_ROLES', MESSAGE_ROLES):
+        raise protocol_error('dependency message role is invalid')
+    content = message.get('content')
+    if not isinstance(content, str):
+        raise protocol_error('dependency message content is invalid')
+    projected_message = {'message_id': _facade_attr('_require_text', _require_text)(message, 'message_id', max_chars=256), 'role': role, 'content': content, 'created_at': _facade_attr('_optional_text', _optional_text)(message, 'created_at', max_chars=64)}
+    optional_int = _facade_attr('_optional_int', _optional_int)
+    if 'content_truncated' in message:
+        truncated = message['content_truncated']
+        if not isinstance(truncated, bool):
+            raise protocol_error('dependency message content_truncated is malformed')
+        projected_message['content_truncated'] = truncated
+    if 'next_content_offset' in message:
+        next_offset = optional_int(message, 'next_content_offset')
+        if next_offset is None or next_offset <= 0:
+            raise protocol_error('dependency message next_content_offset is malformed')
+        projected_message['next_content_offset'] = next_offset
+    if projected_message.get('content_truncated') and 'next_content_offset' not in projected_message:
+        raise protocol_error('truncated dependency message has no next_content_offset')
+    if 'total_chars' in message:
+        total_chars = optional_int(message, 'total_chars')
+        if total_chars is None or total_chars < 0:
+            raise protocol_error('dependency message total_chars is malformed')
+        projected_message['total_chars'] = total_chars
+    if projected_message.get('content_truncated') and 'total_chars' not in projected_message:
+        raise protocol_error('truncated dependency message has no total_chars')
+    return projected_message
 
 def _detail(detail: str) -> Dict[str, Any]:
     """Owner-frozen ``error.details`` shape for a real exception message."""
@@ -426,6 +428,9 @@ def _exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
         return ('DEPENDENCY_UNAVAILABLE', {})
     if isinstance(exc, (InvalidIdentifier, InvalidPrincipal, ValueError, TypeError)):
         return ('INVALID_ARGUMENT', {})
+    return _runtime_exception_code(exc)
+
+def _runtime_exception_code(exc: BaseException) -> Tuple[str, Dict[str, Any]]:
     if isinstance(exc, _facade_attr('_IndeterminateOperation', _IndeterminateOperation)):
         return ('INDETERMINATE', {'outcome': 'indeterminate', 'retry_with_same_idempotency_key': True})
     if isinstance(exc, _facade_attr('_ResourceExhausted', _ResourceExhausted)):

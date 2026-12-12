@@ -605,7 +605,7 @@ def test_attempt_create_stops_when_429_cooldown_persistence_fails():
             mock.patch.object(sender, "mutate_rotation", side_effect=OSError("disk unavailable")):
         status, conv = sender._attempt_create(state, "acct1", "prompt.md", attempts)
 
-    assert status == "PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED"
+    assert status == "COOLDOWN_PERSISTENCE_FAILED"
     assert conv is None
     assert attempts[0]["stage"] == "requirements"
     assert attempts[0]["submitted"] is False
@@ -632,7 +632,7 @@ def test_create_rotation_stops_on_429_cooldown_persistence_failure():
             mock.patch.object(sender, "is_unavailable", return_value=False), \
             mock.patch.object(
                 sender, "_attempt_create",
-                return_value=("PRE_SUBMIT_COOLDOWN_PERSISTENCE_FAILED", None),
+                return_value=("COOLDOWN_PERSISTENCE_FAILED", None),
             ) as attempt:
         code = sender.create_chat_rotating("prompt.md", account="auto")
     assert code == 5
