@@ -99,18 +99,23 @@ class PwCaptcha:
             _, img2 = self.grab(f"c{attempt}")
         return {"ok": True, "target": target}
 
+    def _try_click_role_button(self, scope, name: str) -> bool:
+        try:
+            loc = scope.get_by_role("button", name=name, exact=False)
+            if loc.count() and loc.first.is_visible():
+                loc.first.click(timeout=5000)
+                self.log.info("点击 %s 提交验证码", name)
+                return True
+        except Exception:  # noqa: BLE001
+            return False
+        return False
+
     def submit(self) -> bool:
         """点弹窗里的下一步/验证按钮。"""
         for scope in (self.pg, self.pg.frame_locator(CAPTCHA_OUTER)):
             for name in ("Next", "下一步", "Verify", "Confirm", "Continue"):
-                try:
-                    loc = scope.get_by_role("button", name=name, exact=False)
-                    if loc.count() and loc.first.is_visible():
-                        loc.first.click(timeout=5000)
-                        self.log.info("点击 %s 提交验证码", name)
-                        return True
-                except Exception:  # noqa: BLE001
-                    continue
+                if self._try_click_role_button(scope, name):
+                    return True
         for sel in ('button:has-text("Next")', 'button:has-text("Verify")'):
             try:
                 self.pg.locator(sel).first.click(timeout=4000)
