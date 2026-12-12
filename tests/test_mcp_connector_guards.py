@@ -307,5 +307,65 @@ class TestMainAuthMissingExitCode(GuardAssertions, TmpAccountDirs):
                                      f"{self.account_file(account)}")
 
 
+class TestRefactorBoundaryEquivalence(unittest.TestCase):
+    def test_inspect_status_zero_continues_while_exception_returns_early(self):
+        seen = []
+        with mock.patch.object(mcp_connector, "assert_safe_url"), \
+             mock.patch.object(mcp_connector, "_request",
+                               side_effect=lambda u, *a, **k: (seen.append(u) or (0, {}, "<err>"))):
+            r0 = mcp_connector.inspect("https://example.com/mcp")
+        self.assertEqual((r0.error, len(seen)), ("MCP_UNREACHABLE", 2))
+        self.assertIn("https://example.com/.well-known/oauth-authorization-server", seen[1])
+
+        seen.clear()
+        with mock.patch.object(mcp_connector, "assert_safe_url"), \
+             mock.patch.object(mcp_connector, "_request", side_effect=RuntimeError("boom")):
+            rexc = mcp_connector.inspect("https://example.com/mcp")
+        self.assertEqual((rexc.error, rexc.notes, seen), ("MCP_UNREACHABLE", ["boom"], []))
+
+    def test_send_pinned_request_closes_tls_sock_when_http_conn_fails(self):
+        raw, tls, ctx = mock.MagicMock(), mock.MagicMock(), mock.MagicMock()
+        ctx.wrap_socket.return_value = tls
+        with mock.patch.object(mcp_connector.socket, "create_connection", return_value=raw), \
+             mock.patch.object(mcp_connector.http.client, "HTTPConnection", side_effect=RuntimeError("conn fail")):
+            with self.assertRaises(RuntimeError):
+                mcp_connector._send_pinned_request(
+                    "93.184.216.34", "example.com", 443, "GET", "/", None, {}, ctx, 5
+                )
+        tls.close.assert_called_once()
+        raw.close.assert_not_called()
+
+    def test_eligibility_selection_and_plan_verdicts(self):
+        me_body = mcp_connector.json.dumps({"id": "u1", "email": "u@example.com"})
+        check_body = mcp_connector.json.dumps({
+            "accounts": {
+                "a": {"account": {"is_deactivated": True, "plan_type": "enterprise"},
+                      "entitlement": {"subscription_plan": "ent"}},
+                "b": {"account": {"plan_type": "free"}, "entitlement": {}},
+                "c": {"account": {"plan_type": "pro"},
+                      "entitlement": {"subscription_plan": "chatgptpro", "has_active_subscription": True}},
+            }
+        })
+        with mock.patch.object(mcp_connector, "load_token", return_value="tok"), \
+             mock.patch.object(mcp_connector, "_api", side_effect=[(200, me_body), (200, check_body)]):
+            row = mcp_connector.eligibility("acct1", "CUSTOM_MCP_READ_FETCH")
+        self.assertEqual(
+            (row.plan, row.eligible, row.status, row.reason),
+            ("pro", True, "LIMITED", "pro read/fetch capability"),
+        )
+
+    def test_cli_exit_code_prefers_auth_over_unknown(self):
+        rows = [
+            mcp_connector.Eligibility(account="acct1", status="ELIGIBILITY_UNKNOWN"),
+            mcp_connector.Eligibility(account="acct2", status="AUTH_EXPIRED"),
+        ]
+        self.assertEqual(mcp_connector._eligibility_exit_code(rows), 1)
+        self.assertEqual(mcp_connector._eligibility_exit_code([rows[0]]), 4)
+        self.assertEqual(
+            mcp_connector._eligibility_exit_code([mcp_connector.Eligibility(account="acct1", status="PERMISSION_DENIED")]),
+            0,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
