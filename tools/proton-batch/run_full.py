@@ -213,7 +213,7 @@ def main() -> int:
         _complete_chatgpt_onboarding(cp, chat_pw)
         token = _persist_chatgpt_session(ctx, cp, store, acc_id, email, chat_pw)
         log.info("token 长度 %d", len(token))
-        print("EMAIL:", email, "PROTON_PW:", password, "CGPT_PW:", chat_pw)
+        print("EMAIL:", email)
         ctx.close()
     return 0
 
