@@ -57,6 +57,22 @@ class ClassificationTests(unittest.TestCase):
         status, ref, _ = validate_research_artifacts("DEEP_RESEARCH", evidence_dossier={}, research_brief={"status": "READY"}, scope_hash="a"*64, work_item_id="wi-x")
         self.assertEqual((status, ref), ("BLOCKED", None))
 
+    def test_non_mapping_brief_fails_closed_without_crashing(self):
+        self.assertEqual(
+            validate_research_artifacts(
+                "LIGHT_RESEARCH", evidence_dossier=None, research_brief="not-a-mapping",
+                scope_hash="a" * 64, work_item_id="wi-x",
+            ),
+            ("BLOCKED", None, "{}"),
+        )
+        self.assertEqual(
+            validate_research_artifacts(
+                "DEEP_RESEARCH", evidence_dossier={}, research_brief=123,
+                scope_hash="a" * 64, work_item_id="wi-x",
+            ),
+            ("BLOCKED", None, "{}"),
+        )
+
     def test_conflicting_semantics_blocks_deep(self):
         dossier = {k: ["verified"] for k in ("repository_baselines", "source_anchors", "definitions_callers_dependencies", "schema_invariants", "cross_repo_frozen_compatibility", "failure_modes_semantic_conflicts", "ranked_options_tradeoffs", "falsifiable_criteria")}
         brief = {"research_id":"r1", "work_item_id":"wi-x", "classification":"DEEP_RESEARCH", "score":55, "evidence_dossier_ref":"dossier:r1", "authority_compatibility_findings":"ok", "semantic_conflicts":["conflict"], "ranked_options_recommendation":"option A", "open_questions":[], "status":"READY"}
