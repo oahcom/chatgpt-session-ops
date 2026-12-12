@@ -224,6 +224,10 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
                         err_code = "RESOURCE_EXHAUSTED"
                         err_detail = "recorded session account is cooling down"
                         err_retryable = True
+                    elif self._get_harvest_pacing_until(account) > time.time():
+                        err_code = "RESOURCE_EXHAUSTED"
+                        err_detail = "recorded session account is pacing upstream reads"
+                        err_retryable = True
                     else:
                         rate_limit_gen = self._get_harvest_rate_limit_generation(account)
                         try:
@@ -642,13 +646,34 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
                     round(poll_interval * 1.5, 3),
                 )
 
-        if owner["account"] not in self._active_accounts():
+        account = owner["account"]
+        if account not in self._active_accounts():
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
-        api = self._cli.ChatGPTAPI(account=owner["account"])
-        _tail, raw, status, upstream_error = api.live_tail_once(
-            conversation_id,
-            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-        )
+        api = self._cli.ChatGPTAPI(account=account)
+        with self._get_harvest_get_lock(account):
+            if self._get_harvest_cooldown_until(account) > time.time():
+                cached = cached_fallback()
+                if cached is not None: return cached
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "recorded session account is cooling down",
+                    retryable=True,
+                )
+            if self._get_harvest_pacing_until(account) > time.time():
+                cached = cached_fallback()
+                if cached is not None: return cached
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "recorded session account is pacing upstream reads",
+                    retryable=True,
+                )
+            try:
+                _tail, raw, status, upstream_error = api.live_tail_once(
+                    conversation_id,
+                    timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                )
+            finally:
+                self._record_harvest_account_get(account)
         if status != 200:
             detail = f"upstream conversation read returned HTTP {status}"
             if status == 401:
