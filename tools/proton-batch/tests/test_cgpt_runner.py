@@ -1,3 +1,4 @@
+import binascii
 import importlib.util
 import json
 import os
@@ -94,6 +95,21 @@ class CgptRunnerTests(unittest.TestCase):
             self.assertIn("8", discarded)
             self.assertEqual(store.update.call_args.kwargs["chatgpt_status"], "discarded")
 
+
+    def test_decrypt_failure_stays_isolated_and_does_not_discard(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            disc_path = os.path.join(tmpdir, "discarded.json")
+            discarded = {}
+            store = mock.MagicMock()
+            for err in (binascii.Error("Invalid base64"), UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+                row = {"id": 99, "proton_email": "bad@proton.me", "proton_password": "v1plain:A"}
+                with mock.patch.object(MOD, "DISCARDED", disc_path), \
+                        mock.patch.object(MOD, "pick_node", return_value=("node-x", "1.2.3.4")), \
+                        mock.patch.object(MOD, "decrypt_secret", side_effect=err):
+                    self.assertFalse(MOD._process_account(mock.MagicMock(), mock.MagicMock(), store, discarded, row))
+            self.assertEqual(discarded, {})
+            self.assertFalse(os.path.exists(disc_path))
+            store.update.assert_not_called()
 
 if __name__ == "__main__":
     unittest.main()

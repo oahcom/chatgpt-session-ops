@@ -227,9 +227,9 @@ def _record_discarded(discarded: dict, store, acc, reason: str, msg: str, event_
     store.event(acc, "chatgpt", "error", event_msg)
 
 
-def _try_pm_login_once(email: str, password: str):
+def _try_pm_login_once(email: str, encrypted_password: str):
     try:
-        return pm_login(email, password), None
+        return pm_login(email, decrypt_secret(encrypted_password or "")), None
     except Exception as exc:  # noqa: BLE001
         return None, str(exc)[:140]
 
@@ -237,7 +237,7 @@ def _try_pm_login_once(email: str, password: str):
 def _acquire_proton_client(clash, store, discarded: dict, row: dict):
     acc = row["id"]
     email = row["proton_email"]
-    password = decrypt_secret(row["proton_password"] or "")
+    enc_pw = row["proton_password"] or ""
     for _ in range(3):
         try:
             node, ip = pick_node(clash)
@@ -245,7 +245,7 @@ def _acquire_proton_client(clash, store, discarded: dict, row: dict):
             log.error("出口耗尽: %s", exc)
             return None, ""
         log.info("出口 %s (%s)", node[:34], ip)
-        pm, msg = _try_pm_login_once(email, password)
+        pm, msg = _try_pm_login_once(email, enc_pw)
         if pm is not None:
             return pm, node
         if "Too many recent logins" in msg:
