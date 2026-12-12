@@ -251,6 +251,23 @@ def _facade_attr(name, default):
     return getattr(facade, name, default)
 
 
+def _close_http_error_quietly(exc: urllib.error.HTTPError) -> None:
+    try:
+        exc.close()
+    except Exception:
+        # Preserve the HTTP status/body result if transport cleanup
+        # itself fails; the response has already been consumed.
+        pass
+
+
+def _read_http_error_response(exc: urllib.error.HTTPError) -> tuple[int, bytes]:
+    # HTTPError is the response object for 3xx/4xx/5xx; no redirect is followed.
+    try:
+        return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
+    finally:
+        _close_http_error_quietly(exc)
+
+
 def _post_public_https(
     url: str,
     body: bytes,
@@ -288,16 +305,7 @@ def _post_public_https(
                 raise OSError("callback redirect is forbidden")
             return int(response.status), response.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
-        # HTTPError is the response object for 3xx/4xx/5xx; no redirect is followed.
-        try:
-            return int(exc.code), exc.read(MAX_CALLBACK_RESPONSE_BYTES + 1)
-        finally:
-            try:
-                exc.close()
-            except Exception:
-                # Preserve the HTTP status/body result if transport cleanup
-                # itself fails; the response has already been consumed.
-                pass
+        return _read_http_error_response(exc)
     finally:
         pinned_handler.cancel_deadlines()
 
