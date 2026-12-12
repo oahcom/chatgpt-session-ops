@@ -61,10 +61,10 @@ def _find_visible_username_frame(pg):
     for f in pg.frames:
         try:
             el = f.query_selector("#username")
+            if el and el.is_visible():
+                return f
         except Exception:  # noqa: BLE001
             continue
-        if el and el.is_visible():
-            return f
     return None
 
 
