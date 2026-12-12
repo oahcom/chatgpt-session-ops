@@ -190,37 +190,46 @@ class ChatGPTAPICoreMixin:
             return int(max(5, min(float(default), 180)))
         return int(max(5, min(val, 3600)))
     @staticmethod
+    def _rate_candidate_dicts(d):
+        cands = [d]
+        for key in ("detail", "error", "rate_limit", "rateLimit"):
+            v = d.get(key)
+            if not isinstance(v, dict):
+                continue
+            cands.append(v)
+            for k2 in ("rate_limit", "rateLimit", "reset"):
+                v2 = v.get(k2)
+                if isinstance(v2, dict):
+                    cands.append(v2)
+        return cands
+    @staticmethod
+    def _rate_seconds_in_candidate(c):
+        for key in ("resets_in", "resets_in_seconds", "retry_after", "retry_after_seconds"):
+            # F-30：服务端响应体是不可信输入，超大整数会让 float(v) 抛
+            # OverflowError。走 _as_float 降到 None 就当「没这个字段」。
+            v = _as_float(c.get(key), None)
+            if v is not None and v >= 0:
+                return v
+        for key in ("reset", "resets_at", "retry_at"):
+            v = _as_float(c.get(key), None)      # F-30：超大整数参与减法同样会 OverflowError
+            if v is None:
+                continue
+            # >1e9 视为 epoch
+            if v > 1e9:
+                return max(0.0, v - time.time())
+            if v >= 0:
+                return v
+        return None
+    @staticmethod
     def _rate_seconds_from(d):
         """从响应体挖限速重置秒数；挖不到返回 None。绝对 epoch 也换算成秒。"""
         if not isinstance(d, dict):
             return None
         # 常见形态：{"detail":{"rate_limit":{"resets_in":N}}} / {"resets_in":N} / {"retry_after":N}
-        cands = [d]
-        for key in ("detail", "error", "rate_limit", "rateLimit"):
-            v = d.get(key)
-            if isinstance(v, dict):
-                cands.append(v)
-                for k2 in ("rate_limit", "rateLimit", "reset"):
-                    v2 = v.get(k2)
-                    if isinstance(v2, dict):
-                        cands.append(v2)
-        for c in cands:
-            for key in ("resets_in", "resets_in_seconds", "retry_after", "retry_after_seconds"):
-                v = c.get(key)
-                # F-30：服务端响应体是不可信输入，超大整数会让 float(v) 抛
-                # OverflowError。走 _as_float 降到 None 就当「没这个字段」。
-                v = _as_float(v, None)
-                if v is not None and v >= 0:
-                    return v
-            for key in ("reset", "resets_at", "retry_at"):
-                v = c.get(key)
-                v = _as_float(v, None)      # F-30：超大整数参与减法同样会 OverflowError
-                if v is not None:
-                    # >1e9 视为 epoch
-                    if v > 1e9:
-                        return max(0.0, v - time.time())
-                    if v >= 0:
-                        return v
+        for c in ChatGPTAPICoreMixin._rate_candidate_dicts(d):
+            val = ChatGPTAPICoreMixin._rate_seconds_in_candidate(c)
+            if val is not None:
+                return val
         return None
     @staticmethod
     def classify_failure(status, body):
@@ -270,6 +279,28 @@ class ChatGPTAPICoreMixin:
             print("代理探测仍无可用出口，需人工跟进代理工具（--proxy-check 诊断）", flush=True)
         return url
     @staticmethod
+    def _decompress_gzip_streaming(data):
+        # Streaming fallback for truncated gzip SSE peeks (missing CRC/ISIZE trailer).
+        dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        out = dec.decompress(data)
+        try:
+            out += dec.flush()
+        except Exception:
+            pass
+        return out if out else data
+    @staticmethod
+    def _decompress_gzip(data):
+        try:
+            return gzip.decompress(data)
+        except Exception:
+            return ChatGPTAPICoreMixin._decompress_gzip_streaming(data)
+    @staticmethod
+    def _decompress_deflate(data):
+        try:
+            return zlib.decompress(data)
+        except zlib.error:
+            return zlib.decompress(data, -zlib.MAX_WBITS)
+    @staticmethod
     def _decompress(data, enc):
         """按 Content-Encoding 解压；不认识的编码原样返回，绝不让解压失败吞掉响应。"""
         enc = (enc or "").lower()
@@ -277,22 +308,9 @@ class ChatGPTAPICoreMixin:
             return data
         try:
             if enc == "gzip":
-                try:
-                    return gzip.decompress(data)
-                except Exception:
-                    # Streaming fallback for truncated gzip SSE peeks (missing CRC/ISIZE trailer).
-                    dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
-                    out = dec.decompress(data)
-                    try:
-                        out += dec.flush()
-                    except Exception:
-                        pass
-                    return out if out else data
+                return ChatGPTAPICoreMixin._decompress_gzip(data)
             if enc == "deflate":
-                try:
-                    return zlib.decompress(data)
-                except zlib.error:
-                    return zlib.decompress(data, -zlib.MAX_WBITS)
+                return ChatGPTAPICoreMixin._decompress_deflate(data)
         except Exception:
             pass
         return data

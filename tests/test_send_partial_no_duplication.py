@@ -173,5 +173,39 @@ class PartialNotDuplicatedTests(unittest.TestCase):
         self.assertEqual(saved, clean + PARTIAL)
 
 
+class TestApiCoreRateAndDecompressBoundaries(unittest.TestCase):
+    def test_rate_seconds_from_nested_epoch_and_overflow(self):
+        import time
+        from scripts import chatgpt_send
+        api_cls = chatgpt_send.ChatGPTAPI
+        self.assertEqual(
+            api_cls._rate_seconds_from({"detail": {"rate_limit": {"resets_in": 42}}}),
+            42.0,
+        )
+        future_epoch = time.time() + 120.0
+        sec = api_cls._rate_seconds_from({"error": {"reset": future_epoch}})
+        self.assertIsNotNone(sec)
+        self.assertGreater(sec, 100.0)
+        self.assertLessEqual(sec, 125.0)
+        self.assertIsNone(api_cls._rate_seconds_from({"resets_in": 10**400}))
+
+    def test_decompress_gzip_truncated_and_raw_deflate(self):
+        import gzip
+        import zlib
+        from scripts import chatgpt_send
+        api_cls = chatgpt_send.ChatGPTAPI
+        payload = b"hello-sse-payload-" * 8
+        gz = gzip.compress(payload)
+        self.assertEqual(api_cls._decompress(gz, "gzip"), payload)
+        # Truncated gzip (strip 8-byte CRC32+ISIZE trailer) still recovers payload
+        self.assertEqual(api_cls._decompress(gz[:-8], "gzip"), payload)
+        # Raw deflate (without zlib header)
+        comp = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_deflate = comp.compress(payload) + comp.flush()
+        self.assertEqual(api_cls._decompress(raw_deflate, "deflate"), payload)
+        # Corrupt payload falls back safely without raising
+        self.assertEqual(api_cls._decompress(b"not-compressed", "gzip"), b"not-compressed")
+
+
 if __name__ == "__main__":
     unittest.main()
