@@ -27,6 +27,8 @@ def _mapping_body():
     return json.dumps({
         "mapping": {
             "user-node": {
+                "parent": None,
+                "children": ["assistant-node"],
                 "message": {
                     "id": USER_MESSAGE_ID,
                     "author": {"role": "user"},
@@ -34,6 +36,8 @@ def _mapping_body():
                 }
             },
             "assistant-node": {
+                "parent": "user-node",
+                "children": [],
                 "message": {
                     "id": ASSISTANT_MESSAGE_ID,
                     "author": {"role": "assistant"},
@@ -536,7 +540,7 @@ class TestHarvest429Hardening(ClientTestCase):
         api = self.client._cli.ChatGPTAPI.return_value
         api.live_tail_once.return_value = (
             None,
-            '{"mapping":{}}',
+            _mapping_body(),
             200,
             None,
         )
