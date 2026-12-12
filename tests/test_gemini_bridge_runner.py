@@ -2,7 +2,7 @@ import io,tempfile as tf,threading as th,unittest,uuid
 from pathlib import Path;from unittest import mock
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient as C,SessionOpsError as E
 from src.session_ops.direct_client_pkg import gemini_bridge_runner as g
-OU,NS,CR,SA,BU,CI,JI,ED,PR,ER,RT,SB,ST,OK="OUTCOME_UNKNOWN","NOT_SUBMITTED","create_receipts","send_attempts","bridge_url","conversation_id","job_id","EXTENSION_DISCONNECTED","prompt","error","retryable","SEND_BUTTON_NOT_READY","status","outcome_unknown"
+DU,OU,NS,CR,SA,BU,CI,JI,ED,PR,ER,RT,SB,ST,OK="DEFAULT_GEMINI_BRIDGE_URLS","OUTCOME_UNKNOWN","NOT_SUBMITTED","create_receipts","send_attempts","bridge_url","conversation_id","job_id","EXTENSION_DISCONNECTED","prompt","error","retryable","SEND_BUTTON_NOT_READY","status","outcome_unknown"
 B="http://127.0.0.1:339";U1,U2,KW,UE,U=B+"1",B+"2",dict(tenant_id="t1",principal_id="p1"),g.ue.URLError,g.ureq
 po,uu,cb,xj=mock.patch.object,lambda:uuid.uuid4().hex,g._classify_bridge_error,lambda c,j:c._execute_job(j)
 pg,ps=lambda *a,**k:po(g,*a,**k),lambda **k:po(g,"_send_with_retry",**k)
@@ -25,7 +25,7 @@ class T(unittest.TestCase):
     with ps(return_value=_R()),pg("_persist",side_effect=SystemExit),s.assertRaises(SystemExit):c._run_operation(c._claim_job(j))
    try:
     o=dict(extensionConnected=1);ov={U1:{**o,"port":1,"idleClients":0},U2:{**o,"port":2,"idleClients":2}};h=g.check_gemini_bridge_health
-    with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]):
+    with pg(DU,[U1,U2]):
      with pg("_http_json",side_effect=lambda *a,**k:ov[k["base_url"]]):assert h()[BU]==U2
      with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(b"{" if U1 in q.full_url else b'{"extensionConnected":1}')):assert h()[BU]==U2
     e1,e2,ev=th.Event(),th.Event(),[]
@@ -58,15 +58,15 @@ class T(unittest.TestCase):
      import sqlite3 as sq
      def _mk(m):x=mock.Mock();x.execute.side_effect=sq.OperationalError(m);return x
      assert not g.is_gemini_route(_mk("no such table: x"),cid)
-     row=dict(operation="session.send",conversation_id=cid,**KW,requested_account="auto",prompt_path=str(tp/"s.db"),arguments_json="{}")
+     row=dict(operation="session.send",conversation_id=cid,**KW,requested_account="auto",prompt_path=str(tp),arguments_json="{}")
      for m in ("database is locked","disk I/O error"):
       with po(cl3,"_connect",return_value=mock.MagicMock(__enter__=lambda *_,c=_mk(m):c)),po(cl3,"_run_session_send",side_effect=AssertionError),s.assertRaises(sq.OperationalError):cl3._run_operation(row)
    finally:cs[-1].stop()
  def _ou(s,cl,j,t=""):
   x=_j(cl,j);assert x[ST]=="failed" and x[OK] and x[ER]["code"]==OU and not x[ER][RT] and (not t or _st(cl,j,t)==OU)
- def test_errors_and_trigger(s):
+ def test_err_trg(s):
   import json,sqlite3 as sq
-  msg,msg2="timed out","not ready"
+  msg,msg2="t","n"
   for code,m,ec in (("BRIDGE_ACTION_TIMEOUT",msg,"TIMEOUT"),("UNKNOWN_FATAL",msg2,OU)):
    err=cb(code,m);assert err.code==ec and not err.retryable and f"[{code}]" in str(err) and f"[{SB}]" not in str(err)
    with pg("_http_json",side_effect=err) as mh,pg("_diag",return_value=""),s.assertRaises(E) as cm:g._send_with_retry(U1,{PR:"hi"})
@@ -86,13 +86,13 @@ class T(unittest.TestCase):
       for err in (cb("BRIDGE_ACTION_TIMEOUT",msg),cb("UNKNOWN_FATAL",msg2)):_ck(pg("_http_json",side_effect=err))
      _ck(po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)))
      with ps(return_value=_R()):cid=_rc(cl,"j_s","q")[CI]
-     js=_es(cl,cid,"follow")
+     js=_es(cl,cid,"f")
      with po(U,"urlopen",side_effect=lambda q,**k:io.BytesIO(bad)) as mu2:xj(cl,js)
      assert mu2.call_count==1 and not msl.called;s._ou(cl,js,SA)
      sb,ok=json.dumps({"ok":False,"errorCode":SB,"error":"nr"}).encode(),json.dumps({"ok":1,**_R("d")}).encode()
      with po(U,"urlopen",side_effect=[io.BytesIO(sb),io.BytesIO(ok)]) as m3:assert g._send_with_retry(U2,{PR:"r"})["reply"]=="d" and m3.call_count==2 and msl.call_count==1
      for ec in ("",None):
-      js2,errs=_es(cl,cid,"f502"),[]
+      js2,errs=_es(cl,cid,"5"),[]
       def _r502(q,**k):
        e=g.ue.HTTPError(q.full_url,502,"BG",{},io.BytesIO(json.dumps({"ok":False,"errorCode":ec,"error":msg}).encode()));errs.append(e);raise e
       try:
@@ -115,27 +115,25 @@ class T(unittest.TestCase):
   with tf.TemporaryDirectory() as td:
    tp=Path(td);cl=_cli(tp)
    try:
-    with _h(),ps(return_value=_R("ok")):
-     ik=uu();job=_ec(cl,"hello",ik);jid=job[JI];row=cl._claim_job(jid)
-     out=g.run_gemini_session_create(cl,row,tenant_id="t1",principal_id="p1",prompt_text="hello")
-     cid=out[CI]
-     jr=_j(cl,jid);assert _st(cl,jid,CR)=="FINALIZED" and jr[ST]=="succeeded" and jr["result"][CI]==cid
-     with s.assertRaises(E) as cm:g._persist(cl,None,"t2","p1",cid,"g2","u2",1,"a",U2,None,("p","r"))
+    with _h(),ps(return_value=_R("ok")),po(cl,"_persist_harvest_memory") as mhm:
+     ik=uu();jid=_ec(cl,"hi",ik)[JI];cid=g.run_gemini_session_create(cl,cl._claim_job(jid),**KW,prompt_text="hi")[CI];jr=_j(cl,jid);hr=mhm.call_args[0][0]
+     assert _st(cl,jid,CR)=="FINALIZED" and jr[ST]=="succeeded"==hr[ST] and jr["result"][CI]==cid==hr[CI] and mhm.call_count==1 and mhm.call_args[0][1]=="ok"
+     with s.assertRaises(E) as cm:g._persist(cl,None,"t2","p1",cid,"g","u",1,"a",U2,None,("p","r"))
      assert cm.exception.code=="PERMISSION_DENIED"
    finally:cl.stop()
-   with _h(),ps(side_effect=AssertionError("must not resubmit")):
+   with _h(),ps(side_effect=AssertionError):
     cl2=_cli(tp)
     try:
-     j2=_j(cl2,jid);rep=_ec(cl2,"hello",ik);assert j2[ST]=="succeeded" and j2["result"][CI]==cid and rep[JI]==jid and rep[ST]=="succeeded"
+     j2=_j(cl2,jid);rep=_ec(cl2,"hi",ik);assert j2[ST]=="succeeded" and j2["result"][CI]==cid and rep[JI]==jid and rep[ST]=="succeeded"
     finally:cl2.stop()
- def test_failover_lb(s):
+ def test_lb(s):
   import http.client as hc
   ok=b'{"extensionConnected":1}'
   for exc in (TimeoutError("r"),hc.RemoteDisconnected("c")):
-   with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]),po(U,"urlopen",side_effect=lambda q,e=exc,**k:(_ for _ in ()).throw(e) if U1 in q.full_url else io.BytesIO(ok)):hs=g.list_healthy_gemini_bridges()
+   with pg(DU,[U1,U2]),po(U,"urlopen",side_effect=lambda q,e=exc,**k:(_ for _ in ()).throw(e) if U1 in q.full_url else io.BytesIO(ok)):hs=g.list_healthy_gemini_bridges()
    assert len(hs)==1 and hs[0][BU]==U2
   b=lambda p,i,f=0,m=0:dict(extensionConnected=1,port=p,idleClients=i,inFlight=f,maxConcurrency=m)
   for x in ({"idleClients":2,"inFlight":"1","maxConcurrency":4},{"idleClients":True,"inFlight":"x","maxConcurrency":-1}):assert g._bkey(0,x)==(0,0.0,0,0)
-  with pg("DEFAULT_GEMINI_BRIDGE_URLS",[U1,U2]):
+  with pg(DU,[U1,U2]):
    for m,ex in (({U1:b(1,6,0,6),U2:b(2,3)},U1),({U1:b(1,5,1,6),U2:b(2,3)},U2),({U1:b(1,5,1,6),U2:b(2,2,1,3)},U1),({U1:b(1,0,0,6),U2:b(2,2,1,3)},U2),({U1:b(1,2,"1",4),U2:b(2,2,1,3)},U1)):
     with pg("_http_json",side_effect=lambda *a,m=m,**k:m[k["base_url"]]):assert g.check_gemini_bridge_health()[BU]==ex

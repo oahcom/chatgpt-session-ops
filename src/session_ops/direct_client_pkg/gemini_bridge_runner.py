@@ -130,7 +130,7 @@ def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0,out=None):
     pub={k:v for k,v in (out or {}).items() if k!="_harvest_reply"}
     if link is not None:pub["work_item_link"]=link
     if e(f"UPDATE {_J} SET status='succeeded',phase='completed',{_C}=COALESCE(?,{_C}),resolved_account='{_GM}',result_json=?,completed_at=? WHERE job_id=? AND status='running' AND active_attempt_id=?",(cid,json.dumps(pub),now,jid,aid)).rowcount!=1:raise SOE("CONFLICT",jid)
-    done=1
+    j=e(f"SELECT * FROM {_J} WHERE job_id=?",(jid,)).fetchone();done=1
  if done and j is not None and isinstance((out or {}).get("_harvest_reply"),str):
   try:cl._persist_harvest_memory(j,out["_harvest_reply"],captured_at=now)
   except Exception:_LOG.exception("gemini_harvest_memory_persist_error job_id=%s",jid)
