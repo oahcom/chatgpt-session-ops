@@ -90,5 +90,27 @@ class CgptFlowTests(unittest.TestCase):
                 self.assertEqual(store.update.call_args.kwargs["chatgpt_status"], "session_missing")
 
 
+    def test_persist_flow_result_hardens_dir_and_secret_file_permissions(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work_dir = os.path.join(tmpdir, "work")
+            os.makedirs(work_dir, mode=0o755)
+            os.chmod(work_dir, 0o755)
+            state_file = os.path.join(work_dir, "cgpt_11.json")
+            token_file = os.path.join(work_dir, "cgpt_11.token")
+            sess_file = os.path.join(work_dir, "cgpt_11.session.json")
+            for p in (state_file, token_file, sess_file):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("old")
+                os.chmod(p, 0o644)
+            with mock.patch.object(MOD, "WORK", work_dir):
+                ctx = mock.MagicMock()
+                pg = mock.MagicMock()
+                store = mock.MagicMock()
+                pg.evaluate.return_value = {"accessToken": "tok-sec", "account": {"id": "acc-11"}}
+                self.assertEqual(MOD._persist_flow_result(ctx, pg, store, 11, "s@proton.me", "pw"), 0)
+            self.assertEqual(os.stat(work_dir).st_mode & 0o777, 0o700)
+            for p in (state_file, token_file, sess_file):
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+
 if __name__ == "__main__":
     unittest.main()

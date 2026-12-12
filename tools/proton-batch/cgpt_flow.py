@@ -160,6 +160,13 @@ def _complete_password_and_profile(pg, chat_pw: str) -> None:
         dump(pg, "资料后")
 
 
+def _write_secret_file(path: str, content: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(path, 0o600)
+
+
 def _persist_flow_result(ctx, pg, store, account_id: int, email: str, chat_pw: str) -> int:
     sess = pg.evaluate("""async () => {
         const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
@@ -167,14 +174,15 @@ def _persist_flow_result(ctx, pg, store, account_id: int, email: str, chat_pw: s
     }""")
     token = (sess or {}).get("accessToken") or ""
 
-    os.makedirs(WORK, exist_ok=True)
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    os.chmod(WORK, 0o700)
     state_path = f"{WORK}/cgpt_{account_id}.json"
     ctx.storage_state(path=state_path)
+    if os.path.exists(state_path):
+        os.chmod(state_path, 0o600)
     if token:
-        with open(f"{WORK}/cgpt_{account_id}.token", "w", encoding="utf-8") as f:
-            f.write(token)
-        with open(f"{WORK}/cgpt_{account_id}.session.json", "w", encoding="utf-8") as f:
-            json.dump(sess, f, ensure_ascii=False, indent=1)
+        _write_secret_file(f"{WORK}/cgpt_{account_id}.token", token)
+        _write_secret_file(f"{WORK}/cgpt_{account_id}.session.json", json.dumps(sess, ensure_ascii=False, indent=1))
 
     store.update(account_id,
                  chatgpt_status="registered" if token else "session_missing",
