@@ -6,8 +6,34 @@ from .common import *  # noqa: F401,F403
 
 
 class JobExecutionMixin:
+    def _set_claim_deferred_reason(self, job_id: str, reason: str | None) -> None:
+        lock = getattr(self, "_claim_deferred_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._claim_deferred_lock = lock
+        with lock:
+            reasons = getattr(self, "_claim_deferred_reasons", None)
+            if reasons is None:
+                reasons = {}
+                self._claim_deferred_reasons = reasons
+            if reason is None:
+                reasons.pop(job_id, None)
+            else:
+                reasons[job_id] = reason
+
+    def _pop_claim_deferred_reason(self, job_id: str) -> str | None:
+        lock = getattr(self, "_claim_deferred_lock", None)
+        if lock is None:
+            return None
+        with lock:
+            reasons = getattr(self, "_claim_deferred_reasons", None)
+            if not isinstance(reasons, dict):
+                return None
+            return reasons.pop(job_id, None)
+
     def _claim_job(self, job_id):
         """Claim a job; WorkItem authority validation shares the claim transaction."""
+        self._set_claim_deferred_reason(job_id, None)
         prompt_to_cleanup = None
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -47,13 +73,14 @@ class JobExecutionMixin:
                 if queued["conversation_id"]:
                     blocking = conn.execute(
                         "SELECT job_id FROM chatgpt_jobs "
-                        "WHERE conversation_id=? AND operation='session.send' "
+                        "WHERE conversation_id=? AND operation IN ('session.send','work_item.submit.v1') "
                         "AND status='running' AND job_id!=? "
                         "ORDER BY started_at ASC, created_at ASC, job_id ASC LIMIT 1",
                         (queued["conversation_id"], job_id),
                     ).fetchone()
                     if blocking is not None:
                         conn.execute("COMMIT")
+                        self._set_claim_deferred_reason(job_id, "conv_busy")
                         logger.info(
                             "chatgpt_session_send_deferred_conv_busy job_id=%s conv_id=%s blocking_job_id=%s",
                             job_id, queued["conversation_id"], blocking["job_id"],
@@ -85,6 +112,22 @@ class JobExecutionMixin:
                     self._notify_events_dispatcher()
                     self._executor.submit(self._finalize_work_item_job, job_id)
                     return None
+                if queued["conversation_id"]:
+                    blocking = conn.execute(
+                        "SELECT job_id FROM chatgpt_jobs "
+                        "WHERE conversation_id=? AND operation IN ('session.send','work_item.submit.v1') "
+                        "AND status='running' AND job_id!=? "
+                        "ORDER BY started_at ASC, created_at ASC, job_id ASC LIMIT 1",
+                        (queued["conversation_id"], job_id),
+                    ).fetchone()
+                    if blocking is not None:
+                        conn.execute("COMMIT")
+                        self._set_claim_deferred_reason(job_id, "conv_busy")
+                        logger.info(
+                            "chatgpt_work_item_submit_deferred_conv_busy job_id=%s conv_id=%s blocking_job_id=%s",
+                            job_id, queued["conversation_id"], blocking["job_id"],
+                        )
+                        return None
                 try:
                     # This checks Attempt ↔ Job ↔ WorkItem ↔ owner ↔ session,
                     # plus the exact prompt bytes and digest, while the same
@@ -194,6 +237,7 @@ class JobExecutionMixin:
             active_workers.add(job_id)
         try:
             try:
+                self._set_claim_deferred_reason(job_id, None)
                 row = self._claim_job(job_id)
             except sqlite3.OperationalError as exc:
                 message = str(exc).lower()
@@ -217,9 +261,11 @@ class JobExecutionMixin:
                 raise
 
             if row is None:
+                deferred_reason = self._pop_claim_deferred_reason(job_id)
                 with active_lock:
                     active_workers.discard(job_id)
-                self._maybe_redispatch_deferred_session_send(job_id)
+                if deferred_reason == "conv_busy":
+                    self._maybe_redispatch_deferred_session_send(job_id)
                 return
         except BaseException:
             with active_lock:
@@ -278,11 +324,14 @@ class JobExecutionMixin:
                 # generic worker must never publish a second, non-atomic one.
                 with self._connect() as conn:
                     state = conn.execute(
-                        "SELECT status FROM chatgpt_jobs WHERE job_id=?",
+                        "SELECT status, conversation_id FROM chatgpt_jobs WHERE job_id=?",
                         (job_id,),
                     ).fetchone()
                 if state is None or state["status"] not in ("succeeded", "failed"):
                     raise SessionOpsError("FINALIZATION_PENDING", "WorkItem finalizer did not commit a terminal Job")
+                wake_conv_id = state["conversation_id"] or row["conversation_id"]
+                if wake_conv_id:
+                    self._dispatch_next_queued_session_send(wake_conv_id)
             elif isinstance(result, dict) and result.get("_harvest_pending"):
                 ack_conv_id = result["conversation_id"]
                 ack_account = result["account"]
@@ -476,6 +525,7 @@ class JobExecutionMixin:
 
     def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None, reconciliation_lease=None, reconciliation_attempts=None, reconciliation_error=None):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
+        dispatch_conv_id = None
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if reconciliation_lease is not None:
@@ -605,8 +655,10 @@ class JobExecutionMixin:
             conn.execute("COMMIT")
             if cur.rowcount == 1:
                 self._notify_job_waiters()
-                if job["operation"] == "session.send" and job["conversation_id"]:
-                    self._dispatch_next_queued_session_send(job["conversation_id"])
+                if job["operation"] in ("session.send", "work_item.submit.v1") and job["conversation_id"]:
+                    dispatch_conv_id = job["conversation_id"]
+        if dispatch_conv_id:
+            self._dispatch_next_queued_session_send(dispatch_conv_id)
 
     def _record_job_failure_with_busy_retry(
         self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None,

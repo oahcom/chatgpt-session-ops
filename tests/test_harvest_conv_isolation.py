@@ -116,6 +116,7 @@ class HarvestConvIsolationTests(unittest.TestCase):
         job_id: str,
         conv_id: str,
         status: str,
+        operation: str = "session.send",
         phase: str | None = None,
         account: str = "acct3",
         created_at: str | None = None,
@@ -137,7 +138,7 @@ class HarvestConvIsolationTests(unittest.TestCase):
                     job_id,
                     "t1",
                     "p1",
-                    "session.send",
+                    operation,
                     str(uuid.uuid4()),
                     status,
                     conv_id,
@@ -505,6 +506,7 @@ class HarvestConvIsolationTests(unittest.TestCase):
     def test_concurrent_session_sends_same_conv_serialize_end_to_end(self) -> None:
         client = self._make_client(enable_async_harvest=True, max_workers=2)
         client._harvest_initial_delay_seconds = 0.0
+        client._harvest_account_min_interval_seconds = 0.0
         conv_id = "6b1d1dbf-e140-43ee-bc33-58f51dfab98b"
         client._store_owner(conv_id, "t1", "p1", "acct3")
 
@@ -572,6 +574,7 @@ class HarvestConvIsolationTests(unittest.TestCase):
                 patch.object(client._cli, "send_prompt", side_effect=fake_send_prompt),
                 patch.object(client, "_active_accounts", return_value=["acct3"]),
                 patch.object(client, "_load_rotation_state", return_value={"unavailable": {}}),
+                patch.object(client, "_compute_harvest_backoff_seconds", return_value=0.05),
             ):
                 j1 = client.enqueue(
                     principal_id="p1",
@@ -603,6 +606,11 @@ class HarvestConvIsolationTests(unittest.TestCase):
 
                 # Release Job 1's harvest -> Job 1 completes -> Job 2 automatically wakes & runs!
                 job1_harvest_gate.set()
+                with client._db_lock, client._connect() as conn:
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET harvest_after=? WHERE job_id=?",
+                        (_now_iso(), j1["job_id"]),
+                    )
                 client._harvest_wakeup.set()
 
                 deadline = time.time() + 10.0
@@ -638,6 +646,164 @@ class HarvestConvIsolationTests(unittest.TestCase):
                         ("harvest_ready", "BOUND_REPLY_2"),
                     ],
                 )
+        finally:
+            client.stop()
+
+    def test_execute_job_non_conv_busy_deferral_does_not_redispatch_spin_loop(self) -> None:
+        client = self._make_client(enable_async_harvest=False)
+        conv_id = "c1111111-1111-4111-8111-111111111111"
+        try:
+            self._insert_job(
+                job_id="cgj_non_conv_busy_queued",
+                conv_id=conv_id,
+                status="queued",
+                phase=None,
+            )
+            with (
+                patch.object(client, "_claim_job", return_value=None),
+                patch.object(
+                    client, "_maybe_redispatch_deferred_session_send"
+                ) as mock_redispatch,
+            ):
+                client._execute_job("cgj_non_conv_busy_queued")
+            mock_redispatch.assert_not_called()
+        finally:
+            client.stop()
+
+    def test_dispatch_next_queued_session_send_respects_submitting_account_guard(self) -> None:
+        client = self._make_client(enable_async_harvest=False)
+        conv_free = "c2222222-2222-4222-8222-222222222222"
+        conv_other = "c3333333-3333-4333-8333-333333333333"
+        try:
+            client._store_owner(conv_free, "t1", "p1", "acct3")
+            client._store_owner(conv_other, "t1", "p1", "acct3")
+            self._insert_job(
+                job_id="cgj_acct_submitting",
+                conv_id=conv_other,
+                status="running",
+                phase="submitting",
+                account="acct3",
+            )
+            self._insert_job(
+                job_id="cgj_waiting_same_acct",
+                conv_id=conv_free,
+                status="queued",
+                phase=None,
+            )
+            with patch.object(client, "_dispatch_queued_work_item_job", return_value=True) as mock_disp:
+                count = client._dispatch_next_queued_session_send(conv_free)
+            self.assertEqual(count, 0)
+            mock_disp.assert_not_called()
+        finally:
+            client.stop()
+
+    def test_record_job_failure_releases_db_lock_before_dispatch_next(self) -> None:
+        client = self._make_client(enable_async_harvest=False)
+        conv_id = "c4444444-4444-4444-8444-444444444444"
+        try:
+            self._insert_job(
+                job_id="cgj_failing_send",
+                conv_id=conv_id,
+                status="running",
+                phase="submitting",
+                account="acct3",
+            )
+            lock_held_during_dispatch: list[bool] = []
+
+            def fake_dispatch(cid: str) -> int:
+                # Probe from a second thread whether _db_lock is still held.
+                acquired = []
+
+                def probe() -> None:
+                    got = client._db_lock.acquire(blocking=False)
+                    acquired.append(got)
+                    if got:
+                        client._db_lock.release()
+
+                t = threading.Thread(target=probe)
+                t.start()
+                t.join(timeout=2.0)
+                lock_held_during_dispatch.append(not acquired[0])
+                return 0
+
+            with patch.object(client, "_dispatch_next_queued_session_send", side_effect=fake_dispatch):
+                client._record_job_failure("cgj_failing_send", "UPSTREAM_ERROR", unknown=False)
+            self.assertEqual(lock_held_during_dispatch, [False])
+        finally:
+            client.stop()
+
+    def test_work_item_submit_blocks_session_send_and_wakes_on_failure(self) -> None:
+        client = self._make_client(enable_async_harvest=False)
+        conv_id = "c5555555-5555-4555-8555-555555555555"
+        try:
+            self._insert_job(
+                job_id="cgj_wi_running",
+                conv_id=conv_id,
+                operation="work_item.submit.v1",
+                status="running",
+                phase="harvesting",
+                account="acct3",
+            )
+            self._insert_job(
+                job_id="cgj_send_behind_wi",
+                conv_id=conv_id,
+                operation="session.send",
+                status="queued",
+                phase=None,
+            )
+            self.assertIsNone(client._claim_job("cgj_send_behind_wi"))
+            with patch.object(client, "_dispatch_next_queued_session_send", return_value=1) as mock_wake:
+                client._terminate_harvest_timeout(
+                    self._get_job("cgj_wi_running"), attempts=5, elapsed_seconds=1801.0
+                )
+            mock_wake.assert_called_once_with(conv_id)
+            claimed = client._claim_job("cgj_send_behind_wi")
+            self.assertIsNotNone(claimed)
+            self.assertEqual(claimed["job_id"], "cgj_send_behind_wi")
+        finally:
+            client.stop()
+
+    def test_extract_reply_prefers_current_node_accepts_end_turn_none_and_logs_missing_user(self) -> None:
+        client = self._make_client(enable_async_harvest=False)
+        try:
+            uid = str(uuid.uuid4())
+            k_u, v_u = _make_node(uid, parent=None, role="user", text="Prompt", create_time=100.0)
+            k_a_active, v_a_active = _make_node(
+                "asst_active", parent=uid, role="assistant", text="ACTIVE_BRANCH_REPLY", create_time=101.0
+            )
+            v_a_active["message"]["end_turn"] = None
+            k_a_stale, v_a_stale = _make_node(
+                "asst_stale", parent=uid, role="assistant", text="OFF_BRANCH_NEWER_REPLY", create_time=200.0
+            )
+            raw = json.dumps({
+                "current_node": k_a_active,
+                "mapping": {k_u: v_u, k_a_active: v_a_active, k_a_stale: v_a_stale},
+            })
+            match, complete = client._extract_completed_assistant_reply_for_user_message(raw, uid)
+            self.assertTrue(complete)
+            self.assertIsNotNone(match)
+            self.assertEqual(match[1], "ACTIVE_BRANCH_REPLY")
+
+            # Explicit end_turn=False must still be rejected.
+            v_a_active["message"]["end_turn"] = False
+            raw_false = json.dumps({
+                "current_node": k_a_active,
+                "mapping": {k_u: v_u, k_a_active: v_a_active},
+            })
+            match_false, _ = client._extract_completed_assistant_reply_for_user_message(
+                raw_false, uid, require_complete=False
+            )
+            self.assertIsNone(match_false)
+
+            # Missing user_message_id emits structured warning log.
+            with self.assertLogs("src.session_ops.chatgpt_direct_client", level="WARNING") as logs:
+                missing_match, _ = client._extract_completed_assistant_reply_for_user_message(
+                    raw, str(uuid.uuid4()), require_complete=False
+                )
+            self.assertIsNone(missing_match)
+            self.assertTrue(
+                any("chatgpt_harvest_user_node_missing" in entry for entry in logs.output)
+            )
         finally:
             client.stop()
 

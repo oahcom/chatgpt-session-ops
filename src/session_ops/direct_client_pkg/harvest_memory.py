@@ -303,7 +303,22 @@ class HarvestMemoryMixin:
                     user_node_key = node_key
                     break
         if user_node_key is None:
+            logger.warning(
+                "chatgpt_harvest_user_node_missing user_message_id=%s mapping_nodes=%d complete=%s",
+                user_message_id,
+                len(mapping),
+                bool(complete),
+            )
             return None, bool(complete)
+
+        active_chain: set[str] = set()
+        cur_node = data.get("current_node")
+        while isinstance(cur_node, str) and cur_node and cur_node not in active_chain:
+            node_obj = mapping.get(cur_node)
+            if not isinstance(node_obj, dict):
+                break
+            active_chain.add(cur_node)
+            cur_node = node_obj.get("parent")
 
         def _descends_from_user_turn(start_key: str, start_node: dict[str, Any]) -> bool:
             parent_id = start_node.get("parent")
@@ -328,6 +343,7 @@ class HarvestMemoryMixin:
             return False
 
         matched: list[tuple[float, str]] = []
+        active_matched: list[tuple[float, str]] = []
         for node_key, node in mapping.items():
             if not isinstance(node, dict):
                 continue
@@ -339,7 +355,7 @@ class HarvestMemoryMixin:
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
                 continue
-            if "end_turn" in msg and msg.get("end_turn") is not True:
+            if msg.get("end_turn") is False:
                 continue
             recipient = msg.get("recipient")
             if recipient is not None and recipient != "all":
@@ -365,11 +381,15 @@ class HarvestMemoryMixin:
             if not text or not _descends_from_user_turn(node_key, node):
                 continue
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
-            matched.append((ctime, text))
-        if not matched:
+            entry = (ctime, text)
+            matched.append(entry)
+            if active_chain and node_key in active_chain:
+                active_matched.append(entry)
+        candidates = active_matched if active_matched else matched
+        if not candidates:
             return None, bool(complete)
-        matched.sort(key=lambda item: item[0])
-        return matched[-1], bool(complete)
+        candidates.sort(key=lambda item: item[0])
+        return candidates[-1], bool(complete)
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
@@ -388,6 +408,8 @@ class HarvestMemoryMixin:
                     attempt_id=row["active_attempt_id"],
                 )
                 self._notify_events_dispatcher()
+                if conversation_id:
+                    self._dispatch_next_queued_session_send(conversation_id)
             else:
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
@@ -774,6 +796,8 @@ class HarvestMemoryMixin:
                 attempt_id=row["active_attempt_id"],
             )
             self._notify_events_dispatcher()
+            if conversation_id:
+                self._dispatch_next_queued_session_send(conversation_id)
         else:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
