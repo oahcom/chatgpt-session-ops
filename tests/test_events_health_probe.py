@@ -939,6 +939,27 @@ class MCPEventsFaultDrillIntegrationTests(unittest.TestCase):
         )
         return store, db_path
 
+    def test_load_snapshot_from_file_and_degraded_unknown_reason_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bad_list = os.path.join(directory, "list.json")
+            with open(bad_list, "w", encoding="utf-8") as handle:
+                handle.write("[1, 2, 3]")
+            self.assertEqual(
+                probe._load_snapshot_from_file(bad_list),
+                {"error_category": "InvalidPayload"},
+            )
+            missing = os.path.join(directory, "missing.json")
+            self.assertEqual(
+                probe._load_snapshot_from_file(missing),
+                {"error_category": "FileNotFoundError"},
+            )
+
+        alerts = []
+        probe._check_degraded_reasons(
+            alerts, {"status": "degraded", "reasons": ["unmapped_reason"]}
+        )
+        self.assertEqual(probe.alert_ids(alerts), {"server_degraded"})
+
 
 if __name__ == "__main__":
     unittest.main()

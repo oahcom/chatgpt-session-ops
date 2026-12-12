@@ -363,37 +363,20 @@ def probe_readyz_url(
     return payload, status
 
 
-def evaluate_readyz_snapshot(
-    snapshot: dict[str, Any],
-    *,
-    now: float | None = None,
-    thresholds: AlertThresholds | None = None,
-    require_events_enabled: bool = False,
-    http_status: int | None = 200,
-) -> dict[str, Any]:
-    """Evaluate all rules and return a bounded, secret-free report."""
-    thresholds = thresholds or AlertThresholds()
-    _validate_thresholds(thresholds)
-    now = time.time() if now is None else now
-    alerts: list[dict[str, str]] = []
+_DEGRADED_REASON_RULE_MAP = {
+    "dispatcher_stopped": "dispatcher_stopped",
+    "dispatcher_errors": "consecutive_errors",
+    "dispatcher_stale": "dispatcher_stale",
+    "dispatcher_not_progressing": "dispatcher_not_progressing",
+    "old_pending_deliveries": "pending_age_critical",
+    "retry_exhausted": "retry_exhausted",
+}
 
-    if not isinstance(snapshot, dict):
-        snapshot = {"error_category": "InvalidPayload"}
 
-    error_category = snapshot.get("error_category")
-    if error_category is not None:
-        alerts.append(_alert(
-            "probe_error", "critical", "Unable to obtain a valid readiness snapshot"
-        ))
-        safe_error = _category(error_category) or "other"
-        return _report(alerts, {}, http_status, safe_error)
-
-    events = snapshot.get("events")
-    if not isinstance(events, dict):
-        events = {}
-
-    summary = _summary(events)
-
+def _check_http_status(
+    alerts: list[dict[str, str]],
+    http_status: int | None,
+) -> None:
     if http_status is not None and http_status != 200:
         if http_status == 503:
             alerts.append(_alert(
@@ -404,44 +387,14 @@ def evaluate_readyz_snapshot(
                 "probe_error", "critical", "Unexpected readiness HTTP status"
             ))
 
-    if events.get("snapshot") == "unavailable":
-        alerts.append(_alert(
-            "snapshot_unavailable", "critical",
-            "The server could not produce an Events health snapshot",
-        ))
-        return _report(alerts, summary, http_status)
 
-    if events.get("enabled") is False:
-        if require_events_enabled:
-            alerts.append(_alert(
-                "events_disabled_required", "critical",
-                "Events are disabled but were explicitly required",
-            ))
-        if snapshot.get("status") == "degraded":
-            alerts.append(_alert(
-                "server_degraded", "critical",
-                "The server reports degraded readiness",
-            ))
-        return _report(alerts, summary, http_status)
-
-    if events.get("enabled") is not True:
-        alerts.append(_alert(
-            "probe_error", "critical", "Readiness payload has no valid Events state"
-        ))
-        return _report(alerts, summary, http_status)
-
-    if not _required_events_metrics_valid(events):
-        alerts.append(_alert(
-            "probe_error", "critical",
-            "Readiness payload contains missing or invalid Events metrics",
-        ))
-        return _report(alerts, summary, http_status)
-
-    dispatcher = summary["dispatcher"]
-    outbox = summary["outbox"]
-    callbacks = summary["callbacks"]
-    storage = summary["storage"]
-
+def _check_dispatcher_and_outbox_rules(
+    alerts: list[dict[str, str]],
+    dispatcher: dict[str, Any],
+    outbox: dict[str, Any],
+    now: float,
+    thresholds: AlertThresholds,
+) -> None:
     if dispatcher["running"] is False:
         alerts.append(_alert(
             "dispatcher_stopped", "critical", "Events dispatcher is not running"
@@ -470,7 +423,6 @@ def evaluate_readyz_snapshot(
         "consecutive_errors", "consecutive_errors",
         "Dispatcher has consecutive processing errors",
     )
-
     _threshold_rule(
         alerts, outbox["oldest_pending_age_seconds"],
         thresholds.warn_pending_age_seconds,
@@ -492,7 +444,23 @@ def evaluate_readyz_snapshot(
         "retry_exhausted", "retry_exhausted",
         "One or more deliveries exhausted their retry budget",
     )
+    if (
+        outbox["events_without_subscribers"]
+        >= thresholds.warn_events_without_subscribers
+        > 0
+    ):
+        alerts.append(_alert(
+            "events_without_subscribers", "warning",
+            "Events were created without matching subscribers",
+        ))
 
+
+def _check_callback_and_storage_rules(
+    alerts: list[dict[str, str]],
+    callbacks: dict[str, Any],
+    storage: dict[str, Any],
+    thresholds: AlertThresholds,
+) -> None:
     for field, warn, crit, prefix, description in (
         ("callback_status_5xx", thresholds.warn_callback_5xx,
          thresholds.crit_callback_5xx, "callback_5xx",
@@ -529,15 +497,6 @@ def evaluate_readyz_snapshot(
         "sqlite_busy_warning", "sqlite_busy_critical",
         "SQLite busy/locking errors exceed configured thresholds",
     )
-    if (
-        outbox["events_without_subscribers"]
-        >= thresholds.warn_events_without_subscribers
-        > 0
-    ):
-        alerts.append(_alert(
-            "events_without_subscribers", "warning",
-            "Events were created without matching subscribers",
-        ))
     _threshold_rule(
         alerts, storage["wal_bytes"],
         thresholds.warn_wal_bytes,
@@ -546,33 +505,99 @@ def evaluate_readyz_snapshot(
         "SQLite WAL size exceeds configured thresholds",
     )
 
+
+def _check_degraded_reasons(
+    alerts: list[dict[str, str]],
+    snapshot: dict[str, Any],
+) -> None:
+    if snapshot.get("status") != "degraded":
+        return
     reasons = snapshot.get("reasons")
-    if snapshot.get("status") == "degraded":
-        known = {
-            "dispatcher_stopped", "dispatcher_errors", "dispatcher_stale",
-            "dispatcher_not_progressing", "old_pending_deliveries",
-            "retry_exhausted",
-        }
-        mapped = {
-            "dispatcher_stopped": "dispatcher_stopped",
-            "dispatcher_errors": "consecutive_errors",
-            "dispatcher_stale": "dispatcher_stale",
-            "dispatcher_not_progressing": "dispatcher_not_progressing",
-            "old_pending_deliveries": "pending_age_critical",
-            "retry_exhausted": "retry_exhausted",
-        }
-        for reason in reasons if isinstance(reasons, list) else []:
-            if reason in known and mapped[reason] not in alert_ids(alerts):
-                rule_id = mapped[reason]
-                alerts.append(_alert(
-                    rule_id, "critical",
-                    "Server readiness reports a degraded Events condition",
-                ))
-        if not any(a["severity"] == "critical" for a in alerts):
+    for reason in reasons if isinstance(reasons, list) else []:
+        rule_id = _DEGRADED_REASON_RULE_MAP.get(reason)
+        if rule_id and rule_id not in alert_ids(alerts):
+            alerts.append(_alert(
+                rule_id, "critical",
+                "Server readiness reports a degraded Events condition",
+            ))
+    if not any(a["severity"] == "critical" for a in alerts):
+        alerts.append(_alert(
+            "server_degraded", "critical",
+            "Server reports degraded readiness",
+        ))
+
+
+def evaluate_readyz_snapshot(
+    snapshot: dict[str, Any],
+    *,
+    now: float | None = None,
+    thresholds: AlertThresholds | None = None,
+    require_events_enabled: bool = False,
+    http_status: int | None = 200,
+) -> dict[str, Any]:
+    """Evaluate all rules and return a bounded, secret-free report."""
+    thresholds = thresholds or AlertThresholds()
+    _validate_thresholds(thresholds)
+    now = time.time() if now is None else now
+    alerts: list[dict[str, str]] = []
+
+    if not isinstance(snapshot, dict):
+        snapshot = {"error_category": "InvalidPayload"}
+
+    error_category = snapshot.get("error_category")
+    if error_category is not None:
+        alerts.append(_alert(
+            "probe_error", "critical", "Unable to obtain a valid readiness snapshot"
+        ))
+        safe_error = _category(error_category) or "other"
+        return _report(alerts, {}, http_status, safe_error)
+
+    events = snapshot.get("events")
+    if not isinstance(events, dict):
+        events = {}
+    summary = _summary(events)
+    _check_http_status(alerts, http_status)
+
+    if events.get("snapshot") == "unavailable":
+        alerts.append(_alert(
+            "snapshot_unavailable", "critical",
+            "The server could not produce an Events health snapshot",
+        ))
+        return _report(alerts, summary, http_status)
+
+    if events.get("enabled") is False:
+        if require_events_enabled:
+            alerts.append(_alert(
+                "events_disabled_required", "critical",
+                "Events are disabled but were explicitly required",
+            ))
+        if snapshot.get("status") == "degraded":
             alerts.append(_alert(
                 "server_degraded", "critical",
-                "Server reports degraded readiness",
+                "The server reports degraded readiness",
             ))
+        return _report(alerts, summary, http_status)
+
+    if events.get("enabled") is not True:
+        alerts.append(_alert(
+            "probe_error", "critical", "Readiness payload has no valid Events state"
+        ))
+        return _report(alerts, summary, http_status)
+
+    if not _required_events_metrics_valid(events):
+        alerts.append(_alert(
+            "probe_error", "critical",
+            "Readiness payload contains missing or invalid Events metrics",
+        ))
+        return _report(alerts, summary, http_status)
+
+    _check_dispatcher_and_outbox_rules(
+        alerts, summary["dispatcher"], summary["outbox"], now, thresholds,
+    )
+    _check_callback_and_storage_rules(
+        alerts, summary["callbacks"], summary["storage"], thresholds,
+    )
+    _check_degraded_reasons(alerts, snapshot)
 
     return _report(alerts, summary, http_status)
 
@@ -673,6 +698,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return args
 
 
+def _load_snapshot_from_file(snapshot_file: str) -> dict[str, Any]:
+    try:
+        if snapshot_file == "-":
+            raw = sys.stdin.read()
+        else:
+            with open(snapshot_file, "r", encoding="utf-8") as handle:
+                raw = handle.read()
+        snapshot = json.loads(raw)
+        if not isinstance(snapshot, dict):
+            return {"error_category": "InvalidPayload"}
+        return snapshot
+    except Exception as exc:
+        return {"error_category": type(exc).__name__}
+
+
 def main(argv: list[str] | None = None) -> int:
     try:
         args = _parse_args(argv)
@@ -689,19 +729,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.snapshot_file is not None:
-        try:
-            if args.snapshot_file == "-":
-                raw = sys.stdin.read()
-            else:
-                with open(args.snapshot_file, "r", encoding="utf-8") as handle:
-                    raw = handle.read()
-            snapshot = json.loads(raw)
-            if not isinstance(snapshot, dict):
-                snapshot = {"error_category": "InvalidPayload"}
-            http_status = None
-        except Exception as exc:
-            snapshot = {"error_category": type(exc).__name__}
-            http_status = None
+        snapshot = _load_snapshot_from_file(args.snapshot_file)
+        http_status = None
     else:
         snapshot, http_status = probe_readyz_url(args.url, args.timeout)
 
