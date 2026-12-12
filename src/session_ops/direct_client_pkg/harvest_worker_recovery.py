@@ -406,6 +406,7 @@ class HarvestWorkerRecoveryMixin:
                 self._sweep_stuck_submitting_jobs()
                 self._record_worker_heartbeat()
                 self._probe_and_recover_auth_unavailable_accounts()
+                self._recover_expired_cooldown_quarantines()
                 self._process_snapshot_refresh_requests()
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:

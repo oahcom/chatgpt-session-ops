@@ -75,6 +75,111 @@ class AccountHealthRotationMixin:
                 flush=True,
             )
 
+    def _has_active_emergency_quarantine(
+        self, account: str, *, now: float | None = None
+    ) -> bool:
+        now_epoch = time.time() if now is None else now
+        deadlines = getattr(self, "_emergency_quarantine_deadlines", None)
+        if isinstance(deadlines, dict) and account in deadlines:
+            try:
+                return float(deadlines[account]) > now_epoch
+            except (TypeError, ValueError, OverflowError):
+                return True
+        return account in getattr(self, "_emergency_unavailable_accounts", set())
+
+    def _recover_expired_cooldown_quarantines(
+        self,
+        *,
+        rotation: dict[str, Any] | None = None,
+        refresh_emergency: bool = True,
+    ) -> list[str]:
+        """Auto-recover accounts stuck in cooldown_persistence_failed once expired."""
+        if getattr(self, "_closed", False) or getattr(
+            self, "_quarantine_storage_failed", False
+        ):
+            return []
+        try:
+            with self._connect() as conn:
+                pending = conn.execute(
+                    "SELECT 1 FROM chatgpt_account_health "
+                    "WHERE state='cooldown_persistence_failed' LIMIT 1"
+                ).fetchone()
+        except Exception:
+            return []
+        if pending is None:
+            return []
+        if refresh_emergency and hasattr(self, "_emergency_quarantine_path"):
+            try:
+                self._refresh_emergency_quarantine()
+            except Exception:
+                return []
+        if rotation is None:
+            try:
+                rotation = self._load_rotation_state()
+            except Exception:
+                return []
+        env_disabled_fn = getattr(self._cli, "_env_disabled_accounts", None)
+        env_disabled = (
+            set(env_disabled_fn()) if callable(env_disabled_fn) else set()
+        )
+        operator_disabled = (
+            set(rotation.get("operator_disabled", [])) | env_disabled
+        )
+        now_epoch = time.time()
+        now_ts = _now()
+        recovered: list[str] = []
+        try:
+            with self._db_lock, self._connect() as conn:
+                rows = conn.execute(
+                    """SELECT account
+                       FROM chatgpt_account_health
+                       WHERE state='cooldown_persistence_failed'
+                       ORDER BY account"""
+                ).fetchall()
+                for row in rows:
+                    account = row["account"]
+                    if (
+                        not account
+                        or account in operator_disabled
+                        or self._has_active_emergency_quarantine(
+                            account, now=now_epoch
+                        )
+                        or self._cli.is_unavailable(rotation, account)
+                    ):
+                        continue
+                    cd_row = conn.execute(
+                        """SELECT cooldown_until
+                           FROM chatgpt_account_cooldowns
+                           WHERE account=?""",
+                        (account,),
+                    ).fetchone()
+                    if cd_row is not None and cd_row["cooldown_until"]:
+                        parsed = self._parse_iso_utc(cd_row["cooldown_until"])
+                        if parsed is None or parsed.timestamp() > now_epoch:
+                            continue
+                    cur = conn.execute(
+                        """UPDATE chatgpt_account_health
+                           SET state='active',
+                               reason='auto-recovered after cooldown quarantine expired',
+                               updated_at=?
+                           WHERE account=? AND state='cooldown_persistence_failed'""",
+                        (now_ts, account),
+                    )
+                    if cur.rowcount == 1:
+                        recovered.append(account)
+        except Exception:
+            logger.warning(
+                "chatgpt_account_cooldown_quarantine_recovery_failed",
+                exc_info=True,
+            )
+            return []
+        for account in recovered:
+            logger.info(
+                "chatgpt_account_cooldown_quarantine_recovered",
+                extra={"account": account},
+            )
+        return recovered
+
     def _cooldown_bound_account_after_429(
         self, account: str, *, cooldown_seconds=None
     ) -> bool:
@@ -179,6 +284,22 @@ class AccountHealthRotationMixin:
                                WHERE account=?""",
                             (now_ts, account),
                         )
+                    if not self._has_active_emergency_quarantine(account):
+                        conn.execute(
+                            """UPDATE chatgpt_account_health
+                               SET state='active',
+                                   reason='auto-recovered after cooldown persistence succeeded',
+                                   updated_at=?
+                               WHERE account=?
+                                 AND state='cooldown_persistence_failed'
+                                 AND NOT EXISTS (
+                                     SELECT 1 FROM chatgpt_account_cooldowns
+                                     WHERE account=?
+                                       AND NULLIF(cooldown_until, '') IS NOT NULL
+                                       AND NULLIF(cooldown_until, '') > ?
+                                 )""",
+                            (now_ts, account, account, now_ts),
+                        )
                     return
                 conn.execute(
                     """INSERT INTO chatgpt_account_cooldowns(
@@ -195,6 +316,16 @@ class AccountHealthRotationMixin:
                            updated_at = excluded.updated_at""",
                     (account, cooldown_ts, now_ts),
                 )
+                if not self._has_active_emergency_quarantine(account):
+                    conn.execute(
+                        """UPDATE chatgpt_account_health
+                           SET state='active',
+                               reason='auto-recovered after cooldown persistence succeeded',
+                               updated_at=?
+                           WHERE account=?
+                             AND state='cooldown_persistence_failed'""",
+                        (now_ts, account),
+                    )
         except Exception:
             logger.warning(
                 "chatgpt_account_cooldown_persist_failed account=%s",
@@ -351,6 +482,14 @@ class AccountHealthRotationMixin:
             )
         if hasattr(self, "_emergency_quarantine_path"):
             self._refresh_emergency_quarantine()
+        if any(
+            state == "cooldown_persistence_failed"
+            for state in health.values()
+        ):
+            for recovered_account in self._recover_expired_cooldown_quarantines(
+                rotation=rotation, refresh_emergency=False
+            ):
+                health[recovered_account] = "active"
         emergency_unavailable = set(
             getattr(self, "_emergency_unavailable_accounts", set())
         )
