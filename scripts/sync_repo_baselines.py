@@ -14,8 +14,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     from scripts.baseline_prefix import (
@@ -149,6 +150,24 @@ def _is_retryable_fetch_error(exc: BaseException) -> bool:
     return isinstance(exc, (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError))
 
 
+def _close_http_error(exc: BaseException) -> None:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
+def _fetch_once_validated_bytes(active_opener: urllib.request.OpenerDirector, req: urllib.request.Request, *, timeout: int, max_bytes: int) -> bytes:
+    with active_opener.open(req, timeout=timeout) as resp:
+        geturl = getattr(resp, "geturl", None)
+        final_url = geturl() if callable(geturl) else None
+        if not isinstance(final_url, str):
+            raise ValueError("response missing final URL")
+        _validate_raw_url(final_url)
+        return resp.read(max_bytes + 1)
+
+
 def _fetch_validated_text(
     url: str,
     *,
@@ -170,22 +189,12 @@ def _fetch_validated_text(
     for attempt in range(attempts):
         req = urllib.request.Request(url, headers=headers)
         try:
-            with active_opener.open(req, timeout=timeout) as resp:
-                geturl = getattr(resp, "geturl", None)
-                final_url = geturl() if callable(geturl) else None
-                if not isinstance(final_url, str):
-                    raise ValueError("response missing final URL")
-                _validate_raw_url(final_url)
-                raw = resp.read(max_bytes + 1)
+            raw = _fetch_once_validated_bytes(active_opener, req, timeout=timeout, max_bytes=max_bytes)
             break
         except Exception as exc:
             if attempt + 1 >= attempts or not _is_retryable_fetch_error(exc):
                 raise
-            if isinstance(exc, urllib.error.HTTPError):
-                try:
-                    exc.close()
-                except Exception:
-                    pass
+            _close_http_error(exc)
             delay = max(0.0, float(retry_backoff_seconds)) * (attempt + 1)
             if delay > 0:
                 sleep_fn(delay)
@@ -206,6 +215,28 @@ def _normalize_dir_path(path: str) -> str:
     return stripped if stripped else "/"
 
 
+def _open_dir_component_strict(cur_fd: int, seg: str, dir_flags: int, *, dir_path: str) -> int:
+    try:
+        return os.open(seg, dir_flags, dir_fd=cur_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
+        raise
+
+
+def _open_or_create_dir_component(cur_fd: int, seg: str, dir_flags: int, *, create: bool, dir_path: str) -> int:
+    try:
+        return _open_dir_component_strict(cur_fd, seg, dir_flags, dir_path=dir_path)
+    except FileNotFoundError:
+        if not create:
+            raise
+    try:
+        os.mkdir(seg, 0o750, dir_fd=cur_fd)
+    except FileExistsError:
+        pass
+    return _open_dir_component_strict(cur_fd, seg, dir_flags, dir_path=dir_path)
+
+
 def _open_pinned_dir_fd(dir_path: str, *, create: bool = True) -> int:
     """Traverse from '/' with open-first per-component O_DIRECTORY|O_NOFOLLOW (safe under ProtectSystem=strict)."""
     norm_dir = os.path.abspath(_normalize_dir_path(dir_path))
@@ -214,25 +245,7 @@ def _open_pinned_dir_fd(dir_path: str, *, create: bool = True) -> int:
     cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     try:
         for seg in parts:
-            try:
-                next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-            except FileNotFoundError:
-                if not create:
-                    raise
-                try:
-                    os.mkdir(seg, 0o750, dir_fd=cur_fd)
-                except FileExistsError:
-                    pass
-                try:
-                    next_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
-                except OSError as exc:
-                    if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                        raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
-                    raise
-            except OSError as exc:
-                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                    raise ValueError(f"symlink or non-directory rejected in path: {dir_path}") from exc
-                raise
+            next_fd = _open_or_create_dir_component(cur_fd, seg, dir_flags, create=create, dir_path=dir_path)
             old_fd = cur_fd
             cur_fd = next_fd
             os.close(old_fd)
@@ -391,6 +404,184 @@ def _load_config(config_path: str) -> Dict[str, Any]:
     raise ValueError("config must be a JSON list or object containing 'repositories' (or 'repos') list")
 
 
+@dataclass
+class _SyncContext:
+    output_dir: str
+    token: Optional[str]
+    timeout: int
+    succeeded: List[str] = field(default_factory=list)
+    failed: List[str] = field(default_factory=list)
+    skipped: List[str] = field(default_factory=list)
+    repo_statuses: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def record_failure(self, failed_key: str, *, status_key: Optional[str] = None, http_status: Optional[int] = None) -> None:
+        self.failed.append(failed_key)
+        self.repo_statuses[status_key or failed_key] = {
+            "status": "failed",
+            "http_status": http_status,
+            "bytes": 0,
+        }
+
+    def unique_status_key(self, label: str, idx: int) -> str:
+        return f"{label}:duplicate[{idx}]" if label in self.repo_statuses else label
+
+
+def _parse_repo_flags(idx: int, entry: Dict[str, Any], label: str, ctx: _SyncContext) -> Optional[bool]:
+    enabled = entry.get("enabled", True)
+    if enabled is False:
+        if label in ctx.repo_statuses:
+            _warn(f"duplicate repository entry in config (disabled): {label}", token=ctx.token)
+            ctx.record_failure(f"{label}:duplicate[{idx}]")
+            return None
+        _info(f"skipping disabled repository {label}", token=ctx.token)
+        ctx.skipped.append(label)
+        ctx.repo_statuses[label] = {"status": "disabled", "http_status": None, "bytes": 0}
+        return None
+    if not isinstance(enabled, bool):
+        _warn(f"invalid enabled flag for {label}: expected boolean", token=ctx.token)
+        ctx.record_failure(ctx.unique_status_key(label, idx))
+        return None
+    optional = entry.get("optional", False)
+    if not isinstance(optional, bool):
+        _warn(f"invalid optional flag for {label}: expected boolean", token=ctx.token)
+        ctx.record_failure(ctx.unique_status_key(label, idx))
+        return None
+    return optional
+
+
+def _parse_repo_entry(idx: int, entry: Any, ctx: _SyncContext) -> Optional[Tuple[str, str, str, str, str, bool]]:
+    if not isinstance(entry, dict):
+        label = f"entry[{idx}]"
+        _warn(f"skipping non-object config entry {label}", token=ctx.token)
+        ctx.record_failure(label)
+        return None
+
+    raw_repo = entry.get("repository") if entry.get("repository") is not None else entry.get("repo")
+    label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
+    optional = _parse_repo_flags(idx, entry, label, ctx)
+    if optional is None:
+        return None
+
+    parsed = validate_repository_name(raw_repo)
+    if parsed is None:
+        _warn(f"invalid repository name in config: {label!r}", token=ctx.token)
+        ctx.record_failure(ctx.unique_status_key(label, idx))
+        return None
+    owner, repo = parsed
+    repo_full = f"{owner}/{repo}"
+    if repo_full in ctx.repo_statuses:
+        _warn(f"duplicate repository entry in config: {repo_full}", token=ctx.token)
+        ctx.record_failure(f"{repo_full}:duplicate[{idx}]")
+        return None
+
+    branch = _validate_ref_or_path(entry.get("branch", DEFAULT_BRANCH))
+    repo_path = _validate_ref_or_path(entry.get("path", DEFAULT_REPO_PATH))
+    if branch is None or repo_path is None:
+        _warn(f"invalid branch or path for {repo_full}", token=ctx.token)
+        ctx.record_failure(repo_full)
+        return None
+    return owner, repo, repo_full, branch, repo_path, optional
+
+
+def _sync_primary_baseline(owner: str, repo: str, repo_full: str, branch: str, repo_path: str, optional: bool, ctx: _SyncContext) -> bool:
+    try:
+        url = _build_raw_url(owner, repo, branch, repo_path)
+        text = _fetch_validated_text(url, token=ctx.token, timeout=ctx.timeout)
+        dest = _safe_repo_dest(ctx.output_dir, owner, repo, REPO_BASELINE_FILENAME)
+        _atomic_write_text(dest, text)
+        ctx.succeeded.append(repo_full)
+        ctx.repo_statuses[repo_full] = {
+            "status": "synced",
+            "http_status": 200,
+            "bytes": len(_encode_bounded_payload(text)),
+        }
+        return True
+    except Exception as exc:
+        http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        if optional and http_status == 404:
+            _info(f"optional repository unavailable (404), skipping {repo_full}", token=ctx.token)
+            ctx.skipped.append(repo_full)
+            ctx.repo_statuses[repo_full] = {"status": "optional_404", "http_status": 404, "bytes": 0}
+            return False
+        _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=ctx.token)
+        ctx.record_failure(repo_full, http_status=http_status)
+        return True
+
+
+def _resolve_extra_dest(extra: Dict[str, Any], owner: str, repo: str, extra_path: str, output_dir: str) -> str:
+    explicit_dest = extra.get("dest")
+    if explicit_dest is not None:
+        return _validate_explicit_dest(explicit_dest)
+    fname = extra.get("filename") or os.path.basename(extra_path)
+    valid_fname = _validate_ref_or_path(fname, allow_slash=False)
+    if valid_fname is None:
+        raise ValueError(f"invalid extra_file filename: {fname!r}")
+    return _safe_repo_dest(output_dir, owner, repo, valid_fname)
+
+
+def _sync_extra_file(eidx: int, extra: Any, owner: str, repo: str, repo_full: str, default_branch: str, ctx: _SyncContext) -> None:
+    extra_label = f"{repo_full}:extra[{eidx}]"
+    if not isinstance(extra, dict):
+        _warn(f"skipping non-object extra_file {extra_label}", token=ctx.token)
+        ctx.record_failure(extra_label)
+        return
+    extra_branch = _validate_ref_or_path(extra.get("branch", default_branch))
+    extra_path = _validate_ref_or_path(extra.get("path"))
+    if extra_branch is None or extra_path is None:
+        _warn(f"invalid extra_file branch/path for {extra_label}", token=ctx.token)
+        ctx.record_failure(extra_label)
+        return
+    extra_key = f"{repo_full}:{extra_path}"
+    status_key = f"{repo_full}:extra[{eidx}]:{extra_path}"
+    try:
+        extra_url = _build_raw_url(owner, repo, extra_branch, extra_path)
+        extra_text = _fetch_validated_text(extra_url, token=ctx.token, timeout=ctx.timeout)
+        extra_dest = _resolve_extra_dest(extra, owner, repo, extra_path, ctx.output_dir)
+        _atomic_write_text(extra_dest, extra_text)
+        ctx.succeeded.append(extra_key)
+        ctx.repo_statuses[status_key] = {
+            "status": "synced",
+            "http_status": 200,
+            "bytes": len(_encode_bounded_payload(extra_text)),
+        }
+    except Exception as exc:
+        http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        _warn(
+            f"failed to sync extra_file {repo_full} ({extra_branch}:{extra_path}): {exc}",
+            token=ctx.token,
+        )
+        ctx.record_failure(extra_key, status_key=status_key, http_status=http_status)
+
+
+def _sync_extra_files(entry: Dict[str, Any], owner: str, repo: str, repo_full: str, default_branch: str, ctx: _SyncContext) -> None:
+    extra_files = entry.get("extra_files")
+    if extra_files is None:
+        return
+    if not isinstance(extra_files, list):
+        _warn(f"invalid extra_files (expected list) for {repo_full}", token=ctx.token)
+        ctx.record_failure(f"{repo_full}:extra_files")
+        return
+    for eidx, extra in enumerate(extra_files):
+        _sync_extra_file(eidx, extra, owner, repo, repo_full, default_branch, ctx)
+
+
+def _remove_stale_sync_status(output_dir: str) -> None:
+    try:
+        clean_dir = _normalize_dir_path(output_dir)
+        c_fd = _open_pinned_dir_fd(clean_dir, create=False)
+    except (OSError, ValueError):
+        return
+    try:
+        st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=c_fd)
+        if stat.S_ISREG(st.st_mode):
+            os.unlink(SYNC_STATUS_FILENAME, dir_fd=c_fd)
+            os.fsync(c_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(c_fd)
+
+
 def sync_all(
     *,
     config_path: Optional[str] = None,
@@ -417,177 +608,24 @@ def sync_all(
         or cfg.get("output_dir")
         or DEFAULT_OUTPUT_DIR
     )
-
-    succeeded: List[str] = []
-    failed: List[str] = []
-    skipped: List[str] = []
-    repo_statuses: Dict[str, Dict[str, Any]] = {}
+    ctx = _SyncContext(output_dir=eff_output_dir, token=eff_token, timeout=timeout)
 
     for idx, entry in enumerate(cfg["repositories"]):
-        if not isinstance(entry, dict):
-            label = f"entry[{idx}]"
-            _warn(f"skipping non-object config entry {label}", token=eff_token)
-            failed.append(label)
-            repo_statuses[label] = {"status": "failed", "http_status": None, "bytes": 0}
+        parsed_entry = _parse_repo_entry(idx, entry, ctx)
+        if parsed_entry is None:
             continue
-
-        raw_repo = (
-            entry.get("repository")
-            if entry.get("repository") is not None
-            else entry.get("repo")
-        )
-        enabled = entry.get("enabled", True)
-        if enabled is False:
-            label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
-            if label in repo_statuses:
-                _warn(f"duplicate repository entry in config (disabled): {label}", token=eff_token)
-                failed.append(f"{label}:duplicate[{idx}]")
-                repo_statuses[f"{label}:duplicate[{idx}]"] = {"status": "failed", "http_status": None, "bytes": 0}
-                continue
-            _info(f"skipping disabled repository {label}", token=eff_token)
-            skipped.append(label)
-            repo_statuses[label] = {"status": "disabled", "http_status": None, "bytes": 0}
-            continue
-        if not isinstance(enabled, bool):
-            label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
-            _warn(f"invalid enabled flag for {label}: expected boolean", token=eff_token)
-            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
-            failed.append(status_key)
-            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-
-        optional = entry.get("optional", False)
-        if not isinstance(optional, bool):
-            label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
-            _warn(f"invalid optional flag for {label}: expected boolean", token=eff_token)
-            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
-            failed.append(status_key)
-            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-
-        parsed = validate_repository_name(raw_repo)
-        if parsed is None:
-            label = str(raw_repo) if raw_repo is not None else f"entry[{idx}]"
-            _warn(f"invalid repository name in config: {label!r}", token=eff_token)
-            status_key = f"{label}:duplicate[{idx}]" if label in repo_statuses else label
-            failed.append(status_key)
-            repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-        owner, repo = parsed
-        repo_full = f"{owner}/{repo}"
-        if repo_full in repo_statuses:
-            _warn(f"duplicate repository entry in config: {repo_full}", token=eff_token)
-            failed.append(f"{repo_full}:duplicate[{idx}]")
-            repo_statuses[f"{repo_full}:duplicate[{idx}]"] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-
-        branch = _validate_ref_or_path(entry.get("branch", DEFAULT_BRANCH))
-        repo_path = _validate_ref_or_path(entry.get("path", DEFAULT_REPO_PATH))
-        if branch is None or repo_path is None:
-            _warn(f"invalid branch or path for {repo_full}", token=eff_token)
-            failed.append(repo_full)
-            repo_statuses[repo_full] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-
-        try:
-            url = _build_raw_url(owner, repo, branch, repo_path)
-            text = _fetch_validated_text(url, token=eff_token, timeout=timeout)
-            dest = _safe_repo_dest(eff_output_dir, owner, repo, REPO_BASELINE_FILENAME)
-            _atomic_write_text(dest, text)
-            succeeded.append(repo_full)
-            repo_statuses[repo_full] = {
-                "status": "synced",
-                "http_status": 200,
-                "bytes": len(_encode_bounded_payload(text)),
-            }
-        except Exception as exc:
-            http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
-            if optional and http_status == 404:
-                _info(f"optional repository unavailable (404), skipping {repo_full}", token=eff_token)
-                skipped.append(repo_full)
-                repo_statuses[repo_full] = {"status": "optional_404", "http_status": 404, "bytes": 0}
-                continue
-            else:
-                _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=eff_token)
-                failed.append(repo_full)
-                repo_statuses[repo_full] = {"status": "failed", "http_status": http_status, "bytes": 0}
-
-        extra_files = entry.get("extra_files")
-        if extra_files is None:
-            continue
-        if not isinstance(extra_files, list):
-            _warn(f"invalid extra_files (expected list) for {repo_full}", token=eff_token)
-            failed.append(f"{repo_full}:extra_files")
-            repo_statuses[f"{repo_full}:extra_files"] = {"status": "failed", "http_status": None, "bytes": 0}
-            continue
-
-        for eidx, extra in enumerate(extra_files):
-            extra_label = f"{repo_full}:extra[{eidx}]"
-            if not isinstance(extra, dict):
-                _warn(f"skipping non-object extra_file {extra_label}", token=eff_token)
-                failed.append(extra_label)
-                repo_statuses[extra_label] = {"status": "failed", "http_status": None, "bytes": 0}
-                continue
-            extra_branch = _validate_ref_or_path(extra.get("branch", branch))
-            extra_path = _validate_ref_or_path(extra.get("path"))
-            if extra_branch is None or extra_path is None:
-                _warn(f"invalid extra_file branch/path for {extra_label}", token=eff_token)
-                failed.append(extra_label)
-                repo_statuses[extra_label] = {"status": "failed", "http_status": None, "bytes": 0}
-                continue
-            extra_key = f"{repo_full}:{extra_path}"
-            try:
-                extra_url = _build_raw_url(owner, repo, extra_branch, extra_path)
-                extra_text = _fetch_validated_text(extra_url, token=eff_token, timeout=timeout)
-                explicit_dest = extra.get("dest")
-                if explicit_dest is not None:
-                    extra_dest = _validate_explicit_dest(explicit_dest)
-                else:
-                    fname = extra.get("filename") or os.path.basename(extra_path)
-                    valid_fname = _validate_ref_or_path(fname, allow_slash=False)
-                    if valid_fname is None:
-                        raise ValueError(f"invalid extra_file filename: {fname!r}")
-                    extra_dest = _safe_repo_dest(eff_output_dir, owner, repo, valid_fname)
-                _atomic_write_text(extra_dest, extra_text)
-                status_key = f"{repo_full}:extra[{eidx}]:{extra_path}"
-                succeeded.append(extra_key)
-                repo_statuses[status_key] = {
-                    "status": "synced",
-                    "http_status": 200,
-                    "bytes": len(_encode_bounded_payload(extra_text)),
-                }
-            except Exception as exc:
-                http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
-                status_key = f"{repo_full}:extra[{eidx}]:{extra_path}"
-                _warn(
-                    f"failed to sync extra_file {repo_full} ({extra_branch}:{extra_path}): {exc}",
-                    token=eff_token,
-                )
-                failed.append(extra_key)
-                repo_statuses[status_key] = {"status": "failed", "http_status": http_status, "bytes": 0}
+        owner, repo, repo_full, branch, repo_path, optional = parsed_entry
+        if _sync_primary_baseline(owner, repo, repo_full, branch, repo_path, optional, ctx):
+            _sync_extra_files(entry, owner, repo, repo_full, branch, ctx)
 
     try:
-        _write_sync_status(eff_output_dir, repo_statuses)
+        _write_sync_status(eff_output_dir, ctx.repo_statuses)
     except Exception as exc:
         _warn(f"failed to write {SYNC_STATUS_FILENAME}: {exc}", token=eff_token)
-        failed.append(SYNC_STATUS_FILENAME)
-        try:
-            clean_dir = _normalize_dir_path(eff_output_dir)
-            c_fd = _open_pinned_dir_fd(clean_dir, create=False)
-        except (OSError, ValueError):
-            c_fd = -1
-        if c_fd >= 0:
-            try:
-                st = os.lstat(SYNC_STATUS_FILENAME, dir_fd=c_fd)
-                if stat.S_ISREG(st.st_mode):
-                    os.unlink(SYNC_STATUS_FILENAME, dir_fd=c_fd)
-                    os.fsync(c_fd)
-            except OSError:
-                pass
-            finally:
-                os.close(c_fd)
+        ctx.failed.append(SYNC_STATUS_FILENAME)
+        _remove_stale_sync_status(eff_output_dir)
 
-    return {"succeeded": succeeded, "failed": failed, "skipped": skipped}
+    return {"succeeded": ctx.succeeded, "failed": ctx.failed, "skipped": ctx.skipped}
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:

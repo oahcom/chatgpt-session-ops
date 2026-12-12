@@ -1058,3 +1058,64 @@ def test_sync_all_rejects_parent_symlink_without_writing_outside(tmp_path):
     assert srb.SYNC_STATUS_FILENAME in res["failed"]
     assert res["succeeded"] == []
     assert not (outside / "nested-out").exists()
+
+
+def test_sync_all_malformed_entries_and_primary_fail_still_syncs_extra(tmp_path):
+    from unittest import mock
+
+    cfg_path = tmp_path / "cfg.json"
+    out_dir = tmp_path / "out"
+    cfg_path.write_text(
+        json.dumps({
+            "repositories": [
+                "not-a-dict",
+                {"repository": "oahcom/bad-en", "enabled": "yes"},
+                {"repository": "oahcom/bad-br", "branch": "../oops"},
+                {"repository": "oahcom/bad-xf", "extra_files": "not-a-list"},
+                {
+                    "repository": "oahcom/fail-prim",
+                    "extra_files": [
+                        "bad-item",
+                        {"path": "../bad"},
+                        {"path": "ok.md", "filename": "a/b.md"},
+                        {"path": "good.md"},
+                    ],
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    def fake_fetch(url, **kwargs):
+        if "/fail-prim/" in url and "BASELINE_PROMPT.md" in url:
+            raise urllib.error.HTTPError(url, 500, "Err", {}, None)
+        return "# OK"
+
+    with mock.patch.object(srb, "_fetch_validated_text", side_effect=fake_fetch):
+        res = srb.sync_all(config_path=str(cfg_path), output_dir=str(out_dir))
+
+    assert "oahcom/fail-prim:good.md" in res["succeeded"]
+    assert "oahcom/bad-xf" in res["succeeded"]
+    for expected in (
+        "entry[0]",
+        "oahcom/bad-en",
+        "oahcom/bad-br",
+        "oahcom/bad-xf:extra_files",
+        "oahcom/fail-prim",
+        "oahcom/fail-prim:extra[0]",
+        "oahcom/fail-prim:extra[1]",
+        "oahcom/fail-prim:ok.md",
+    ):
+        assert expected in res["failed"]
+
+
+def test_open_pinned_dir_fd_create_false_and_enotdir(tmp_path):
+    missing = tmp_path / "does-not-exist"
+    with pytest.raises(FileNotFoundError):
+        srb._open_pinned_dir_fd(str(missing), create=False)
+    assert not missing.exists()
+
+    reg_file = tmp_path / "plain.txt"
+    reg_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="symlink or non-directory"):
+        srb._open_pinned_dir_fd(str(reg_file / "child"), create=True)
