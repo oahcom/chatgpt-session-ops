@@ -445,13 +445,7 @@ class AnonBrowser:
         time.sleep(1.0)
         return self._attach(tid)
 
-    def send(self, text, conv_id=None):
-        """匿名会话发消息：返回 (conv_id, reply_text, tab_target_id)。
-
-        关键实测结论：匿名会话只在**创建它的那个标签页**内可写；
-        重新导航/新标签页打开 /uc/<id> 会被重定向回首页。
-        因此有 conv_id 时只复用存活标签页，不重新导航。
-        """
+    def _prepare_send_tab(self, conv_id):
         if conv_id:
             tab = self.find_tab(conv_id)
             if not tab:
@@ -467,16 +461,17 @@ class AnonBrowser:
                     "匿名会话 %s 的标签页已不存在，无法续聊：匿名会话只在创建它的标签页内可写，"
                     "重新打开 /uc/<id> 会被重定向到首页。可用 `--anon-read %s` 从 API 读取全文，"
                     "或改用登录态账号重建该会话。" % (conv_id[:8], conv_id))
-            cl = self._attach(tab["id"])
-        else:
-            cl = self.client()
-            cur = cl.page_url() or ""
-            if "/uc/" in cur or "/c/" in cur:
-                # 当前页正挂着一条匿名会话：导航走就永久失去它的可写标签页 → 另开新页
-                print("anon: 当前页是既有匿名会话，另开标签页建新会话", flush=True)
-                cl = self._new_tab("https://chatgpt.com/")
-            else:
-                cl.navigate("https://chatgpt.com/", timeout=60)
+            return self._attach(tab["id"])
+        cl = self.client()
+        cur = cl.page_url() or ""
+        if "/uc/" in cur or "/c/" in cur:
+            # 当前页正挂着一条匿名会话：导航走就永久失去它的可写标签页 → 另开新页
+            print("anon: 当前页是既有匿名会话，另开标签页建新会话", flush=True)
+            return self._new_tab("https://chatgpt.com/")
+        cl.navigate("https://chatgpt.com/", timeout=60)
+        return cl
+
+    def _submit_prompt_and_wait_cid(self, cl, text):
         if not self._wait("!!document.querySelector('%s')" % self.COMPOSER, timeout=45):
             raise RuntimeError("匿名页输入框未出现（可能是 Cloudflare 质询，重启浏览器实例一次）")
         self._clear_composer()
@@ -504,6 +499,17 @@ class AnonBrowser:
             raise RuntimeError("发送后未拿到匿名会话 ID（/uc/<id>）")
         if not _ID_RE.match(cid):
             raise RuntimeError("发送后拿到的会话 ID 不合规（%r），可能是页面异常" % (cid,))
+        return cid
+
+    def send(self, text, conv_id=None):
+        """匿名会话发消息：返回 (conv_id, reply_text, tab_target_id)。
+
+        关键实测结论：匿名会话只在**创建它的那个标签页**内可写；
+        重新导航/新标签页打开 /uc/<id> 会被重定向回首页。
+        因此有 conv_id 时只复用存活标签页，不重新导航。
+        """
+        cl = self._prepare_send_tab(conv_id)
+        cid = self._submit_prompt_and_wait_cid(cl, text)
         # 先记下来：万一后面等待/收割异常，上层还能把这条会话登记进对照表（避免孤儿会话）
         self.last_cid, self.last_tab = cid, (cl.target_id or "")
         if conv_id and cid != conv_id:
@@ -547,15 +553,7 @@ def _read_device_order(recorded, devices=None, limit=DEVICE_TRY_MAX):
         if len(order) >= limit:
             break
     return order
-def read_anon(api, conv_id, save=True, devices=None):
-    """按 id 读取匿名会话全文（API 侧仍可读，即便标签页已丢失）。
-
-    设备身份对不上会 404 conversation_inaccessible。记录里的设备若已失效（换了
-    profile、快照被清），依次试其他留存设备；命中就自动把归属修好，省得人工比对。
-    """
-    conv_id = safe_id(conv_id, "conv_id")
-    info = anon_session(conv_id) or {}
-    recorded = info.get("device") or ""
+def _fetch_anon_conversation(api, conv_id, recorded, devices):
     order = _read_device_order(recorded, devices)
     st, body, used, tried = 0, "", "", []
     for did in order:
@@ -581,6 +579,36 @@ def read_anon(api, conv_id, save=True, devices=None):
             pass
         st, body = api.req("GET", API_BASE + "/backend-api/conversation/" + conv_id, timeout=90)
         used = api._device_id()
+    return st, body, used
+
+
+def _archive_anon_transcript(conv_id, transcript, t_complete, last, device):
+    # 全文留存在本地：服务端不给历史，这是唯一归档手段。
+    # 先写 tmp 再 replace —— 崩在半路也不能留个截断的归档（那是唯一副本）。
+    path = anon_archive_path(conv_id)
+    chunks = ["# 匿名会话 %s（%s）\n\n" % (conv_id, _now())]
+    if not t_complete:
+        # 留存不完整必须能被识别：mapping 有畸形节点/时间戳不可用，
+        # 归档头部明确标注，不得让「尽力而为」的留存冒充完整对话
+        # （第二十六轮审查口径）。
+        chunks.append("> ⚠️ 留存不完整：服务端返回的 mapping 有畸形节点或不可用时间戳，"
+                      "以下内容为尽力而为的抢救结果，不保证完整。\n\n")
+    for role, text in transcript:
+        chunks.append("## %s\n\n%s\n\n" % (role, text))
+    _atomic_write(path, "".join(chunks))
+    record_anon_session(conv_id, reply=last, device=device)
+
+
+def read_anon(api, conv_id, save=True, devices=None):
+    """按 id 读取匿名会话全文（API 侧仍可读，即便标签页已丢失）。
+
+    设备身份对不上会 404 conversation_inaccessible。记录里的设备若已失效（换了
+    profile、快照被清），依次试其他留存设备；命中就自动把归属修好，省得人工比对。
+    """
+    conv_id = safe_id(conv_id, "conv_id")
+    info = anon_session(conv_id) or {}
+    recorded = info.get("device") or ""
+    st, body, used = _fetch_anon_conversation(api, conv_id, recorded, devices)
     if st != 200:
         return st, "", []
     if used and used != recorded:
@@ -593,20 +621,9 @@ def read_anon(api, conv_id, save=True, devices=None):
             last = text
             break
     if save and transcript:
-        # 全文留存在本地：服务端不给历史，这是唯一归档手段。
-        # 先写 tmp 再 replace —— 崩在半路也不能留个截断的归档（那是唯一副本）。
-        path = anon_archive_path(conv_id)
-        chunks = ["# 匿名会话 %s（%s）\n\n" % (conv_id, _now())]
-        if not t_complete:
-            # 留存不完整必须能被识别：mapping 有畸形节点/时间戳不可用，
-            # 归档头部明确标注，不得让「尽力而为」的留存冒充完整对话
-            # （第二十六轮审查口径）。
-            chunks.append("> ⚠️ 留存不完整：服务端返回的 mapping 有畸形节点或不可用时间戳，"
-                          "以下内容为尽力而为的抢救结果，不保证完整。\n\n")
-        for role, text in transcript:
-            chunks.append("## %s\n\n%s\n\n" % (role, text))
-        _atomic_write(path, "".join(chunks))
-        record_anon_session(conv_id, reply=last, device=used or api._device_id())
+        _archive_anon_transcript(
+            conv_id, transcript, t_complete, last, used or api._device_id()
+        )
     return st, last, transcript
 def probe_anon(api, conv_id, tries=2):
     """探测匿名会话是否还可访问：区分「会话真失效」与「限速/网络抖动」。
@@ -626,6 +643,63 @@ def probe_anon(api, conv_id, tries=2):
             continue
         break
     return st, "通道异常"
+def _ensure_anon_conv_accessible(api, conv_id):
+    # 先确认会话仍可访问：匿名会话绑定设备身份，失效后无法续接（404 conversation_inaccessible）
+    snap = load_device_cookie((anon_session(conv_id) or {}).get("device") or "")
+    if snap:
+        api.cookie = snap
+    probe, kind = probe_anon(api, conv_id)
+    if probe == 200:
+        return
+    if kind == "会话不可访问":
+        raise RuntimeError(
+            "匿名会话 %s 不可访问（HTTP %s）：匿名会话与设备身份绑定、不入历史，"
+            "换设备或清 profile 后即失效；可用 `--anon-read %s` 按留存设备快照重试，"
+            "或改用登录态账号重建该会话" % (conv_id[:8], probe, conv_id))
+    raise RuntimeError(
+        "匿名会话 %s 暂时读不到（HTTP %s：限速或网络抖动），**不代表会话已丢失**；"
+        "等几分钟重试，或用 --anon-read 直接读取" % (conv_id[:8], probe))
+
+
+def _record_failed_anon_send(api, br, prompt_file, did):
+    # 发送流程中途异常时会话可能已经建成：登记下来，别让它变成查不到的孤儿会话。
+    # 设备号必须取浏览器侧的（api.cookie 此时可能为空，取它等于把归属丢了）。
+    if not getattr(br, "last_cid", None):
+        return
+    try:
+        did = save_device_cookie(br.cookie_jar()) or did
+    except Exception:
+        pass
+    record_anon_session(br.last_cid, tab=getattr(br, "last_tab", None),
+                        prompt=prompt_file, device=did or api._device_id())
+    print("WARN: 匿名会话 %s 已建立但发送流程异常，已登记到对照表（status=live 需确认，device=%s）"
+          % (br.last_cid[:8], (did or "-")[:8]), flush=True)
+
+
+def _sync_anon_browser_cookies(api, br, did):
+    try:
+        jar = br.cookie_jar()
+        api.cookie = cookie_header(jar) or api.cookie
+        did = save_device_cookie(jar) or did
+    except Exception:
+        pass
+    if not api.cookie:
+        api.cookie = load_device_cookie(did)
+    return did
+
+
+def _harvest_anon_reply(api, cid, dom_reply):
+    reply = ""
+    st, body = api.req("GET", API_BASE + "/backend-api/conversation/" + cid, timeout=90)
+    if st == 200:
+        reply, acomplete = api.harvest_mapping_checked(body)
+        if reply and not acomplete:
+            print("WARN: 匿名会话 mapping 收割不完整——按尽力而为处理", flush=True)
+    if not reply:
+        reply = dom_reply
+    return st, reply
+
+
 def send_anon(api, conv_id, prompt_file, text):
     """匿名态投递：浏览器发送 + API 收割（backend-anon GET 已验证可用）。"""
     if conv_id:
@@ -640,51 +714,14 @@ def send_anon(api, conv_id, prompt_file, text):
     except Exception as e:
         print("WARN: 设备身份留存失败（%s），继续投递" % e, flush=True)
     if conv_id:
-        # 先确认会话仍可访问：匿名会话绑定设备身份，失效后无法续接（404 conversation_inaccessible）
-        snap = load_device_cookie((anon_session(conv_id) or {}).get("device") or "")
-        if snap:
-            api.cookie = snap
-        probe, kind = probe_anon(api, conv_id)
-        if probe != 200:
-            if kind == "会话不可访问":
-                raise RuntimeError(
-                    "匿名会话 %s 不可访问（HTTP %s）：匿名会话与设备身份绑定、不入历史，"
-                    "换设备或清 profile 后即失效；可用 `--anon-read %s` 按留存设备快照重试，"
-                    "或改用登录态账号重建该会话" % (conv_id[:8], probe, conv_id))
-            raise RuntimeError(
-                "匿名会话 %s 暂时读不到（HTTP %s：限速或网络抖动），**不代表会话已丢失**；"
-                "等几分钟重试，或用 --anon-read 直接读取" % (conv_id[:8], probe))
+        _ensure_anon_conv_accessible(api, conv_id)
     try:
         cid, dom_reply, tab = br.send(text, conv_id)
     except Exception:
-        # 发送流程中途异常时会话可能已经建成：登记下来，别让它变成查不到的孤儿会话。
-        # 设备号必须取浏览器侧的（api.cookie 此时可能为空，取它等于把归属丢了）。
-        if getattr(br, "last_cid", None):
-            try:
-                did = save_device_cookie(br.cookie_jar()) or did
-            except Exception:
-                pass
-            record_anon_session(br.last_cid, tab=getattr(br, "last_tab", None),
-                                prompt=prompt_file, device=did or api._device_id())
-            print("WARN: 匿名会话 %s 已建立但发送流程异常，已登记到对照表（status=live 需确认，device=%s）"
-                  % (br.last_cid[:8], (did or "-")[:8]), flush=True)
+        _record_failed_anon_send(api, br, prompt_file, did)
         raise
-    try:
-        jar = br.cookie_jar()
-        api.cookie = cookie_header(jar) or api.cookie
-        did = save_device_cookie(jar) or did
-    except Exception:
-        pass
-    if not api.cookie:
-        api.cookie = load_device_cookie(did)
-    reply = ""
-    st, body = api.req("GET", API_BASE + "/backend-api/conversation/" + cid, timeout=90)
-    if st == 200:
-        reply, acomplete = api.harvest_mapping_checked(body)
-        if reply and not acomplete:
-            print("WARN: 匿名会话 mapping 收割不完整——按尽力而为处理", flush=True)
-    if not reply:
-        reply = dom_reply
+    did = _sync_anon_browser_cookies(api, br, did)
+    st, reply = _harvest_anon_reply(api, cid, dom_reply)
     path = api.save_reply(cid, os.path.basename(prompt_file), reply)
     record_anon_session(cid, tab=tab, prompt=prompt_file, reply=reply,
                         device=did or api._device_id())
