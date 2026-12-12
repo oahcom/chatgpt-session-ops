@@ -398,57 +398,71 @@ class JobExecutionMixin:
             logger.exception("chatgpt_job_crashed job_id=%s op=%s exc_type=%s", job_id, row["operation"], type(exc).__name__)
             self._record_job_failure_with_busy_retry(job_id, "OUTCOME_UNKNOWN", unknown=True, attempt_id=row["active_attempt_id"] if row["operation"] == "session.create" else None)
         finally:
-            # Job terminal triggers insert into event_outbox inside the Job
-            # transaction. This hint is emitted only after the terminal
-            # operation/failure helper has returned and committed; the
-            # periodic scan remains the durable recovery mechanism.
-            self._notify_events_dispatcher()
-            with self._connect() as conn:
-                row = conn.execute(
-                    "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
-                    "r.submitted_at,r.http_status,r.user_message_id,"
-                    "c.state AS create_receipt_state,c.submitted_at AS create_submitted_at,"
-                    "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
-                    "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
-                    "ON r.job_id=j.job_id LEFT JOIN chatgpt_session_create_receipts c "
-                    "ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id WHERE j.job_id=?",
-                    (job_id,),
-                ).fetchone()
-            accepted_recovery_pending = bool(
-                row and (
-                    (
-                        row["operation"] == "work_item.submit.v1"
-                        and row["receipt_state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
-                        and row["submitted_at"] and row["http_status"] == 200
-                        and row["user_message_id"]
-                    ) or (
-                        row["operation"] == "session.create"
-                        and row["create_receipt_state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
-                        and row["create_submitted_at"] and row["create_http_status"] == 200
-                        and row["create_user_message_id"]
+            try:
+                # Job terminal triggers insert into event_outbox inside the Job
+                # transaction. This hint is emitted only after the terminal
+                # operation/failure helper has returned and committed; the
+                # periodic scan remains the durable recovery mechanism.
+                try:
+                    self._notify_events_dispatcher()
+                except Exception:
+                    logger.warning("job_finally_notify_events_dispatcher_failed job_id=%s", job_id, exc_info=True)
+                row = None
+                try:
+                    with self._connect() as conn:
+                        row = conn.execute(
+                            "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
+                            "r.submitted_at,r.http_status,r.user_message_id,"
+                            "c.state AS create_receipt_state,c.submitted_at AS create_submitted_at,"
+                            "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
+                            "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
+                            "ON r.job_id=j.job_id LEFT JOIN chatgpt_session_create_receipts c "
+                            "ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id WHERE j.job_id=?",
+                            (job_id,),
+                        ).fetchone()
+                except Exception:
+                    # Fail-closed: if receipt state cannot be read, never delete
+                    # the private prompt file so GET-only recovery proof stays intact.
+                    logger.warning("job_finally_prompt_lookup_failed job_id=%s", job_id, exc_info=True)
+                accepted_recovery_pending = bool(
+                    row and (
+                        (
+                            row["operation"] == "work_item.submit.v1"
+                            and row["receipt_state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+                            and row["submitted_at"] and row["http_status"] == 200
+                            and row["user_message_id"]
+                        ) or (
+                            row["operation"] == "session.create"
+                            and row["create_receipt_state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
+                            and row["create_submitted_at"] and row["create_http_status"] == 200
+                            and row["create_user_message_id"]
+                        )
                     )
                 )
-            )
-            # The exact prompt is part of the recovery proof. Keep its private
-            # file while an accepted remote POST is awaiting GET-only recovery;
-            # deleting it here would make the next startup unable to verify the
-            # original Attempt and would strand the receipt as OUTCOME_UNKNOWN.
-            if (
-                row
-                and row["prompt_path"]
-                and not accepted_recovery_pending
-                and self._cleanup_prompt_file(row["prompt_path"])
-            ):
-                with self._connect() as conn:
-                    conn.execute(
-                        "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
-                        (job_id, row["prompt_path"]),
-                    )
-            active_lock = getattr(self, "_active_job_workers_lock", None)
-            if active_lock is not None:
-                with active_lock:
-                    getattr(self, "_active_job_workers", set()).discard(job_id)
-            self._notify_job_waiters()
+                # The exact prompt is part of the recovery proof. Keep its private
+                # file while an accepted remote POST is awaiting GET-only recovery;
+                # deleting it here would make the next startup unable to verify the
+                # original Attempt and would strand the receipt as OUTCOME_UNKNOWN.
+                if (
+                    row
+                    and row["prompt_path"]
+                    and not accepted_recovery_pending
+                    and self._cleanup_prompt_file(row["prompt_path"])
+                ):
+                    try:
+                        with self._connect() as conn:
+                            conn.execute(
+                                "UPDATE chatgpt_jobs SET prompt_path=NULL WHERE job_id=? AND prompt_path=?",
+                                (job_id, row["prompt_path"]),
+                            )
+                    except Exception:
+                        logger.warning("job_finally_prompt_path_clear_failed job_id=%s", job_id, exc_info=True)
+            finally:
+                active_lock = getattr(self, "_active_job_workers_lock", None)
+                if active_lock is not None:
+                    with active_lock:
+                        getattr(self, "_active_job_workers", set()).discard(job_id)
+                self._notify_job_waiters()
 
     def _record_job_failure(self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None, reconciliation_lease=None, reconciliation_attempts=None, reconciliation_error=None):
         """Commit Job failure and WorkItem receipt outcome in one transaction."""
