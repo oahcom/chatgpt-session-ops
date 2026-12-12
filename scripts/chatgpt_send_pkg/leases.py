@@ -164,6 +164,20 @@ def _lease_release_locked(path, run_id, lock_timeout):
         except OSError:
             _atomic_write(path, "{}")
     return True
+def _lease_reclaim_locked(path, expect_run_id, lock_timeout):
+    with _file_lock(path, timeout=lock_timeout, strict=True):
+        info, readable = _read_ephemeral(path)
+        if not readable and _size_of(path) > 0:
+            # 身份读不懂 → 不回收（B15）。旧版会把它当空租约直接删掉，等于放第二个实例进来。
+            _log_corrupt_lease(path, "identity_unreadable")
+            return False, "identity_unreadable"
+        ok, why = _lease_reclaimable(info, expect_run_id=expect_run_id)
+        if ok:
+            try:
+                os.remove(path)
+            except OSError:
+                _atomic_write(path, "{}")
+        return ok, why
 def lease_reclaim(path, expect_run_id=None, lock_timeout=LOCK_TIMEOUT_SEC):
     """按 B15 口径回收。返回 (是否回收, reason)。抢不到锁 → 不回收（lock_timeout）。
 
@@ -172,19 +186,7 @@ def lease_reclaim(path, expect_run_id=None, lock_timeout=LOCK_TIMEOUT_SEC):
     写入失败时返回 (False, "write_failed")：明确「没回收成」，不是「回收了但没写」。
     """
     try:
-        with _file_lock(path, timeout=lock_timeout, strict=True):
-            info, readable = _read_ephemeral(path)
-            if not readable and _size_of(path) > 0:
-                # 身份读不懂 → 不回收（B15）。旧版会把它当空租约直接删掉，等于放第二个实例进来。
-                _log_corrupt_lease(path, "identity_unreadable")
-                return False, "identity_unreadable"
-            ok, why = _lease_reclaimable(info, expect_run_id=expect_run_id)
-            if ok:
-                try:
-                    os.remove(path)
-                except OSError:
-                    _atomic_write(path, "{}")
-            return ok, why
+        return _lease_reclaim_locked(path, expect_run_id, lock_timeout)
     except LockTimeout:
         return False, "lock_timeout"
     except OSError as e:
@@ -225,26 +227,28 @@ def lease_force_release(path, approval_path):
             return _force_release_locked(path, approval_path)
     except LockTimeout:
         return False, "lock_timeout"
-def _force_release_locked(path, approval_path):
+def _validate_force_release_approval(path, approval_path):
     try:
         with open(approval_path, encoding="utf-8") as f:
             approval = json.load(f)
     except (OSError, ValueError):
-        return False, "no_approval"
+        return None, "no_approval"
     if not isinstance(approval, dict):
-        return False, "no_approval"
+        return None, "no_approval"
     want = str(approval.get("sha256") or "").strip().lower()
     # R6：批准必须可追溯到人、时间、原因，缺一项就是「口头放行」
     if (not want or not approval.get("approved_at")
             or not approval.get("approver") or not approval.get("reason")):
-        return False, "approval_incomplete"
+        return None, "approval_incomplete"
     try:
         got = _sha256_file(path)
     except OSError as e:
         _diag("租约存在但读不出哈希，无法核对批准的是不是同一个文件", path, e)
-        return False, "unreadable"
+        return None, "unreadable"
     if got != want:
-        return False, "sha256_mismatch"
+        return None, "sha256_mismatch"
+    return approval, None
+def _check_force_release_identity(path, approval):
     # R3/R4：能读出 pid 且进程还活着 → 不许恢复（文件坏了不代表进程死了）。
     # F-03/F-05：三态判定对可读租约**无条件执行**——pid 缺失/假值同样落入
     # UNKNOWN（_proc_state 对 None/0/不可解析都返回 UNKNOWN），不得用 if pid
@@ -252,22 +256,18 @@ def _force_release_locked(path, approval_path):
     # UNKNOWN 不是死亡证据，走 identity_unconfirmed 同款口径（必须有独立确认依据），
     # 绝不因「查不到」放行。
     info, readable = _read_ephemeral(path)
-    if readable:
-        state = _proc_state(info.get("pid"))
-        if state == PROC_ALIVE:
-            return False, "process_alive"
-        if state == PROC_UNKNOWN:
-            if not str(approval.get("identity_evidence") or "").strip():
-                return False, "identity_unconfirmed"
-    else:
+    has_evidence = bool(str(approval.get("identity_evidence") or "").strip())
+    if not readable:
         # 身份读不出来 ≠ 原实例已死。必须由批准人给出独立确认依据（例如进程表快照、
         # 子进程检查、B7 状态核对结果），否则拒绝——不能让「批准」替「证据」。
-        if not str(approval.get("identity_evidence") or "").strip():
-            return False, "identity_unconfirmed"
-    # R1：**前置检查全部通过后**才登记恢复事件。先登记后检查会在「被拒绝」时留下
-    # 「已批准恢复」的假记录，审计上等于谎报一次恢复。
-    if _record_corruption("lease-recovery", path, "approved_recovery") is None:
-        return False, "audit_registration_failed"
+        return None if has_evidence else "identity_unconfirmed"
+    state = _proc_state(info.get("pid"))
+    if state == PROC_ALIVE:
+        return "process_alive"
+    if state == PROC_UNKNOWN and not has_evidence:
+        return "identity_unconfirmed"
+    return None
+def _quarantine_corrupt_lease(path):
     bad = "%s.corrupt-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
     # F-11 / R7：隔离归档绝不覆盖已有归档。os.replace 会覆盖目标——旧归档
     # （同一秒二次恢复/预存同名文件）会被静默销毁。改用 _rename_no_overwrite，
@@ -298,6 +298,18 @@ def _force_release_locked(path, approval_path):
     print("WARN: 损坏租约已按批准隔离 %s -> %s（原字节保留，可复查）"
           % (os.path.basename(path), os.path.basename(bad)), flush=True)
     return True, "quarantined"
+def _force_release_locked(path, approval_path):
+    approval, err = _validate_force_release_approval(path, approval_path)
+    if err is not None:
+        return False, err
+    identity_err = _check_force_release_identity(path, approval)
+    if identity_err is not None:
+        return False, identity_err
+    # R1：**前置检查全部通过后**才登记恢复事件。先登记后检查会在「被拒绝」时留下
+    # 「已批准恢复」的假记录，审计上等于谎报一次恢复。
+    if _record_corruption("lease-recovery", path, "approved_recovery") is None:
+        return False, "audit_registration_failed"
+    return _quarantine_corrupt_lease(path)
 def _call_body(body, cancel):
     """按签名决定传不传 cancel（零参 body 照旧可用）。"""
     try:
@@ -363,6 +375,57 @@ def lease_run(path, task_id, body, run_id=None, lease_sec=LEASE_SEC,
     if "error" in box:
         raise box["error"]
     return box.get("value"), "DONE"
+def _slot_file_age(path):
+    try:
+        return time.time() - os.path.getmtime(path)
+    except OSError:
+        return 0.0
+def _slot_is_reclaimable(sp):
+    info, readable = _read_ephemeral(sp)
+    if not readable:
+        # 空文件（size=0）才是「占名未写」的中间态：超 5s 仍空 → 创建者已死，可回收。
+        # 非空但读不懂 = 身份不明 → **永不自动回收**（B15 身份不可读禁回收），
+        # 旧版按 mtime 超过 5s 就删，等于用「文件年龄」冒充「进程死亡」。
+        if _size_of(sp) > 0:
+            _record_corruption("slot", sp, "identity_unreadable")
+            return False
+        return _slot_file_age(sp) > 5
+    ok, why = _lease_reclaimable(info)
+    if ok and why == "empty":
+        return _slot_file_age(sp) > 5
+    return ok
+def _reclaim_dead_slots(slots_dir):
+    for fn in sorted(os.listdir(slots_dir)):
+        if not fn.endswith(".slot"):
+            continue
+        sp = os.path.join(slots_dir, fn)
+        if _slot_is_reclaimable(sp):
+            try:
+                os.remove(sp)
+            except OSError:
+                pass
+def _claim_free_slot(slots_dir, task_id, run_id, cap, lease_sec):
+    for i in range(1, int(cap) + 1):
+        sp = os.path.join(slots_dir, "slot-%d.slot" % i)
+        try:
+            fd = os.open(sp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        now = time.time()
+        try:
+            os.write(fd, json.dumps({
+                "task_id": task_id,
+                "run_id": run_id,
+                "pid": os.getpid(),
+                "process_start_time": _proc_start_time(os.getpid()),
+                "started_at": now,
+                "heartbeat_at": now,
+                "lease_until": now + lease_sec,
+            }, ensure_ascii=False, indent=2).encode("utf-8"))
+        finally:
+            os.close(fd)
+        return sp
+    return None
 def acquire_slot(task_id, run_id=None, cap=SLOT_CAP, base=None, lease_sec=LEASE_SEC,
                  lock_timeout=LOCK_TIMEOUT_SEC):
     """B8：原子领取全局并发槽位。
@@ -379,57 +442,9 @@ def acquire_slot(task_id, run_id=None, cap=SLOT_CAP, base=None, lease_sec=LEASE_
         # 6 进程抢槽实测出现 6 个槽位全被占——「WARN 不等于阻断」在并发上限上是致命的。
         with _file_lock(os.path.join(d, ".slots"), timeout=lock_timeout, strict=True):
             # 先回收死槽（进程没了 / PID 复用），再占位
-            for fn in sorted(os.listdir(d)):
-                if not fn.endswith(".slot"):
-                    continue
-                sp = os.path.join(d, fn)
-                info, readable = _read_ephemeral(sp)
-                if not readable:
-                    # 空文件（size=0）才是「占名未写」的中间态：超 5s 仍空 → 创建者已死，可回收。
-                    # 非空但读不懂 = 身份不明 → **永不自动回收**（B15 身份不可读禁回收），
-                    # 旧版按 mtime 超过 5s 就删，等于用「文件年龄」冒充「进程死亡」。
-                    if _size_of(sp) > 0:
-                        _record_corruption("slot", sp, "identity_unreadable")
-                        continue
-                    try:
-                        age = time.time() - os.path.getmtime(sp)
-                    except OSError:
-                        age = 0.0
-                    if age <= 5:
-                        continue
-                    ok = True
-                else:
-                    ok, why = _lease_reclaimable(info)
-                    if ok and why == "empty":
-                        try:
-                            age = time.time() - os.path.getmtime(sp)
-                        except OSError:
-                            age = 0.0
-                        ok = age > 5
-                if ok:
-                    try:
-                        os.remove(sp)
-                    except OSError:
-                        pass
-            for i in range(1, int(cap) + 1):
-                sp = os.path.join(d, "slot-%d.slot" % i)
-                try:
-                    fd = os.open(sp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                except FileExistsError:
-                    continue
-                now = time.time()
-                try:
-                    os.write(fd, json.dumps({
-                        "task_id": task_id,
-                        "run_id": run_id,
-                        "pid": os.getpid(),
-                        "process_start_time": _proc_start_time(os.getpid()),
-                        "started_at": now,
-                        "heartbeat_at": now,
-                        "lease_until": now + lease_sec,
-                    }, ensure_ascii=False, indent=2).encode("utf-8"))
-                finally:
-                    os.close(fd)
+            _reclaim_dead_slots(d)
+            sp = _claim_free_slot(d, task_id, run_id, cap, lease_sec)
+            if sp is not None:
                 return sp, run_id
     except LockTimeout as e:
         print("WARN: 抢不到槽位锁，本轮按 QUEUED 处理（不启动）：%s" % e, flush=True)

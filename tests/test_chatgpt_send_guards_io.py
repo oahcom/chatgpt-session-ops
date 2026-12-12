@@ -275,5 +275,40 @@ class ListAllNologinGuardTests(unittest.TestCase):
         self.assertIn("credentials corrupt", str(raised.exception))
 
 
+class LeaseSlotBoundaryTests(TmpDirTestCase):
+    """覆盖 acquire_slot 死槽回收/损坏槽保留与 _validate_force_release_approval 边界。"""
+
+    def test_acquire_slot_reclaims_stale_empty_slot_and_preserves_corrupt_slot(self):
+        slots_dir = os.path.join(self.tmp, "slots")
+        os.makedirs(slots_dir, exist_ok=True)
+        corrupt = os.path.join(slots_dir, "slot-1.slot")
+        with open(corrupt, "w", encoding="utf-8") as f:
+            f.write("{broken-json")
+        empty_stale = os.path.join(slots_dir, "slot-2.slot")
+        open(empty_stale, "wb").close()
+        old = os.path.getmtime(empty_stale) - 60
+        os.utime(empty_stale, (old, old))
+
+        with mock.patch.object(MODULE, "BASE", self.tmp):
+            sp, rid = MODULE.acquire_slot("t1", cap=2, base=self.tmp)
+        self.assertEqual(sp, empty_stale)
+        self.assertTrue(os.path.exists(corrupt))
+        self.assertTrue(MODULE.release_slot(sp, run_id=rid))
+
+    def test_validate_force_release_approval_boundaries(self):
+        lease_file = self.make_tmp_file("lease.json")
+        missing = os.path.join(self.tmp, "missing-approval.json")
+        approval, err = MODULE._validate_force_release_approval(lease_file, missing)
+        self.assertIsNone(approval)
+        self.assertEqual(err, "no_approval")
+
+        incomplete = os.path.join(self.tmp, "incomplete.json")
+        with open(incomplete, "w", encoding="utf-8") as f:
+            f.write('{"sha256": "abc", "approver": "ops"}')
+        approval, err = MODULE._validate_force_release_approval(lease_file, incomplete)
+        self.assertIsNone(approval)
+        self.assertEqual(err, "approval_incomplete")
+
+
 if __name__ == "__main__":
     unittest.main()
