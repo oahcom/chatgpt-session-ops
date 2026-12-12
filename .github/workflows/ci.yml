@@ -310,6 +310,12 @@ jobs:
           print("PASS: direct-client/WorkItem Attempt/CLI evidence pytest ran all %d collected tests" % passed)
           PY
 
+      - name: Run hardening TurnReceiptVerifier pytest tests
+        shell: bash
+        run: |
+          set -o pipefail
+          python -m pytest -v tests/test_hardening_turn_receipt.py 2>&1 | tee hardening-turn-receipt-pytest.log
+
       - name: Assert the unit run is real and did not lose tests
         shell: bash
         run: |
