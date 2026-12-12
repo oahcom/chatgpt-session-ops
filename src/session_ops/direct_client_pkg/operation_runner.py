@@ -236,10 +236,11 @@ class OperationRunnerMixin:
                             and getattr(self, "_db_lock", None) is not None
                             and self._get_harvest_cooldown_until(requested) > now_epoch
                         ):
-                            raise SessionOpsError(
-                                "RESOURCE_EXHAUSTED",
-                                "requested account is rate limited and cooling down",
-                                retryable=True,
+                            self._wait_for_account_cooldown_or_raise(
+                                requested,
+                                error_detail="requested account is rate limited and cooling down",
+                                include_rotation=False,
+                                allow_wait=True,
                             )
                         candidate_pool = base_pool
                         if requested == "auto" and base_pool and retry_number:
@@ -734,18 +735,16 @@ class OperationRunnerMixin:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-        def _ensure_account_send_admitted() -> None:
-            rotation = self._load_rotation_state()
-            if self._cli.is_unavailable(rotation, account) or (
-                getattr(self, "_db_lock", None) is not None
-                and self._get_harvest_cooldown_until(account) > time.time()
-            ):
-                raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
+        def _ensure_account_send_admitted(*, allow_wait: bool = False) -> None:
+            self._wait_for_account_cooldown_or_raise(
+                account,
+                error_detail=(
                     "recorded session account is rate limited and cooling down; "
-                    "conversation ownership prevents account rotation",
-                    retryable=True,
-                )
+                    "conversation ownership prevents account rotation"
+                ),
+                include_rotation=True,
+                allow_wait=allow_wait,
+            )
 
         def _raise_known_429_cooldown(cause: Exception | None = None) -> None:
             cooldown_persisted = self._cooldown_bound_account_after_429(
@@ -763,7 +762,7 @@ class OperationRunnerMixin:
                 raise err from cause
             raise err
 
-        _ensure_account_send_admitted()
+        _ensure_account_send_admitted(allow_wait=True)
         api = self._cli.ChatGPTAPI(account=account)
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
@@ -790,7 +789,7 @@ class OperationRunnerMixin:
                 lock.__exit__(None, None, None)
 
         with conv_lock, _retryable_submit_lock(acct_lock):
-            _ensure_account_send_admitted()
+            _ensure_account_send_admitted(allow_wait=False)
             local_tail_id = None
             if self.enable_async_harvest:
                 try:
@@ -941,3 +940,108 @@ class OperationRunnerMixin:
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "conversation not found")
         return dict(row)
+
+    def _get_send_cooldown_max_wait_seconds(self) -> float:
+        raw = getattr(
+            self,
+            "_send_cooldown_max_wait_seconds",
+            os.getenv("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", "45.0"),
+        )
+        try:
+            val = float(raw)
+            if math.isfinite(val) and val >= 0.0:
+                return val
+        except (TypeError, ValueError):
+            pass
+        return 45.0
+
+    def _resolve_deferrable_account_cooldown_until(
+        self, account: str, *, include_rotation: bool = True
+    ) -> tuple[bool, float | None]:
+        """Inspect whether an account is currently blocked by cooldown.
+
+        Returns ``(is_blocked, cooldown_until_epoch)``.
+        ``cooldown_until_epoch`` is ``None`` when the account is unavailable for a
+        non-deferrable reason (e.g., 401 auth rejection, 403 policy block, or
+        unknown/unbounded unavailability), signaling callers to fail closed
+        immediately without waiting.
+        """
+        now = time.time()
+        blocked = False
+        deferrable_until = 0.0
+
+        if include_rotation:
+            rotation = self._load_rotation_state()
+            if self._cli.is_unavailable(rotation, account):
+                blocked = True
+                entry = (
+                    (rotation.get("unavailable") or {}).get(account)
+                    if isinstance(rotation, dict)
+                    else None
+                )
+                if not isinstance(entry, dict):
+                    return True, None
+                reason = str(entry.get("reason") or "").lower()
+                if any(tok in reason for tok in ("401", "403", "auth_unavailable", "quarantine")):
+                    return True, None
+                try:
+                    epoch = float(entry.get("epoch"))
+                    ttl = float(entry.get("ttl"))
+                except (TypeError, ValueError):
+                    return True, None
+                if not (math.isfinite(epoch) and math.isfinite(ttl) and ttl >= 0.0):
+                    return True, None
+                rot_until = epoch + ttl
+                if rot_until <= now:
+                    return True, None
+                deferrable_until = max(deferrable_until, rot_until)
+
+        if getattr(self, "_db_lock", None) is not None:
+            harvest_until = float(self._get_harvest_cooldown_until(account) or 0.0)
+            if harvest_until > now:
+                blocked = True
+                deferrable_until = max(deferrable_until, harvest_until)
+
+        if not blocked:
+            return False, None
+        return True, deferrable_until
+
+    def _wait_for_account_cooldown_or_raise(
+        self,
+        account: str,
+        *,
+        error_detail: str,
+        include_rotation: bool = True,
+        allow_wait: bool = True,
+    ) -> None:
+        """Defer pre-POST admission until a bounded cooldown expires, else fail closed."""
+        max_wait = self._get_send_cooldown_max_wait_seconds()
+        total_waited = 0.0
+        max_deferrals = 3
+        for deferral_idx in range(max_deferrals + 1):
+            blocked, cooldown_until = self._resolve_deferrable_account_cooldown_until(
+                account, include_rotation=include_rotation
+            )
+            if not blocked:
+                return
+            if not allow_wait or cooldown_until is None or deferral_idx >= max_deferrals:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", error_detail, retryable=True)
+            remaining = cooldown_until - time.time()
+            if remaining <= 0.0:
+                continue
+            if total_waited + remaining > max_wait:
+                raise SessionOpsError("RESOURCE_EXHAUSTED", error_detail, retryable=True)
+            jitter_fn = getattr(self, "_jitter_fn", random.uniform)
+            jitter = max(0.0, float(jitter_fn(0.5, 2.0)))
+            sleep_sec = remaining + jitter
+            logger.info(
+                "chatgpt_submit_cooldown_deferred account=%s remaining=%.2fs jitter=%.2fs total_waited=%.2fs max_wait=%.2fs",
+                account,
+                remaining,
+                jitter,
+                total_waited,
+                max_wait,
+            )
+            sleep_fn = getattr(self, "_sleep_fn", time.sleep)
+            sleep_fn(sleep_sec)
+            total_waited += sleep_sec
