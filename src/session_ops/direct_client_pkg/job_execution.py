@@ -44,6 +44,21 @@ class JobExecutionMixin:
                     )
                     conn.execute("COMMIT")
                     return None
+                if queued["conversation_id"]:
+                    blocking = conn.execute(
+                        "SELECT job_id FROM chatgpt_jobs "
+                        "WHERE conversation_id=? AND operation='session.send' "
+                        "AND status='running' AND job_id!=? "
+                        "ORDER BY started_at ASC, created_at ASC, job_id ASC LIMIT 1",
+                        (queued["conversation_id"], job_id),
+                    ).fetchone()
+                    if blocking is not None:
+                        conn.execute("COMMIT")
+                        logger.info(
+                            "chatgpt_session_send_deferred_conv_busy job_id=%s conv_id=%s blocking_job_id=%s",
+                            job_id, queued["conversation_id"], blocking["job_id"],
+                        )
+                        return None
                 if send_attempt is None:
                     conn.execute(
                         "INSERT INTO chatgpt_session_send_attempts(job_id,attempt_id,idempotency_key,state,created_at,updated_at) "
@@ -204,6 +219,7 @@ class JobExecutionMixin:
             if row is None:
                 with active_lock:
                     active_workers.discard(job_id)
+                self._maybe_redispatch_deferred_session_send(job_id)
                 return
         except BaseException:
             with active_lock:
@@ -270,6 +286,7 @@ class JobExecutionMixin:
             elif isinstance(result, dict) and result.get("_harvest_pending"):
                 ack_conv_id = result["conversation_id"]
                 ack_account = result["account"]
+                ack_user_message_id = result.get("user_message_id")
                 now_ts = _now()
                 now_epoch = time.time()
                 cooldown_until = self._get_harvest_cooldown_until(ack_account)
@@ -294,6 +311,7 @@ class JobExecutionMixin:
                                SET phase='harvesting',
                                    conversation_id=COALESCE(?, conversation_id),
                                    resolved_account=?,
+                                   user_message_id=COALESCE(?, user_message_id),
                                    submitted_at=?,
                                    harvest_after=?,
                                    harvest_attempts=COALESCE(harvest_attempts, 0) + 1
@@ -303,6 +321,7 @@ class JobExecutionMixin:
                             (
                                 ack_conv_id,
                                 ack_account,
+                                ack_user_message_id,
                                 now_ts,
                                 harvest_after,
                                 job_id,
@@ -340,10 +359,11 @@ class JobExecutionMixin:
                                SET phase='harvesting',
                                    conversation_id=COALESCE(?, conversation_id),
                                    resolved_account=?,
+                                   user_message_id=COALESCE(?, user_message_id),
                                    submitted_at=?,
                                    harvest_after=?
                                WHERE job_id=? AND status='running'""",
-                            (ack_conv_id, ack_account, now_ts, harvest_after, job_id),
+                            (ack_conv_id, ack_account, ack_user_message_id, now_ts, harvest_after, job_id),
                         )
                 self._harvest_wakeup.set()
                 logger.info(
@@ -360,6 +380,10 @@ class JobExecutionMixin:
                         self._persist_harvest_memory(row, harvest_reply, captured_at=term_at)
                     except Exception:
                         logger.exception("chatgpt_sync_harvest_memory_persist_error job_id=%s", job_id)
+                if cur.rowcount == 1 and row["operation"] == "session.send":
+                    self._dispatch_next_queued_session_send(
+                        result.get("conversation_id") or row["conversation_id"]
+                    )
                 logger.info(
                     "chatgpt_job_succeeded job_id=%s op=%s account=%s conv_id=%s",
                     job_id, row["operation"], result.get("account") or "-", result.get("conversation_id") or row["conversation_id"] or "-",
@@ -581,6 +605,8 @@ class JobExecutionMixin:
             conn.execute("COMMIT")
             if cur.rowcount == 1:
                 self._notify_job_waiters()
+                if job["operation"] == "session.send" and job["conversation_id"]:
+                    self._dispatch_next_queued_session_send(job["conversation_id"])
 
     def _record_job_failure_with_busy_retry(
         self, job_id, code, *, unknown, retryable=False, attempt_id=None, pre_commit_guard=None,

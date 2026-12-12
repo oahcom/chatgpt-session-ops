@@ -470,6 +470,55 @@ class JobQueueRecoveryMixin:
             return False
         return True
 
+    def _dispatch_next_queued_session_send(self, conversation_id: str | None) -> int:
+        """Wake up the oldest queued session.send for a newly free conversation."""
+        if not conversation_id or self._closed:
+            return 0
+        wakeup = getattr(self, "_harvest_wakeup", None)
+        if wakeup is not None:
+            wakeup.set()
+        if self._executor is None:
+            return 0
+        with self._connect() as conn:
+            next_row = conn.execute(
+                "SELECT job_id FROM chatgpt_jobs "
+                "WHERE status='queued' AND operation='session.send' "
+                "AND conversation_id=? "
+                "ORDER BY created_at ASC, job_id ASC LIMIT 1",
+                (conversation_id,),
+            ).fetchone()
+        if next_row is None:
+            return 0
+        next_job_id = next_row["job_id"]
+        active_lock = getattr(self, "_active_job_workers_lock", None)
+        if active_lock is not None:
+            with active_lock:
+                if next_job_id in getattr(self, "_active_job_workers", set()):
+                    return 0
+        return 1 if self._dispatch_queued_work_item_job(next_job_id) else 0
+
+    def _maybe_redispatch_deferred_session_send(self, job_id: str) -> None:
+        """Close the claim-deferral vs. peer-completion handoff window."""
+        if not job_id or self._executor is None or self._closed:
+            return
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT conversation_id FROM chatgpt_jobs "
+                "WHERE job_id=? AND status='queued' AND operation='session.send' "
+                "AND conversation_id IS NOT NULL",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return
+            blocking = conn.execute(
+                "SELECT 1 FROM chatgpt_jobs "
+                "WHERE conversation_id=? AND operation='session.send' "
+                "AND status='running' AND job_id!=? LIMIT 1",
+                (row["conversation_id"], job_id),
+            ).fetchone()
+        if blocking is None:
+            self._dispatch_next_queued_session_send(row["conversation_id"])
+
     def _dispatch_queued_jobs(self) -> int:
         if self.execution_mode != "worker" or self._executor is None or self._closed:
             return 0
@@ -488,9 +537,20 @@ class JobQueueRecoveryMixin:
                 r["acct"] for r in submitting_rows
                 if r["acct"] and r["acct"] != "auto"
             }
+            busy_send_conv_rows = conn.execute(
+                """
+                SELECT DISTINCT conversation_id
+                FROM chatgpt_jobs
+                WHERE status = 'running'
+                  AND operation = 'session.send'
+                  AND conversation_id IS NOT NULL
+                  AND conversation_id != ''
+                """
+            ).fetchall()
+            busy_send_convs = {r["conversation_id"] for r in busy_send_conv_rows}
             rows = conn.execute(
                 """
-                SELECT j.job_id, j.requested_account, o.account AS owner_account
+                SELECT j.job_id, j.operation, j.conversation_id, j.requested_account, o.account AS owner_account
                 FROM chatgpt_jobs j
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
                 WHERE j.status = 'queued'
@@ -512,6 +572,14 @@ class JobQueueRecoveryMixin:
                           AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) IS NOT NULL
                           AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) NOT IN ('', 'auto')
                       )
+                  AND (
+                        j.operation != 'session.send'
+                        OR j.conversation_id IS NULL
+                        OR j.conversation_id NOT IN (
+                            SELECT DISTINCT b.conversation_id FROM chatgpt_jobs b
+                            WHERE b.status = 'running' AND b.operation = 'session.send' AND b.conversation_id IS NOT NULL
+                        )
+                      )
                 ORDER BY j.created_at, j.job_id
                 LIMIT 50
                 """
@@ -522,6 +590,9 @@ class JobQueueRecoveryMixin:
                 break
 
             job_id = row["job_id"]
+            conv_id = row["conversation_id"]
+            if row["operation"] == "session.send" and conv_id and conv_id in busy_send_convs:
+                continue
             acct = row["owner_account"] or (
                 row["requested_account"]
                 if row["requested_account"] not in (None, "", "auto")
@@ -537,5 +608,7 @@ class JobQueueRecoveryMixin:
                 dispatched += 1
                 if acct:
                     submitting_accounts.add(acct)
+                if row["operation"] == "session.send" and conv_id:
+                    busy_send_convs.add(conv_id)
 
         return dispatched
