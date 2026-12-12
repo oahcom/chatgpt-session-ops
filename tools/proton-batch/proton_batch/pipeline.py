@@ -101,14 +101,91 @@ class Pipeline:
         password = passwords.generate(int(self.cfg["proton"]["password_length"]))
         return username, password, digits
 
+    def _init_browser_rotator(self) -> Clash | None:
+        if not ((self.cfg.get("network") or {}).get("clash") or {}).get("enabled", True):
+            return None
+        rotator = Clash(self.cfg, self.log)          # 每账号一条干净出口
+        self.log.info("出口节点: %s (ip=%s)", rotator.current(), rotator.egress_ip())
+        return rotator
+
+    def _record_browser_signup_failure(
+        self, account_id: int, status: str, level: str, error_text: str,
+        *, attempts: int | None = None,
+    ) -> None:
+        fields = {"proton_status": status, "proton_error": error_text}
+        if attempts is not None:
+            fields["attempts"] = attempts
+        self.store.update(account_id, **fields)
+        self.store.event(account_id, "proton", level, error_text)
+
+    def _try_browser_signup_with_rotation(
+        self, signup, account_id: int, username: str, password: str, rotator,
+    ) -> dict | None:
+        node_tries = 0
+        while True:
+            try:
+                return signup.signup(username, password)
+            except ChallengeUnavailable as exc:
+                # 该出口不给 CAPTCHA（只有 Email/SMS）或地址发码用尽：换出口重来
+                node = rotator.next_node() if (rotator and node_tries < 6) else None
+                if node:
+                    node_tries += 1
+                    self.log.warning("挑战不可用（%s），换出口 %s (ip=%s)",
+                                     exc, node, rotator.egress_ip())
+                    continue
+                self._record_browser_signup_failure(
+                    account_id, "skipped", "warn", str(exc)[:200])
+                self.log.warning("挑战类型不可用，换号：%s", exc)
+                return None
+            except NetworkRejected as exc:
+                # 明确网络级拒绝：立即终止整批，不换节点、不重试
+                self._record_browser_signup_failure(
+                    account_id, "network_rejected", "error", str(exc)[:400])
+                self.log.error("网络级反滥用拒绝，终止整批：%s", exc)
+                raise
+            except HvRequired as exc:
+                # 服务端已签发挑战：不重提、不猜协议，保留诊断信息后暂停
+                status = "hv_presented" if exc.ui_ready else "hv_ui_not_visible"
+                self._record_browser_signup_failure(
+                    account_id, status, "warn", str(exc)[:400])
+                self.log.error("需要人机校验（ui_visible=%s，状态=%s），暂停：%s",
+                               exc.ui_ready, status, exc)
+                return None
+            except SubmissionStalled as exc:
+                # 状态不明：不重提同一请求
+                self._record_browser_signup_failure(
+                    account_id, "stalled", "warn", str(exc)[:400])
+                self.log.error("提交状态停滞，不重提：%s", exc)
+                return None
+            except TransportError as exc:
+                msg = f"TransportError: {exc}"
+                self._record_browser_signup_failure(
+                    account_id, "failed", "error", msg[:400], attempts=1)
+                self.log.error("传输层失败: %s", msg)
+                return None
+            except Exception as exc:  # noqa: BLE001 - 单账号失败不掩盖
+                msg = f"{exc.__class__.__name__}: {exc}"
+                self._record_browser_signup_failure(
+                    account_id, "failed", "error", msg[:400], attempts=1)
+                self.log.error("Proton 失败: %s", msg)
+                return None
+
+    def _record_browser_signup_success(self, account_id: int, result: dict) -> None:
+        recovery = result.get("recovery")
+        self.store.update(
+            account_id, proton_status="verified",
+            proton_recovery=recovery or None,
+            recovery_status="present" if recovery else "missing",
+            credential_status="complete" if recovery else "incomplete",
+            proton_user_id="")
+        self.store.event(account_id, "proton", "info",
+                         f"浏览器注册成功 recovery={'present' if recovery else 'missing'}")
+
     def _run_proton_browser(self, count: int, prefix: str | None) -> list[int]:
         driver = self._driver()
         done: list[int] = []
         attempts = int(self.cfg["proton"].get("username_attempts") or 3)
-        rotator = None
-        if ((self.cfg.get("network") or {}).get("clash") or {}).get("enabled", True):
-            rotator = Clash(self.cfg, self.log)          # 每账号一条干净出口
-            self.log.info("出口节点: %s (ip=%s)", rotator.current(), rotator.egress_ip())
+        rotator = self._init_browser_rotator()
 
         for index in range(1, count + 1):
             self.log.info("===== Proton(browser) %d/%d =====", index, count)
@@ -122,70 +199,11 @@ class Pipeline:
                 account_id = self.store.add_proton(
                     username, f"{username}@proton.me", password, None)
                 signup = ProtonBrowserSignup(self.cfg, driver, None, self.log)
-                node_tries = 0
-                while True:
-                    try:
-                        result = signup.signup(username, password)
-                    except ChallengeUnavailable as exc:
-                        # 该出口不给 CAPTCHA（只有 Email/SMS）或地址发码用尽：换出口重来
-                        if rotator and node_tries < 6:
-                            node_tries += 1
-                            node = rotator.next_node()
-                            if node:
-                                self.log.warning("挑战不可用（%s），换出口 %s (ip=%s)",
-                                                 exc, node, rotator.egress_ip())
-                                continue
-                        self.store.update(account_id, proton_status="skipped",
-                                          proton_error=str(exc)[:200])
-                        self.store.event(account_id, "proton", "warn", str(exc)[:200])
-                        self.log.warning("挑战类型不可用，换号：%s", exc)
-                        break
-                    except NetworkRejected as exc:
-                        # 明确网络级拒绝：立即终止整批，不换节点、不重试
-                        self.store.update(account_id, proton_status="network_rejected",
-                                          proton_error=str(exc)[:400])
-                        self.store.event(account_id, "proton", "error", str(exc)[:400])
-                        self.log.error("网络级反滥用拒绝，终止整批：%s", exc)
-                        raise
-                    except HvRequired as exc:
-                        # 服务端已签发挑战：不重提、不猜协议，保留诊断信息后暂停
-                        status = "hv_presented" if exc.ui_ready else "hv_ui_not_visible"
-                        self.store.update(account_id, proton_status=status,
-                                          proton_error=str(exc)[:400])
-                        self.store.event(account_id, "proton", "warn", str(exc)[:400])
-                        self.log.error("需要人机校验（ui_visible=%s，状态=%s），暂停：%s",
-                                       exc.ui_ready, status, exc)
-                        break
-                    except SubmissionStalled as exc:
-                        # 状态不明：不重提同一请求
-                        self.store.update(account_id, proton_status="stalled",
-                                          proton_error=str(exc)[:400])
-                        self.store.event(account_id, "proton", "warn", str(exc)[:400])
-                        self.log.error("提交状态停滞，不重提：%s", exc)
-                        break
-                    except TransportError as exc:
-                        msg = f"TransportError: {exc}"
-                        self.store.update(account_id, proton_status="failed",
-                                          proton_error=msg[:400], attempts=1)
-                        self.store.event(account_id, "proton", "error", msg[:400])
-                        self.log.error("传输层失败: %s", msg)
-                        break
-                    except Exception as exc:  # noqa: BLE001 - 单账号失败不掩盖
-                        msg = f"{exc.__class__.__name__}: {exc}"
-                        self.store.update(account_id, proton_status="failed",
-                                          proton_error=msg[:400], attempts=1)
-                        self.store.event(account_id, "proton", "error", msg[:400])
-                        self.log.error("Proton 失败: %s", msg)
-                        break
-                    recovery = result.get("recovery")
-                self.store.update(
-                    account_id, proton_status="verified",
-                    proton_recovery=recovery or None,
-                    recovery_status="present" if recovery else "missing",
-                    credential_status="complete" if recovery else "incomplete",
-                    proton_user_id="")
-                self.store.event(account_id, "proton", "info",
-                                 f"浏览器注册成功 recovery={'present' if recovery else 'missing'}")
+                result = self._try_browser_signup_with_rotation(
+                    signup, account_id, username, password, rotator)
+                if result is None:
+                    continue
+                self._record_browser_signup_success(account_id, result)
                 done.append(account_id)
                 break
 
