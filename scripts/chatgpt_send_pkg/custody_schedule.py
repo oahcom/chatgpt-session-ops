@@ -32,6 +32,50 @@ def _trim_blank_lines(blob):
     start = rows[keep[0]][0]
     last_off, last_ln = rows[keep[-1]]
     return blob[start:last_off + len(last_ln)]
+
+
+def _locate_between_span(lines, begin, end):
+    b, e = begin.encode("utf-8"), end.encode("utf-8")
+    bi = [i for i, (_, ln) in enumerate(lines) if ln.strip() == b]
+    ei = [i for i, (_, ln) in enumerate(lines) if ln.strip() == e]
+    if len(bi) != 1 or len(ei) != 1:
+        raise CustodyError("标记不唯一：begin=%d 处、end=%d 处（各须恰好 1 处）"
+                           % (len(bi), len(ei)))
+    if bi[0] >= ei[0]:
+        raise CustodyError("标记顺序错：begin 在第 %d 行，end 在第 %d 行" % (bi[0] + 1, ei[0] + 1))
+    start = lines[bi[0]][0] + len(lines[bi[0]][1])
+    stop = lines[ei[0]][0]
+    return start, stop, "between:%s..%s" % (begin, end)
+
+
+def _collect_fence_spans(lines):
+    spans, opened = [], None
+    for off, ln in lines:
+        s = ln.lstrip()
+        if not (s.startswith(b"```") or s.startswith(b"~~~")):
+            continue
+        if opened is None:
+            opened = off + len(ln)
+        else:
+            spans.append((opened, off))
+            opened = None
+    return spans
+
+
+def _locate_fence_span(lines, fence):
+    try:
+        n = int(fence)
+    except (TypeError, ValueError):
+        raise CustodyError("--fence 需要正整数：%r" % (fence,))
+    if n < 1:
+        raise CustodyError("--fence 从 1 开始：%r" % (fence,))
+    spans = _collect_fence_spans(lines)
+    if len(spans) < n:
+        raise CustodyError("围栏块不足：要求第 %d 个，实际 %d 个" % (n, len(spans)))
+    start, stop = spans[n - 1]
+    return start, stop, "fence:%d" % n
+
+
 def extract_deliverable(src, begin=None, end=None, fence=None, out=None):
     """取出唯一交付块并以字节级落盘。
 
@@ -51,39 +95,10 @@ def extract_deliverable(src, begin=None, end=None, fence=None, out=None):
     if not raw:
         raise CustodyError("源文件为空：%s" % src)
     lines = _lines_with_offsets(raw)
-    locator = ""
     if begin is not None and end is not None:
-        b, e = begin.encode("utf-8"), end.encode("utf-8")
-        bi = [i for i, (_, ln) in enumerate(lines) if ln.strip() == b]
-        ei = [i for i, (_, ln) in enumerate(lines) if ln.strip() == e]
-        if len(bi) != 1 or len(ei) != 1:
-            raise CustodyError("标记不唯一：begin=%d 处、end=%d 处（各须恰好 1 处）"
-                               % (len(bi), len(ei)))
-        if bi[0] >= ei[0]:
-            raise CustodyError("标记顺序错：begin 在第 %d 行，end 在第 %d 行" % (bi[0] + 1, ei[0] + 1))
-        start = lines[bi[0]][0] + len(lines[bi[0]][1])
-        stop = lines[ei[0]][0]
-        locator = "between:%s..%s" % (begin, end)
+        start, stop, locator = _locate_between_span(lines, begin, end)
     elif fence is not None:
-        try:
-            n = int(fence)
-        except (TypeError, ValueError):
-            raise CustodyError("--fence 需要正整数：%r" % (fence,))
-        if n < 1:
-            raise CustodyError("--fence 从 1 开始：%r" % (fence,))
-        spans, opened = [], None
-        for off, ln in lines:
-            s = ln.lstrip()
-            if s.startswith(b"```") or s.startswith(b"~~~"):
-                if opened is None:
-                    opened = off + len(ln)
-                else:
-                    spans.append((opened, off))
-                    opened = None
-        if len(spans) < n:
-            raise CustodyError("围栏块不足：要求第 %d 个，实际 %d 个" % (n, len(spans)))
-        start, stop = spans[n - 1]
-        locator = "fence:%d" % n
+        start, stop, locator = _locate_fence_span(lines, fence)
     else:
         raise CustodyError("必须显式指定定位器：--between <起> <止> 或 --fence <n>")
     body = _trim_blank_lines(raw[start:stop])
@@ -150,6 +165,42 @@ def check_automation_name(name, argv=None):
 _RRULE_PART_RE = re.compile(r"^([A-Za-z][A-Za-z0-9-]*)=([^;\r\n]+)$")
 _RRULE_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 _RRULE_ALLOWED = ("FREQ", "INTERVAL")
+
+
+def _parse_rrule_parts(raw):
+    parts = {}
+    for chunk in raw.split(";"):
+        if not chunk:
+            raise ScheduleError("rrule 含空 rule part（分号多写）：%r" % raw)
+        m = _RRULE_PART_RE.match(chunk)
+        if not m:
+            raise ScheduleError("rrule 的 rule part 必须是 NAME=VALUE：%r" % chunk)
+        name, value = m.group(1).upper(), m.group(2)
+        if name in parts:
+            raise ScheduleError("rrule 含重复 rule part %s（RFC 5545 §3.3.10 禁止重复；"
+                                "不同解析器会取到不同的那一个）：%r" % (name, raw))
+        parts[name] = value
+    return parts
+
+
+def _validate_rrule_interval(iv):
+    if iv is None:
+        return 1                      # RFC 5545：INTERVAL 缺省即 1
+    if len(iv) > 32:
+        raise ScheduleError("INTERVAL 过长（%d 位）：%r" % (len(iv), iv[:32]))
+    if not _RRULE_INT_RE.match(iv):
+        raise ScheduleError("INTERVAL 不是 RFC 十进制整数：%r" % iv)
+    # **不调用 int()**：Python 3.11+ 对超长十进制串会抛 ValueError
+    # （位数上限 4300），从 check_schedule 里逃逸出去就是异常逃逸
+    # （与 F-07 同型）。这里直接比数字串，零转换、零溢出。
+    body = iv[1:] if iv[:1] in ("+", "-") else iv
+    norm_digits = body.lstrip("0") or "0"
+    if iv.startswith("-") or norm_digits != "1":
+        raise ScheduleError("INTERVAL 必须为 1：%r（高频也不能用 INTERVAL<1 表示）"
+                            % iv)
+    return 1
+
+
 def check_schedule(rrule):
     """B1：周期任务固定 1 小时。天维度、INTERVAL≠1（含用 0 表示高频）一律拒绝。
 
@@ -180,41 +231,14 @@ def check_schedule(rrule):
     if re.search(r"\s", raw):
         raise ScheduleError("rrule 含空白字符（内部空格会让 'FREQ=HO URLY' 被悄悄"
                             "修补成合法输入，等于替用户改了输入）：%r" % raw)
-    parts = {}
-    for chunk in raw.split(";"):
-        if not chunk:
-            raise ScheduleError("rrule 含空 rule part（分号多写）：%r" % raw)
-        m = _RRULE_PART_RE.match(chunk)
-        if not m:
-            raise ScheduleError("rrule 的 rule part 必须是 NAME=VALUE：%r" % chunk)
-        name, value = m.group(1).upper(), m.group(2)
-        if name in parts:
-            raise ScheduleError("rrule 含重复 rule part %s（RFC 5545 §3.3.10 禁止重复；"
-                                "不同解析器会取到不同的那一个）：%r" % (name, raw))
-        parts[name] = value
+    parts = _parse_rrule_parts(raw)
     unsupported = [k for k in parts if k not in _RRULE_ALLOWED]
     freq = parts.get("FREQ")
     if freq is None:
         raise ScheduleError("rrule 缺 FREQ")
     if freq.upper() != "HOURLY":
         raise ScheduleError("FREQ 必须 HOURLY（周期固定 1 小时），收到 %r" % freq)
-    iv = parts.get("INTERVAL")
-    if iv is None:
-        interval = 1                      # RFC 5545：INTERVAL 缺省即 1
-    else:
-        if len(iv) > 32:
-            raise ScheduleError("INTERVAL 过长（%d 位）：%r" % (len(iv), iv[:32]))
-        if not _RRULE_INT_RE.match(iv):
-            raise ScheduleError("INTERVAL 不是 RFC 十进制整数：%r" % iv)
-        # **不调用 int()**：Python 3.11+ 对超长十进制串会抛 ValueError
-        # （位数上限 4300），从 check_schedule 里逃逸出去就是异常逃逸
-        # （与 F-07 同型）。这里直接比数字串，零转换、零溢出。
-        body = iv[1:] if iv[:1] in ("+", "-") else iv
-        norm_digits = body.lstrip("0") or "0"
-        if iv.startswith("-") or norm_digits != "1":
-            raise ScheduleError("INTERVAL 必须为 1：%r（高频也不能用 INTERVAL<1 表示）"
-                                % iv)
-        interval = 1
+    interval = _validate_rrule_interval(parts.get("INTERVAL"))
     if unsupported:
         raise ScheduleError("rrule 含未支持的 rule part %s：B1 只允许 FREQ 与 INTERVAL"
                             "（BYxxx/UNTIL/COUNT 会改变触发语义，不得静默忽略）"

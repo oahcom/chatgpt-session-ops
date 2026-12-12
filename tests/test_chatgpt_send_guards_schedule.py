@@ -364,5 +364,39 @@ class CredentialIdentityGuardTests(unittest.TestCase):
         self.assertEqual(api.token, "")
 
 
+class CustodyScheduleBoundariesTests(unittest.TestCase):
+    """custody_schedule 拆分后边界契约：between/fence 定位器与 RRULE 规范化。"""
+
+    def test_extract_deliverable_between_and_fence_boundaries(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src = os.path.join(tmpdir, "reply.md")
+            with open(src, "wb") as f:
+                f.write(b"BEGIN\n\nhello\n\nEND\n~~~txt\nblock1\n~~~\n```py\nblock2\n```\n")
+            res = sender.extract_deliverable(src, begin="BEGIN", end="END")
+            self.assertEqual(res["locator"], "between:BEGIN..END")
+            self.assertEqual(open(res["body"], "rb").read(), b"hello\n")
+
+            res2 = sender.extract_deliverable(src, fence=2, out=os.path.join(tmpdir, "f2.txt"))
+            self.assertEqual(res2["locator"], "fence:2")
+            self.assertEqual(open(res2["body"], "rb").read(), b"block2\n")
+
+            with self.assertRaisesRegex(sender.CustodyError, "围栏块不足"):
+                sender.extract_deliverable(src, fence=3)
+            with self.assertRaisesRegex(sender.CustodyError, "标记顺序错"):
+                sender.extract_deliverable(src, begin="END", end="BEGIN")
+
+    def test_check_schedule_rejects_duplicate_overlong_and_negative_interval(self):
+        ok = sender.check_schedule("freq=hourly;interval=+001")
+        self.assertEqual(ok["rrule"], "FREQ=HOURLY;INTERVAL=1")
+        for bad, pat in (
+            ("FREQ=HOURLY;FREQ=HOURLY", "重复 rule part"),
+            ("FREQ=HOURLY;INTERVAL=" + "0" * 33, "INTERVAL 过长"),
+            ("FREQ=HOURLY;INTERVAL=-1", "INTERVAL 必须为 1"),
+            ("FREQ=HOURLY;COUNT=5", "未支持的 rule part"),
+        ):
+            with self.assertRaisesRegex(sender.ScheduleError, pat):
+                sender.check_schedule(bad)
+
+
 if __name__ == "__main__":
     unittest.main()
