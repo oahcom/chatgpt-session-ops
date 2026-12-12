@@ -13,6 +13,28 @@ import time
 from .browser_driver import BrowseDriver, BrowserError
 
 
+def _try_open_account_menu(d: BrowseDriver, log: logging.Logger) -> bool:
+    try:
+        snap = d.snapshot()
+    except BrowserError as exc:
+        log.warning("snapshot 失败: %s", str(exc)[:90])
+        time.sleep(3)
+        return False
+    line = next((ln for ln in snap.splitlines() if "@proton.me" in ln), None)
+    m = re.search(r"\[ref=(e\d+)", line) if line else None
+    if not m:
+        time.sleep(2)
+        return False
+    try:
+        d.click_ref(m.group(1))
+        time.sleep(2.5)
+        return True
+    except BrowserError as exc:
+        log.warning("点账号菜单失败: %s", str(exc)[:90])
+        time.sleep(2)
+        return False
+
+
 def logout(d: BrowseDriver, log: logging.Logger) -> bool:
     """打开账号菜单点登出；返回是否已离开登录态。"""
     try:
@@ -23,23 +45,8 @@ def logout(d: BrowseDriver, log: logging.Logger) -> bool:
     time.sleep(5)
 
     for _ in range(3):
-        try:
-            snap = d.snapshot()
-        except BrowserError as exc:
-            log.warning("snapshot 失败: %s", str(exc)[:90])
-            time.sleep(3)
-            continue
-        line = next((ln for ln in snap.splitlines() if "@proton.me" in ln), None)
-        if line:
-            m = re.search(r"\[ref=(e\d+)", line)
-            if m:
-                try:
-                    d.click_ref(m.group(1))
-                    time.sleep(2.5)
-                    break
-                except BrowserError as exc:
-                    log.warning("点账号菜单失败: %s", str(exc)[:90])
-        time.sleep(2)
+        if _try_open_account_menu(d, log):
+            break
 
     for label in ("Sign out", "Log out"):
         try:
