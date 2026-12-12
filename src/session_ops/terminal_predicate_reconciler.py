@@ -288,6 +288,55 @@ class ExecutionUnknownReconciler:
         finally:
             conn.close()
 
+    def _sweep_in_txn(self, conn, now: int, limit: int) -> int:
+        rows = conn.execute(
+            """
+            SELECT attempt_id
+            FROM execution_attempts
+            WHERE state = 'unknown'
+              AND deadline_at <= ?
+            ORDER BY deadline_at, attempt_id
+            LIMIT ?
+            """,
+            (now, limit),
+        ).fetchall()
+        attempt_ids = [row[0] for row in rows]
+        if not attempt_ids:
+            return 0
+
+        swept_count = 0
+        for attempt_id in attempt_ids:
+            cursor = conn.execute(
+                """
+                UPDATE execution_attempts
+                SET state = 'failed',
+                    resolution = 'unobservable_deadline_exceeded',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    next_reconcile_at = NULL,
+                    updated_at = ?
+                WHERE attempt_id = ?
+                  AND state = 'unknown'
+                  AND deadline_at <= ?
+                """,
+                (now, attempt_id, now),
+            )
+            if cursor.rowcount == 1:
+                swept_count += 1
+                conn.execute(
+                    """
+                    INSERT INTO execution_reconcile_audit (
+                        attempt_id, from_state, to_state, owner,
+                        resolution, recorded_at
+                    ) VALUES (
+                        ?, 'unknown', 'failed', NULL,
+                        'unobservable_deadline_exceeded', ?
+                    )
+                    """,
+                    (attempt_id, now),
+                )
+        return swept_count
+
     def sweep(self, now: int, limit: int) -> int:
         """Force deadline-expired unknown attempts to failed without worker evidence."""
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
@@ -295,55 +344,154 @@ class ExecutionUnknownReconciler:
         conn = self._conn_factory()
         try:
             with conn:
-                rows = conn.execute(
-                    """
-                    SELECT attempt_id
-                    FROM execution_attempts
-                    WHERE state = 'unknown'
-                      AND deadline_at <= ?
-                    ORDER BY deadline_at, attempt_id
-                    LIMIT ?
-                    """,
-                    (now, limit),
-                ).fetchall()
-                attempt_ids = [row[0] for row in rows]
-                if not attempt_ids:
-                    return 0
-
-                swept_count = 0
-                for attempt_id in attempt_ids:
-                    cursor = conn.execute(
-                        """
-                        UPDATE execution_attempts
-                        SET state = 'failed',
-                            resolution = 'unobservable_deadline_exceeded',
-                            lease_owner = NULL,
-                            lease_expires_at = NULL,
-                            next_reconcile_at = NULL,
-                            updated_at = ?
-                        WHERE attempt_id = ?
-                          AND state = 'unknown'
-                          AND deadline_at <= ?
-                        """,
-                        (now, attempt_id, now),
-                    )
-                    if cursor.rowcount == 1:
-                        swept_count += 1
-                        conn.execute(
-                            """
-                            INSERT INTO execution_reconcile_audit (
-                                attempt_id, from_state, to_state, owner,
-                                resolution, recorded_at
-                            ) VALUES (
-                                ?, 'unknown', 'failed', NULL,
-                                'unobservable_deadline_exceeded', ?
-                            )
-                            """,
-                            (attempt_id, now),
-                        )
-                return swept_count
+                return self._sweep_in_txn(conn, now, limit)
         finally:
             conn.close()
+
+    @staticmethod
+    def _fetch_attempt_state(conn, attempt_id: str) -> tuple[str, int]:
+        row = conn.execute(
+            """
+            SELECT state, lease_token
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown execution attempt: {attempt_id}")
+        return row[0], row[1]
+
+    @staticmethod
+    def _resolve_reconcile_target(
+        observed: str | None,
+        deadline_at: int | None,
+        now: int,
+    ) -> tuple[str | None, str | None]:
+        if observed == "completed":
+            return "completed", "observed_completed"
+        if observed == "failed":
+            return "failed", "observed_failed"
+        if deadline_at is not None and now >= deadline_at:
+            return "failed", "unobservable_deadline_exceeded"
+        return None, None
+
+    def _reconcile_in_txn(
+        self,
+        conn,
+        attempt_id: str,
+        *,
+        observed: str | None,
+        owner: str,
+        now: int,
+    ) -> tuple[str, int]:
+        current_state, current_token = self._fetch_attempt_state(conn, attempt_id)
+        if current_state != "unknown":
+            return current_state, current_token
+
+        lease_cursor = conn.execute(
+            """
+            UPDATE execution_attempts
+            SET lease_owner = ?,
+                lease_expires_at = ?,
+                lease_token = lease_token + 1,
+                attempt_count = attempt_count + 1,
+                updated_at = ?
+            WHERE attempt_id = ?
+              AND state = 'unknown'
+              AND (
+                  lease_owner IS NULL
+                  OR lease_expires_at <= ?
+              )
+            """,
+            (
+                owner,
+                now + self._lease_seconds,
+                now,
+                attempt_id,
+                now,
+            ),
+        )
+        if lease_cursor.rowcount != 1:
+            return self._fetch_attempt_state(conn, attempt_id)
+
+        row = conn.execute(
+            """
+            SELECT state, deadline_at, lease_token
+            FROM execution_attempts
+            WHERE attempt_id = ?
+            """,
+            (attempt_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"unknown execution attempt: {attempt_id}")
+        current_state, deadline_at, lease_token = row
+
+        if current_state != "unknown":
+            return current_state, lease_token
+
+        target_state, resolution = self._resolve_reconcile_target(
+            observed, deadline_at, now
+        )
+        if target_state is None:
+            conn.execute(
+                """
+                UPDATE execution_attempts
+                SET next_reconcile_at = ?,
+                    updated_at = ?
+                WHERE attempt_id = ?
+                  AND state = 'unknown'
+                  AND lease_owner = ?
+                  AND lease_token = ?
+                """,
+                (
+                    now + getattr(self, "_reconcile_interval", 30),
+                    now,
+                    attempt_id,
+                    owner,
+                    lease_token,
+                ),
+            )
+            return "unknown", lease_token
+
+        update_cursor = conn.execute(
+            """
+            UPDATE execution_attempts
+            SET state = ?,
+                resolution = ?,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                next_reconcile_at = NULL,
+                updated_at = ?
+            WHERE attempt_id = ?
+              AND state = 'unknown'
+              AND lease_owner = ?
+              AND lease_token = ?
+              AND lease_expires_at > ?
+            """,
+            (
+                target_state,
+                resolution,
+                now,
+                attempt_id,
+                owner,
+                lease_token,
+                now,
+            ),
+        )
+        if update_cursor.rowcount != 1:
+            return self._fetch_attempt_state(conn, attempt_id)
+
+        conn.execute(
+            """
+            INSERT INTO execution_reconcile_audit (
+                attempt_id, from_state, to_state, owner,
+                resolution, recorded_at
+            ) VALUES (?, 'unknown', ?, ?, ?, ?)
+            """,
+            (attempt_id, target_state, owner, resolution, now),
+        )
+        return target_state, lease_token
 
     def reconcile(
         self,
@@ -362,160 +510,9 @@ class ExecutionUnknownReconciler:
         conn = self._conn_factory()
         try:
             with conn:
-                row = conn.execute(
-                    """
-                    SELECT state, lease_token
-                    FROM execution_attempts
-                    WHERE attempt_id = ?
-                    """,
-                    (attempt_id,),
-                ).fetchone()
-                if row is None:
-                    raise KeyError(f"unknown execution attempt: {attempt_id}")
-
-                current_state, current_token = row
-                if current_state in {"completed", "failed"}:
-                    return current_state, current_token
-                if current_state != "unknown":
-                    return current_state, current_token
-
-                lease_cursor = conn.execute(
-                    """
-                    UPDATE execution_attempts
-                    SET lease_owner = ?,
-                        lease_expires_at = ?,
-                        lease_token = lease_token + 1,
-                        attempt_count = attempt_count + 1,
-                        updated_at = ?
-                    WHERE attempt_id = ?
-                      AND state = 'unknown'
-                      AND (
-                          lease_owner IS NULL
-                          OR lease_expires_at <= ?
-                      )
-                    """,
-                    (
-                        owner,
-                        now + self._lease_seconds,
-                        now,
-                        attempt_id,
-                        now,
-                    ),
+                return self._reconcile_in_txn(
+                    conn, attempt_id, observed=observed, owner=owner, now=now
                 )
-                if lease_cursor.rowcount != 1:
-                    latest = conn.execute(
-                        """
-                        SELECT state, lease_token
-                        FROM execution_attempts
-                        WHERE attempt_id = ?
-                        """,
-                        (attempt_id,),
-                    ).fetchone()
-                    if latest is None:
-                        raise KeyError(
-                            f"unknown execution attempt: {attempt_id}"
-                        )
-                    return latest[0], latest[1]
-
-                row = conn.execute(
-                    """
-                    SELECT state, deadline_at, lease_token
-                    FROM execution_attempts
-                    WHERE attempt_id = ?
-                    """,
-                    (attempt_id,),
-                ).fetchone()
-                if row is None:
-                    raise KeyError(f"unknown execution attempt: {attempt_id}")
-                current_state, deadline_at, lease_token = row
-
-                if current_state != "unknown":
-                    return current_state, lease_token
-
-                target_state: str | None = None
-                resolution: str | None = None
-
-                if observed == "completed":
-                    target_state = "completed"
-                    resolution = "observed_completed"
-                elif observed == "failed":
-                    target_state = "failed"
-                    resolution = "observed_failed"
-                elif deadline_at is not None and now >= deadline_at:
-                    target_state = "failed"
-                    resolution = "unobservable_deadline_exceeded"
-
-                if target_state is None:
-                    conn.execute(
-                        """
-                        UPDATE execution_attempts
-                        SET next_reconcile_at = ?,
-                            updated_at = ?
-                        WHERE attempt_id = ?
-                          AND state = 'unknown'
-                          AND lease_owner = ?
-                          AND lease_token = ?
-                        """,
-                        (
-                            now + getattr(self, "_reconcile_interval", 30),
-                            now,
-                            attempt_id,
-                            owner,
-                            lease_token,
-                        ),
-                    )
-                    return "unknown", lease_token
-
-                update_cursor = conn.execute(
-                    """
-                    UPDATE execution_attempts
-                    SET state = ?,
-                        resolution = ?,
-                        lease_owner = NULL,
-                        lease_expires_at = NULL,
-                        next_reconcile_at = NULL,
-                        updated_at = ?
-                    WHERE attempt_id = ?
-                      AND state = 'unknown'
-                      AND lease_owner = ?
-                      AND lease_token = ?
-                      AND lease_expires_at > ?
-                    """,
-                    (
-                        target_state,
-                        resolution,
-                        now,
-                        attempt_id,
-                        owner,
-                        lease_token,
-                        now,
-                    ),
-                )
-                if update_cursor.rowcount != 1:
-                    latest = conn.execute(
-                        """
-                        SELECT state, lease_token
-                        FROM execution_attempts
-                        WHERE attempt_id = ?
-                        """,
-                        (attempt_id,),
-                    ).fetchone()
-                    if latest is None:
-                        raise KeyError(
-                            f"unknown execution attempt: {attempt_id}"
-                        )
-                    return latest[0], latest[1]
-
-                conn.execute(
-                    """
-                    INSERT INTO execution_reconcile_audit (
-                        attempt_id, from_state, to_state, owner,
-                        resolution, recorded_at
-                    ) VALUES (?, 'unknown', ?, ?, ?, ?)
-                    """,
-                    (attempt_id, target_state, owner, resolution, now),
-                )
-                return target_state, lease_token
         finally:
             conn.close()
 def terminal_evidence_digest(evidence: TerminalEvidence) -> str:
@@ -651,54 +648,66 @@ class ExecutionReconcileSweeper:
             self._thread = thread
             thread.start()
 
+    def _observe_attempt(self, attempt_id: str) -> str | None:
+        if self._observer is None:
+            return None
+        try:
+            return self._observer(attempt_id)
+        except Exception:
+            with self._lock:
+                self._observation_errors += 1
+            return None
+
+    def _reconcile_one_attempt(self, attempt_id: str, now: int) -> None:
+        observed = self._observe_attempt(attempt_id)
+        try:
+            self._reconciler.reconcile(
+                attempt_id,
+                observed=observed,
+                owner=self._owner,
+                now=now,
+            )
+        except KeyError:
+            return
+        except Exception:
+            with self._lock:
+                self._reconcile_errors += 1
+            return
+
+        with self._lock:
+            self._reconciled_total += 1
+
+    def _run_sweep_cycle(self) -> None:
+        now = int(self._clock())
+        with self._lock:
+            self._last_loop_at = now
+
+        due = self._reconciler.claim_due(now, self._batch_size)
+        for attempt_id in due:
+            self._reconcile_one_attempt(attempt_id, now)
+
+        swept = self._reconciler.sweep(now, self._batch_size)
+        with self._lock:
+            self._swept_total += swept
+            self._consecutive_errors = 0
+            self._last_error_category = None
+
+    def _record_cycle_error(self, exc: Exception) -> None:
+        category = type(exc).__name__
+        with self._lock:
+            self._consecutive_errors += 1
+            self._last_error_category = category
+        self._logging.error(
+            "Execution reconcile sweep failed (%s)",
+            category,
+        )
+
     def _run(self, stop_event) -> None:
         while not stop_event.is_set():
             try:
-                now = int(self._clock())
-                with self._lock:
-                    self._last_loop_at = now
-
-                due = self._reconciler.claim_due(now, self._batch_size)
-                for attempt_id in due:
-                    observed = None
-                    if self._observer is not None:
-                        try:
-                            observed = self._observer(attempt_id)
-                        except Exception:
-                            with self._lock:
-                                self._observation_errors += 1
-
-                    try:
-                        self._reconciler.reconcile(
-                            attempt_id,
-                            observed=observed,
-                            owner=self._owner,
-                            now=now,
-                        )
-                    except KeyError:
-                        continue
-                    except Exception:
-                        with self._lock:
-                            self._reconcile_errors += 1
-                        continue
-
-                    with self._lock:
-                        self._reconciled_total += 1
-
-                swept = self._reconciler.sweep(now, self._batch_size)
-                with self._lock:
-                    self._swept_total += swept
-                    self._consecutive_errors = 0
-                    self._last_error_category = None
+                self._run_sweep_cycle()
             except Exception as exc:
-                category = type(exc).__name__
-                with self._lock:
-                    self._consecutive_errors += 1
-                    self._last_error_category = category
-                self._logging.error(
-                    "Execution reconcile sweep failed (%s)",
-                    category,
-                )
+                self._record_cycle_error(exc)
 
             if stop_event.wait(self._poll_seconds):
                 break
