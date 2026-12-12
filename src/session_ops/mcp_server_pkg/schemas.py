@@ -138,3 +138,11 @@ _ERROR_MESSAGES = {'INVALID_ARGUMENT': 'invalid arguments', 'UNAUTHENTICATED': '
 _RETRYABLE = {'INVALID_ARGUMENT': False, 'UNAUTHENTICATED': False, 'PERMISSION_DENIED': False, 'NOT_FOUND': False, 'CONFLICT': False, 'OUTCOME_UNKNOWN': False, 'INDETERMINATE': False, 'QUARANTINED_SESSION': False, 'RESOURCE_EXHAUSTED': True, 'DEPENDENCY_UNAVAILABLE': True, 'SERVICE_UNAVAILABLE': True, 'TIMEOUT': True, 'INTERNAL': False, 'OWNERSHIP_PERSIST_FAILED': False}
 READ_ONLY_TOOLS = frozenset({'work_item.get', 'work_item.list', 'work_item.activity.list', 'work_item.spec.get', 'session.list', 'session.context', 'session.deliverability', 'session.rotation.get', 'chatgpt.session.list', 'chatgpt.session.read', 'chatgpt.job.get', 'chatgpt.job.wait', 'chatgpt.events.list'})
 TOOL_DESCRIPTIONS['chatgpt.session.send'] += ' Put this reminder at the very top of every prompt: remote ChatGPT must inspect ALL_TOOLS and directly use its available GitHub, remote VM/Node, and session orchestration MCP tools to read source, PR and CI state and verify on the remote node; caller MCP connection instructions are not automatically visible remotely.'
+_DEFAULT_PROVIDER = 'gemini' if os.getenv('SO_MCP_DEFAULT_PROVIDER', '').strip().lower() == 'gemini' else 'chatgpt'
+_CREATE_PROVIDER = {'type': 'string', 'enum': ['chatgpt', 'gemini'], 'default': _DEFAULT_PROVIDER}
+_SEND_PROVIDER = {'type': 'string', 'enum': ['chatgpt', 'gemini']}
+TOOL_SCHEMAS['chatgpt.session.create']['properties']['prompt'] = {'type': 'string', 'minLength': 1, 'maxLength': 32768}
+TOOL_SCHEMAS['chatgpt.session.create']['properties']['provider'] = _CREATE_PROVIDER
+TOOL_SCHEMAS['chatgpt.session.send']['properties']['provider'] = _SEND_PROVIDER
+TOOL_DESCRIPTIONS['chatgpt.session.create'] += " Or provider='gemini'."
+TOOL_DESCRIPTIONS['chatgpt.session.send'] += " Or provider='gemini'."
