@@ -75,21 +75,21 @@ def _extract_timeout_flag(argv):
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a == "--timeout" or a.startswith("--timeout="):
-            if seen:
-                raise ValueError("--timeout 重复指定")
-            if a == "--timeout":
-                if i + 1 >= len(argv):
-                    raise ValueError("--timeout 需要秒数（形如 --timeout 600）")
-                value = argv[i + 1]
-                i += 2
-            else:
-                value = a.split("=", 1)[1]
-                i += 1
-            seen = True
+        if a != "--timeout" and not a.startswith("--timeout="):
+            out.append(a)
+            i += 1
             continue
-        out.append(a)
-        i += 1
+        if seen:
+            raise ValueError("--timeout 重复指定")
+        if a == "--timeout":
+            if i + 1 >= len(argv):
+                raise ValueError("--timeout 需要秒数（形如 --timeout 600）")
+            value = argv[i + 1]
+            i += 2
+        else:
+            value = a.split("=", 1)[1]
+            i += 1
+        seen = True
     return value, out
 SEND_TIMEOUT = _parse_timeout(os.environ.get("CHATGPT_SEND_TIMEOUT"))
 SEND_TIMEOUT_SOURCE = "env" if SEND_TIMEOUT is not None else ""
