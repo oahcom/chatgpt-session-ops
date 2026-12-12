@@ -134,6 +134,34 @@ def test_scan_sse_updates_same_id_and_skips_non_all_or_recap():
     assert cs.ChatGPTAPI.extract_reply_sse_checked(sse)[:2] == ("First updated\n\nSecond", True)
 
 
+def test_harvest_memory_joins_multiblock_turn(tmp_path):
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"), repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"), runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        mapping = {
+            "root": _node("root", None, ["u0"]),
+            "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old"])),
+            "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"])),
+            "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", 200.0, ["new"])),
+            "a1": _node("a1", "u1", ["a2"], _msg("a1", "assistant", 205.0, ["Block 1"])),
+            "a2": _node("a2", "a1", [], _msg("a2", "assistant", 210.0, ["Block 2"])),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(raw, require_complete=True)
+        assert complete is True and len(timed_msgs) == 3
+        turn_msgs = client._select_turn_messages(
+            timed_msgs, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=raw,
+        )
+        assert "\n\n".join(m[1] for m in turn_msgs if m[1]) == "Block 1\n\nBlock 2"
+    finally:
+        client.stop()
+
+
 def test_reconcile_lineage_excludes_sibling_branch_and_fails_closed_on_structured(tmp_path):
     import pytest
     from scripts import chatgpt_send as cs
@@ -168,6 +196,375 @@ def test_reconcile_lineage_excludes_sibling_branch_and_fails_closed_on_structure
     with pytest.raises(cs.WorkItemSubmitEvidenceError) as exc_disc:
         cs._collect_turn_assistant_reply(disconnected, USER_MID, "Part B", assistant_message_id=A2_ID)
     assert exc_disc.value.code == "OUTCOME_UNKNOWN"
+
+
+def test_harvest_select_turn_messages_overcount_undercount_skew_and_fallbacks():
+    from scripts import chatgpt_send as cs
+    from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
+
+    def _raw_turns(turns):
+        mapping = {"root": _node("root", None, [])}
+        prev = "root"
+        for ti, blocks in enumerate(turns):
+            uid = f"u{ti}"
+            mapping[uid] = _node(uid, prev, [], _msg(uid, "user", 0.0, [f"p{ti}"]))
+            mapping[prev]["children"].append(uid)
+            prev = uid
+            for bi, (ts, txt) in enumerate(blocks):
+                aid = f"a{ti}_{bi}"
+                ep = cs.parse_utc_epoch(ts)
+                mapping[aid] = _node(aid, prev, [], _msg(aid, "assistant", ep if ep is not None else 0.0, [txt]))
+                mapping[prev]["children"].append(aid)
+                prev = aid
+        return json.dumps({"conversation_id": _u("8"), "current_node": prev, "mapping": mapping})
+
+    m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
+    m._cli = cs
+    timed = [(100.0, "pong"), (205.0, "B1"), (210.0, "B2")]
+    raw_timed = _raw_turns([[(100.0, "pong")], [(205.0, "B1"), (210.0, "B2")]])
+    raw_create = _raw_turns([[(100.0, "pong"), (205.0, "B1"), (210.0, "B2")]])
+
+    # (a) base_asst_count overcount with count_matched=True must NOT drop B1
+    got_a = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw=200.0, raw=raw_timed)
+    assert [x[1] for x in got_a] == ["B1", "B2"]
+
+    # (b) base_asst_count overcount with count_matched=False (time_matched=True) must keep B1 & B2
+    got_b = m._select_turn_messages(timed, is_session_create=False, count_matched=False, base_asst_count=3, submitted_raw=200.0, raw=raw_timed)
+    assert [x[1] for x in got_b] == ["B1", "B2"]
+
+    # (c) base_asst_count undercount filters pre-submission message
+    got_c = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=0, submitted_raw=200.0, raw=raw_timed)
+    assert [x[1] for x in got_c] == ["B1", "B2"]
+
+    # (d) genuine clock drift (post empty, replies within -5.0s margin) preserves B1 & B2
+    skewed = [(100.0, "pong"), (203.0, "B1"), (205.0, "B2")]
+    raw_skewed = _raw_turns([[(100.0, "pong")], [(203.0, "B1"), (205.0, "B2")]])
+    got_d = m._select_turn_messages(skewed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=206.0, raw=raw_skewed)
+    assert [x[1] for x in got_d] == ["B1", "B2"]
+
+    # (e) missing submitted_raw safely falls back to base_asst_count slice
+    got_e = m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=None, raw=raw_timed)
+    assert [x[1] for x in got_e] == ["B1", "B2"]
+
+    # (f) is_session_create=True preserves full timed_msgs
+    got_f = m._select_turn_messages(timed, is_session_create=True, count_matched=True, base_asst_count=2, submitted_raw=200.0, raw=raw_create)
+    assert [x[1] for x in got_f] == ["pong", "B1", "B2"]
+
+    # (g) rapid back-to-back turn (prev within 5s before submit) must not bleed into current turn
+    rapid = [(198.0, "prev_turn"), (205.0, "curr_turn")]
+    raw_rapid = _raw_turns([[(198.0, "prev_turn")], [(205.0, "curr_turn")]])
+    got_g = m._select_turn_messages(rapid, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=raw_rapid)
+    assert [x[1] for x in got_g] == ["curr_turn"]
+
+    # ISO timestamp strings work identically
+    iso_timed = [("2026-12-10T10:00:00Z", "old"), ("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]
+    raw_iso = _raw_turns([[("2026-12-10T10:00:00Z", "old")], [("2026-12-10T10:05:01Z", "a"), ("2026-12-10T10:05:03Z", "b")]])
+    got_iso = m._select_turn_messages(iso_timed, is_session_create=False, count_matched=True, base_asst_count=2, submitted_raw="2026-12-10T10:05:00Z", raw=raw_iso)
+    assert [x[1] for x in got_iso] == ["a", "b"]
+
+    # Missing, empty, non-JSON, or empty-mapping raw must fail closed ([]).
+    for bad_raw in (None, "", "not-json", "{}", '{"mapping": {}}'):
+        assert m._select_turn_messages(timed, is_session_create=False, count_matched=True, base_asst_count=1, submitted_raw=200.0, raw=bad_raw) == []
+
+
+def test_harvest_select_turn_messages_post_excludes_prior_turn_within_5s_window():
+    from scripts import chatgpt_send as cs
+    from src.session_ops.direct_client_pkg.harvest_memory import HarvestMemoryMixin
+
+    m = HarvestMemoryMixin.__new__(HarvestMemoryMixin)
+    m._cli = cs
+    timed_msgs = [(198.0, "prior_turn"), (205.0, "curr_part_1"), (210.0, "curr_part_2")]
+    mapping = {
+        "root": _node("root", None, ["u0"]),
+        "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 190.0, ["p0"])),
+        "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 198.0, ["prior_turn"])),
+        "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", 200.0, ["p1"])),
+        "a1": _node("a1", "u1", ["a2"], _msg("a1", "assistant", 205.0, ["curr_part_1"])),
+        "a2": _node("a2", "a1", [], _msg("a2", "assistant", 210.0, ["curr_part_2"])),
+    }
+    raw = json.dumps({"conversation_id": _u("8"), "current_node": "a2", "mapping": mapping})
+    got = m._select_turn_messages(
+        timed_msgs,
+        is_session_create=False,
+        count_matched=True,
+        base_asst_count=0,
+        submitted_raw=200.0,
+        raw=raw,
+    )
+    assert [x[0] for x in got] == [205.0, 210.0]
+    assert [x[1] for x in got] == ["curr_part_1", "curr_part_2"]
+
+
+def test_harvest_select_turn_messages_truncates_at_subsequent_user_turn(tmp_path):
+    """Cross-turn guard: keep current multi-block turn, exclude old and later turns."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        mapping = {
+            "root": _node("root", None, ["u0"]),
+            "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old prompt"])),
+            "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"])),
+            "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", 200.0, ["current prompt"])),
+            "a1": _node("a1", "u1", ["th1"], _msg("a1", "assistant", 205.0, ["Current block 1"])),
+            "th1": _node("th1", "a1", ["a2"], _msg("th1", "assistant", 207.0, [], ctype="thoughts")),
+            "a2": _node("a2", "th1", ["u2"], _msg("a2", "assistant", 210.0, ["Current block 2"])),
+            "u2": _node("u2", "a2", ["a3"], _msg("u2", "user", 250.0, ["later unrelated prompt"])),
+            "a3": _node("a3", "u2", ["a4"], _msg("a3", "assistant", 255.0, ["Later turn block 1"])),
+            "a4": _node("a4", "a3", [], _msg("a4", "assistant", 260.0, ["Later turn block 2"])),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+            raw, require_complete=True
+        )
+        assert complete is True and len(timed_msgs) == 5
+        turn_msgs = client._select_turn_messages(
+            timed_msgs,
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=1,
+            submitted_raw=200.0,
+            raw=raw,
+        )
+        assert [m[1] for m in turn_msgs] == ["Current block 1", "Current block 2"]
+        assert "\n\n".join(m[1] for m in turn_msgs if m[1]) == "Current block 1\n\nCurrent block 2"
+        # Verify 5s clock-skew fallback preserves all blocks of the anchored user turn.
+        skew_msgs = client._select_turn_messages(
+            timed_msgs[:3],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=1,
+            submitted_raw=212.0,
+            raw=raw,
+        )
+        assert [m[1] for m in skew_msgs] == ["Current block 1", "Current block 2"]
+    finally:
+        client.stop()
+
+
+def test_harvest_select_turn_messages_preserves_multiblock_straddling_submitted_at(tmp_path):
+    """Clock skew straddling submitted_at (sub_ep - 3s and sub_ep + 3s) keeps both blocks."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        sub_ep = 200.0
+        mapping = {
+            "root": _node("root", None, ["u0"]),
+            "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old prompt"])),
+            "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"])),
+            "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", sub_ep - 4.0, ["current prompt"])),
+            "a1": _node("a1", "u1", ["th1"], _msg("a1", "assistant", sub_ep - 3.0, ["Pre-submit block"])),
+            "th1": _node("th1", "a1", ["a2"], _msg("th1", "assistant", sub_ep - 1.0, [], ctype="thoughts")),
+            "a2": _node("a2", "th1", ["u2"], _msg("a2", "assistant", sub_ep + 3.0, ["Post-submit block"])),
+            "u2": _node("u2", "a2", ["a3"], _msg("u2", "user", 250.0, ["later prompt"])),
+            "a3": _node("a3", "u2", [], _msg("a3", "assistant", 255.0, ["Later turn block"])),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+            raw, require_complete=True
+        )
+        assert complete is True and len(timed_msgs) == 4
+        turn_msgs = client._select_turn_messages(
+            timed_msgs,
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=1,
+            submitted_raw=sub_ep,
+            raw=raw,
+        )
+        assert [m[1] for m in turn_msgs] == ["Pre-submit block", "Post-submit block"]
+        assert [m[0] for m in turn_msgs] == [sub_ep - 3.0, sub_ep + 3.0]
+    finally:
+        client.stop()
+
+
+def test_harvest_select_turn_messages_broken_lineage_and_timeless_next_user_fails_closed(tmp_path):
+    """Broken lineage on first block + subsequent user missing create_time must fail closed."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        mapping = {
+            "a1": _node("a1", "missing_parent", ["u2"], _msg("a1", "assistant", 205.0, ["Broken lineage block"])),
+            "u2": _node("u2", "a1", ["a2"], _msg("u2", "user", None, ["next user prompt without create_time"])),
+            "a2": _node("a2", "u2", [], _msg("a2", "assistant", 210.0, ["Next turn assistant reply"])),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+            raw, require_complete=True
+        )
+        assert complete is True and [m[1] for m in timed_msgs] == ["Next turn assistant reply"]
+        turn_msgs = client._select_turn_messages(
+            [(205.0, "Broken lineage block"), (210.0, "Next turn assistant reply")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw,
+        )
+        assert turn_msgs == []
+        # Unmatched candidate ('not found' in extracted) must also fail closed.
+        unmatched = client._select_turn_messages(
+            [(205.0, "Not in mapping"), (210.0, "Next turn assistant reply")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw,
+        )
+        assert unmatched == []
+    finally:
+        client.stop()
+
+
+def test_harvest_preserves_intermediate_end_turn_false_block_straddling_submitted_at(tmp_path):
+    """Intermediate end_turn=False block at sub_ep-3s + terminal end_turn=True at sub_ep+3s must both survive harvest."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        sub_ep = 200.0
+        incomplete_mapping = {
+            "root": _node("root", None, ["u0"]),
+            "u0": _node("u0", "root", ["a0"], _msg("u0", "user", 100.0, ["old prompt"])),
+            "a0": _node("a0", "u0", ["u1"], _msg("a0", "assistant", 105.0, ["Old reply"], end_turn=True)),
+            "u1": _node("u1", "a0", ["a1"], _msg("u1", "user", sub_ep - 4.0, ["current prompt"])),
+            "a1": _node("a1", "u1", [], _msg("a1", "assistant", sub_ep - 3.0, ["Intermediate block"], end_turn=False)),
+        }
+        inc_raw = json.dumps({"conversation_id": _u("8"), "mapping": incomplete_mapping})
+        inc_msgs, inc_complete = client._extract_completed_assistant_replies_with_times(
+            inc_raw, require_complete=True
+        )
+        assert inc_complete is True
+        assert [m[1] for m in inc_msgs] == ["Old reply"]
+
+        complete_mapping = {
+            **incomplete_mapping,
+            "a1": _node("a1", "u1", ["tool1"], _msg("a1", "assistant", sub_ep - 3.0, ["Intermediate block"], end_turn=False)),
+            "tool1": _node("tool1", "a1", ["a2"], _msg("tool1", "assistant", sub_ep - 1.0, None, ctype="code", end_turn=False, recipient="python", extra_content={"text": "print(1)"})),
+            "a2": _node("a2", "tool1", ["u2"], _msg("a2", "assistant", sub_ep + 3.0, ["Terminal block"], end_turn=True)),
+            "u2": _node("u2", "a2", ["a3"], _msg("u2", "user", 250.0, ["later prompt"])),
+            "a3": _node("a3", "u2", [], _msg("a3", "assistant", 255.0, ["Later turn block"], end_turn=True)),
+        }
+        raw = json.dumps({"conversation_id": _u("8"), "mapping": complete_mapping})
+        timed_msgs, complete = client._extract_completed_assistant_replies_with_times(
+            raw, require_complete=True
+        )
+        assert complete is True and len(timed_msgs) == 4
+        turn_msgs = client._select_turn_messages(
+            timed_msgs,
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=1,
+            submitted_raw=sub_ep,
+            raw=raw,
+        )
+        assert [m[1] for m in turn_msgs] == ["Intermediate block", "Terminal block"]
+        assert [m[0] for m in turn_msgs] == [sub_ep - 3.0, sub_ep + 3.0]
+    finally:
+        client.stop()
+
+
+def test_harvest_excludes_sibling_branch_and_fails_closed_without_parent_lineage(tmp_path):
+    """Same-user sibling branch must never be concatenated; orphan blocks without parent links fail closed."""
+    from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+    (tmp_path / "accounts").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "runtime").mkdir(parents=True, exist_ok=True)
+    client = ChatGPTDirectClient(
+        str(tmp_path / "state.sqlite3"),
+        repository_root=str(tmp_path),
+        accounts_dir=str(tmp_path / "accounts"),
+        runtime_dir=str(tmp_path / "runtime"),
+    )
+    try:
+        mapping = {
+            "root": _node("root", None, ["u1"]),
+            "u1": _node("u1", "root", ["a1", "sib1"], _msg("u1", "user", 200.0, ["prompt"])),
+            "a1": _node("a1", "u1", ["a2"], _msg("a1", "assistant", 205.0, ["Block A1"], end_turn=False)),
+            "a2": _node("a2", "a1", [], _msg("a2", "assistant", 210.0, ["Block A2"], end_turn=True)),
+            "sib1": _node("sib1", "u1", [], _msg("sib1", "assistant", 215.0, ["SIBLING BRANCH"], end_turn=True)),
+        }
+        raw_active = json.dumps({"conversation_id": _u("8"), "current_node": "a2", "mapping": mapping})
+        timed_active, complete = client._extract_completed_assistant_replies_with_times(raw_active, require_complete=True)
+        assert complete is True
+        assert [m[1] for m in timed_active] == ["Block A1", "Block A2"]
+        scoped_active = client._select_turn_messages(
+            [(205.0, "Block A1"), (210.0, "Block A2"), (215.0, "SIBLING BRANCH")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw_active,
+        )
+        assert [m[1] for m in scoped_active] == ["Block A1", "Block A2"]
+
+        # Without current_node, terminal end_turn=True lineage must still exclude sibling branch.
+        raw_no_cur = json.dumps({"conversation_id": _u("8"), "mapping": mapping})
+        timed_no_cur, complete_nc = client._extract_completed_assistant_replies_with_times(raw_no_cur, require_complete=True)
+        assert complete_nc is True
+        assert timed_no_cur == []
+        scoped_no_cur = client._select_turn_messages(
+            [(205.0, "Block A1"), (210.0, "Block A2"), (215.0, "SIBLING BRANCH")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=raw_no_cur,
+        )
+        assert scoped_no_cur == []
+
+        # No parent links at all (even with user_count <= 1) must fail closed in both extract and scope.
+        orphan_mapping = {
+            "u1": _node("u1", None, [], _msg("u1", "user", 200.0, ["prompt"])),
+            "a1": _node("a1", None, [], _msg("a1", "assistant", 205.0, ["Orphan block"], end_turn=True)),
+        }
+        orphan_raw = json.dumps({"conversation_id": _u("8"), "mapping": orphan_mapping})
+        orphan_timed, orphan_complete = client._extract_completed_assistant_replies_with_times(
+            orphan_raw, require_complete=True
+        )
+        assert orphan_complete is True
+        assert orphan_timed == []
+        orphan_scoped = client._select_turn_messages(
+            [(205.0, "Orphan block")],
+            is_session_create=False,
+            count_matched=True,
+            base_asst_count=0,
+            submitted_raw=200.0,
+            raw=orphan_raw,
+        )
+        assert orphan_scoped == []
+    finally:
+        client.stop()
 
 
 def test_scan_sse_end_turn_completion_contract():
