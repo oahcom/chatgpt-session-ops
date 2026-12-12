@@ -49,6 +49,51 @@ class Http:
 
     # ------------------------------------------------------------ 请求
 
+    def _handle_network_error(
+        self,
+        method: str,
+        url: str,
+        exc: requests.RequestException,
+        attempt: int,
+        retries: int,
+        backoff: float,
+        net: dict,
+    ) -> None:
+        self.mark_proxy(False)
+        self.log.warning(
+            "[%s] %s %s 网络异常(%s)，第 %d/%d 次",
+            self.tag, method, _short(url), exc.__class__.__name__,
+            attempt + 1, retries + 1,
+        )
+        if attempt >= retries:
+            raise HttpError(f"网络异常: {exc}") from exc
+        if net.get("rotate_on_fail") and self.pool:
+            self.rotate_proxy()
+        time.sleep(backoff * (attempt + 1))
+
+    def _should_retry_response(
+        self,
+        method: str,
+        url: str,
+        resp: requests.Response,
+        attempt: int,
+        retries: int,
+        backoff: float,
+    ) -> bool:
+        status = resp.status_code
+        if status == 429:
+            wait = _retry_after(resp) or backoff * (attempt + 2)
+            self.log.warning("[%s] 429 限速，等待 %.0fs", self.tag, wait)
+            if attempt < retries:
+                time.sleep(wait)
+                return True
+            raise HttpError("429 限速", status, resp.text[:500])
+        if 500 <= status < 600 and attempt < retries:
+            self.log.warning("[%s] %s %s -> %d，重试", self.tag, method, _short(url), status)
+            time.sleep(backoff * (attempt + 1))
+            return True
+        return False
+
     def request(self, method: str, url: str, *, retries: int | None = None,
                 backoff: float | None = None, **kwargs) -> requests.Response:
         net = self.cfg["network"]
@@ -65,30 +110,15 @@ class Http:
                 resp = self.session.request(method, url, **kwargs)
             except requests.RequestException as exc:
                 last_exc = exc
-                self.mark_proxy(False)
-                self.log.warning("[%s] %s %s 网络异常(%s)，第 %d/%d 次",
-                                 self.tag, method, _short(url), exc.__class__.__name__,
-                                 attempt + 1, retries + 1)
-                if attempt < retries:
-                    if net.get("rotate_on_fail") and self.pool:
-                        self.rotate_proxy()
-                    time.sleep(backoff * (attempt + 1))
-                    continue
-                raise HttpError(f"网络异常: {exc}") from exc
-
-            status = resp.status_code
-            if status == 429:
-                wait = _retry_after(resp) or backoff * (attempt + 2)
-                self.log.warning("[%s] 429 限速，等待 %.0fs", self.tag, wait)
-                if attempt < retries:
-                    time.sleep(wait)
-                    continue
-                raise HttpError("429 限速", status, resp.text[:500])
-            if 500 <= status < 600 and attempt < retries:
-                self.log.warning("[%s] %s %s -> %d，重试", self.tag, method, _short(url), status)
-                time.sleep(backoff * (attempt + 1))
+                self._handle_network_error(
+                    method, url, exc, attempt, retries, backoff, net
+                )
                 continue
 
+            if self._should_retry_response(method, url, resp, attempt, retries, backoff):
+                continue
+
+            status = resp.status_code
             self.mark_proxy(status < 500)
             if status >= 500:
                 raise HttpError(f"服务端异常 {status}", status, resp.text[:500])
