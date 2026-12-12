@@ -201,6 +201,40 @@ def db_contract(path: Path | None, requirements: list[str]):
             "required_columns": columns}
 
 
+def _validate_build_paths(stage: Path, manifest_path: Path, deploy_root: Path) -> None:
+    if stage.exists():
+        raise DeployError(f"Stage already exists: {stage}")
+    manifest_resolved = manifest_path.resolve()
+    stage_resolved = stage.resolve()
+    if stage_resolved in manifest_resolved.parents or manifest_resolved == stage_resolved:
+        raise DeployError("Manifest must be outside stage directory")
+    if deploy_root.resolve() in manifest_resolved.parents:
+        raise DeployError("Manifest must be outside deploy root")
+
+
+def _build_manifest_files(actual: dict[str, Path], blobs: dict[str, str]) -> list[dict]:
+    files = []
+    for name, path in sorted(actual.items()):
+        raw = path.read_bytes()
+        lf = raw.replace(b"\r\n", b"\n")
+        files.append({
+            "path": name, "git_blob_sha1": blobs[name],
+            "sha256_lf": digest(lf), "sha256_raw": digest(raw),
+            "bytes": len(lf),
+        })
+    return files
+
+
+def _verify_release_stage(repo: Path, stage: Path, manifest_path: Path) -> None:
+    if not (stage / "tools" / "verify_deploy.py").is_file():
+        raise DeployError("Release omits tools/verify_deploy.py")
+    result = verifier(repo)(stage, manifest_path, strict=True)
+    if not isinstance(result, dict):
+        raise DeployError("Unexpected strict verifier result")
+    if result.get("ok") is False or result.get("valid") is False:
+        raise DeployError(f"Strict verification failed: {result}")
+
+
 def build_release(repo: Path, deploy_root: Path, manifest_path: Path,
                   *, commit_ref="HEAD", paths_file=None, stage_dir=None,
                   systemd_unit=None, nginx_snippet=None, env_file=None,
@@ -212,14 +246,7 @@ def build_release(repo: Path, deploy_root: Path, manifest_path: Path,
     stage = stage_dir or deploy_root.with_name(
         deploy_root.name + ".new-" + commit[:12]
     )
-    if stage.exists():
-        raise DeployError(f"Stage already exists: {stage}")
-    if stage.resolve() in manifest_path.resolve().parents or (
-        manifest_path.resolve() == stage.resolve()
-    ):
-        raise DeployError("Manifest must be outside stage directory")
-    if deploy_root.resolve() in manifest_path.resolve().parents:
-        raise DeployError("Manifest must be outside deploy root")
+    _validate_build_paths(stage, manifest_path, deploy_root)
 
     blobs = blob_map(repo, commit, paths)
     if not blobs:
@@ -233,15 +260,7 @@ def build_release(repo: Path, deploy_root: Path, manifest_path: Path,
         if set(actual) != set(blobs):
             raise DeployError("Archive differs from Git blob inventory")
 
-        files = []
-        for name, path in sorted(actual.items()):
-            raw = path.read_bytes()
-            lf = raw.replace(b"\r\n", b"\n")
-            files.append({
-                "path": name, "git_blob_sha1": blobs[name],
-                "sha256_lf": digest(lf), "sha256_raw": digest(raw),
-                "bytes": len(lf),
-            })
+        files = _build_manifest_files(actual, blobs)
 
         external_objects = [
             external(kind, path) for kind, path in (
@@ -262,13 +281,7 @@ def build_release(repo: Path, deploy_root: Path, manifest_path: Path,
         manifest_path.parent.mkdir(parents=True, exist_ok=True)
         json_write(manifest_path, manifest)
 
-        if not (stage / "tools" / "verify_deploy.py").is_file():
-            raise DeployError("Release omits tools/verify_deploy.py")
-        result = verifier(repo)(stage, manifest_path, strict=True)
-        if not isinstance(result, dict):
-            raise DeployError("Unexpected strict verifier result")
-        if result.get("ok") is False or result.get("valid") is False:
-            raise DeployError(f"Strict verification failed: {result}")
+        _verify_release_stage(repo, stage, manifest_path)
         return {"ok": True, "commit": commit, "stage_dir": str(stage),
                 "manifest": str(manifest_path), "files": len(files)}
     except Exception:
@@ -282,6 +295,24 @@ def vault_path(path: Path) -> bool:
     )
 
 
+def _add_runtime_entry(tar: tarfile.TarFile, path: Path, rel: Path) -> int:
+    if path.is_symlink():
+        raise DeployError(f"Runtime symlink rejected: {rel}")
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if path.is_dir():
+        info = tarfile.TarInfo(rel.as_posix() + "/")
+        info.type, info.mode, info.mtime = tarfile.DIRTYPE, mode, 0
+        tar.addfile(info)
+        return 0
+    if not path.is_file():
+        return 0
+    info = tarfile.TarInfo(rel.as_posix())
+    info.size, info.mode, info.mtime = path.stat().st_size, mode, 0
+    with path.open("rb") as stream:
+        tar.addfile(info, stream)
+    return 1
+
+
 def capture_runtime(root: Path, output: Path) -> int:
     if not root.is_dir():
         raise DeployError(f"Runtime root missing: {root}")
@@ -291,19 +322,7 @@ def capture_runtime(root: Path, output: Path) -> int:
             rel = path.relative_to(root)
             if vault_path(rel):
                 continue
-            if path.is_symlink():
-                raise DeployError(f"Runtime symlink rejected: {rel}")
-            mode = stat.S_IMODE(path.stat().st_mode)
-            if path.is_dir():
-                info = tarfile.TarInfo(rel.as_posix() + "/")
-                info.type, info.mode, info.mtime = tarfile.DIRTYPE, mode, 0
-                tar.addfile(info)
-            elif path.is_file():
-                info = tarfile.TarInfo(rel.as_posix())
-                info.size, info.mode, info.mtime = path.stat().st_size, mode, 0
-                with path.open("rb") as stream:
-                    tar.addfile(info, stream)
-                count += 1
+            count += _add_runtime_entry(tar, path, rel)
     return count
 
 
@@ -359,12 +378,7 @@ def checksums(directory: Path) -> None:
     target.chmod(0o600)
 
 
-def verify_snapshot(directory: Path) -> dict:
-    if directory.is_symlink() or not directory.is_dir():
-        raise DeployError("Invalid snapshot directory")
-    sums = directory / "SHA256SUMS"
-    if sums.is_symlink() or not sums.is_file():
-        raise DeployError("Missing SHA256SUMS")
+def _parse_checksums(sums: Path) -> dict[str, str]:
     expected = {}
     for line in sums.read_text("ascii").splitlines():
         match = re.fullmatch(r"([0-9a-f]{64})  ([A-Za-z0-9_.-]+)", line)
@@ -374,6 +388,25 @@ def verify_snapshot(directory: Path) -> dict:
         if name in expected or name == "SHA256SUMS":
             raise DeployError("Duplicate checksum entry")
         expected[name] = value
+    return expected
+
+
+def _verify_snapshot_artifacts(directory: Path, expected: dict[str, str]) -> None:
+    for name, value in expected.items():
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise DeployError(f"Invalid artifact: {name}")
+        if digest(path.read_bytes()) != value:
+            raise DeployError(f"Checksum mismatch: {name}")
+
+
+def verify_snapshot(directory: Path) -> dict:
+    if directory.is_symlink() or not directory.is_dir():
+        raise DeployError("Invalid snapshot directory")
+    sums = directory / "SHA256SUMS"
+    if sums.is_symlink() or not sums.is_file():
+        raise DeployError("Missing SHA256SUMS")
+    expected = _parse_checksums(sums)
     if not CRITICAL.issubset(expected):
         raise DeployError("Missing required snapshot artifacts")
     if not set(expected).issubset(CRITICAL | OPTIONAL):
@@ -381,12 +414,7 @@ def verify_snapshot(directory: Path) -> dict:
     actual = {p.name for p in directory.iterdir() if p.name != "SHA256SUMS"}
     if actual != set(expected):
         raise DeployError("Unaccounted or missing snapshot files")
-    for name, value in expected.items():
-        path = directory / name
-        if path.is_symlink() or not path.is_file():
-            raise DeployError(f"Invalid artifact: {name}")
-        if digest(path.read_bytes()) != value:
-            raise DeployError(f"Checksum mismatch: {name}")
+    _verify_snapshot_artifacts(directory, expected)
     meta = json.loads((directory / "snapshot_meta.json").read_text("utf-8"))
     if meta.get("format_version") != 1 or set(meta.get("artifacts", [])) != set(expected):
         raise DeployError("Invalid snapshot metadata inventory")
@@ -473,89 +501,163 @@ def health_check(url: str) -> dict:
     return {"url": url, "status": status}
 
 
-def rollback(directory: Path, deploy_root: Path, *,
-             systemd_unit=None, db_path=None, health_url=None) -> dict:
+def _validate_rollback_snapshot(
+    directory: Path, systemd_unit: Path | None, db_path: Path | None,
+) -> dict:
     verified = verify_snapshot(directory)
     names = {p.name for p in directory.iterdir()}
     if systemd_unit is not None and "so-mcp.service" not in names:
         raise DeployError("Snapshot lacks systemd unit")
     if db_path is not None and "work-items.sqlite3" not in names:
         raise DeployError("Snapshot lacks database")
+    return verified
 
+
+def _restore_database_file(source: Path, db_path: Path) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    db_path.parent.chmod(0o700)
+    backup_db(source, db_path)
+    db_path.chmod(0o600)
+
+
+def _backup_rollback_targets(
+    backup_dir: Path, systemd_unit: Path | None, db_path: Path | None,
+) -> tuple[bool, bool, Path, Path]:
+    unit_backup = backup_dir / "systemd.service"
+    db_backup = backup_dir / "database.sqlite3"
+    unit_existed = systemd_unit is not None and systemd_unit.exists()
+    db_existed = db_path is not None and db_path.exists()
+    if unit_existed:
+        shutil.copyfile(systemd_unit, unit_backup)
+    if db_existed:
+        backup_db(db_path, db_backup)
+    return unit_existed, db_existed, unit_backup, db_backup
+
+
+def _apply_rollback_targets(
+    directory: Path, deploy_root: Path, stage: Path,
+    systemd_unit: Path | None, db_path: Path | None,
+    health_url: str | None, state: dict[str, object],
+) -> dict | None:
+    if deploy_root.exists():
+        failed = deploy_root.with_name(
+            deploy_root.name + ".failed-" +
+            dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        )
+        state["failed"] = failed
+        os.replace(deploy_root, failed)
+    os.replace(stage, deploy_root)
+    state["stage_installed"] = True
+    if systemd_unit is not None:
+        restore_file(directory / "so-mcp.service", systemd_unit)
+    if db_path is not None:
+        _restore_database_file(directory / "work-items.sqlite3", db_path)
+    return health_check(health_url) if health_url else None
+
+
+def _recover_deploy_root(
+    deploy_root: Path, failed: Path | None, stage_installed: bool,
+    errors: list[BaseException],
+) -> None:
+    try:
+        if stage_installed and deploy_root.exists():
+            if deploy_root.is_dir() and not deploy_root.is_symlink():
+                shutil.rmtree(deploy_root)
+            else:
+                deploy_root.unlink()
+        if failed is not None and failed.exists():
+            os.replace(failed, deploy_root)
+    except BaseException as exc:
+        errors.append(exc)
+
+
+def _recover_systemd_unit(
+    systemd_unit: Path | None, unit_existed: bool, unit_backup: Path,
+    errors: list[BaseException],
+) -> None:
+    if systemd_unit is None:
+        return
+    try:
+        if unit_existed:
+            restore_file(unit_backup, systemd_unit)
+        elif systemd_unit.exists():
+            systemd_unit.unlink()
+    except BaseException as exc:
+        errors.append(exc)
+
+
+def _recover_database(
+    db_path: Path | None, db_existed: bool, db_backup: Path,
+    errors: list[BaseException],
+) -> None:
+    if db_path is None:
+        return
+    try:
+        if db_existed:
+            _restore_database_file(db_backup, db_path)
+        elif db_path.exists():
+            db_path.unlink()
+    except BaseException as exc:
+        errors.append(exc)
+
+
+def _recover_rollback_failure(
+    original: BaseException, deploy_root: Path, failed: Path | None,
+    stage_installed: bool,
+    systemd_unit: Path | None, unit_existed: bool, unit_backup: Path,
+    db_path: Path | None, db_existed: bool, db_backup: Path,
+) -> None:
+    recovery_errors: list[BaseException] = []
+    _recover_deploy_root(deploy_root, failed, stage_installed, recovery_errors)
+    _recover_systemd_unit(systemd_unit, unit_existed, unit_backup, recovery_errors)
+    _recover_database(db_path, db_existed, db_backup, recovery_errors)
+    if recovery_errors and hasattr(original, "add_note"):
+        original.add_note(
+            "Rollback recovery errors: " +
+            "; ".join(str(exc) for exc in recovery_errors)
+        )
+
+
+def _execute_rollback_with_backup(
+    directory: Path, deploy_root: Path, stage: Path,
+    systemd_unit: Path | None, db_path: Path | None,
+    health_url: str | None, backup_dir: Path,
+) -> tuple[Path | None, dict | None]:
+    unit_existed, db_existed, unit_backup, db_backup = _backup_rollback_targets(
+        backup_dir, systemd_unit, db_path,
+    )
+    state: dict[str, object] = {"failed": None, "stage_installed": False}
+    try:
+        health = _apply_rollback_targets(
+            directory, deploy_root, stage, systemd_unit, db_path, health_url, state,
+        )
+        return state["failed"], health
+    except BaseException as original:
+        _recover_rollback_failure(
+            original, deploy_root, state["failed"],
+            bool(state["stage_installed"]) or not stage.exists(),
+            systemd_unit, unit_existed, unit_backup,
+            db_path, db_existed, db_backup,
+        )
+        raise
+
+
+def rollback(directory: Path, deploy_root: Path, *,
+             systemd_unit=None, db_path=None, health_url=None) -> dict:
+    verified = _validate_rollback_snapshot(directory, systemd_unit, db_path)
     stage = restore_runtime(directory, deploy_root)
-    failed = None
     try:
         with tempfile.TemporaryDirectory(prefix="so-mcp-rollback-") as backup_dir:
-            backup_dir = Path(backup_dir)
-            unit_backup = backup_dir / "systemd.service"
-            db_backup = backup_dir / "database.sqlite3"
-            unit_existed = systemd_unit is not None and systemd_unit.exists()
-            db_existed = db_path is not None and db_path.exists()
-            if unit_existed:
-                shutil.copyfile(systemd_unit, unit_backup)
-            if db_existed:
-                backup_db(db_path, db_backup)
-
-            try:
-                if deploy_root.exists():
-                    failed = deploy_root.with_name(
-                        deploy_root.name + ".failed-" +
-                        dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-                    )
-                    os.replace(deploy_root, failed)
-                os.replace(stage, deploy_root)
-                if systemd_unit is not None:
-                    restore_file(directory / "so-mcp.service", systemd_unit)
-                if db_path is not None:
-                    db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                    db_path.parent.chmod(0o700)
-                    backup_db(directory / "work-items.sqlite3", db_path)
-                    db_path.chmod(0o600)
-                health = health_check(health_url) if health_url else None
-            except BaseException as original:
-                recovery_errors = []
-                try:
-                    if deploy_root.exists():
-                        if deploy_root.is_dir() and not deploy_root.is_symlink():
-                            shutil.rmtree(deploy_root)
-                        else:
-                            deploy_root.unlink()
-                    if failed is not None and failed.exists():
-                        os.replace(failed, deploy_root)
-                except BaseException as exc:
-                    recovery_errors.append(exc)
-                if systemd_unit is not None:
-                    try:
-                        if unit_existed:
-                            restore_file(unit_backup, systemd_unit)
-                        elif systemd_unit.exists():
-                            systemd_unit.unlink()
-                    except BaseException as exc:
-                        recovery_errors.append(exc)
-                if db_path is not None:
-                    try:
-                        if db_existed:
-                            db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                            db_path.parent.chmod(0o700)
-                            backup_db(db_backup, db_path)
-                            db_path.chmod(0o600)
-                        elif db_path.exists():
-                            db_path.unlink()
-                    except BaseException as exc:
-                        recovery_errors.append(exc)
-                if recovery_errors and hasattr(original, "add_note"):
-                    original.add_note(
-                        "Rollback recovery errors: " +
-                        "; ".join(str(exc) for exc in recovery_errors)
-                    )
-                raise
-
-            return {"ok": True, "snapshot": str(directory),
-                    "deploy_root": str(deploy_root),
-                    "failed_tree": str(failed) if failed else None,
-                    "snapshot_verified": verified["ok"],
-                    "unit_restored": systemd_unit is not None,
-                    "database_restored": db_path is not None, "health": health}
+            failed, health = _execute_rollback_with_backup(
+                directory, deploy_root, stage,
+                systemd_unit, db_path, health_url, Path(backup_dir),
+            )
+        return {"ok": True, "snapshot": str(directory),
+                "deploy_root": str(deploy_root),
+                "failed_tree": str(failed) if failed else None,
+                "snapshot_verified": verified["ok"],
+                "unit_restored": systemd_unit is not None,
+                "database_restored": db_path is not None, "health": health}
     finally:
         if stage.exists():
             shutil.rmtree(stage, ignore_errors=True)
