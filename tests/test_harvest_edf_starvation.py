@@ -101,10 +101,18 @@ class TestHarvestEdfAndStarvationProtection(ClientTestCase):
 
         self.client._harvest_account_cooldowns["acct1"] = now - 1.0
         reply_ts = _iso(now - 100.0)
+        reply_ep = _ep(reply_ts)
+        rescued_raw = json.dumps({
+            "mapping": {
+                "u1": {"id": "u1", "parent": None, "children": ["a1"], "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["p"]}, "create_time": reply_ep - 1.0}},
+                "a1": {"id": "a1", "parent": "u1", "children": [], "message": {"id": "a1", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["rescued"]}, "create_time": reply_ep}},
+            },
+            "current_node": "a1",
+        })
 
         class _OkApi:
             last_failure_retry_after = None
-            def live_tail_once(self, conv_id, timeout=None): return ("rescued", {"mapping": {}}, 200, None)
+            def live_tail_once(self, conv_id, timeout=None): return ("rescued", rescued_raw, 200, None)
 
         with patch.object(self.client._cli, "ChatGPTAPI", return_value=_OkApi()), \
              patch.object(self.client, "_extract_completed_assistant_replies_with_times", return_value=([(reply_ts, "rescued")], True)), \
