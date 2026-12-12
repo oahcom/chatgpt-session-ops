@@ -135,6 +135,13 @@ class ProtonBrowserSignup:
             "tabCount": int(st.get("tabCount") or 0),
         }
 
+    def _click_captcha_tab(self) -> None:
+        try:
+            self.d.click_sel('[role="tab"]:has-text("CAPTCHA")')
+            time.sleep(1.0)
+        except BrowserError as exc:
+            self.log.warning("点 CAPTCHA tab 失败: %s", str(exc)[:100])
+
     def _select_captcha_tab(self) -> bool:
         """HV 页签可能是 CAPTCHA / Email / SMS；只处理 CAPTCHA。"""
         for _ in range(6):
@@ -143,11 +150,7 @@ class ProtonBrowserSignup:
                 time.sleep(1.2)
                 continue
             if any("CAPTCHA" in t.upper() for t in ui["tabs"]):
-                try:
-                    self.d.click_sel('[role="tab"]:has-text("CAPTCHA")')
-                    time.sleep(1.0)
-                except BrowserError as exc:
-                    self.log.warning("点 CAPTCHA tab 失败: %s", str(exc)[:100])
+                self._click_captcha_tab()
                 return True
             return False
         return False
@@ -254,29 +257,38 @@ return { ok: true };
         except BrowserError:
             return False
 
+    def _type_password_field(self, sel: str, dom_id: str, password: str) -> None:
+        try:
+            self.d.press_sel(sel, "Control+A")
+            self.d.type_sel(sel, password, delay=12)
+            time.sleep(0.4)
+        except BrowserError as exc:
+            self.log.debug("%s 键盘写入失败: %s", dom_id, str(exc)[:80])
+
+    def _fill_password_field(self, sel: str, dom_id: str, password: str, want: int) -> None:
+        if not self._field_exists(dom_id) or self._field_len(dom_id) == want:
+            return
+        try:
+            self.d.fill_sel(sel, password)
+            time.sleep(0.35)
+        except BrowserError as exc:
+            self.log.debug("%s fill 失败: %s", dom_id, str(exc)[:80])
+        if self._field_len(dom_id) != want:
+            self._type_password_field(sel, dom_id, password)
+
+    def _passwords_ready(self, want: int) -> bool:
+        return self._field_len("password") == want and (
+            not self._field_exists("password-confirm")
+            or self._field_len("password-confirm") == want
+        )
+
     def _fill_all_passwords(self, password: str, tries: int = 2) -> int:
         """能填的密码框都填到正确长度；先 fill，不行再用真实键盘。"""
         want = len(password)
         for attempt in range(tries):
             for sel, dom_id in ((PWD_SEL, "password"), (PWD_CONFIRM_SEL, "password-confirm")):
-                if not self._field_exists(dom_id) or self._field_len(dom_id) == want:
-                    continue
-                try:
-                    self.d.fill_sel(sel, password)
-                    time.sleep(0.35)
-                except BrowserError as exc:
-                    self.log.debug("%s fill 失败: %s", dom_id, str(exc)[:80])
-                if self._field_len(dom_id) != want:
-                    try:
-                        self.d.press_sel(sel, "Control+A")
-                        self.d.type_sel(sel, password, delay=12)
-                        time.sleep(0.4)
-                    except BrowserError as exc:
-                        self.log.debug("%s 键盘写入失败: %s", dom_id, str(exc)[:80])
-            ok = self._field_len("password") == want and (
-                not self._field_exists("password-confirm")
-                or self._field_len("password-confirm") == want)
-            if ok:
+                self._fill_password_field(sel, dom_id, password, want)
+            if self._passwords_ready(want):
                 break
             time.sleep(0.6)
         n_pw = self._field_len("password")
@@ -421,6 +433,25 @@ return { ok: true };
         m = re.search(r"((?:[a-z]{3,9} ){11}[a-z]{3,9})", text)
         return m.group(1) if m else None
 
+    def _fill_first_selector(self, selectors: tuple[str, ...], value: str, error_msg: str) -> None:
+        for sel in selectors:
+            try:
+                self.d.fill_sel(sel, value)
+                return
+            except BrowserError:
+                continue
+        raise BrowserError(error_msg)
+
+    def _handle_email_alert(self, text: str) -> None:
+        if re.search(r"code sent", text, re.I):
+            self.log.info("验证码已发送: %s", text[:90])
+            return
+        if re.search(r"too many verification codes", text, re.I):
+            raise ChallengeUnavailable("该收件地址发码次数已用尽，换出口重试")
+        if re.search(r"not valid|disabled|non-?proton|cannot|too many", text, re.I):
+            raise BrowserError(f"Proton 拒绝该邮箱: {text[:120]}")
+        self.log.warning("未识别的提示: %s", text[:120])
+
     def _email_challenge(self, password: str) -> None:
         """HV Email 形态：填真实邮箱 → 收码 → 提交。需要 mail.* IMAP 可用。"""
         from .mailbox import Mailbox
@@ -436,16 +467,11 @@ return { ok: true };
         except BrowserError:
             pass
 
-        filled = False
-        for sel in ('dialog input[type="email"]', 'dialog input'):
-            try:
-                self.d.fill_sel(sel, address)
-                filled = True
-                break
-            except BrowserError:
-                continue
-        if not filled:
-            raise BrowserError("HV Email 输入框未出现")
+        self._fill_first_selector(
+            ('dialog input[type="email"]', 'dialog input'),
+            address,
+            "HV Email 输入框未出现",
+        )
 
         time.sleep(0.6)
         try:
@@ -457,31 +483,17 @@ return { ok: true };
         time.sleep(5)
         alert = re.search(r'- alert "([^"]{10,200})"', self.d.snapshot())
         if alert:
-            text = alert.group(1)
-            if re.search(r"code sent", text, re.I):
-                self.log.info("验证码已发送: %s", text[:90])
-            elif re.search(r"too many verification codes", text, re.I):
-                raise ChallengeUnavailable("该收件地址发码次数已用尽，换出口重试")
-            elif re.search(r"not valid|disabled|non-?proton|cannot|too many", text, re.I):
-                raise BrowserError(f"Proton 拒绝该邮箱: {text[:120]}")
-            else:
-                self.log.warning("未识别的提示: %s", text[:120])
+            self._handle_email_alert(alert.group(1))
 
         since = time.time()
         code = mailbox.wait_code(since_ts=since)
         self.log.info("收到 Proton 验证码")
 
-        typed = False
-        for sel in ('dialog input[type="text"]', 'dialog input:not([type="email"])',
-                    'dialog input'):
-            try:
-                self.d.fill_sel(sel, code)
-                typed = True
-                break
-            except BrowserError:
-                continue
-        if not typed:
-            raise BrowserError("验证码输入框未出现")
+        self._fill_first_selector(
+            ('dialog input[type="text"]', 'dialog input:not([type="email"])', 'dialog input'),
+            code,
+            "验证码输入框未出现",
+        )
 
         time.sleep(0.4)
         for sel in ('dialog button:has-text("Verify")', 'dialog button:has-text("Confirm")',
