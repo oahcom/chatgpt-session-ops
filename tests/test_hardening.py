@@ -3123,7 +3123,11 @@ class TestMalformedParts(TmpBase):
 
     def test_sse_event_without_message_is_not_bad(self):
         """合法非消息事件（如只带 conversation_id）不算畸形，否则正常流会被误报残缺。"""
-        raw = 'data: {"conversation_id": "x"}\ndata: [DONE]'
+        raw = (
+            'data: {"conversation_id": "x"}\n'
+            'data: {"message": {"author": {"role": "assistant"}, "end_turn": true, "content": {"parts": ["ok"]}}}\n'
+            'data: [DONE]'
+        )
         _t, complete, _d = m._scan_sse(raw)
         self.assertTrue(complete, "没有 message 的事件是正常的")
 
@@ -3169,7 +3173,11 @@ class TestParserEdges(TmpBase):
 
     def test_absent_message_key_is_not_bad_event(self):
         """合法非消息事件（只有 conversation_id）不算畸形。"""
-        raw = 'data: {"conversation_id": "x"}\ndata: [DONE]'
+        raw = (
+            'data: {"conversation_id": "x"}\n'
+            'data: {"message": {"author": {"role": "assistant"}, "end_turn": true, "content": {"parts": ["ok"]}}}\n'
+            'data: [DONE]'
+        )
         _t, complete, _d = m._scan_sse(raw)
         self.assertTrue(complete)
 
