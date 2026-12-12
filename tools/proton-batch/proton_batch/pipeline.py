@@ -120,11 +120,11 @@ class Pipeline:
 
     def _try_browser_signup_with_rotation(
         self, signup, account_id: int, username: str, password: str, rotator,
-    ) -> dict | None:
+    ) -> tuple[dict | None, bool]:
         node_tries = 0
         while True:
             try:
-                return signup.signup(username, password)
+                return signup.signup(username, password), False
             except ChallengeUnavailable as exc:
                 # 该出口不给 CAPTCHA（只有 Email/SMS）或地址发码用尽：换出口重来
                 node = rotator.next_node() if (rotator and node_tries < 6) else None
@@ -136,7 +136,7 @@ class Pipeline:
                 self._record_browser_signup_failure(
                     account_id, "skipped", "warn", str(exc)[:200])
                 self.log.warning("挑战类型不可用，换号：%s", exc)
-                return None
+                return None, False
             except NetworkRejected as exc:
                 # 明确网络级拒绝：立即终止整批，不换节点、不重试
                 self._record_browser_signup_failure(
@@ -150,25 +150,25 @@ class Pipeline:
                     account_id, status, "warn", str(exc)[:400])
                 self.log.error("需要人机校验（ui_visible=%s，状态=%s），暂停：%s",
                                exc.ui_ready, status, exc)
-                return None
+                return None, True
             except SubmissionStalled as exc:
                 # 状态不明：不重提同一请求
                 self._record_browser_signup_failure(
                     account_id, "stalled", "warn", str(exc)[:400])
                 self.log.error("提交状态停滞，不重提：%s", exc)
-                return None
+                return None, True
             except TransportError as exc:
                 msg = f"TransportError: {exc}"
                 self._record_browser_signup_failure(
                     account_id, "failed", "error", msg[:400], attempts=1)
                 self.log.error("传输层失败: %s", msg)
-                return None
+                return None, False
             except Exception as exc:  # noqa: BLE001 - 单账号失败不掩盖
                 msg = f"{exc.__class__.__name__}: {exc}"
                 self._record_browser_signup_failure(
                     account_id, "failed", "error", msg[:400], attempts=1)
                 self.log.error("Proton 失败: %s", msg)
-                return None
+                return None, False
 
     def _record_browser_signup_success(self, account_id: int, result: dict) -> None:
         recovery = result.get("recovery")
@@ -199,8 +199,10 @@ class Pipeline:
                 account_id = self.store.add_proton(
                     username, f"{username}@proton.me", password, None)
                 signup = ProtonBrowserSignup(self.cfg, driver, None, self.log)
-                result = self._try_browser_signup_with_rotation(
+                result, stop_attempts = self._try_browser_signup_with_rotation(
                     signup, account_id, username, password, rotator)
+                if stop_attempts:
+                    return done
                 if result is None:
                     continue
                 self._record_browser_signup_success(account_id, result)

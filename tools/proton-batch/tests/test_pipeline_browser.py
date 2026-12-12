@@ -85,15 +85,46 @@ class TestPipelineBrowserFlow(unittest.TestCase):
             self.assertEqual(row["credential_status"], "complete")
             rotator.next_node.assert_called_once()
 
-    def test_browser_signup_non_fatal_errors_record_status_without_verifying(self):
+    def test_browser_signup_success_without_recovery_marks_incomplete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = _make_pipeline(tmp, attempts=1, clash_enabled=False)
+            signup_mock = mock.Mock()
+            signup_mock.signup.return_value = {}
+            with mock.patch("proton_batch.pipeline.ProtonBrowserSignup", return_value=signup_mock):
+                done = pipe.run_proton(1)
+            self.assertEqual(len(done), 1)
+            row = pipe.store.get(done[0])
+            self.assertEqual(row["proton_status"], "verified")
+            self.assertEqual(row["recovery_status"], "missing")
+            self.assertEqual(row["credential_status"], "incomplete")
+
+    def test_browser_signup_hv_and_stalled_pause_without_retry(self):
         cases = [
             (HvRequired("hv", ui_ready=True), "hv_presented"),
             (HvRequired("hv", ui_ready=False), "hv_ui_not_visible"),
             (SubmissionStalled("stalled"), "stalled"),
-            (TransportError("timeout"), "failed"),
-            (ChallengeUnavailable("no captcha"), "skipped"),
         ]
         for exc, expected_status in cases:
+            with self.subTest(expected_status=expected_status):
+                with tempfile.TemporaryDirectory() as tmp:
+                    pipe = _make_pipeline(tmp, attempts=3, clash_enabled=False)
+                    signup_mock = mock.Mock()
+                    signup_mock.signup.side_effect = exc
+                    with mock.patch("proton_batch.pipeline.ProtonBrowserSignup", return_value=signup_mock):
+                        done = pipe.run_proton(2)
+                    self.assertEqual(done, [])
+                    self.assertEqual(signup_mock.signup.call_count, 1)
+                    rows = pipe.store.list(limit=10)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0]["proton_status"], expected_status)
+
+    def test_browser_signup_non_fatal_errors_record_status_without_verifying(self):
+        cases = [
+            (TransportError("x" * 500), "failed", 400),
+            (RuntimeError("y" * 500), "failed", 400),
+            (ChallengeUnavailable("z" * 300), "skipped", 200),
+        ]
+        for exc, expected_status, max_len in cases:
             with self.subTest(expected_status=expected_status):
                 with tempfile.TemporaryDirectory() as tmp:
                     pipe = _make_pipeline(tmp, attempts=1, clash_enabled=False)
@@ -105,6 +136,26 @@ class TestPipelineBrowserFlow(unittest.TestCase):
                     rows = pipe.store.list(limit=10)
                     self.assertEqual(len(rows), 1)
                     self.assertEqual(rows[0]["proton_status"], expected_status)
+                    self.assertLessEqual(len(rows[0]["proton_error"]), max_len)
+
+    def test_browser_signup_challenge_rotation_caps_at_six(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pipe = _make_pipeline(tmp, attempts=1, clash_enabled=True)
+            rotator = mock.Mock()
+            rotator.current.return_value = "node-0"
+            rotator.egress_ip.return_value = "1.2.3.4"
+            rotator.next_node.side_effect = [f"node-{i}" for i in range(1, 10)]
+            signup_mock = mock.Mock()
+            signup_mock.signup.side_effect = ChallengeUnavailable("sms only")
+            with (
+                mock.patch("proton_batch.pipeline.Clash", return_value=rotator),
+                mock.patch("proton_batch.pipeline.ProtonBrowserSignup", return_value=signup_mock),
+            ):
+                done = pipe.run_proton(1)
+            self.assertEqual(done, [])
+            self.assertEqual(rotator.next_node.call_count, 6)
+            self.assertEqual(signup_mock.signup.call_count, 7)
+            self.assertEqual(pipe.store.list(limit=10)[0]["proton_status"], "skipped")
 
     def test_browser_signup_network_rejected_aborts_batch(self):
         with tempfile.TemporaryDirectory() as tmp:
