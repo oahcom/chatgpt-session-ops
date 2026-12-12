@@ -197,5 +197,40 @@ class ReadStreamIncompleteReadTests(unittest.TestCase):
         self.assertIn("响应流被截断", printed)
 
 
+class TestSendLogClassificationBoundaries(unittest.TestCase):
+    def test_judge_send_log_classification_order_and_fail_closed(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = os.path.join(tmp, "send.log")
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write("timeout: 429 retry\n")
+            os.utime(log_path, (1000.0, 1000.0))
+
+            # Inside backoff window -> IN_FLIGHT
+            r_backoff = sender.judge_send_log(log_path, now=2000.0, live_pids=[])
+            self.assertEqual(r_backoff["verdict"], "IN_FLIGHT")
+            self.assertEqual(r_backoff["reasons"], ["inside_backoff_window"])
+
+            # Beyond backoff window, no live pids -> NOT_SENT
+            r_dead = sender.judge_send_log(log_path, now=5000.0, live_pids=[])
+            self.assertEqual(r_dead["verdict"], "NOT_SENT")
+            self.assertTrue(r_dead["not_sent"])
+
+            # Unknown liveness -> fail-closed IN_FLIGHT
+            with mock.patch.object(sender, "live_senders", return_value=None):
+                r_unk = sender.judge_send_log(log_path, prompt_file="p.txt", now=5000.0)
+            self.assertEqual(r_unk["verdict"], "IN_FLIGHT")
+            self.assertTrue(r_unk["liveness_unknown"])
+            self.assertEqual(r_unk["reasons"], ["liveness_unknown"])
+
+            # SEND -> 200 takes precedence over SEND_TRUNCATED
+            with open(log_path, "w", encoding="utf-8") as f:
+                f.write("SEND_TRUNCATED partial\nSEND acct1 -> 200 ok\n")
+            r_sent = sender.judge_send_log(log_path, now=5000.0, live_pids=[])
+            self.assertEqual(r_sent["verdict"], "SENT")
+            self.assertEqual(r_sent["reasons"], ["send_line"])
+
+
 if __name__ == "__main__":
     unittest.main()

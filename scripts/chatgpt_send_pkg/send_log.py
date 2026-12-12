@@ -23,6 +23,47 @@ def read_log_text(path):
     else:
         enc = "utf-8"
     return raw.decode(enc, "replace")
+def _iter_proc_cmdlines():
+    rows = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open("/proc/%s/cmdline" % entry, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        rows.append((int(entry),
+                     raw.replace(b"\x00", b" ").decode("utf-8", "replace")))
+    return rows
+def _iter_psutil_cmdlines():
+    try:
+        import psutil
+    except Exception:
+        return None
+    rows = []
+    for proc in psutil.process_iter(["pid", "cmdline"]):
+        try:
+            info = proc.info
+            cmd = info.get("cmdline") or []
+            rows.append((info.get("pid"), " ".join(str(c) for c in cmd)))
+        except Exception:
+            continue
+    return rows
+def _iter_wmic_cmdlines():
+    try:
+        done = subprocess.run(
+            ["wmic", "process", "get", "ProcessId,CommandLine", "/format:csv"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if done.returncode != 0:
+        return None
+    rows = []
+    for row in csv.reader(done.stdout.decode("utf-8", "replace").splitlines()):
+        if len(row) >= 3 and row[-1].strip().isdigit():
+            rows.append((int(row[-1]), ",".join(row[1:-1])))
+    return rows
 def _iter_process_cmdlines():
     """枚举 (pid, 命令行) 的尽力而为实现；返回 None 表示**枚举能力不可用**。
 
@@ -30,46 +71,12 @@ def _iter_process_cmdlines():
     缺失就会把在飞投递判死并触发重投。顺序：/proc（精确、零依赖）→ psutil → wmic。
     """
     if os.path.isdir("/proc"):
-        rows = []
-        for entry in os.listdir("/proc"):
-            if not entry.isdigit():
-                continue
-            try:
-                with open("/proc/%s/cmdline" % entry, "rb") as f:
-                    raw = f.read()
-            except OSError:
-                continue
-            rows.append((int(entry),
-                         raw.replace(b"\x00", b" ").decode("utf-8", "replace")))
-        return rows
-    try:
-        import psutil
-    except Exception:
-        psutil = None
-    if psutil is not None:
-        rows = []
-        for proc in psutil.process_iter(["pid", "cmdline"]):
-            try:
-                info = proc.info
-                cmd = info.get("cmdline") or []
-                rows.append((info.get("pid"), " ".join(str(c) for c in cmd)))
-            except Exception:
-                continue
-        return rows
+        return _iter_proc_cmdlines()
+    psutil_rows = _iter_psutil_cmdlines()
+    if psutil_rows is not None:
+        return psutil_rows
     if os.name == "nt":
-        try:
-            done = subprocess.run(
-                ["wmic", "process", "get", "ProcessId,CommandLine", "/format:csv"],
-                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=20)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if done.returncode != 0:
-            return None
-        rows = []
-        for row in csv.reader(done.stdout.decode("utf-8", "replace").splitlines()):
-            if len(row) >= 3 and row[-1].strip().isdigit():
-                rows.append((int(row[-1]), ",".join(row[1:-1])))
-        return rows
+        return _iter_wmic_cmdlines()
     return None
 def live_senders(prompt_file):
     """命令行里提到该 pfile 的存活 pid 列表；None = 枚举不可用（当作「可能活着」）。"""
@@ -90,6 +97,23 @@ def live_senders(prompt_file):
         if target and target in (cmdline or ""):
             out.append(pid)
     return out
+def _classify_send_log(
+    has_send, has_truncated, size, age, alive, alive_unknown, window_open
+):
+    if has_send:
+        return "SENT", ["send_line"]
+    if has_truncated:
+        return "TRUNCATED", ["send_truncated_line"]
+    if size >= NOT_SENT_MAX_BYTES:
+        return "IN_FLIGHT", ["log_has_bytes"]
+    if age <= NOT_SENT_MIN_AGE_SEC:
+        return "IN_FLIGHT", ["log_is_fresh"]
+    if alive:
+        reason = "sender_process_alive" if not alive_unknown else "liveness_unknown"
+        return "IN_FLIGHT", [reason]
+    if window_open:
+        return "IN_FLIGHT", ["inside_backoff_window"]
+    return "NOT_SENT", ["no_send_line", "log_empty", "log_stale", "no_sender_process"]
 def judge_send_log(log_path, prompt_file=None, now=None, live_pids=None):
     """判定一次投递日志：SENT / TRUNCATED / IN_FLIGHT / NOT_SENT。
 
@@ -126,22 +150,9 @@ def judge_send_log(log_path, prompt_file=None, now=None, live_pids=None):
     alive_unknown = pids is None
     alive = alive_unknown or bool(pids)
 
-    verdict, reasons = "IN_FLIGHT", []
-    if has_send:
-        verdict, reasons = "SENT", ["send_line"]
-    elif has_truncated:
-        verdict, reasons = "TRUNCATED", ["send_truncated_line"]
-    elif size >= NOT_SENT_MAX_BYTES:
-        reasons = ["log_has_bytes"]
-    elif age <= NOT_SENT_MIN_AGE_SEC:
-        reasons = ["log_is_fresh"]
-    elif alive:
-        reasons = ["sender_process_alive" if not alive_unknown else "liveness_unknown"]
-    elif window_open:
-        reasons = ["inside_backoff_window"]
-    else:
-        verdict, reasons = "NOT_SENT", ["no_send_line", "log_empty", "log_stale",
-                                        "no_sender_process"]
+    verdict, reasons = _classify_send_log(
+        has_send, has_truncated, size, age, alive, alive_unknown, window_open
+    )
 
     return {
         "verdict": verdict,
