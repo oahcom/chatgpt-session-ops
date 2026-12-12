@@ -138,7 +138,7 @@ def _env_disabled_accounts():
                 continue
             if token != "nologin" and not _is_account_identity(token):
                 raise ValueError(
-                    "%s contains invalid account identity: %r" % (env_key, token)
+                    "%s contains invalid account identity" % env_key
                 )
             disabled.add(token)
     return frozenset(disabled)
