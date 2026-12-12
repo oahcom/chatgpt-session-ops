@@ -77,15 +77,88 @@ def proton_inbox_code(browser, email: str, password: str) -> str:
         ctx.close()
 
 
-def main(account_id: int) -> int:
-    cfg = load_config(None)
-    store = Store("data/accounts.db")
+def _load_account_credentials(store, account_id: int) -> tuple[str, str, str]:
     row = next(r for r in store.list(limit=3000) if r["id"] == account_id)
     email = row["proton_email"]
     proton_pw = decrypt_secret(row["proton_password"] or "")
     chat_pw = decrypt_secret(row.get("chatgpt_password") or "") or ""
     if not chat_pw:
         chat_pw = "Pg" + os.urandom(6).hex().capitalize() + "!9"
+    return email, proton_pw, chat_pw
+
+
+def _click_continue_or_enter(pg, timeout: int = 8000) -> None:
+    try:
+        pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=timeout)
+    except PWTimeout:
+        pg.keyboard.press("Enter")
+
+
+def _complete_password_and_profile(pg, chat_pw: str) -> None:
+    # 密码页
+    if pg.query_selector('input[type="password"]'):
+        pg.fill('input[type="password"]', chat_pw)
+        _click_continue_or_enter(pg)
+        log.info("已设置密码")
+        time.sleep(8)
+        dump(pg, "密码后")
+
+    # 姓名/生日
+    for _ in range(3):
+        name_in = pg.query_selector('input[name="name"]')
+        bd_in = pg.query_selector('input[name="birthdate"]')
+        if not (name_in or bd_in):
+            break
+        if name_in:
+            pg.fill('input[name="name"]', "Alex Chen")
+        if bd_in:
+            pg.fill('input[name="birthdate"]', "1994-06-12")
+        _click_continue_or_enter(pg)
+        time.sleep(8)
+        dump(pg, "资料后")
+
+
+def _persist_signup_result(
+    ctx,
+    pg,
+    store,
+    account_id: int,
+    email: str,
+    chat_pw: str,
+    node: str,
+) -> int:
+    sess = pg.evaluate("""async () => {
+        const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
+        return await r.json();
+    }""")
+    token = (sess or {}).get("accessToken") or ""
+
+    state_path = f"{WORK}/cgpt_{account_id}.json"
+    ctx.storage_state(path=state_path)
+
+    if token:
+        with open(f"{WORK}/cgpt_{account_id}.token", "w", encoding="utf-8") as f:
+            f.write(token)
+        with open(f"{WORK}/cgpt_{account_id}.session.json", "w", encoding="utf-8") as f:
+            json.dump(sess, f, ensure_ascii=False, indent=1)
+    log.info("access_token 长度 %d；storage_state -> %s", len(token), state_path)
+
+    store.update(account_id,
+                 chatgpt_status="registered" if token else "session_missing",
+                 chatgpt_email=email,
+                 chatgpt_password=chat_pw,
+                 chatgpt_session=state_path,
+                 chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
+                 chatgpt_error=None)
+    store.event(account_id, "chatgpt", "info",
+                f"UI 注册完成 token_len={len(token)} node={node}")
+    return 0 if token else 1
+
+
+def main(account_id: int) -> int:
+    cfg = load_config(None)
+    store = Store("data/accounts.db")
+    email, proton_pw, chat_pw = _load_account_credentials(store, account_id)
     log.info("账号 %s（id=%s）", email, account_id)
 
     node = Clash(cfg, log).next_node()
@@ -123,67 +196,17 @@ def main(account_id: int) -> int:
         time.sleep(10)
         dump(pg, "验证后")
 
-        # 密码页
-        if pg.query_selector('input[type="password"]'):
-            pg.fill('input[type="password"]', chat_pw)
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            log.info("已设置密码")
-            time.sleep(8)
-            dump(pg, "密码后")
-
-        # 姓名/生日
-        for _ in range(3):
-            name_in = pg.query_selector('input[name="name"]')
-            bd_in = pg.query_selector('input[name="birthdate"]')
-            if not (name_in or bd_in):
-                break
-            if name_in:
-                pg.fill('input[name="name"]', "Alex Chen")
-            if bd_in:
-                pg.fill('input[name="birthdate"]', "1994-06-12")
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            time.sleep(8)
-            dump(pg, "资料后")
+        _complete_password_and_profile(pg, chat_pw)
 
         pg.wait_for_url(re.compile(r"chatgpt\.com/?$"), timeout=90000)
         time.sleep(6)
         dump(pg, "完成")
 
-        sess = pg.evaluate("""async () => {
-            const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
-            return await r.json();
-        }""")
-        token = (sess or {}).get("accessToken") or ""
-
-        state_path = f"{WORK}/cgpt_{account_id}.json"
-        ctx.storage_state(path=state_path)
-
-        if token:
-            with open(f"{WORK}/cgpt_{account_id}.token", "w", encoding="utf-8") as f:
-                f.write(token)
-            with open(f"{WORK}/cgpt_{account_id}.session.json", "w", encoding="utf-8") as f:
-                json.dump(sess, f, ensure_ascii=False, indent=1)
-        log.info("access_token 长度 %d；storage_state -> %s", len(token), state_path)
-
-        store.update(account_id,
-                     chatgpt_status="registered" if token else "session_missing",
-                     chatgpt_email=email,
-                     chatgpt_password=chat_pw,
-                     chatgpt_session=state_path,
-                     chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
-                     chatgpt_error=None)
-        store.event(account_id, "chatgpt", "info",
-                    f"UI 注册完成 token_len={len(token)} node={node}")
+        rc = _persist_signup_result(ctx, pg, store, account_id, email, chat_pw, node)
 
         ctx.close()
         b.close()
-        return 0 if token else 1
+        return rc
 
 
 if __name__ == "__main__":
