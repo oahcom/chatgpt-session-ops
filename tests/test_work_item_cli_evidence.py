@@ -327,14 +327,19 @@ def test_reconcile_work_item_submit_fails_closed_when_message_is_not_in_get_mapp
     assert not (tmp_path / "replies").exists()
 
 
-def test_chatgpt_conversation_post_429_is_ambiguous_not_definitively_rejected():
+def test_chatgpt_conversation_post_429_preserves_unknown_certainty_and_retry_after():
     api = sender.ChatGPTAPI.__new__(sender.ChatGPTAPI)
+    api.last_headers = {"retry-after": "45"}
     api.req = lambda *_args, **_kwargs: (429, "rate limited")
     status, _response = api.send(
         "conversation-id", "prompt", "parent-id", "requirements", "proof"
     )
     assert status == 429
     assert api.last_send_certainty == "UNKNOWN"
+    assert api.last_failure_stage == "conversation_post"
+    assert api.last_failure_submitted is None
+    assert api.last_failure_status == 429
+    assert api.last_failure_retry_after == 45.0
 
 
 def test_execute_work_item_submit_preserves_ambiguous_post_429_status(
