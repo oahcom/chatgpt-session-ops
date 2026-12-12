@@ -326,3 +326,44 @@ def test_sync_writes_relative_destination_filename(monkeypatch, tmp_path):
 
     dest = tmp_path / "baseline.md"
     assert dest.read_bytes() == raw
+
+
+def test_attestation_record_matches_boundaries():
+    sha256 = "a" * 64
+    head_sha = "b" * 40
+    valid_cert = {
+        "buildSignerURI": syncer.EXPECTED_WORKFLOW_IDENTITY,
+        "subjectAlternativeName": syncer.EXPECTED_WORKFLOW_IDENTITY,
+        "buildTrigger": "push",
+        "runnerEnvironment": "github-hosted",
+        "issuer": syncer.EXPECTED_ISSUER,
+        "runInvocationURI": (
+            "https://github.com/oahcom/AiMemoryBrainArchitecture/"
+            "actions/runs/12345/attempts/1"
+        ),
+        "sourceRepositoryDigest": head_sha.upper(),
+    }
+    valid_stmt = {"subject": [{"digest": {"sha256": sha256}}]}
+
+    assert syncer._attestation_record_matches(
+        {"certificate": valid_cert, "statement": valid_stmt},
+        expected_sha256=sha256,
+        expected_head_sha=head_sha,
+    )
+    bad_runner = {**valid_cert, "runnerEnvironment": "self-hosted"}
+    assert not syncer._attestation_record_matches(
+        {"certificate": bad_runner, "statement": valid_stmt},
+        expected_sha256=sha256,
+        expected_head_sha=head_sha,
+    )
+    bad_uri = {**valid_cert, "runInvocationURI": "https://evil.example/runs/1"}
+    assert not syncer._attestation_record_matches(
+        {"certificate": bad_uri, "statement": valid_stmt},
+        expected_sha256=sha256,
+        expected_head_sha=head_sha,
+    )
+    assert not syncer._attestation_record_matches(
+        {"certificate": valid_cert, "statement": {"subject": [{"digest": {"sha256": "c" * 64}}]}},
+        expected_sha256=sha256,
+        expected_head_sha=head_sha,
+    )

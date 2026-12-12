@@ -154,6 +154,74 @@ def _parse_digest_payload(raw: bytes) -> Optional[tuple[str, str]]:
     return text.strip(), head_sha.lower()
 
 
+def _extract_attestation_parts(record: object) -> Optional[tuple[dict, dict]]:
+    if not isinstance(record, dict):
+        return None
+    verification = record.get("verificationResult")
+    if isinstance(verification, dict):
+        signature = verification.get("signature")
+        certificate = (
+            signature.get("certificate")
+            if isinstance(signature, dict) else None
+        )
+        statement = verification.get("statement")
+    else:
+        certificate = None
+        statement = None
+    if not isinstance(certificate, dict):
+        certificate = record.get("certificate")
+    if not isinstance(statement, dict):
+        statement = record.get("statement")
+    if not isinstance(certificate, dict) or not isinstance(statement, dict):
+        return None
+    return certificate, statement
+
+
+def _attestation_record_matches(
+    record: object,
+    *,
+    expected_sha256: str,
+    expected_head_sha: str,
+) -> bool:
+    parts = _extract_attestation_parts(record)
+    if parts is None:
+        return False
+    certificate, statement = parts
+    expected_fields = {
+        "buildSignerURI": EXPECTED_WORKFLOW_IDENTITY,
+        "subjectAlternativeName": EXPECTED_WORKFLOW_IDENTITY,
+        "buildTrigger": "push",
+        "runnerEnvironment": "github-hosted",
+        "issuer": EXPECTED_ISSUER,
+    }
+    if any(
+        certificate.get(field) != expected
+        for field, expected in expected_fields.items()
+    ):
+        return False
+    run_uri = certificate.get("runInvocationURI")
+    if (
+        not isinstance(run_uri, str)
+        or not EXPECTED_RUN_URI_RE.fullmatch(run_uri)
+    ):
+        return False
+    source_digest = certificate.get("sourceRepositoryDigest")
+    if (
+        not isinstance(source_digest, str)
+        or source_digest.lower() != expected_head_sha.lower()
+    ):
+        return False
+    subjects = statement.get("subject")
+    if not isinstance(subjects, list):
+        return False
+    return any(
+        isinstance(subject, dict)
+        and isinstance(subject.get("digest"), dict)
+        and subject["digest"].get("sha256") == expected_sha256
+        for subject in subjects
+    )
+
+
 def _verify_with_gh(
     gh_bin: str,
     digest_path: str,
@@ -205,67 +273,15 @@ def _verify_with_gh(
         _error("gh attestation verify JSON must be a non-empty array")
         return False
 
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-
-        verification = record.get("verificationResult")
-        if isinstance(verification, dict):
-            signature = verification.get("signature")
-            certificate = (
-                signature.get("certificate")
-                if isinstance(signature, dict) else None
-            )
-            statement = verification.get("statement")
-        else:
-            certificate = None
-            statement = None
-
-        if not isinstance(certificate, dict):
-            certificate = record.get("certificate")
-        if not isinstance(statement, dict):
-            statement = record.get("statement")
-        if not isinstance(certificate, dict) or not isinstance(statement, dict):
-            continue
-
-        expected_fields = {
-            "buildSignerURI": EXPECTED_WORKFLOW_IDENTITY,
-            "subjectAlternativeName": EXPECTED_WORKFLOW_IDENTITY,
-            "buildTrigger": "push",
-            "runnerEnvironment": "github-hosted",
-            "issuer": EXPECTED_ISSUER,
-        }
-        if any(
-            certificate.get(field) != expected
-            for field, expected in expected_fields.items()
-        ):
-            continue
-
-        run_uri = certificate.get("runInvocationURI")
-        if (
-            not isinstance(run_uri, str)
-            or not EXPECTED_RUN_URI_RE.fullmatch(run_uri)
-        ):
-            continue
-
-        source_digest = certificate.get("sourceRepositoryDigest")
-        if (
-            not isinstance(source_digest, str)
-            or source_digest.lower() != expected_head_sha.lower()
-        ):
-            continue
-
-        subjects = statement.get("subject")
-        if not isinstance(subjects, list):
-            continue
-
-        if any(
-            isinstance(subject, dict)
-            and isinstance(subject.get("digest"), dict)
-            and subject["digest"].get("sha256") == expected_sha256
-            for subject in subjects
-        ):
-            return True
+    if any(
+        _attestation_record_matches(
+            record,
+            expected_sha256=expected_sha256,
+            expected_head_sha=expected_head_sha,
+        )
+        for record in records
+    ):
+        return True
 
     _error(
         "no attestation record satisfied all certificate and statement checks"
