@@ -4,6 +4,8 @@ Documentation=https://github.com/oahcom/chatgpt-session-ops
 After=network.target
 Wants=network-online.target
 After=network-online.target
+StartLimitIntervalSec=120s
+StartLimitBurst=5
 
 [Service]
 Type=simple

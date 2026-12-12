@@ -2,6 +2,8 @@
 Description=Keycloak OAuth authorization server for RMC
 Wants=network-online.target postgresql.service
 After=network-online.target postgresql.service
+StartLimitIntervalSec=120s
+StartLimitBurst=5
 
 [Service]
 Type=simple
