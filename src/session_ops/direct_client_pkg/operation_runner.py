@@ -137,6 +137,9 @@ class OperationRunnerMixin:
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
+        from .gemini_bridge_runner import run_gemini_op
+        if (gem := run_gemini_op(self, row, tenant_id, principal_id, prompt_path)) is not None:
+            return gem
         if row["operation"] == "session.create":
             return self._run_session_create(
                 row,

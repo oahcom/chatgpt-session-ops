@@ -310,7 +310,7 @@ class JobQueueRecoveryMixin:
             owner = self._owner(conversation_id, tenant_id, principal_id)
             if requested_account != "auto" and requested_account != owner["account"]:
                 raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-            if owner["account"] not in self._active_accounts():
+            if owner["account"] != "gemini" and owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
         outstanding = conn.execute(
@@ -399,7 +399,11 @@ class JobQueueRecoveryMixin:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
-                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+                    if str(dict(arguments or {}).get("provider") or "").strip().lower() == "gemini":
+                        from .gemini_bridge_runner import check_gemini_bridge_health
+                        check_gemini_bridge_health()
+                    else:
+                        self._validate_create_account(dict(arguments or {}).get("account", "auto"))
 
                 # Phase 3: recheck idempotency and insert atomically. A job
                 # inserted by a racing caller is returned through the normal
