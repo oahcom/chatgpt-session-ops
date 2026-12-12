@@ -76,9 +76,10 @@ class AccountHealthRotationMixin:
             )
 
     def _cooldown_bound_account_after_429(
-        self, account: str, *, cooldown_seconds=None
+        self, account: str, *, cooldown_seconds=None, scope: str = "legacy"
     ) -> bool:
         """Persist a definitive, bounded 429 cooldown for a pinned account."""
+        if scope not in ("legacy", "harvest", "submit"): raise ValueError("invalid 429 cooldown scope")
         reason = "HTTP 429 限速冷却"
         try:
             cooldown = float(
@@ -88,6 +89,14 @@ class AccountHealthRotationMixin:
         except (TypeError, ValueError, OverflowError):
             cooldown = float(self._cli.COOLDOWN_429)
         cooldown = max(5.0, min(cooldown, 3600.0))
+        if scope == "submit":
+            persisted = self._record_submit_rate_limit(account, time.time() + cooldown)
+            if not persisted:
+                self._quarantine_account(account, "submit 429 cooldown persistence failed", cooldown_seconds=cooldown)
+            return persisted
+        if scope == "harvest":
+            _u, _b, persisted = self._record_harvest_rate_limit(account, retry_after=cooldown, return_persisted=True)
+            return persisted
 
         def record_rate_limit(state):
             failures = state.setdefault("failures", {})
@@ -127,9 +136,9 @@ class AccountHealthRotationMixin:
         self, account: str, cooldown_until_epoch: float | None,
         *, expected_cooldown_until: float | None = None,
         expected_generation: int | None = None,
-    ) -> None:
+    ) -> bool:
         if not account:
-            return
+            return False
         clearing = cooldown_until_epoch is None
         cooldown_ts = (
             self._format_harvest_after(cooldown_until_epoch)
@@ -146,7 +155,7 @@ class AccountHealthRotationMixin:
                         != expected_generation
                         or self._harvest_account_cooldowns.get(account) is not None
                     ):
-                        return
+                        return True
             with self._db_lock, self._connect() as conn:
                 if clearing:
                     if expected_cooldown_until is not None:
@@ -179,7 +188,7 @@ class AccountHealthRotationMixin:
                                WHERE account=?""",
                             (now_ts, account),
                         )
-                    return
+                    return True
                 conn.execute(
                     """INSERT INTO chatgpt_account_cooldowns(
                            account, cooldown_until, updated_at
@@ -195,12 +204,14 @@ class AccountHealthRotationMixin:
                            updated_at = excluded.updated_at""",
                     (account, cooldown_ts, now_ts),
                 )
+            return True
         except Exception:
             logger.warning(
                 "chatgpt_account_cooldown_persist_failed account=%s",
                 account,
                 exc_info=True,
             )
+            return False
 
     def _read_account_cooldown_remaining_seconds(
         self, account: str | None, *, worker_stale: bool
@@ -388,7 +399,16 @@ class AccountHealthRotationMixin:
                 if reason:
                     detail += f": {reason}"
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
+        if requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
+            raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested_account} is in submit cooldown", retryable=True)
         return active
+
+    def _is_account_admissible(self, account: str) -> bool:
+        if getattr(self, "_quarantine_storage_failed", False) or (hasattr(self, "_quarantine_fatal_path") and os.path.lexists(self._quarantine_fatal_path)):
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account quarantine persistence failed; sends disabled")
+        if hasattr(self, "_emergency_quarantine_path") and hasattr(getattr(self, "_cli", None), "_file_lock"):
+            self._refresh_emergency_quarantine()
+        return account not in getattr(self, "_emergency_unavailable_accounts", ()) and (not hasattr(self, "database_path") or self._account_health(account)[0] == "active")
 
     def _available_credential_accounts(self):
         self._sync_runtime_accounts()

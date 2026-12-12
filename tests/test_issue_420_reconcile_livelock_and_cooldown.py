@@ -72,7 +72,7 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
 
     def _send(self, jid: str, cid: str, pp: str):
         return self.client._run_session_send(
-            {"job_id": jid, "conversation_id": cid},
+            {"job_id": jid, "operation": "session.send", "conversation_id": cid},
             tenant_id="t1", principal_id="p1", requested="auto", prompt_path=pp,
         )
 
@@ -149,13 +149,17 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
         self.assertLessEqual(_run("rp-nc"), before + 5.0)
         cu, _ = self.client._record_harvest_rate_limit("acct1", retry_after=60.0)
         eff = self.client._get_effective_harvest_min_interval_seconds("acct1")
-        calls = iter([0.0, cu])
-        with patch.object(self.client, "_get_harvest_cooldown_until", side_effect=lambda _a: next(calls)):
+        with patch.object(self.client, "_get_harvest_cooldown_until", return_value=cu):
             self.assertGreaterEqual(_run("rp-c"), cu + eff)
 
     def test_run_session_send_rejects_account_in_harvest_cooldown(self) -> None:
         pp = self._pp("send.txt")
         self.client._record_harvest_rate_limit("acct1", retry_after=60.0)
+        fa, fc = SimpleNamespace(account="acct1", last_failure_status=None, last_status=200, _last_reply_text="ok"), SimpleNamespace(send_truncated=False, reply_complete=True)
+        with self._send_stack((self.client._cli, "ChatGPTAPI", {"return_value": fa}), (self.client._cli, "send_prompt", {"return_value": (200, "/tmp/r.md", fc)}), (self.client, "_set_session_send_attempt_state", {})):
+            res = self._send("job-hc", "conv-1", pp)
+        self.assertEqual((res["account"], res["reply_state"]), ("acct1", "captured"))
+        self.client._record_submit_rate_limit("acct1", time.time() + 60.0)
         with self._send_stack() as st:
             api = st.enter_context(patch.object(self.client._cli, "ChatGPTAPI"))
             with self.assertRaises(SessionOpsError) as ctx:
@@ -217,7 +221,7 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
                 self._send("job-exc-429", "conv-exc", pp)
         self.assertEqual(ctx.exception.code, "RESOURCE_EXHAUSTED")
         self.assertTrue(ctx.exception.retryable)
-        self.assertGreater(c._get_harvest_cooldown_until("acct1"), time.time())
+        self.assertGreater(c._get_submit_cooldown_until("acct1"), time.time())
 
     def test_harvest_completion_uses_gradual_strike_decay_not_instant_clear(self) -> None:
         c = self.client

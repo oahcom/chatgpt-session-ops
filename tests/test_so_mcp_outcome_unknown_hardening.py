@@ -486,14 +486,14 @@ class TestHarvest429Hardening(ClientTestCase):
         third = self.client._record_harvest_rate_limit("acct1")
         fourth = self.client._record_harvest_rate_limit("acct1")
         retry_after = self.client._record_harvest_rate_limit(
-            "acct2", retry_after=500.0
+            "acct2", retry_after=5000.0
         )
 
         self.assertEqual(first[1], 62.5)
         self.assertEqual(second[1], 92.5)
         self.assertEqual(third[1], 122.5)
         self.assertEqual(fourth[1], 122.5)
-        self.assertEqual(retry_after[1], 182.5)
+        self.assertEqual(retry_after[1], 3602.5)
         self.assertEqual(self.client._harvest_account_429_strikes["acct1"], 4)
 
     def test_concurrent_rate_limits_do_not_lose_strike_increments(self):
@@ -785,11 +785,13 @@ class TestCooldownSchedulingAndPrePostTail(ClientTestCase):
         return api, result
 
     def test_session_send_skips_pre_post_tail_during_account_cooldown(self):
-        # Issue #420: _run_session_send enforces unified per-account harvest cooldown admission
-        # and fails fast with retryable RESOURCE_EXHAUSTED before constructing ChatGPTAPI.
+        api, result = self.run_session_send(cooldown_until=time.time() + 120.0, history_status=200)
+        api.live_tail_once.assert_not_called()
+        self.assertTrue(getattr(api, "_skip_pre_post_tail", False) and result["_harvest_pending"])
+        self.client._record_submit_rate_limit("acct1", time.time() + 120.0)
         with self.assertRaises(SessionOpsError) as ctx:
             self.run_session_send(
-                cooldown_until=time.time() + 120.0,
+                cooldown_until=0.0,
                 history_status=200,
             )
 

@@ -195,10 +195,13 @@ class OperationRunnerMixin:
                             "tenant_id": tenant_id,
                             "principal_id": principal_id,
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
+                                job_id, account, message_id, allowed_accounts=[a for a in active if self._is_account_admissible(a)], attempt_id=row["active_attempt_id"]
                             ),
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
+                            ),
+                            "on_rate_limited": lambda account, seconds: self._cooldown_bound_account_after_429(
+                                account, cooldown_seconds=seconds, scope="submit"
                             ),
                             "return_after_submitted": True,
                             "defer_sse_drain": True,
@@ -218,10 +221,9 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            non_cooled = [
-                                acct for acct in active
-                                if self._get_harvest_cooldown_until(acct) <= now_epoch
-                            ]
+                            ok = [a for a in active if self._is_account_admissible(a)]
+                            if not ok: raise SessionOpsError("RESOURCE_EXHAUSTED", "no active logged-in accounts")
+                            non_cooled = [a for a in ok if self._get_submit_cooldown_until(a) <= now_epoch]
                             if not non_cooled:
                                 if getattr(self, "_db_lock", None) is not None:
                                     raise SessionOpsError(
@@ -230,11 +232,12 @@ class OperationRunnerMixin:
                                         retryable=True,
                                     )
                             else:
-                                base_pool = non_cooled
+                                base_pool = [a for a in non_cooled if self._get_harvest_cooldown_until(a) <= now_epoch] or non_cooled
+                        elif requested != "auto" and not self._is_account_admissible(requested): raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested} is unavailable")
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
-                            and self._get_harvest_cooldown_until(requested) > now_epoch
+                            and self._get_submit_cooldown_until(requested) > now_epoch
                         ):
                             raise SessionOpsError(
                                 "RESOURCE_EXHAUSTED",
@@ -736,9 +739,10 @@ class OperationRunnerMixin:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted() -> None:
             rotation = self._load_rotation_state()
+            if not self._is_account_admissible(account): raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
             if self._cli.is_unavailable(rotation, account) or (
                 getattr(self, "_db_lock", None) is not None
-                and self._get_harvest_cooldown_until(account) > time.time()
+                and self._get_submit_cooldown_until(account) > time.time()
             ):
                 raise SessionOpsError(
                     "RESOURCE_EXHAUSTED",
@@ -751,6 +755,7 @@ class OperationRunnerMixin:
             cooldown_persisted = self._cooldown_bound_account_after_429(
                 account,
                 cooldown_seconds=getattr(api, "last_failure_retry_after", None),
+                scope="submit",
             )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
