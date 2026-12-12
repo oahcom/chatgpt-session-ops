@@ -40,6 +40,8 @@ ALLOWED_GATE_TRANSITIONS: dict[str, frozenset[str]] = {
     "authorized": frozenset(),
     "rejected": frozenset(),
 }
+def _is_strict_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 def _require_epoch(value: int, name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{name} must be a non-negative integer epoch")
@@ -73,44 +75,30 @@ class MergeGateRecord:
     def __post_init__(self) -> None:
         if self.state not in {"requested", "authorized", "rejected"}:
             raise ValueError("invalid merge gate state")
-        if (
-            isinstance(self.requested_at, bool)
-            or not isinstance(self.requested_at, int)
-            or self.requested_at < 0
-        ):
+        if not _is_strict_int(self.requested_at) or self.requested_at < 0:
             raise ValueError("requested_at must be an epoch-seconds integer")
-
         if self.state == "authorized":
-            if self.authority != "merge-gate":
-                raise ValueError("authorized gate requires merge-gate authority")
-            if not isinstance(self.merge_commit_sha, str) or not self.merge_commit_sha:
-                raise ValueError("authorized gate requires merge_commit_sha")
-            if (
-                self.expires_at is None
-                or isinstance(self.expires_at, bool)
-                or not isinstance(self.expires_at, int)
-                or self.expires_at < 0
-            ):
-                raise ValueError("authorized gate requires expires_at")
-            if (
-                self.decided_at is None
-                or isinstance(self.decided_at, bool)
-                or not isinstance(self.decided_at, int)
-                or self.decided_at < self.requested_at
-            ):
-                raise ValueError(
-                    "authorized gate decided_at must be at or after requested_at"
-                )
+            self._validate_authorized_state()
+        elif self.state == "rejected":
+            self._validate_rejected_state()
 
-        if self.state == "rejected":
-            if (
-                self.decided_at is None
-                or isinstance(self.decided_at, bool)
-                or not isinstance(self.decided_at, int)
-            ):
-                raise ValueError("rejected gate requires decided_at")
-            if not isinstance(self.authority, str) or not self.authority:
-                raise ValueError("rejected gate requires authority")
+    def _validate_authorized_state(self) -> None:
+        if self.authority != "merge-gate":
+            raise ValueError("authorized gate requires merge-gate authority")
+        if not isinstance(self.merge_commit_sha, str) or not self.merge_commit_sha:
+            raise ValueError("authorized gate requires merge_commit_sha")
+        if not _is_strict_int(self.expires_at) or self.expires_at < 0:
+            raise ValueError("authorized gate requires expires_at")
+        if not _is_strict_int(self.decided_at) or self.decided_at < self.requested_at:
+            raise ValueError(
+                "authorized gate decided_at must be at or after requested_at"
+            )
+
+    def _validate_rejected_state(self) -> None:
+        if not _is_strict_int(self.decided_at):
+            raise ValueError("rejected gate requires decided_at")
+        if not isinstance(self.authority, str) or not self.authority:
+            raise ValueError("rejected gate requires authority")
 
     def transition(
         self,
