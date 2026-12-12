@@ -138,3 +138,36 @@ class TestCutCHardeningAndConcurrency(unittest.TestCase):
                 cli._save_thinking_model_disk_cache("", "pref", "gpt-5-t-mini")
                 cli._save_thinking_model_disk_cache(None, "pref", "gpt-5-t-mini")
                 self.assertFalse((Path(td) / "thinking-model-cache.json").exists())
+
+    def test_parse_utc_epoch_boundaries(self):
+        self.assertIsNone(cli.parse_utc_epoch(None))
+        self.assertIsNone(cli.parse_utc_epoch(True))
+        self.assertIsNone(cli.parse_utc_epoch(0))
+        self.assertIsNone(cli.parse_utc_epoch(-5))
+        self.assertIsNone(cli.parse_utc_epoch(float("inf")))
+        self.assertIsNone(cli.parse_utc_epoch("   "))
+        self.assertIsNone(cli.parse_utc_epoch("not-a-timestamp"))
+        self.assertAlmostEqual(cli.parse_utc_epoch(1700000000), 1700000000.0)
+        self.assertAlmostEqual(cli.parse_utc_epoch(1700000000000), 1700000000.0)
+        self.assertAlmostEqual(cli.parse_utc_epoch("1700000000000"), 1700000000.0)
+        self.assertAlmostEqual(
+            cli.parse_utc_epoch("2023-11-14T22:13:20Z"), 1700000000.0
+        )
+        self.assertAlmostEqual(
+            cli.parse_utc_epoch("2023-11-14T22:13:20"), 1700000000.0
+        )
+
+    def test_extract_assistant_message_id_from_sse_boundaries(self):
+        mid1 = "11111111-1111-1111-8111-111111111111"
+        mid2 = "22222222-2222-2222-8222-222222222222"
+        sse = "\n".join([
+            "data: {bad-json",
+            'data: {"message":{"id":"not-a-uuid","author":{"role":"assistant"}}}',
+            f'data: {{"message":{{"id":"{mid1.upper()}","author":{{"role":"assistant"}}}}}}',
+            f'data: {{"v":{{"message":{{"id":"{mid2}","author":{{"role":"assistant"}}}}}}}}',
+            'data: {"message":{"id":"33333333-3333-3333-8333-333333333333","author":{"role":"user"}}}',
+            "data: [DONE]",
+        ])
+        self.assertEqual(cli._extract_assistant_message_id_from_sse(sse), mid2)
+        self.assertIsNone(cli._extract_assistant_message_id_from_sse(None))
+        self.assertIsNone(cli._extract_assistant_message_id_from_sse('data: {"author":"user"}'))

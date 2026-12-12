@@ -83,34 +83,40 @@ def _filter_openai_cookies(cookies):
         return []
     return [c for c in cookies
             if isinstance(c, dict) and _cookie_domain_allowed(c.get("domain"))]
+def _parse_numeric_epoch(raw):
+    try:
+        val = float(raw)
+    except OverflowError:
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val / 1000.0 if val > 1e12 else val
+def _parse_numeric_str_epoch(s):
+    try:
+        return _parse_numeric_epoch(float(s))
+    except ValueError:
+        return None
+def _parse_str_epoch(raw):
+    from datetime import timezone
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
+    except ValueError:
+        return _parse_numeric_str_epoch(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    val = dt.timestamp()
+    return val if math.isfinite(val) and val > 0.0 else None
 def parse_utc_epoch(raw):
     """Parse int/float/ISO/numeric-string timestamp into finite positive UTC seconds, else None."""
-    from datetime import timezone
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        try:
-            val = float(raw)
-        except OverflowError:
-            return None
-        if not math.isfinite(val) or val <= 0.0:
-            return None
-        return val / 1000.0 if val > 1e12 else val
+        return _parse_numeric_epoch(raw)
     if isinstance(raw, str):
-        s = raw.strip()
-        if not s:
-            return None
-        try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00").replace("z", "+00:00"))
-        except ValueError:
-            try:
-                return parse_utc_epoch(float(s))
-            except ValueError:
-                return None
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        val = dt.timestamp()
-        return val if math.isfinite(val) and val > 0.0 else None
+        return _parse_str_epoch(raw)
     return None
 _SSE_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -118,9 +124,7 @@ _SSE_UUID_RE = re.compile(
 )
 
 
-def _extract_conversation_id_from_sse(text):
-    if not isinstance(text, str) or "conversation_id" not in text:
-        return None
+def _iter_sse_json_dicts(text):
     for line in text.splitlines():
         if not line.startswith("data:"):
             continue
@@ -131,20 +135,51 @@ def _extract_conversation_id_from_sse(text):
             obj = json.loads(payload)
         except Exception:
             continue
-        if not isinstance(obj, dict):
-            continue
-        cid = obj.get("conversation_id")
-        if not isinstance(cid, str):
-            v = obj.get("v")
-            if isinstance(v, dict):
-                cid = v.get("conversation_id")
-            elif isinstance(v, list):
-                for patch in v:
-                    if isinstance(patch, dict) and patch.get("p") == "/conversation_id" and isinstance(patch.get("v"), str):
-                        cid = patch.get("v")
-                        break
+        if isinstance(obj, dict):
+            yield obj
+
+
+def _extract_cid_from_sse_obj(obj):
+    cid = obj.get("conversation_id")
+    if isinstance(cid, str):
+        return cid
+    v = obj.get("v")
+    if isinstance(v, dict):
+        return v.get("conversation_id")
+    if isinstance(v, list):
+        for patch in v:
+            if (
+                isinstance(patch, dict)
+                and patch.get("p") == "/conversation_id"
+                and isinstance(patch.get("v"), str)
+            ):
+                return patch.get("v")
+    return None
+
+
+def _extract_conversation_id_from_sse(text):
+    if not isinstance(text, str) or "conversation_id" not in text:
+        return None
+    for obj in _iter_sse_json_dicts(text):
+        cid = _extract_cid_from_sse_obj(obj)
         if isinstance(cid, str) and _SSE_UUID_RE.fullmatch(cid):
             return cid.lower()
+    return None
+
+
+def _extract_assistant_mid_from_sse_obj(obj):
+    msg = obj.get("message")
+    if not isinstance(msg, dict):
+        v = obj.get("v")
+        msg = v.get("message") if isinstance(v, dict) else None
+    if not isinstance(msg, dict):
+        return None
+    author = msg.get("author")
+    if not isinstance(author, dict) or author.get("role") != "assistant":
+        return None
+    mid = msg.get("id")
+    if isinstance(mid, str) and _SSE_UUID_RE.fullmatch(mid):
+        return mid.lower()
     return None
 
 
@@ -152,31 +187,8 @@ def _extract_assistant_message_id_from_sse(text):
     if not isinstance(text, str) or '"assistant"' not in text:
         return None
     last_id = None
-    for line in text.splitlines():
-        if not line.startswith("data:"):
-            continue
-        payload = line[5:].strip()
-        if not payload or payload == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        msg = obj.get("message")
-        if not isinstance(msg, dict):
-            v = obj.get("v")
-            if isinstance(v, dict):
-                msg = v.get("message")
-        if isinstance(msg, dict):
-            author = msg.get("author")
-            if isinstance(author, dict) and author.get("role") == "assistant":
-                mid = msg.get("id")
-                if isinstance(mid, str) and re.fullmatch(
-                    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-                    mid,
-                    re.IGNORECASE,
-                ):
-                    last_id = mid.lower()
+    for obj in _iter_sse_json_dicts(text):
+        mid = _extract_assistant_mid_from_sse_obj(obj)
+        if mid is not None:
+            last_id = mid
     return last_id
