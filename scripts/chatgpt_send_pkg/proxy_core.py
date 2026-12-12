@@ -314,15 +314,21 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
         return None
     try:
         state = load_rotation()
-        known_accounts = sorted(set(_rotation_primary()), key=_account_sort_key)
-        disabled = set(_as_seq(state.get("operator_disabled", [])))
-        accounts = [
-            a for a in known_accounts
-            if a not in disabled and not is_unavailable(state, a)
+        disabled = set(_as_seq(state.get("operator_disabled", []))) | set(
+            _env_disabled_accounts()
+        )
+        known_accounts = [
+            a for a in sorted(set(_rotation_primary()), key=_account_sort_key)
+            if a not in disabled
         ]
+    except ValueError:
+        raise
     except Exception:
         return None
-    if account not in accounts:
+    # Keep temporarily unavailable (e.g. 429-cooled) accounts pinned to their
+    # dedicated acctN proxy port so in-flight harvest/read calls never collapse
+    # onto the shared global proxy. Exclude only operator-disabled accounts.
+    if account not in known_accounts:
         return None
     usable = _usable_pool_ports(scheme, host, ports, refresh=refresh)
     if not usable:
@@ -370,6 +376,8 @@ def _resolve_account_pool_proxy_info(refresh=False, account=None):
         "_multi_proxy": len(usable) > 1,
     }
 def resolve_proxy_info(refresh=False, account=None):
+    if account is not None:
+        _env_disabled_accounts()
     raw = os.environ.get("CHATGPT_ACCOUNT_PROXY_MAP")
     if account and raw:
         try:
