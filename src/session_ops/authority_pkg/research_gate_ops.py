@@ -100,6 +100,45 @@ class ResearchGateOpsMixin:
 
 
     @staticmethod
+    def _invalidate_gate_if_scope_changed(
+        conn: sqlite3.Connection,
+        work_item_id: str,
+        current_digest: str,
+    ) -> None:
+        row = conn.execute(
+            "SELECT * FROM work_item_research_gates WHERE work_item_id=?",
+            (work_item_id,),
+        ).fetchone()
+        if row is None or row["scope_digest"] == current_digest:
+            return
+        reasons = json.loads(row["override_reasons_json"])
+        if "scope_changed" not in reasons:
+            reasons.append("scope_changed")
+        conn.execute(
+            """UPDATE work_item_research_gates
+               SET classification='DEEP_RESEARCH', decision_status='BLOCKED',
+                   evidence_dossier_ref=NULL, research_brief_json=NULL,
+                   scope_digest=?, override_reasons_json=?,
+                   skip_justification=NULL, updated_at=?
+               WHERE work_item_id=?""",
+            (current_digest, json.dumps(reasons), _utc_now(), work_item_id),
+        )
+
+    @staticmethod
+    def _decode_gate_row(row: Any) -> Optional[Dict[str, Any]]:
+        if row is None:
+            return None
+        result = dict(row)
+        result["override_reasons"] = json.loads(result["override_reasons_json"])
+        result["scores"] = json.loads(result["scores_json"])
+        result["research_brief"] = (
+            json.loads(result["research_brief_json"])
+            if result["research_brief_json"]
+            else None
+        )
+        return result
+
+    @staticmethod
     def get_research_gate_for_current_scope_on_connection(conn: sqlite3.Connection, work_item_id: str) -> Optional[Dict[str, Any]]:
         """Read/invalidate using the caller's transaction and WorkItem DB connection."""
         from src.session_ops.research_gate import scope_digest
@@ -121,27 +160,11 @@ class ResearchGateOpsMixin:
                 spec_data[field] = json.loads(spec_data[field])
             current_scope["spec"] = spec_data
         current_digest = scope_digest(current_scope)
+        ResearchGateOpsMixin._invalidate_gate_if_scope_changed(
+            conn, work_item_id, current_digest
+        )
         row = conn.execute("SELECT * FROM work_item_research_gates WHERE work_item_id=?", (work_item_id,)).fetchone()
-        if row is not None and row["scope_digest"] != current_digest:
-            reasons = json.loads(row["override_reasons_json"])
-            if "scope_changed" not in reasons:
-                reasons.append("scope_changed")
-            conn.execute(
-                """UPDATE work_item_research_gates
-                   SET classification='DEEP_RESEARCH', decision_status='BLOCKED',
-                       evidence_dossier_ref=NULL, research_brief_json=NULL,
-                       scope_digest=?, override_reasons_json=?, skip_justification=NULL,
-                       updated_at=? WHERE work_item_id=?""",
-                (current_digest, json.dumps(reasons), _utc_now(), work_item_id),
-            )
-        row = conn.execute("SELECT * FROM work_item_research_gates WHERE work_item_id=?", (work_item_id,)).fetchone()
-        if row is None:
-            return None
-        result = dict(row)
-        result["override_reasons"] = json.loads(result["override_reasons_json"])
-        result["scores"] = json.loads(result["scores_json"])
-        result["research_brief"] = json.loads(result["research_brief_json"]) if result["research_brief_json"] else None
-        return result
+        return ResearchGateOpsMixin._decode_gate_row(row)
 
 
     def get_research_gate_for_current_scope(self, work_item_id: str) -> Optional[Dict[str, Any]]:
@@ -169,29 +192,12 @@ class ResearchGateOpsMixin:
             if current_scope is not None:
                 current_digest = scope_digest(current_scope)
                 conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT * FROM work_item_research_gates WHERE work_item_id=?", (work_item_id,)).fetchone()
-                if row is not None and row["scope_digest"] != current_digest:
-                    reasons = json.loads(row["override_reasons_json"])
-                    if "scope_changed" not in reasons:
-                        reasons.append("scope_changed")
-                    conn.execute(
-                        """UPDATE work_item_research_gates
-                           SET classification='DEEP_RESEARCH', decision_status='BLOCKED',
-                               evidence_dossier_ref=NULL, research_brief_json=NULL,
-                               scope_digest=?, override_reasons_json=?,
-                               skip_justification=NULL, updated_at=?
-                           WHERE work_item_id=?""",
-                        (current_digest, json.dumps(reasons), _utc_now(), work_item_id),
-                    )
+                self._invalidate_gate_if_scope_changed(
+                    conn, work_item_id, current_digest
+                )
                 conn.execute("COMMIT")
             row = conn.execute("SELECT * FROM work_item_research_gates WHERE work_item_id=?", (work_item_id,)).fetchone()
-            if row is None:
-                return None
-            result = dict(row)
-            result["override_reasons"] = json.loads(result["override_reasons_json"])
-            result["scores"] = json.loads(result["scores_json"])
-            result["research_brief"] = json.loads(result["research_brief_json"]) if result["research_brief_json"] else None
-            return result
+            return self._decode_gate_row(row)
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
