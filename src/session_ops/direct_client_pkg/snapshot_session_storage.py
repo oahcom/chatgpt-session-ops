@@ -309,3 +309,73 @@ class SnapshotSessionStorageMixin:
             status == 0
             and any(tok in str(upstream_error).lower() for tok in ("timeout", "timed out"))
         )
+
+    def _write_reply_archive(self, job_id: str, reply: str) -> tuple[str | None, str]:
+        """Durably write raw assistant reply bytes to a private, symlink-safe, create-once file."""
+        raw = reply.encode("utf-8")
+        digest = hashlib.sha256(raw).hexdigest()
+        runtime_dir = getattr(self, "runtime_dir", None)
+        if not runtime_dir or not job_id:
+            return None, digest
+        safe_id = re.sub(r"[^A-Za-z0-9._-]", "_", str(job_id)).strip(".")
+        if not safe_id:
+            return None, digest
+        archive_dir = Path(runtime_dir) / "reply_archives"
+        created_dir = not archive_dir.exists()
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        if created_dir:
+            parent_fd = os.open(str(archive_dir.parent), dir_flags)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+        dir_fd = os.open(str(archive_dir), dir_flags)
+        try:
+            st = os.fstat(dir_fd)
+            if not stat.S_ISDIR(st.st_mode):
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "reply_archives path is not a directory")
+            os.fchmod(dir_fd, 0o700)
+            tmp_name = f".{safe_id}.{uuid.uuid4().hex}.tmp"
+            final_name = f"{safe_id}.txt"
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_name, flags, 0o600, dir_fd=dir_fd)
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fd = None
+                    fh.write(raw)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                try:
+                    os.link(tmp_name, final_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    os.fsync(dir_fd)
+                except FileExistsError:
+                    ro_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                    efd = os.open(final_name, ro_flags, dir_fd=dir_fd)
+                    try:
+                        est = os.fstat(efd)
+                        if not stat.S_ISREG(est.st_mode):
+                            raise SessionOpsError("CONFLICT", f"existing reply archive is not a regular file: {safe_id}")
+                        with os.fdopen(efd, "rb") as efh:
+                            efd = None
+                            existing_digest = hashlib.sha256(efh.read()).hexdigest()
+                            os.fsync(efh.fileno())
+                    finally:
+                        if efd is not None:
+                            os.close(efd)
+                    if existing_digest != digest:
+                        raise SessionOpsError("CONFLICT", f"immutable reply archive digest mismatch for job {safe_id}")
+                    os.fsync(dir_fd)
+            finally:
+                if fd is not None:
+                    os.close(fd)
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+        finally:
+            os.close(dir_fd)
+        return str(archive_dir / final_name), digest
