@@ -951,6 +951,46 @@ class VerifyDeployTests(unittest.TestCase):
             [(issue["code"], issue["path"]) for issue in result["issues"]],
         )
 
+    def test_forbidden_symlink_covering_managed_preserves_issue_order_and_skips(self) -> None:
+        (self.root / "app.py").unlink()
+        ext = Path(self.tmp.name) / "external_tests"
+        ext.mkdir()
+        (ext / "managed.py").write_bytes(b"external\n")
+        (self.root / "tests").symlink_to(ext, target_is_directory=True)
+        self.write_manifest([make_entry("tests/managed.py", b"managed\n")], allowed_unmanaged=["tests"])
+        result = verify(self.root, self.manifest_path)
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            [(i["code"], i["path"], i["detail"]) for i in result["issues"]],
+            [
+                ("FORBIDDEN_PATH", "tests", "forbidden deployment path exists"),
+                ("FORBIDDEN_PATH", "tests", "forbidden deployment artifact exists"),
+                ("UNEXPECTED_SYMLINK", "tests", "deployment tree must not contain symlinks"),
+            ],
+        )
+        for key, val in (("read_files", 0), ("checked_files", 0), ("skipped_files", 1)):
+            self.assertEqual(result[key], val)
+        self.assertEqual((ext / "managed.py").read_bytes(), b"external\n")
+
+    def test_multiple_file_failures_preserve_exact_issue_order_and_counts(self) -> None:
+        (self.root / "app.py").write_bytes(b"different content with different length\n")
+        result = verify(self.root, self.manifest_path)
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            [(i["code"], i["path"]) for i in result["issues"]],
+            [("CONTENT_MISMATCH", "app.py"), ("GIT_BLOB_MISMATCH", "app.py"), ("BYTE_COUNT_MISMATCH", "app.py")],
+        )
+        for key, val in (("read_files", 1), ("checked_files", 0), ("failed_files", 1), ("skipped_files", 0), ("byte_identical_files", 0)):
+            self.assertEqual(result[key], val)
+
+    def test_unhashable_forbidden_entry_matches_baseline(self) -> None:
+        (self.root / "app.py").unlink()
+        data = json.loads(self.manifest_path.read_text("utf-8"))
+        data.update(files=[make_entry("missing.py", b"x\n")], forbidden=[["tests"]])
+        self.manifest_path.write_text(json.dumps(data), "utf-8")
+        result = verify(self.root, self.manifest_path)
+        self.assertEqual([i["code"] for i in result["issues"]], ["MISSING_FILE"])
+
 
 if __name__ == "__main__":
     unittest.main()
