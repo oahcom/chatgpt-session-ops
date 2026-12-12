@@ -78,6 +78,24 @@ def _validate_https_url(value: Any, description: str) -> str:
     return value
 
 
+def _remaining_before_deadline(deadline: float | None, message: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(message)
+    return remaining
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _getaddrinfo_bounded(
     host: str,
     port: int,
@@ -90,14 +108,15 @@ def _getaddrinfo_bounded(
     stuck system resolver from pinning the MCP dispatcher or process shutdown;
     the semaphore prevents repeated timeouts from creating unbounded threads.
     """
-    remaining = None if deadline is None else deadline - time.monotonic()
-    if remaining is not None and remaining <= 0:
-        raise TimeoutError("request deadline expired before DNS resolution")
+    remaining = _remaining_before_deadline(
+        deadline, "request deadline expired before DNS resolution"
+    )
     acquire_timeout = 0.1 if remaining is None else min(0.1, remaining)
     slots = _facade_attr("_DNS_RESOLVER_SLOTS", _DNS_RESOLVER_SLOTS)
     if not slots.acquire(timeout=acquire_timeout):
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("request deadline expired waiting for DNS capacity")
+        _remaining_before_deadline(
+            deadline, "request deadline expired waiting for DNS capacity"
+        )
         raise AuthenticationError("DNS resolver capacity is temporarily exhausted")
     if deadline is not None and time.monotonic() >= deadline:
         slots.release()
@@ -118,9 +137,9 @@ def _getaddrinfo_bounded(
     except BaseException:
         slots.release()
         raise
-    remaining = None if deadline is None else deadline - time.monotonic()
-    if remaining is not None and remaining <= 0:
-        raise TimeoutError("request deadline expired during DNS startup")
+    remaining = _remaining_before_deadline(
+        deadline, "request deadline expired during DNS startup"
+    )
     dns_timeout = _facade_attr(
         "DNS_RESOLUTION_TIMEOUT_SECONDS", DNS_RESOLUTION_TIMEOUT_SECONDS
     )
@@ -131,8 +150,9 @@ def _getaddrinfo_bounded(
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("request deadline expired during DNS resolution") from exc
         raise AuthenticationError("DNS hostname resolution timed out") from exc
-    if deadline is not None and time.monotonic() >= deadline:
-        raise TimeoutError("request deadline expired during DNS resolution")
+    _remaining_before_deadline(
+        deadline, "request deadline expired during DNS resolution"
+    )
     if not succeeded:
         raise value
     return value
@@ -264,19 +284,10 @@ def _validate_fetch_url(value: str, description: str) -> None:
     except ValueError as exc:
         raise AuthenticationError("%s URL is malformed" % description) from exc
 
-    if parsed.scheme == "https" and parsed.netloc:
-        pass
-    elif parsed.scheme == "http" and parsed.netloc:
-        host = parsed.hostname or ""
-        is_loopback = host.lower() == "localhost"
-        if not is_loopback:
-            try:
-                is_loopback = ipaddress.ip_address(host).is_loopback
-            except ValueError:
-                is_loopback = False
-        if not is_loopback:
+    if parsed.scheme == "http" and parsed.netloc:
+        if not _is_loopback_host(parsed.hostname or ""):
             raise AuthenticationError("plain HTTP fetch is allowed only on loopback")
-    else:
+    elif not (parsed.scheme == "https" and parsed.netloc):
         raise AuthenticationError("%s URL must use HTTPS or loopback HTTP" % description)
 
     if parsed.username is not None or parsed.password is not None:
@@ -340,13 +351,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if timer is not None:
             timer.cancel()
 
-    def connect(self) -> None:
-        # A tunnel would hand the hostname to a proxy, which is exactly the
-        # bypass this class exists to prevent. Refuse rather than silently
-        # dial through it.
-        if self._tunnel_host:
-            raise OSError("HTTPS proxy tunnels are not supported")
-
+    def _start_deadline_timer(self) -> None:
         if self._deadline is None and self._total_timeout is not None:
             self._deadline = time.monotonic() + self._total_timeout
         if self._deadline is not None:
@@ -359,52 +364,95 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             self._deadline_timer.daemon = True
             self._deadline_timer.start()
 
+    def _open_pinned_socket(self, remaining: float | None) -> socket.socket:
+        if self._deadline is None:
+            # Non-callback JWKS fetches retain the standard helper and
+            # its ordinary inactivity timeout; no watchdog is installed.
+            sock = socket.create_connection(
+                (self._pinned_ip, self.port),
+                remaining,
+                self.source_address,
+            )
+            with self._deadline_lock:
+                self.sock = sock
+            return sock
+        # Register the raw socket before bind/connect. A timer that
+        # fires while connect() is blocked can then shutdown/close the
+        # exact socket instead of merely setting an expired flag.
+        address = ipaddress.ip_address(self._pinned_ip)
+        family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+        sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+        with self._deadline_lock:
+            if self._deadline_expired:
+                sock.close()
+                raise TimeoutError("HTTPS request exceeded its total deadline")
+            self.sock = sock
+            self._watchdog_sock = sock
+        sock.settimeout(remaining)
+        if self.source_address:
+            sock.bind(self.source_address)
+        target = (
+            (str(address), self.port)
+            if address.version == 4
+            else (str(address), self.port, 0, 0)
+        )
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS request exceeded its total deadline")
+        sock.settimeout(remaining)
+        sock.connect(target)
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTPS request exceeded its total deadline")
+        sock.settimeout(remaining)
+        return sock
+
+    def _apply_deadline_timeout(self, wrapped: Any) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self.sock = None
+            wrapped.close()
+            raise TimeoutError("HTTPS request exceeded its total deadline")
+        wrapped.settimeout(remaining)
+
+    def _finalize_tls_handshake(self, wrapped: Any) -> None:
+        with self._deadline_lock:
+            if self._deadline_expired:
+                wrapped.close()
+                self.sock = None
+                raise TimeoutError("HTTPS request exceeded its total deadline")
+            self.sock = wrapped
+            if self._deadline is not None:
+                self._watchdog_sock = wrapped
+                self._apply_deadline_timeout(wrapped)
+        # For the real SSLContext this is the blocking TLS handshake. The
+        # watchdog now owns the SSLSocket and can interrupt it at deadline.
+        handshake = getattr(wrapped, "do_handshake", None)
+        if callable(handshake):
+            handshake()
+        with self._deadline_lock:
+            if self._deadline_expired:
+                self.sock = None
+                wrapped.close()
+                raise TimeoutError("HTTPS request exceeded its total deadline")
+            if self._deadline is not None:
+                self._apply_deadline_timeout(wrapped)
+
+    def connect(self) -> None:
+        # A tunnel would hand the hostname to a proxy, which is exactly the
+        # bypass this class exists to prevent. Refuse rather than silently
+        # dial through it.
+        if self._tunnel_host:
+            raise OSError("HTTPS proxy tunnels are not supported")
+
+        self._start_deadline_timer()
+
         remaining = (
             max(0.001, self._deadline - time.monotonic())
             if self._deadline is not None else self.timeout
         )
         try:
-            if self._deadline is not None:
-                # Register the raw socket before bind/connect. A timer that
-                # fires while connect() is blocked can then shutdown/close the
-                # exact socket instead of merely setting an expired flag.
-                address = ipaddress.ip_address(self._pinned_ip)
-                family = socket.AF_INET if address.version == 4 else socket.AF_INET6
-                sock = socket.socket(family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
-                with self._deadline_lock:
-                    if self._deadline_expired:
-                        sock.close()
-                        raise TimeoutError("HTTPS request exceeded its total deadline")
-                    self.sock = sock
-                    self._watchdog_sock = sock
-                sock.settimeout(remaining)
-                if self.source_address:
-                    sock.bind(self.source_address)
-                target = (
-                    (str(address), self.port)
-                    if address.version == 4
-                    else (str(address), self.port, 0, 0)
-                )
-                remaining = self._deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("HTTPS request exceeded its total deadline")
-                sock.settimeout(remaining)
-                sock.connect(target)
-            else:
-                # Non-callback JWKS fetches retain the standard helper and
-                # its ordinary inactivity timeout; no watchdog is installed.
-                sock = socket.create_connection(
-                    (self._pinned_ip, self.port),
-                    remaining,
-                    self.source_address,
-                )
-                with self._deadline_lock:
-                    self.sock = sock
-            if self._deadline is not None:
-                remaining = self._deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("HTTPS request exceeded its total deadline")
-                sock.settimeout(remaining)
+            sock = self._open_pinned_socket(remaining)
             # Defer the TLS handshake until the SSLSocket is installed as
             # self.sock. SSLContext.wrap_socket() normally performs the
             # handshake before returning; during that interval the raw socket
@@ -415,38 +463,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
                 server_hostname=self.host,
                 do_handshake_on_connect=False,
             )
-            with self._deadline_lock:
-                if self._deadline_expired:
-                    wrapped.close()
-                    self.sock = None
-                    raise TimeoutError("HTTPS request exceeded its total deadline")
-                self.sock = wrapped
-                if self._deadline is not None:
-                    self._watchdog_sock = wrapped
-                if self._deadline is not None:
-                    remaining = self._deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.sock = None
-                        wrapped.close()
-                        raise TimeoutError("HTTPS request exceeded its total deadline")
-                    wrapped.settimeout(remaining)
-            # For the real SSLContext this is the blocking TLS handshake. The
-            # watchdog now owns the SSLSocket and can interrupt it at deadline.
-            handshake = getattr(wrapped, "do_handshake", None)
-            if callable(handshake):
-                handshake()
-            with self._deadline_lock:
-                if self._deadline_expired:
-                    self.sock = None
-                    wrapped.close()
-                    raise TimeoutError("HTTPS request exceeded its total deadline")
-                if self._deadline is not None:
-                    remaining = self._deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.sock = None
-                        wrapped.close()
-                        raise TimeoutError("HTTPS request exceeded its total deadline")
-                    wrapped.settimeout(remaining)
+            self._finalize_tls_handshake(wrapped)
         except BaseException:
             self.cancel_deadline()
             sock_to_close = self.sock
