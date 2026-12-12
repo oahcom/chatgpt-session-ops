@@ -9,8 +9,7 @@ class WorkItemSubmitEvidenceError(RuntimeError):
         self.code = code
         self.outcome_unknown = bool(outcome_unknown)
         self.status = status
-def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply):
-    """Read back the exact full reply archive without following path symlinks."""
+def _wir_validate_reply_archive_path(api, archive_path):
     base_dir = os.path.abspath(os.fspath(api.base_dir))
     replies_dir = os.path.join(base_dir, "replies")
     archive_path = os.path.abspath(os.fspath(archive_path))
@@ -29,6 +28,10 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "platform cannot securely open the reply archive", True
         )
+    return replies_dir, archive_path
+def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply):
+    """Read back the exact full reply archive without following path symlinks."""
+    replies_dir, archive_path = _wir_validate_reply_archive_path(api, archive_path)
 
     directory_fd = None
     archive_fd = None
@@ -64,19 +67,7 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "reply archive file metadata is unsafe", True
             )
-        chunks = []
-        total = 0
-        while True:
-            chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - total))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            total += len(chunk)
-            if total > 32 * 1024 * 1024:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "reply archive exceeds the evidence size limit", True
-                )
-        raw = b"".join(chunks)
+        raw, total = _wir_read_archive_bytes(archive_fd)
         expected = (
             "# reply for %s (prompt %s)\n\n%s\n"
             % (id8(conv_id), os.path.basename(prompt_file), reply)
@@ -103,6 +94,44 @@ def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply
             os.close(archive_fd)
         if directory_fd is not None:
             os.close(directory_fd)
+def _wir_read_archive_bytes(archive_fd):
+    chunks = []
+    total = 0
+    while True:
+        chunk = os.read(archive_fd, min(1024 * 1024, 32 * 1024 * 1024 + 1 - total))
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > 32 * 1024 * 1024:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "reply archive exceeds the evidence size limit", True
+            )
+    return b"".join(chunks), total
+def _wir_extract_message_texts(message):
+    content = message.get("content")
+    if content is None:
+        parts = []
+    else:
+        if not isinstance(content, dict):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation message content is malformed", True
+            )
+        parts = content.get("parts")
+        if parts is None:
+            content_type = content.get("content_type")
+            content_text = content.get("text")
+            parts = [content_text] if content_type in ("code", "text") and isinstance(content_text, str) else []
+        if not isinstance(parts, list):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN", "conversation message parts are malformed", True
+            )
+    texts, structured, malformed = _split_parts(parts)
+    if structured or malformed:
+        raise WorkItemSubmitEvidenceError(
+            "OUTCOME_UNKNOWN", "conversation contains non-text or malformed evidence", True
+        )
+    return texts
 def _verify_work_item_mapping(
     raw_body, user_message_id, prompt_text, assistant_digest, reply, expected_conversation_id
 ):
@@ -129,7 +158,16 @@ def _verify_work_item_mapping(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "complete assistant message id is missing or malformed", True
         )
-
+    user_node_key, assistant_node_key, assistant_parent_id = _wir_scan_mapping_targets(
+        mapping, user_message_id, prompt_text, assistant_message_id, reply
+    )
+    _wir_verify_mapping_lineage(
+        mapping, user_message_id, user_node_key, assistant_node_key, assistant_parent_id
+    )
+    return assistant_message_id
+def _wir_scan_mapping_targets(
+    mapping, user_message_id, prompt_text, assistant_message_id, reply
+):
     user_matches = []
     assistant_matches = []
     user_node_key = None
@@ -160,28 +198,7 @@ def _verify_work_item_mapping(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "target conversation message has the wrong role", True
             )
-        content = message.get("content")
-        if content is None:
-            parts = []
-        elif isinstance(content, dict):
-            parts = content.get("parts")
-            if parts is None:
-                content_type = content.get("content_type")
-                content_text = content.get("text")
-                parts = [content_text] if content_type in ("code", "text") and isinstance(content_text, str) else []
-            elif not isinstance(parts, list):
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN", "conversation message parts are malformed", True
-                )
-        else:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "conversation message content is malformed", True
-            )
-        texts, structured, malformed = _split_parts(parts)
-        if structured or malformed:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "conversation contains non-text or malformed evidence", True
-            )
+        texts = _wir_extract_message_texts(message)
         text = "".join(texts)
         ok, created = _as_ctime(message.get("create_time"))
         if not ok:
@@ -212,6 +229,10 @@ def _verify_work_item_mapping(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "assistant reply does not follow the submitted user message", True
         )
+    return user_node_key, assistant_node_key, assistant_parent_id
+def _wir_verify_mapping_lineage(
+    mapping, user_message_id, user_node_key, assistant_node_key, assistant_parent_id
+):
     visited = {assistant_node_key}
     current_parent_id = assistant_parent_id
     lineage_valid = False
@@ -266,45 +287,20 @@ def _verify_work_item_mapping(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "assistant reply lineage does not reach the exact submitted user message", True
         )
-    return assistant_message_id
-def reconcile_session_create(
-    api, prompt_file, prompt_text, user_message_id, submitted_at,
-    conversation_id=None, archive_key=None, *, retry_429=True,
-    max_probe_seconds=None, candidate_pacing_seconds=0.0,
-    lease_guard=None,
-):
-    """GET-only reconciliation for an accepted session.create POST.
-
-    A candidate is accepted only when its mapping contains the exact durable
-    user_message_id and exact prompt, plus one terminal assistant whose parent
-    lineage reaches that exact user message
-    response. This function never issues a conversation POST.
-    """
-    deadline = (
-        time.monotonic() + max(0.0, float(max_probe_seconds))
-        if max_probe_seconds is not None else None
-    )
-
-    def _check_deadline():
-        if deadline is not None and time.monotonic() >= deadline:
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN",
-                "session.create reconciliation probe deadline exceeded",
-                True,
-                status=0,
-            )
-
-    def _check_lease():
-        if lease_guard is not None and not lease_guard():
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN",
-                "stale reconciliation fencing token",
-                True,
-                status=0,
-            )
-
-    pacing = max(0.0, float(candidate_pacing_seconds or 0.0))
-
+def _wir_check_terminal_assistant(mapping, assistant_message_id, detail, *, status=None):
+    terminal = [
+        node.get("message") for node in mapping.values()
+        if isinstance(node, dict) and isinstance(node.get("message"), dict)
+        and node["message"].get("id") == assistant_message_id
+    ] if isinstance(mapping, dict) else []
+    if (
+        len(terminal) != 1
+        or terminal[0].get("status") != "finished_successfully"
+        or terminal[0].get("end_turn") is not True
+        or terminal[0].get("recipient") not in (None, "all")
+    ):
+        raise WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", detail, True, status=status)
+def _wir_sc_validate_inputs(api, prompt_text, user_message_id, submitted_at):
     try:
         parsed_user_id = uuid.UUID(user_message_id)
     except (TypeError, ValueError, AttributeError) as exc:
@@ -332,9 +328,36 @@ def reconcile_session_create(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "anonymous accounts cannot reconcile session.create", True
         )
-    from src.session_ops.authority import validate_conversation_id
+    return account
+class _WirSessionCreate:
+    def __init__(self, api, deadline, lease_guard, retry_429):
+        self.api = api
+        self.deadline = deadline
+        self.lease_guard = lease_guard
+        self.retry_429 = retry_429
 
-    def _extract_retry_after():
+    def _check_deadline(self):
+        deadline = self.deadline
+        if deadline is not None and time.monotonic() >= deadline:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "session.create reconciliation probe deadline exceeded",
+                True,
+                status=0,
+            )
+
+    def _check_lease(self):
+        lease_guard = self.lease_guard
+        if lease_guard is not None and not lease_guard():
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "stale reconciliation fencing token",
+                True,
+                status=0,
+            )
+
+    def _extract_retry_after(self):
+        api = self.api
         try:
             retry_after = float(getattr(api, "last_failure_retry_after", None))
             if math.isfinite(retry_after) and retry_after >= 0.0:
@@ -348,24 +371,26 @@ def reconcile_session_create(
                 return parsed
         return None
 
-    def _get_retry_delay(retry_index):
+    def _get_retry_delay(self, retry_index):
         delay = (1.0, 2.0, 4.0)[retry_index]
-        retry_after = _extract_retry_after()
+        retry_after = self._extract_retry_after()
         if retry_after is not None:
             delay = max(delay, min(10.0, max(0.0, retry_after)))
         return delay
 
-    def _is_retryable_get_status(status):
+    def _is_retryable_get_status(self, status):
+        retry_429 = self.retry_429
         return type(status) is int and (
             status == 0 or 500 <= status < 600
             or (retry_429 and status == 429)
         )
 
-    def _retry_sleep(delay):
-        _check_lease()
+    def _retry_sleep(self, delay):
+        deadline = self.deadline
+        self._check_lease()
         if deadline is None:
             time.sleep(delay)
-            _check_lease()
+            self._check_lease()
             return
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -376,21 +401,35 @@ def reconcile_session_create(
                 status=0,
             )
         time.sleep(min(delay, remaining))
-        _check_lease()
-        _check_deadline()
+        self._check_lease()
+        self._check_deadline()
 
-    if conversation_id:
-        candidates = [{"id": conversation_id}]
-    else:
+    def _supports_lease_guard(self):
+        import inspect
+        try:
+            parameters = inspect.signature(
+                self.api.list_conversations
+            ).parameters.values()
+            return any(
+                parameter.name == "lease_guard"
+                or parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in parameters
+            )
+        except (TypeError, ValueError):
+            return False
+
+    def _list_candidates(self, submitted_at):
+        api = self.api
+        deadline = self.deadline
+        lease_guard = self.lease_guard
         submitted_epoch = parse_utc_epoch(submitted_at)
         if submitted_epoch is None:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "session.create acceptance timestamp is invalid", True
             )
-        import inspect
         for retry_index in range(4):
-            _check_lease()
-            _check_deadline()
+            self._check_lease()
+            self._check_deadline()
             try:
                 api.last_failure_retry_after = None
             except Exception:
@@ -402,29 +441,17 @@ def reconcile_session_create(
             }
             if deadline is not None:
                 list_kwargs["deadline_monotonic"] = deadline
-            if lease_guard is not None:
-                try:
-                    parameters = inspect.signature(
-                        api.list_conversations
-                    ).parameters.values()
-                    supports_guard = any(
-                        parameter.name == "lease_guard"
-                        or parameter.kind == inspect.Parameter.VAR_KEYWORD
-                        for parameter in parameters
-                    )
-                except (TypeError, ValueError):
-                    supports_guard = False
-                if supports_guard:
-                    list_kwargs["lease_guard"] = lease_guard
+            if lease_guard is not None and self._supports_lease_guard():
+                list_kwargs["lease_guard"] = lease_guard
             conversations, list_status, detail = api.list_conversations(**list_kwargs)
-            _check_lease()
+            self._check_lease()
             if (
                 list_status == 200
-                or not _is_retryable_get_status(list_status)
+                or not self._is_retryable_get_status(list_status)
                 or retry_index == 3
             ):
                 break
-            _retry_sleep(_get_retry_delay(retry_index))
+            self._retry_sleep(self._get_retry_delay(retry_index))
         if list_status != 200 or detail:
             err = WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
@@ -433,7 +460,7 @@ def reconcile_session_create(
                 status=list_status,
             )
             if list_status == 429:
-                err.retry_after = _extract_retry_after()
+                err.retry_after = self._extract_retry_after()
             raise err
         candidates = []
         for item in conversations:
@@ -446,54 +473,37 @@ def reconcile_session_create(
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "too many recent conversations to safely reconcile session.create", True
             )
+        return candidates
 
-    api._require_secure_reply_archive = True
-    api.last_user_message_id = user_message_id
-    matches = []
-    for candidate_index, item in enumerate(candidates):
-        if candidate_index > 0:
-            _check_lease()
-            if deadline is not None and time.monotonic() + pacing >= deadline:
-                raise WorkItemSubmitEvidenceError(
-                    "OUTCOME_UNKNOWN",
-                    "session.create reconciliation probe deadline exceeded",
-                    True,
-                    status=0,
-                )
-            if pacing > 0:
-                time.sleep(pacing)
-                _check_lease()
-        _check_deadline()
-        _check_lease()
-        candidate_id = item.get("id")
-        try:
-            validate_conversation_id(candidate_id)
-        except Exception:
-            continue
+    def _request_timeouts(self):
+        deadline = self.deadline
+        if deadline is None:
+            return {
+                "timeout": 15,
+                "total_timeout": 25,
+                "connect_timeout": 5,
+                "read_timeout": 15,
+            }
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "session.create reconciliation probe deadline exceeded",
+                True,
+                status=0,
+            )
+        return {
+            "timeout": min(15, remaining),
+            "total_timeout": min(25, remaining),
+            "connect_timeout": min(5, remaining),
+            "read_timeout": min(15, remaining),
+        }
+
+    def _fetch_candidate(self, candidate_id):
+        api = self.api
         for retry_index in range(4):
-            _check_lease()
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise WorkItemSubmitEvidenceError(
-                        "OUTCOME_UNKNOWN",
-                        "session.create reconciliation probe deadline exceeded",
-                        True,
-                        status=0,
-                    )
-                request_timeouts = {
-                    "timeout": min(15, remaining),
-                    "total_timeout": min(25, remaining),
-                    "connect_timeout": min(5, remaining),
-                    "read_timeout": min(15, remaining),
-                }
-            else:
-                request_timeouts = {
-                    "timeout": 15,
-                    "total_timeout": 25,
-                    "connect_timeout": 5,
-                    "read_timeout": 15,
-                }
+            self._check_lease()
+            request_timeouts = self._request_timeouts()
             try:
                 api.last_failure_retry_after = None
             except Exception:
@@ -502,14 +512,14 @@ def reconcile_session_create(
                 "GET", API_BASE + "/backend-api/conversation/" + candidate_id,
                 **request_timeouts,
             )
-            _check_lease()
+            self._check_lease()
             if (
                 status == 200
-                or not _is_retryable_get_status(status)
+                or not self._is_retryable_get_status(status)
                 or retry_index == 3
             ):
                 break
-            _retry_sleep(_get_retry_delay(retry_index))
+            self._retry_sleep(self._get_retry_delay(retry_index))
         if status != 200:
             err = WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
@@ -518,8 +528,12 @@ def reconcile_session_create(
                 status=status,
             )
             if status == 429:
-                err.retry_after = _extract_retry_after()
+                err.retry_after = self._extract_retry_after()
             raise err
+        return raw_body
+
+    def _verify_candidate(self, raw_body, candidate_id, account, user_message_id, prompt_text):
+        api = self.api
         if getattr(api, "account", None) != account:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during session.create reconciliation", True
@@ -540,7 +554,7 @@ def reconcile_session_create(
                 "OUTCOME_UNKNOWN", "candidate conversation mapping is malformed", True
             ) from exc
         if not user_nodes:
-            continue
+            return None
         reply, complete = api.harvest_mapping_checked(raw_body)
         digest = reply_digest(raw_body)
         if (
@@ -554,20 +568,63 @@ def reconcile_session_create(
         assistant_message_id = _verify_work_item_mapping(
             raw_body, user_message_id, prompt_text, digest, reply, candidate_id
         )
-        terminal = [
-            node.get("message") for node in mapping.values()
-            if isinstance(node, dict) and isinstance(node.get("message"), dict)
-            and node["message"].get("id") == assistant_message_id
-        ]
-        if (
-            len(terminal) != 1
-            or terminal[0].get("status") != "finished_successfully"
-            or terminal[0].get("end_turn") is not True
-            or terminal[0].get("recipient") not in (None, "all")
-        ):
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
-            )
+        _wir_check_terminal_assistant(
+            mapping, assistant_message_id, "session.create assistant response is not terminal", status=200
+        )
+        return reply
+def reconcile_session_create(
+    api, prompt_file, prompt_text, user_message_id, submitted_at,
+    conversation_id=None, archive_key=None, *, retry_429=True,
+    max_probe_seconds=None, candidate_pacing_seconds=0.0,
+    lease_guard=None,
+):
+    """GET-only reconciliation for an accepted session.create POST.
+
+    A candidate is accepted only when its mapping contains the exact durable
+    user_message_id and exact prompt, plus one terminal assistant whose parent
+    lineage reaches that exact user message
+    response. This function never issues a conversation POST.
+    """
+    deadline = (
+        time.monotonic() + max(0.0, float(max_probe_seconds))
+        if max_probe_seconds is not None else None
+    )
+    pacing = max(0.0, float(candidate_pacing_seconds or 0.0))
+    account = _wir_sc_validate_inputs(api, prompt_text, user_message_id, submitted_at)
+    from src.session_ops.authority import validate_conversation_id
+
+    runner = _WirSessionCreate(api, deadline, lease_guard, retry_429)
+    candidates = [{"id": conversation_id}] if conversation_id else runner._list_candidates(submitted_at)
+
+    api._require_secure_reply_archive = True
+    api.last_user_message_id = user_message_id
+    matches = []
+    for candidate_index, item in enumerate(candidates):
+        if candidate_index > 0:
+            runner._check_lease()
+            if deadline is not None and time.monotonic() + pacing >= deadline:
+                raise WorkItemSubmitEvidenceError(
+                    "OUTCOME_UNKNOWN",
+                    "session.create reconciliation probe deadline exceeded",
+                    True,
+                    status=0,
+                )
+            if pacing > 0:
+                time.sleep(pacing)
+                runner._check_lease()
+        runner._check_deadline()
+        runner._check_lease()
+        candidate_id = item.get("id")
+        try:
+            validate_conversation_id(candidate_id)
+        except Exception:
+            continue
+        raw_body = runner._fetch_candidate(candidate_id)
+        reply = runner._verify_candidate(
+            raw_body, candidate_id, account, user_message_id, prompt_text
+        )
+        if reply is None:
+            continue
         matches.append((candidate_id, reply))
         if len(matches) > 1:
             raise WorkItemSubmitEvidenceError(
@@ -593,18 +650,9 @@ def reconcile_session_create(
         "reply_state": "captured", "receipt_durable": True,
         **archive,
     }
-def reconcile_work_item_submit(
-    api,
-    attempt_id,
-    work_item_id,
-    conv_id,
-    session_link_id,
-    prompt_file,
-    prompt_text,
-    user_message_id,
-    http_status=200,
+def _wir_validate_submit_inputs(
+    api, attempt_id, work_item_id, conv_id, session_link_id, prompt_text, user_message_id, http_status
 ):
-    """Collect and verify an already accepted WorkItem POST without sending again."""
     from src.session_ops.authority import validate_conversation_id, validate_work_item_id
 
     try:
@@ -649,6 +697,22 @@ def reconcile_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "anonymous accounts cannot reconcile trusted WorkItem evidence", True
         )
+    return account
+def reconcile_work_item_submit(
+    api,
+    attempt_id,
+    work_item_id,
+    conv_id,
+    session_link_id,
+    prompt_file,
+    prompt_text,
+    user_message_id,
+    http_status=200,
+):
+    """Collect and verify an already accepted WorkItem POST without sending again."""
+    account = _wir_validate_submit_inputs(
+        api, attempt_id, work_item_id, conv_id, session_link_id, prompt_text, user_message_id, http_status
+    )
 
     api._require_secure_reply_archive = True
     api.last_user_message_id = user_message_id
@@ -680,24 +744,11 @@ def reconcile_work_item_submit(
         )
         mapping_data = json.loads(_as_text(mapping_body))
         mapping_nodes = mapping_data.get("mapping") if isinstance(mapping_data, dict) else None
-        terminal_messages = [
-            node.get("message")
-            for node in mapping_nodes.values()
-            if isinstance(node, dict)
-            and isinstance(node.get("message"), dict)
-            and node["message"].get("id") == assistant_message_id
-        ] if isinstance(mapping_nodes, dict) else []
-        if (
-            len(terminal_messages) != 1
-            or terminal_messages[0].get("status") != "finished_successfully"
-            or terminal_messages[0].get("end_turn") is not True
-            or terminal_messages[0].get("recipient") not in (None, "all")
-        ):
-            raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN",
-                "GET mapping does not prove a terminal finished assistant turn",
-                True,
-            )
+        _wir_check_terminal_assistant(
+            mapping_nodes,
+            assistant_message_id,
+            "GET mapping does not prove a terminal finished assistant turn",
+        )
         if getattr(api, "account", None) != account:
             raise WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN", "ChatGPT account changed during WorkItem reconciliation", True
