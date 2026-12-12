@@ -85,123 +85,7 @@ class _EventsDeliveryReconcileMixin:
         processed = 0
         try:
             with self._delivery_lock.delivery():
-                db = self._connect()
-                try:
-                    db.execute("BEGIN IMMEDIATE")
-                    from src.session_ops.event_consumer import (
-                        DEFAULT_CONSUMER_ID, GITHUB_WAKEUP_CONSUMER_ID,
-                        ensure_receipt_schema, consume, consume_github,
-                    )
-                    ensure_receipt_schema(db)
-                    # A durable NOT_SUBMITTED checkpoint is the sole automatic
-                    # recovery case: promote its receipt for single-flight re-admission.
-                    durable_send_schema = db.execute(
-                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('chatgpt_jobs','chatgpt_session_send_attempts')"
-                    ).fetchone()[0] == 2
-                    if durable_send_schema:
-                        db.execute(
-                            f"UPDATE {RECEIPT_TABLE} SET state='retryable',next_attempt_at=?,detail=?,updated_at=? "
-                            "WHERE state='enqueued' AND job_id IN ("
-                            "SELECT j.job_id FROM chatgpt_jobs j JOIN chatgpt_session_send_attempts a ON a.job_id=j.job_id "
-                            "WHERE j.status='failed' AND j.outcome_unknown=0 AND a.state='NOT_SUBMITTED')",
-                            (float(self.clock()), "known NOT_SUBMITTED; safe single-flight re-admission", float(self.clock())),
-                        )
-                    scan_now = float(self.clock())
-                    not_due_count = db.execute(
-                        f"SELECT COUNT(*) FROM {RECEIPT_TABLE} WHERE consumer_id=? "
-                        "AND state='retryable' AND next_attempt_at IS NOT NULL AND next_attempt_at>?",
-                        (DEFAULT_CONSUMER_ID, scan_now),
-                    ).fetchone()[0]
-                    events = db.execute(
-                        f"""
-                        SELECT e.event_id, e.tenant_id, e.principal_id, e.name, e.data_json
-                        FROM event_outbox AS e
-                        LEFT JOIN {RECEIPT_TABLE} AS r
-                          ON r.event_id=e.event_id AND r.consumer_id=?
-                        WHERE e.name='chatgpt.work_item.completed' AND (
-                            r.event_id IS NULL OR (
-                            r.state='retryable' AND r.next_attempt_at IS NOT NULL
-                            AND r.next_attempt_at <= ?
-                        ))
-                        ORDER BY e.created_at, e.event_id
-                        LIMIT ?
-                        """,
-                        (DEFAULT_CONSUMER_ID, scan_now, limit),
-                    ).fetchall()
-                    github_events = db.execute(
-                        f"""
-                        SELECT e.event_id,e.tenant_id,e.principal_id,e.name,e.data_json
-                        FROM event_outbox AS e
-                        LEFT JOIN {RECEIPT_TABLE} AS r
-                          ON r.event_id=e.event_id AND r.consumer_id=?
-                        WHERE e.name IN ('pr.check_completed','review.submitted')
-                          AND (r.event_id IS NULL OR (
-                            r.state='retryable' AND r.next_attempt_at IS NOT NULL
-                            AND r.next_attempt_at<=?
-                          ))
-                        ORDER BY e.created_at,e.event_id
-                        LIMIT ?
-                        """,
-                        (GITHUB_WAKEUP_CONSUMER_ID, scan_now, limit),
-                    ).fetchall()
-                    enqueued_count = 0
-                    terminal_count = 0
-                    retryable_count = 0
-                    for event in events:
-                        receipt = consume(
-                            db, event=event,
-                            enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
-                                conn, created_prompt_paths=created_prompt_paths, **kwargs
-                            ),
-                            clock=self.clock,
-                            created_prompt_paths=created_prompt_paths,
-                            cleanup_prompt_paths=getattr(bridge, "cleanup_prompt_paths", None),
-                        )
-                        if receipt["state"] in {"enqueued", "skipped", "failed"}:
-                            processed += 1
-                            if receipt["state"] == "enqueued":
-                                enqueued_count += 1
-                            else:
-                                terminal_count += 1
-                        elif receipt["state"] == "retryable":
-                            retryable_count += 1
-                        if receipt["state"] == "enqueued" and receipt["job_id"]:
-                            job_ids.append(receipt["job_id"])
-                    for event in github_events:
-                        receipt = consume_github(
-                            db,
-                            event=event,
-                            enqueue_locked=lambda conn, **kwargs: bridge.enqueue_locked(
-                                conn, created_prompt_paths=created_prompt_paths, **kwargs
-                            ),
-                            clock=self.clock,
-                            created_prompt_paths=created_prompt_paths,
-                            cleanup_prompt_paths=getattr(bridge, "cleanup_prompt_paths", None),
-                        )
-                        if receipt["state"] in {"enqueued", "skipped", "dead", "failed"}:
-                            processed += 1
-                            if receipt["state"] == "enqueued":
-                                enqueued_count += 1
-                            else:
-                                terminal_count += 1
-                        elif receipt["state"] == "retryable":
-                            retryable_count += 1
-                        if receipt["state"] == "enqueued" and receipt["job_id"]:
-                            job_ids.append(receipt["job_id"])
-                    db.commit()
-                    logging.info(
-                        "event_consumer_batch enqueued=%d terminal=%d retryable=%d not_yet_due=%d selected=%d productive=%d",
-                        enqueued_count, terminal_count, retryable_count, not_due_count,
-                        len(events), processed,
-                    )
-                except BaseException:
-                    db.rollback()
-                    raise
-                finally:
-                    try:
-                        secure_sqlite_artifacts(self.database)
-                    finally:
-                        db.close()
+                processed = self._consume_pending_locked(bridge, limit, created_prompt_paths, job_ids)
         except BaseException:
             try:
                 bridge.on_rollback(created_prompt_paths)
@@ -216,6 +100,105 @@ class _EventsDeliveryReconcileMixin:
                 # post-commit dispatch or waiter notification failed.
                 logging.exception("WorkItem consumer post-commit dispatch failed")
         return processed
+
+    def _consume_event_batch(
+        self, db: sqlite3.Connection, *, events: Any, consumer: Callable[..., dict[str, Any]],
+        terminal_states: set[str], bridge: Any, created_prompt_paths: list[str], job_ids: list[str],
+    ) -> tuple[int, int, int, int]:
+        processed = enqueued_count = terminal_count = retryable_count = 0
+        cleanup_prompt_paths = getattr(bridge, "cleanup_prompt_paths", None)
+        enqueue_locked = lambda conn, **kwargs: bridge.enqueue_locked(
+            conn, created_prompt_paths=created_prompt_paths, **kwargs
+        )
+        for event in events:
+            receipt = consumer(
+                db, event=event, enqueue_locked=enqueue_locked, clock=self.clock,
+                created_prompt_paths=created_prompt_paths,
+                cleanup_prompt_paths=cleanup_prompt_paths,
+            )
+            state = receipt["state"]
+            if state == "enqueued":
+                processed += 1
+                enqueued_count += 1
+                if receipt["job_id"]:
+                    job_ids.append(receipt["job_id"])
+                continue
+            if state in terminal_states:
+                processed += 1
+                terminal_count += 1
+                continue
+            if state == "retryable":
+                retryable_count += 1
+        return processed, enqueued_count, terminal_count, retryable_count
+
+    def _consume_pending_locked(
+        self, bridge: Any, limit: int, created_prompt_paths: list[str], job_ids: list[str]
+    ) -> int:
+        db = self._connect()
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            from src.session_ops.event_consumer import (
+                DEFAULT_CONSUMER_ID, GITHUB_WAKEUP_CONSUMER_ID,
+                ensure_receipt_schema, consume, consume_github,
+            )
+            ensure_receipt_schema(db)
+            # A durable NOT_SUBMITTED checkpoint is the sole automatic
+            # recovery case: promote its receipt for single-flight re-admission.
+            if db.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('chatgpt_jobs','chatgpt_session_send_attempts')"
+            ).fetchone()[0] == 2:
+                db.execute(
+                    f"UPDATE {RECEIPT_TABLE} SET state='retryable',next_attempt_at=?,detail=?,updated_at=? "
+                    "WHERE state='enqueued' AND job_id IN ("
+                    "SELECT j.job_id FROM chatgpt_jobs j JOIN chatgpt_session_send_attempts a ON a.job_id=j.job_id "
+                    "WHERE j.status='failed' AND j.outcome_unknown=0 AND a.state='NOT_SUBMITTED')",
+                    (float(self.clock()), "known NOT_SUBMITTED; safe single-flight re-admission", float(self.clock())),
+                )
+            scan_now = float(self.clock())
+            not_due_count = db.execute(
+                f"SELECT COUNT(*) FROM {RECEIPT_TABLE} WHERE consumer_id=? "
+                "AND state='retryable' AND next_attempt_at IS NOT NULL AND next_attempt_at>?",
+                (DEFAULT_CONSUMER_ID, scan_now),
+            ).fetchone()[0]
+            events = db.execute(
+                f"SELECT e.event_id, e.tenant_id, e.principal_id, e.name, e.data_json "
+                f"FROM event_outbox AS e LEFT JOIN {RECEIPT_TABLE} AS r ON r.event_id=e.event_id AND r.consumer_id=? "
+                "WHERE e.name='chatgpt.work_item.completed' AND ("
+                "r.event_id IS NULL OR (r.state='retryable' AND r.next_attempt_at IS NOT NULL AND r.next_attempt_at <= ?)) "
+                "ORDER BY e.created_at, e.event_id LIMIT ?",
+                (DEFAULT_CONSUMER_ID, scan_now, limit),
+            ).fetchall()
+            github_events = db.execute(
+                f"SELECT e.event_id,e.tenant_id,e.principal_id,e.name,e.data_json "
+                f"FROM event_outbox AS e LEFT JOIN {RECEIPT_TABLE} AS r ON r.event_id=e.event_id AND r.consumer_id=? "
+                "WHERE e.name IN ('pr.check_completed','review.submitted') AND ("
+                "r.event_id IS NULL OR (r.state='retryable' AND r.next_attempt_at IS NOT NULL AND r.next_attempt_at<=?)) "
+                "ORDER BY e.created_at,e.event_id LIMIT ?",
+                (GITHUB_WAKEUP_CONSUMER_ID, scan_now, limit),
+            ).fetchall()
+            p1, e1, t1, r1 = self._consume_event_batch(
+                db, events=events, consumer=consume, terminal_states={"skipped", "failed"},
+                bridge=bridge, created_prompt_paths=created_prompt_paths, job_ids=job_ids,
+            )
+            p2, e2, t2, r2 = self._consume_event_batch(
+                db, events=github_events, consumer=consume_github, terminal_states={"skipped", "dead", "failed"},
+                bridge=bridge, created_prompt_paths=created_prompt_paths, job_ids=job_ids,
+            )
+            processed = p1 + p2
+            db.commit()
+            logging.info(
+                "event_consumer_batch enqueued=%d terminal=%d retryable=%d not_yet_due=%d selected=%d productive=%d",
+                e1 + e2, t1 + t2, r1 + r2, not_due_count, len(events), processed,
+            )
+            return processed
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            try:
+                secure_sqlite_artifacts(self.database)
+            finally:
+                db.close()
 
     def deliver_pending(self, *, limit: int = 100, authorize: Any = None) -> int:
         with self._delivery_lock.delivery():
@@ -288,35 +271,10 @@ class _EventsDeliveryReconcileMixin:
         modified. Requeueing preserves event identity, generation and attempt
         count; it only moves an eligible pending retry's due time to now.
         """
-        if not isinstance(tenant_id, str) or not tenant_id:
-            raise ValueError("tenant_id is required")
-        if not isinstance(principal_id, str) or not principal_id:
-            raise ValueError("principal_id is required")
-        if not isinstance(job_id, str) or not job_id or len(job_id) > 128:
-            raise ValueError("job_id is invalid")
-        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
-            raise ValueError("limit must be in 1..128")
-        if not callable(authorize):
-            raise PermissionError("delivery reconciliation requires authorization")
-
-        requested_ids = tuple(retry_event_ids)
-        if (
-            len(requested_ids) > 32
-            or any(
-                not isinstance(event_id, str)
-                or not event_id
-                or len(event_id) > 128
-                for event_id in requested_ids
-            )
-            or len(set(requested_ids)) != len(requested_ids)
-        ):
-            raise ValueError("retry_event_ids must contain at most 32 unique event IDs")
-
+        requested_ids = self._validate_reconcile_args(
+            tenant_id, principal_id, job_id, retry_event_ids, limit, authorize
+        )
         now = int(self.clock())
-        retryable_statuses = (408, 429, 599)
-        requeued: list[str] = []
-        deliveries: list[dict[str, Any]] = []
-
         with self._delivery_lock.delivery():
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -339,104 +297,108 @@ class _EventsDeliveryReconcileMixin:
                        LIMIT ?""",
                     (tenant_id, principal_id, job_id, limit),
                 ).fetchall()
-
-                visible_event_ids = set()
-                for row in rows:
-                    event_data = json.loads(row["data_json"])
-                    if authorize(
-                        tenant_id=tenant_id,
-                        principal_id=principal_id,
-                        event_name=row["name"],
-                        job_id=event_data.get("job_id"),
-                        work_item_id=event_data.get("work_item_id"),
-                        event_data=event_data,
-                    ) is not True:
-                        raise PermissionError("event resource is no longer accessible")
-
-                    visible_event_ids.add(row["event_id"])
-                    deliveries.append({
-                        "event_id": row["event_id"],
-                        "subscription_id": row["subscription_id"],
-                        "status": row["status"],
-                        "attempts": int(row["attempts"]),
-                        "next_attempt_at": int(row["next_attempt_at"]),
-                        "last_status": row["last_status"],
-                        "generation": int(row["generation"]),
-                        "lease_until": row["lease_until"],
-                    })
-
+                deliveries, visible_event_ids = self._authorize_job_deliveries(
+                    rows, tenant_id, principal_id, authorize
+                )
                 if not set(requested_ids).issubset(visible_event_ids):
                     raise ValueError("one or more requested event IDs are unavailable")
-
-                for event_id in requested_ids:
-                    for row in rows:
-                        if row["event_id"] != event_id:
-                            continue
-
-                        last_status = row["last_status"]
-                        retryable = (
-                            last_status in retryable_statuses
-                            or (
-                                isinstance(last_status, int)
-                                and 500 <= last_status <= 599
-                            )
-                        )
-                        if (
-                            row["status"] != "pending"
-                            or int(row["attempts"]) >= MAX_DELIVERY_ATTEMPTS
-                            or not retryable
-                            or row["subscription_active"] != 1
-                            or row["subscription_generation"] != row["generation"]
-                            or (
-                                row["expires_at"] is not None
-                                and int(row["expires_at"]) <= now
-                            )
-                            or row["lease_until"] is not None
-                        ):
-                            continue
-
-                        updated = db.execute(
-                            """UPDATE event_deliveries
-                               SET next_attempt_at=0
-                               WHERE event_id=?
-                                 AND subscription_id=?
-                                 AND generation=?
-                                 AND status='pending'
-                                 AND attempts<?
-                                 AND last_status IS NOT NULL
-                                 AND (last_status IN (408,429,599)
-                                      OR last_status BETWEEN 500 AND 599)
-                                 AND lease_until IS NULL
-                                 AND EXISTS (
-                                     SELECT 1 FROM event_subscriptions s
-                                     WHERE s.id=event_deliveries.subscription_id
-                                       AND s.active=1
-                                       AND s.generation=event_deliveries.generation
-                                       AND (s.expires_at IS NULL OR s.expires_at>?)
-                                 )""",
-                            (
-                                event_id,
-                                row["subscription_id"],
-                                row["generation"],
-                                MAX_DELIVERY_ATTEMPTS,
-                                now,
-                            ),
-                        )
-                        if updated.rowcount == 1:
-                            requeued.append(event_id)
-
-                # Reflect the committed intent in the returned snapshot.
-                requeued_set = set(requeued)
-                for item in deliveries:
-                    if item["event_id"] in requeued_set and item["status"] == "pending":
-                        item["next_attempt_at"] = 0
-
+                requeued = self._requeue_requested_deliveries(
+                    db, rows=rows, requested_ids=requested_ids, now=now
+                )
             if requeued:
                 self.notify_dispatcher()
-
+        # Reflect the committed intent in the returned snapshot.
+        requeued_set = set(requeued)
+        for item in deliveries:
+            if item["event_id"] in requeued_set and item["status"] == "pending":
+                item["next_attempt_at"] = 0
         return {
             "job_id": job_id,
             "deliveries": deliveries,
             "requeued_event_ids": sorted(set(requeued)),
             "requeued_delivery_count": len(requeued),
         }
+
+    @staticmethod
+    def _validate_reconcile_args(
+        tenant_id: str, principal_id: str, job_id: str,
+        retry_event_ids: tuple[str, ...] | list[str], limit: int, authorize: Any,
+    ) -> tuple[str, ...]:
+        if not isinstance(tenant_id, str) or not tenant_id:
+            raise ValueError("tenant_id is required")
+        if not isinstance(principal_id, str) or not principal_id:
+            raise ValueError("principal_id is required")
+        if not isinstance(job_id, str) or not job_id or len(job_id) > 128:
+            raise ValueError("job_id is invalid")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
+            raise ValueError("limit must be in 1..128")
+        if not callable(authorize):
+            raise PermissionError("delivery reconciliation requires authorization")
+        requested_ids = tuple(retry_event_ids)
+        if (
+            len(requested_ids) > 32
+            or any(not isinstance(eid, str) or not eid or len(eid) > 128 for eid in requested_ids)
+            or len(set(requested_ids)) != len(requested_ids)
+        ):
+            raise ValueError("retry_event_ids must contain at most 32 unique event IDs")
+        return requested_ids
+
+    @staticmethod
+    def _is_requeue_eligible(row: Mapping[str, Any], *, now: int) -> bool:
+        last_status = row["last_status"]
+        retryable = last_status in (408, 429, 599) or (isinstance(last_status, int) and 500 <= last_status <= 599)
+        return (
+            row["status"] == "pending"
+            and int(row["attempts"]) < MAX_DELIVERY_ATTEMPTS
+            and retryable
+            and row["subscription_active"] == 1
+            and row["subscription_generation"] == row["generation"]
+            and (row["expires_at"] is None or int(row["expires_at"]) > now)
+            and row["lease_until"] is None
+        )
+
+    @staticmethod
+    def _requeue_requested_deliveries(
+        db: sqlite3.Connection, *, rows: list[Any], requested_ids: tuple[str, ...], now: int,
+    ) -> list[str]:
+        requeued: list[str] = []
+        for event_id in requested_ids:
+            for row in rows:
+                if row["event_id"] != event_id or not _EventsDeliveryReconcileMixin._is_requeue_eligible(row, now=now):
+                    continue
+                updated = db.execute(
+                    "UPDATE event_deliveries SET next_attempt_at=0 "
+                    "WHERE event_id=? AND subscription_id=? AND generation=? "
+                    "AND status='pending' AND attempts<? AND last_status IS NOT NULL "
+                    "AND (last_status IN (408,429,599) OR last_status BETWEEN 500 AND 599) "
+                    "AND lease_until IS NULL AND EXISTS ("
+                    "SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id "
+                    "AND s.active=1 AND s.generation=event_deliveries.generation "
+                    "AND (s.expires_at IS NULL OR s.expires_at>?))",
+                    (event_id, row["subscription_id"], row["generation"], MAX_DELIVERY_ATTEMPTS, now),
+                )
+                if updated.rowcount == 1:
+                    requeued.append(event_id)
+        return requeued
+
+    @staticmethod
+    def _authorize_job_deliveries(
+        rows: list[Any], tenant_id: str, principal_id: str, authorize: Any
+    ) -> tuple[list[dict[str, Any]], set[str]]:
+        deliveries: list[dict[str, Any]] = []
+        visible_event_ids: set[str] = set()
+        for row in rows:
+            event_data = json.loads(row["data_json"])
+            if authorize(
+                tenant_id=tenant_id, principal_id=principal_id, event_name=row["name"],
+                job_id=event_data.get("job_id"), work_item_id=event_data.get("work_item_id"), event_data=event_data,
+            ) is not True:
+                raise PermissionError("event resource is no longer accessible")
+            visible_event_ids.add(row["event_id"])
+            deliveries.append({
+                "event_id": row["event_id"], "subscription_id": row["subscription_id"],
+                "status": row["status"], "attempts": int(row["attempts"]),
+                "next_attempt_at": int(row["next_attempt_at"]), "last_status": row["last_status"],
+                "generation": int(row["generation"]), "lease_until": row["lease_until"],
+            })
+        return deliveries, visible_event_ids
