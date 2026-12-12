@@ -169,8 +169,7 @@ class DatabaseSchemaMixin:
                   OR (OLD.archive_sha256 IS NOT NULL AND OLD.archive_sha256 IS NOT NEW.archive_sha256)
                   OR (OLD.archive_size IS NOT NULL AND OLD.archive_size IS NOT NEW.archive_size)
                 BEGIN SELECT RAISE(ABORT, 'session.create receipt identity/checkpoint is immutable'); END;
-                DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition;
-                CREATE TRIGGER trg_session_create_receipt_state_transition
+                CREATE TRIGGER IF NOT EXISTS trg_session_create_receipt_state_transition
                 BEFORE UPDATE OF state ON chatgpt_session_create_receipts
                 WHEN NOT (
                     OLD.state=NEW.state
@@ -292,6 +291,12 @@ class DatabaseSchemaMixin:
             ensure_reconciliation_schema(conn)
             if getattr(self, "execution_mode", "all") == "gateway":
                 return
+            trg = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_session_create_receipt_state_transition'").fetchone()
+            if trg and re.search(r"OLD\.state\s*=\s*'POST_STARTED'[^\n]*'NOT_SUBMITTED'", trg[0] or ""):
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DROP TRIGGER IF EXISTS trg_session_create_receipt_state_transition")
+                conn.execute(re.sub(r"(OLD\.state\s*=\s*'POST_STARTED'[^)]*?),\s*'NOT_SUBMITTED'", r"\1", trg[0]))
+                conn.commit()
 
             # Versioned append-only session.create Attempt migration.
             version = conn.execute("PRAGMA user_version").fetchone()[0]

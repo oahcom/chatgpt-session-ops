@@ -53,7 +53,7 @@ def _prb(u):
  except SOE as e:return None,e
 def _pall(us):
  if len(us)<2:return [_prb(u) for u in us]
- with cf.ThreadPoolExecutor(len(us)) as x:return list(x.map(_prb,us))
+ with cf.ThreadPoolExecutor(min(len(us),8)) as x:return list(x.map(_prb,us))
 def list_healthy_gemini_bridges(base_url=None):
  us,ok,seen,last=[base_url] if base_url else DEFAULT_GEMINI_BRIDGE_URLS,[],set(),None
  for u,(h,e) in zip(us,_pall(us)):
@@ -62,10 +62,10 @@ def list_healthy_gemini_bridges(base_url=None):
  if ok:return ok
  raise last or SOE(_DU,"",retryable=1)
 def _bkey(i,h):
- v,f,m=h.get("idleClients"),h.get("inFlight") or 0,h.get("maxConcurrency") or 0
- nv=type(v) in (int,float)
- c=m or (f+v if nv and f+v>0 else 0)
- return (0 if not nv or v>0 else 1,f/c if c else (1. if f else 0.),f,i)
+ n=lambda x:x if type(x) in (int,float) and x>=0 else None
+ v,f,m=n(h.get("idleClients")),n(h.get("inFlight")),n(h.get("maxConcurrency"))
+ fi=f or 0;c=m or (fi+v if v is not None and fi+v>0 else 0)
+ return (0 if v is None or v>0 else 1,fi/c if c else (1. if fi else 0.),fi,i)
 def check_gemini_bridge_health(base_url=None):
  return min(enumerate(list_healthy_gemini_bridges(base_url)),key=lambda x:_bkey(*x))[1]
 def _diag(u,conv):
@@ -109,11 +109,11 @@ def _cr(cl,jid,nxt,prev=None):
   if j["operation"]!="session.create" or j["status"]!="running" or not r:raise SOE("CONFLICT","")
   if prev and r["state"] not in prev:raise SOE(_OU,"",retryable=0)
   e(f"UPDATE {_CR} SET state=?,account=COALESCE(account,'{_GM}') {_W} AND state=?",(nxt,jid,aid,r["state"]))
-def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0):
- now,link=_now(),None
+def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0,out=None):
+ now,link,j,done=_now(),None,None,0
  with cl._db_lock,cl._connect() as c:
-  e=c.execute;ensure_gemini_schema(c);ms=_t2m(cid,ts,now) if ts else _am(c,cid,*(app or ("","")),now)
-  e(f"INSERT OR REPLACE INTO {_T} VALUES(?,?,?,?,?,?,?,?,?,?)",(cid,gid,gu,tab,_s(ac),tid,pid,now,now,_s(bu)))
+  e=c.execute;e("BEGIN IMMEDIATE");ensure_gemini_schema(c);ms=_t2m(cid,ts,now) if ts else _am(c,cid,*(app or ("","")),now)
+  if e(f"INSERT INTO {_T} VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT({_C}) DO UPDATE SET gemini_conv_id=excluded.gemini_conv_id,gemini_url=excluded.gemini_url,tab_id=excluded.tab_id,account_email=excluded.account_email,updated_at=excluded.updated_at,bridge_url=excluded.bridge_url WHERE {_T}.tenant_id=excluded.tenant_id AND {_T}.principal_id=excluded.principal_id",(cid,gid,gu,tab,_s(ac),tid,pid,now,now,_s(bu))).rowcount!=1:raise SOE("PERMISSION_DENIED",cid)
   e(f"INSERT OR IGNORE INTO chatgpt_session_owners VALUES(?,?,?,'{_GM}',?)",(cid,tid,pid,now))
   cl._upsert_conversation_snapshot_in_conn(c,conversation_id=cid,tenant_id=tid,principal_id=pid,account=_GM,messages=ms,complete=1,source="gemini_bridge",source_job_id=jid,captured_at=now)
   if fin and jid:
@@ -124,6 +124,13 @@ def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0):
     tp=ap.with_suffix(".tmp");tp.write_bytes(raw);os.replace(tp,ap)
     e(f"UPDATE {_CR} SET state='SUBMITTED',submitted_at=?,http_status=200 {_W} AND state='{_PS}'",(now,jid,aid))
     e(f"UPDATE {_CR} SET state='{_FN}',{_C}=?,archive_path=?,archive_sha256=?,archive_size=? {_W} AND state='SUBMITTED'",(cid,str(ap),hashlib.sha256(raw).hexdigest(),len(raw),jid,aid))
+    pub={k:v for k,v in (out or {}).items() if k!="_harvest_reply"}
+    if link is not None:pub["work_item_link"]=link
+    if e(f"UPDATE {_J} SET status='succeeded',phase='completed',{_C}=COALESCE(?,{_C}),resolved_account='{_GM}',result_json=?,completed_at=? WHERE job_id=? AND status='running' AND active_attempt_id=?",(cid,json.dumps(pub),now,jid,aid)).rowcount!=1:raise SOE("CONFLICT",jid)
+    done=1
+ if done and j is not None and isinstance((out or {}).get("_harvest_reply"),str):
+  try:cl._persist_harvest_memory(j,out["_harvest_reply"],captured_at=now)
+  except Exception:_LOG.exception("gemini_harvest_memory_persist_error job_id=%s",jid)
  return link
 _res=lambda cid,gid,gu,tab,r,rep:dict(conversation_id=cid,account=_GM,provider=_GM,gemini_conv_id=gid,gemini_url=gu,tab_id=tab,model=r.get("model"),mode=r.get("mode"),_harvest_reply=rep)
 def _rt(cl,cid,tid,pid,jid=None):
@@ -149,8 +156,8 @@ def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
  try:
   r=_send_with_retry(bu,_body(pt,newChat=1,mode="task"));gu,tab,rep,ts=_pr(r);gid=_extract_gemini_conv_id(gu,tab)
   cid=str(uuid.uuid4() if gid.startswith("ephemeral-") else uuid.uuid5(uuid.NAMESPACE_URL,f"gemini:{t}:{p}:{gid}"))
-  link=_persist(c,j,t,p,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=1)
   out=_res(cid,gid,gu,tab,r,rep)
+  link=_persist(c,j,t,p,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=1,out=out)
   if link is not None:out["work_item_link"]=link
   return out
  except Exception as e:_cr(c,j,_OU);raise SOE(_OU,str(e),retryable=0) from e
