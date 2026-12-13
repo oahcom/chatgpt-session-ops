@@ -1,4 +1,4 @@
-"""Regression tests for dual-view HarvestSanitizer (Gap B & P0/P1 hardening)."""
+"""Tests for dual-view HarvestSanitizer."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from src.session_ops.hardening import (
 
 
 class TestHarvestSanitizer(unittest.TestCase):
-    """Verify dual-view provenance integrity, JSX/JSON cleaning, and truncation guards."""
+    """Verify provenance, JSX/JSON cleaning, and truncation guards."""
 
     def setUp(self) -> None:
         self.sanitizer = HarvestSanitizer()
@@ -104,14 +104,14 @@ class TestHarvestSanitizer(unittest.TestCase):
             self.assertEqual(dec.warning_code, "TRUNCATED_OVERWRITE_REJECTED")
             self.assertEqual(dec.display_text, full_reply)
 
-        # Short valid replies that happen to be substrings must NEVER be falsely rejected
+        # Short valid substrings must not be falsely rejected
         for short_reply in ("done", "Fix", "on", "Rollout Strategy", "Add atomic SQLite write"):
             self.assertFalse(is_truncated_regression(short_reply, full_reply))
             dec = self.sanitizer.sanitize_assistant_reply(short_reply, full_reply)
             self.assertTrue(dec.accepted)
             self.assertEqual(dec.display_text, short_reply)
 
-        # Ratio threshold: >= 24 chars and >= 25% of a 90-char reply is caught; < 25% is not
+        # Ratio threshold: >= 24 chars and >= 25% caught
         medium_prev = "Header line of medium reply.\nSecond line of medium reply.\nThird line of medium reply."
         self.assertTrue(is_truncated_regression("Header line of medium reply.", medium_prev))
         self.assertFalse(is_truncated_regression("Header line of medium re", medium_prev + " " + "x" * 60))
@@ -162,6 +162,14 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertNotIn('<button type="primary">', cleaned)
         self.assertIn("Continue", cleaned)
         self.assertEqual(count, 2)
+
+        for src, exp in (
+            ('<box><button type="primary">Continue</button></box>', ("Continue", 4)),
+            ('<button type="primary">Continue</button>', ("Continue", 2)),
+            ('<button variant="ghost">Go</button>', ("Go", 2)),
+            ('<button type="submit">Send</button>', ('<button type="submit">Send</button>', 0)),
+        ):
+            self.assertEqual(strip_display_jsx_tags(src), exp)
 
         hard_break = "First line  \nSecond   line with    redundant spaces"
         normalized, _ = strip_display_jsx_tags(hard_break)

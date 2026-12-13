@@ -39,7 +39,7 @@ _BLANK_WS_LINE_RE = re.compile(r"(?m)^[ \t]+$")
 
 
 def compute_reply_sha256(raw_text: str) -> str:
-    """Compute UTF-8 SHA-256 over raw_text; fail closed on lone surrogates."""
+    """Compute UTF-8 SHA-256; fail closed on lone surrogates."""
     try:
         encoded = raw_text.encode("utf-8")
     except UnicodeEncodeError as exc:
@@ -49,7 +49,7 @@ def compute_reply_sha256(raw_text: str) -> str:
 
 @dataclass(frozen=True)
 class DualViewReply:
-    """Dual-view reply separating raw provenance from cleaned display text."""
+    """Raw provenance + cleaned display text."""
 
     raw_text: str
     raw_sha256: str
@@ -59,7 +59,7 @@ class DualViewReply:
 
 @dataclass(frozen=True)
 class SanitizeDecision:
-    """Outcome of sanitizing a harvested assistant reply."""
+    """Sanitization outcome."""
 
     accepted: bool
     raw_text: str
@@ -69,18 +69,18 @@ class SanitizeDecision:
     stripped_jsx_tags: int = 0
 
     def to_dual_view(self) -> DualViewReply:
-        """Project decision into DualViewReply."""
+        """Convert to DualViewReply."""
         return DualViewReply(self.raw_text, self.raw_sha256, self.display_text, self.stripped_jsx_tags)
 
 
 def _normalize_for_compare(text: str) -> str:
-    """Normalize line endings and strip non-empty lines for comparison."""
+    """Normalize non-empty lines."""
     lines = [line.strip() for line in text.replace("\r\n", "\n").splitlines()]
     return "\n".join(line for line in lines if line)
 
 
 def _is_tool_json_value(parsed: object) -> tuple[bool, bool]:
-    """Return (is_valid_container, has_tool_keys) for decoded JSON."""
+    """Check decoded JSON for tool keys."""
     if isinstance(parsed, dict):
         return (bool(parsed), bool({str(k).lower() for k in parsed} & _TOOL_JSON_KEYS))
     if isinstance(parsed, list) and parsed and all(isinstance(i, dict) for i in parsed):
@@ -90,7 +90,7 @@ def _is_tool_json_value(parsed: object) -> tuple[bool, bool]:
 
 
 def is_raw_tool_json_payload(text: str) -> bool:
-    """Return True if text consists solely of raw tool-call JSON blocks."""
+    """True if text is solely raw tool-call JSON."""
     stripped = text.strip()
     if not stripped or stripped[0] not in ("{", "["):
         return False
@@ -129,7 +129,7 @@ def _match_open_fence(line: str) -> tuple[str, int] | None:
 
 
 def _split_fenced_blocks(text: str) -> list[tuple[bool, str]]:
-    """Split text into (is_fenced_code, chunk) respecting CommonMark fences."""
+    """Split CommonMark fenced blocks."""
     chunks: list[tuple[bool, str]] = []
     buf: list[str] = []
     fence_char: str | None = None
@@ -181,7 +181,7 @@ def _strip_display_buttons(segment: str) -> tuple[str, int]:
 
 
 def _iter_inline_code_spans(chunk: str) -> list[tuple[int, int]]:
-    """Find CommonMark backtick inline-code spans in O(N) time."""
+    """Find CommonMark inline-code spans in O(N)."""
     runs = [(m.start(), m.end()) for m in _BACKTICK_RUN_RE.finditer(chunk)]
     if len(runs) < 2:
         return []
@@ -204,16 +204,23 @@ def _iter_inline_code_spans(chunk: str) -> list[tuple[int, int]]:
     return spans
 
 
+def _is_display_xml_el(el: ET.Element) -> bool:
+    tag = el.tag.rsplit("}", 1)[-1].lower()
+    if tag in DISPLAY_JSX_TAGS:
+        return True
+    if tag != "button":
+        return False
+    attrs = {k.lower(): v for k, v in el.attrib.items()}
+    return "variant" in attrs or attrs.get("type", "").lower() == "primary"
+
+
 def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, int]:
     """Strip JSX tags and collapse inline repeated spaces."""
     try:
         xml_root = ET.fromstring(segment.strip())
     except (ET.ParseError, UnicodeEncodeError):
         xml_root = None
-    if xml_root is not None and any(
-        element.tag.rsplit("}", 1)[-1].lower() not in DISPLAY_JSX_TAGS
-        for element in xml_root.iter()
-    ):
+    if xml_root is not None and any(not _is_display_xml_el(el) for el in xml_root.iter()):
         return segment, 0
 
     cleaned, button_pairs = _strip_display_buttons(segment)
@@ -226,7 +233,7 @@ def _clean_plain_segment(segment: str, after_inline_code: bool) -> tuple[str, in
 
 
 def _clean_prose_chunk(chunk: str) -> tuple[str, int]:
-    """Strip display JSX outside inline code spans."""
+    """Strip JSX outside inline code."""
     parts: list[str] = []
     stripped_count, pos, after_code = 0, 0, False
     for start, end in _iter_inline_code_spans(chunk):
@@ -242,7 +249,7 @@ def _clean_prose_chunk(chunk: str) -> tuple[str, int]:
 
 
 def strip_display_jsx_tags(text: str) -> tuple[str, int]:
-    """Strip leaked display JSX tags while preserving fenced/inline code."""
+    """Strip display JSX preserving code spans/fences."""
     if not text:
         return "", 0
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -259,7 +266,7 @@ def strip_display_jsx_tags(text: str) -> tuple[str, int]:
 
 
 def is_truncated_regression(candidate: str, previous_full: str | None) -> bool:
-    """Detect prefix, suffix, or whole-line-subset truncation regressions."""
+    """Detect prefix/suffix/line-subset truncation."""
     if not previous_full:
         return False
     norm_prev = _normalize_for_compare(previous_full)
@@ -279,7 +286,7 @@ is_truncated_tail_regression = is_truncated_regression
 
 
 class HarvestSanitizer:
-    """Produces dual-view replies (raw provenance + cleaned display view)."""
+    """Dual-view reply sanitizer."""
 
     @staticmethod
     def _reject(
@@ -293,7 +300,7 @@ class HarvestSanitizer:
     def sanitize_assistant_reply(
         self, candidate_raw: str, previous_latest_reply: str | None = None
     ) -> SanitizeDecision:
-        """Preserve raw_text/raw_sha256 verbatim while sanitizing display_text."""
+        """Sanitize display_text while keeping raw_text/sha256 verbatim."""
         try:
             raw_sha256 = compute_reply_sha256(candidate_raw)
         except ValueError:
@@ -314,7 +321,7 @@ class HarvestSanitizer:
     def filter_harvested_messages(
         self, messages: Sequence[Mapping[str, str]]
     ) -> list[dict[str, str]]:
-        """Filter raw tool JSON and return dual-view dicts for assistant turns."""
+        """Filter tool JSON and emit dual-view assistant dicts."""
         filtered: list[dict[str, str]] = []
         for msg in messages:
             role = (msg.get("role") or "").strip().lower()
