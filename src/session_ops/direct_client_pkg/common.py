@@ -409,8 +409,9 @@ def resolve_unique_terminal(
 ) -> str | None:
     if not terms:
         return None
-    if in_active:
-        return min(terms, key=lambda n: active_depth[n])
+    active_candidates = [n for n in in_active if n in active_depth]
+    if active_candidates:
+        return min(active_candidates, key=lambda n: active_depth[n])
     if len(terms) == 1:
         return terms[0]
     strict_ancestors: set[str] = set()

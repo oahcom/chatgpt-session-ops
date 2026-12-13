@@ -61,6 +61,34 @@ class TestCSO517ProdSplit(unittest.TestCase):
         }
         self.assertIsNone(resolve_unique_terminal(mapping_branch, "u", ["a1", "a2"], [], {}))
 
+    def test_resolve_unique_terminal_mixed_active_and_inactive_terminals(self):
+        mapping = {
+            "u": {"parent": None},
+            "a_off": {"parent": "u"},
+            "a_shallow": {"parent": "u"},
+            "a_deep": {"parent": "a_shallow"},
+        }
+        self.assertEqual(
+            resolve_unique_terminal(
+                mapping,
+                "u",
+                ["a_off", "a_deep", "a_shallow"],
+                ["a_deep", "a_shallow"],
+                {"a_deep": 5, "a_shallow": 2},
+            ),
+            "a_shallow",
+        )
+        self.assertEqual(
+            resolve_unique_terminal(
+                mapping,
+                "u",
+                ["a_off", "a_shallow"],
+                ["a_shallow"],
+                {"a_shallow": 3},
+            ),
+            "a_shallow",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
