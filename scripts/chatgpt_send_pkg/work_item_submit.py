@@ -1,26 +1,27 @@
 # Generated Wave 6 implementation module.
 # Executed in the compatibility facade's shared globals.
 
-def execute_work_item_submit(
-    api,
+
+def _work_item_submit_is_canonical_uuidv4(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return parsed.version == 4 and str(parsed) == value
+
+
+def _validate_work_item_submit_identity(
     attempt_id,
     work_item_id,
     conv_id,
     session_link_id,
-    prompt_file,
-    prompt_text,
-    thinking=None,
-    operation="session.send",
-    before_post=None,
-    on_submitted=None,
-    return_after_submitted=False,
+    operation,
+    before_post,
+    validate_work_item_id,
+    validate_conversation_id,
 ):
-    """Execute one preallocated create/send Attempt and return evidence only."""
-    from src.session_ops.authority import (
-        validate_conversation_id,
-        validate_work_item_id,
-    )
-
     try:
         validate_work_item_id(work_item_id)
     except Exception as exc:
@@ -28,7 +29,9 @@ def execute_work_item_submit(
             "NOT_SUBMITTED", "WorkItem id is invalid", False
         ) from exc
     if operation not in ("session.create", "session.send"):
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "unsupported WorkItem operation", False)
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "unsupported WorkItem operation", False
+        )
     if operation == "session.create":
         raise WorkItemSubmitEvidenceError(
             "NOT_SUBMITTED",
@@ -54,26 +57,45 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "NOT_SUBMITTED", "target conversation id is invalid", False
         ) from exc
-    new_chat = False
-    if not isinstance(attempt_id, str) or len(attempt_id) != 40 or not attempt_id.startswith("att_"):
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False)
+    if (
+        not isinstance(attempt_id, str)
+        or len(attempt_id) != 40
+        or not attempt_id.startswith("att_")
+    ):
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "preallocated Attempt id is invalid", False
+        )
     try:
         parsed_attempt = uuid.UUID(attempt_id[4:])
     except (ValueError, TypeError, AttributeError) as exc:
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False) from exc
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "preallocated Attempt id is invalid", False
+        ) from exc
     if parsed_attempt.version != 4 or str(parsed_attempt) != attempt_id[4:]:
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "preallocated Attempt id is invalid", False)
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "preallocated Attempt id is invalid", False
+        )
+
+
+def _validate_work_item_submit_runtime(api, prompt_file, prompt_text):
     if getattr(api, "is_anon", False):
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "anonymous sends cannot establish trusted evidence", False)
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "anonymous sends cannot establish trusted evidence", False
+        )
     if not isinstance(prompt_text, str) or not prompt_text:
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "verified Attempt prompt is empty or invalid", False)
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "verified Attempt prompt is empty or invalid", False
+        )
     prompt_label = os.path.basename(os.fspath(prompt_file))
     if not prompt_label or prompt_label in (".", ".."):
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "verified prompt label is invalid", False)
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "verified prompt label is invalid", False
+        )
     account = getattr(api, "account", None)
     if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account):
-        raise WorkItemSubmitEvidenceError("NOT_SUBMITTED", "WorkItem submit requires one pinned login account", False)
-    expected_account = account
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "WorkItem submit requires one pinned login account", False
+        )
     if not (
         hasattr(os, "O_NOFOLLOW")
         and hasattr(os, "O_DIRECTORY")
@@ -86,34 +108,38 @@ def execute_work_item_submit(
             "this platform cannot safely create a trusted WorkItem reply archive",
             False,
         )
-    api._require_secure_reply_archive = True
+    return prompt_label, account
 
-    try:
-        turn_id, begin_path = log_begin(api, conv_id, prompt_label, prompt_text)
-    except Exception as exc:
-        raise WorkItemSubmitEvidenceError(
-            "NOT_SUBMITTED", "prompt turn could not be durably recorded: %s" % exc, False
-        ) from exc
-    api._last_reply_text = None
+
+def _ensure_work_item_submit_user_message_id(api):
     user_message_id = getattr(api, "last_user_message_id", None)
-    try:
-        parsed_user_message_id = uuid.UUID(user_message_id)
-    except (ValueError, TypeError, AttributeError):
-        user_message_id = None
-    if (
-        user_message_id is None
-        or parsed_user_message_id.version != 4
-        or str(parsed_user_message_id) != user_message_id
-    ):
+    if not _work_item_submit_is_canonical_uuidv4(user_message_id):
         user_message_id = str(uuid.uuid4())
     api.last_user_message_id = user_message_id
-    api.last_send_certainty = "NOT_SUBMITTED"
+    return user_message_id
+
+
+def _invoke_work_item_submit_send(
+    api,
+    conv_id,
+    prompt_label,
+    prompt_text,
+    thinking,
+    work_item_id,
+    attempt_id,
+    before_post,
+    on_submitted,
+    return_after_submitted,
+    user_message_id,
+    turn_id,
+    begin_path,
+):
     try:
-        result = _send_prompt_impl(
+        return _send_prompt_impl(
             api,
             conv_id,
             prompt_label,
-            new_chat,
+            False,
             thinking,
             text=prompt_text,
             _landing_work_item_id=work_item_id,
@@ -142,20 +168,10 @@ def execute_work_item_submit(
             "OUTCOME_UNKNOWN" if unknown else "NOT_SUBMITTED", str(exc), unknown
         ) from exc
 
-    status, archive_path, conv = (tuple(result) + (None, None, None))[:3]
-    if return_after_submitted and status == 200 and getattr(api, "last_send_certainty", None) == "SUBMITTED":
-        return {"_reconcile_pending": True, "user_message_id": getattr(api, "last_user_message_id", None), "http_status": 200}
-    reply = getattr(api, "_last_reply_text", None)
-    certainty = getattr(api, "last_send_certainty", None)
-    reply_state = _reply_state_of(status, reply, conv)
-    try:
-        log_end(
-            api, turn_id, begin_path, conv if conv_id is None else conv_id,
-            conv, status, archive_path, reply_state,
-        )
-    except Exception:
-        pass
 
+def _validate_work_item_submit_outcome(
+    api, status, archive_path, conv, operation, conv_id, reply, certainty, validate_conversation_id
+):
     if status != 200:
         unknown = certainty in ("UNKNOWN", "SUBMITTED")
         raise WorkItemSubmitEvidenceError(
@@ -178,7 +194,6 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "send, landing, reply completeness, or archive evidence is ambiguous", True
         )
-
     user_message_id = getattr(api, "last_user_message_id", None)
     try:
         parsed_user_id = uuid.UUID(user_message_id)
@@ -190,7 +205,6 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "submitted user message id is not a canonical UUIDv4", True
         )
-
     actual_conv_id = str(conv)
     try:
         validate_conversation_id(actual_conv_id)
@@ -198,6 +212,19 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "actual conversation id is not canonical", True
         ) from exc
+    return user_message_id, actual_conv_id
+
+
+def _verify_work_item_submit_post_send(
+    api,
+    actual_conv_id,
+    user_message_id,
+    prompt_file,
+    prompt_text,
+    reply,
+    archive_path,
+    expected_account,
+):
     try:
         get_status, mapping_body = api.req(
             "GET", API_BASE + "/backend-api/conversation/" + actual_conv_id,
@@ -236,6 +263,107 @@ def execute_work_item_submit(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "post-send evidence verification failed: %s" % exc, True
         ) from exc
+    return assistant_message_id, reply_sha256, mapping_body, archive
+
+
+def execute_work_item_submit(
+    api,
+    attempt_id,
+    work_item_id,
+    conv_id,
+    session_link_id,
+    prompt_file,
+    prompt_text,
+    thinking=None,
+    operation="session.send",
+    before_post=None,
+    on_submitted=None,
+    return_after_submitted=False,
+):
+    """Execute one preallocated create/send Attempt and return evidence only."""
+    from src.session_ops.authority import (
+        validate_conversation_id,
+        validate_work_item_id,
+    )
+
+    _validate_work_item_submit_identity(
+        attempt_id,
+        work_item_id,
+        conv_id,
+        session_link_id,
+        operation,
+        before_post,
+        validate_work_item_id,
+        validate_conversation_id,
+    )
+    prompt_label, account = _validate_work_item_submit_runtime(
+        api, prompt_file, prompt_text
+    )
+    expected_account = account
+    api._require_secure_reply_archive = True
+
+    try:
+        turn_id, begin_path = log_begin(api, conv_id, prompt_label, prompt_text)
+    except Exception as exc:
+        raise WorkItemSubmitEvidenceError(
+            "NOT_SUBMITTED", "prompt turn could not be durably recorded: %s" % exc, False
+        ) from exc
+    api._last_reply_text = None
+    user_message_id = _ensure_work_item_submit_user_message_id(api)
+    api.last_send_certainty = "NOT_SUBMITTED"
+    result = _invoke_work_item_submit_send(
+        api,
+        conv_id,
+        prompt_label,
+        prompt_text,
+        thinking,
+        work_item_id,
+        attempt_id,
+        before_post,
+        on_submitted,
+        return_after_submitted,
+        user_message_id,
+        turn_id,
+        begin_path,
+    )
+
+    status, archive_path, conv = (tuple(result) + (None, None, None))[:3]
+    if return_after_submitted and status == 200 and getattr(api, "last_send_certainty", None) == "SUBMITTED":
+        return {"_reconcile_pending": True, "user_message_id": getattr(api, "last_user_message_id", None), "http_status": 200}
+    reply = getattr(api, "_last_reply_text", None)
+    certainty = getattr(api, "last_send_certainty", None)
+    reply_state = _reply_state_of(status, reply, conv)
+    try:
+        log_end(
+            api, turn_id, begin_path, conv if conv_id is None else conv_id,
+            conv, status, archive_path, reply_state,
+        )
+    except Exception:
+        pass
+
+    user_message_id, actual_conv_id = _validate_work_item_submit_outcome(
+        api,
+        status,
+        archive_path,
+        conv,
+        operation,
+        conv_id,
+        reply,
+        certainty,
+        validate_conversation_id,
+    )
+    assistant_message_id, reply_sha256, mapping_body, archive = (
+        _verify_work_item_submit_post_send(
+            api,
+            actual_conv_id,
+            user_message_id,
+            prompt_file,
+            prompt_text,
+            reply,
+            archive_path,
+            expected_account,
+        )
+    )
     return {
         "evidence_version": 1,
         "attempt_operation": "work_item.submit.v1",
