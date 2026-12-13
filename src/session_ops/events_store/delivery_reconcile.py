@@ -221,10 +221,6 @@ class _EventsDeliveryReconcileMixin:
         with self._delivery_lock.delivery():
             return self._deliver_pending_locked(limit=limit, authorize=authorize)
 
-    def deliver_pending_counts(self, *, limit: int = 100, authorize: Any = None) -> tuple[int, int]:
-        with self._delivery_lock.delivery():
-            return self._deliver_pending_locked_counts(limit=limit, authorize=authorize)
-
     def set_dispatcher_wakeup(self, wakeup: Callable[[], None] | None) -> None:
         self._dispatcher_wakeup = wakeup
 
