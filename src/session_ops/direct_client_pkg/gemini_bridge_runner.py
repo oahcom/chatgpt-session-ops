@@ -4,7 +4,7 @@ from src.session_ops.chatgpt_direct_client import SessionOpsError as SOE
 
 _FB=tuple(f"http://127.0.0.1:339{x}" for x in "3129")
 _LOG,_RE=logging.getLogger("so-mcp"),re.compile(r"/app/([A-Za-z0-9_-]+)")
-_DU,_OU,_NS,_PS,_PR,_FN,_GM,_T,_CR,_J,_C,_W="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","NOT_SUBMITTED","POST_STARTED","PREPARED","FINALIZED","gemini","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?"
+_DU,_OU,_NS,_PS,_PR,_FN,_GM,_T,_CR,_J,_C,_W,_SN="DEPENDENCY_UNAVAILABLE","OUTCOME_UNKNOWN","NOT_SUBMITTED","POST_STARTED","PREPARED","FINALIZED","gemini","gemini_session_routes","chatgpt_session_create_receipts","chatgpt_jobs","conversation_id","WHERE job_id=? AND attempt_id=?","chatgpt_conversation_snapshots"
 _PRE=frozenset(("TAB_NOT_FOUND","SEND_BUTTON_NOT_READY"))
 _RULES=((("TAB_NOT_FOUND",),"NOT_FOUND",0),(("BRIDGE_ACTION_TIMEOUT","GEMINI_REPLY_TIMEOUT"),"TIMEOUT",0),(("SEND_BUTTON_NOT_READY",),"TRANSIENT_FAILURE",1),(("EXTENSION_DISCONNECTED",),_DU,1))
 _parse_bridge_urls=lambda raw:[u.strip().rstrip("/") for u in (raw or "").split(",") if u.strip()] or list(_FB)
@@ -89,7 +89,7 @@ def _extract_gemini_conv_id(url,tab_id=None):
  if m:=_RE.search(_s(url)):return m.group(1)
  eph=f"ephemeral-{uuid.uuid4().hex}";_LOG.warning("no /app/ %r %r %s",url,tab_id,eph);return eph
 def _am(c,cid,pr,rep,now):
- snap=c.execute(f"SELECT messages_json FROM chatgpt_conversation_snapshots WHERE {_C}=?",(cid,)).fetchone()
+ snap=c.execute(f"SELECT messages_json FROM {_SN} WHERE {_C}=?",(cid,)).fetchone()
  try:ms=json.loads(snap[0]) if snap and snap[0] else [];assert isinstance(ms,list)
  except Exception as e:raise SOE("INTERNAL","",retryable=0) from e
  seen,i={_s(m.get("message_id")) for m in ms if isinstance(m,dict)},len(ms)
@@ -124,7 +124,13 @@ def _persist(cl,jid,tid,pid,cid,gid,gu,tab,ac,bu,ts,app=None,fin=0,out=None):
    if j is not None:link=cl._auto_link_work_item_locked(c,current_job=j,conversation_id=cid,linked_at=now)
    if j and j["active_attempt_id"]:
     aid,ap,raw=j["active_attempt_id"],cl.runtime_dir/f"g-{jid}.json",json.dumps(ms).encode()
-    tp=ap.with_suffix(".tmp");tp.write_bytes(raw);os.replace(tp,ap)
+    tp=ap.with_suffix(".tmp");fd=os.open(tp,os.O_CREAT|os.O_WRONLY|os.O_TRUNC|os.O_NOFOLLOW,0o600)
+    try:
+     os.fchmod(fd,0o600)
+     with os.fdopen(fd,"wb") as f:fd=-1;f.write(raw);f.flush()
+    finally:
+     if fd>=0:os.close(fd)
+    os.replace(tp,ap)
     e(f"UPDATE {_CR} SET state='SUBMITTED',submitted_at=?,http_status=200 {_W} AND state='{_PS}'",(now,jid,aid))
     e(f"UPDATE {_CR} SET state='{_FN}',{_C}=?,archive_path=?,archive_sha256=?,archive_size=? {_W} AND state='SUBMITTED'",(cid,str(ap),hashlib.sha256(raw).hexdigest(),len(raw),jid,aid))
     pub={k:v for k,v in (out or {}).items() if k!="_harvest_reply"}
@@ -151,7 +157,6 @@ def _dp(cl,jid,bu,body):
  _st(cl,jid,"DISPATCH_ARMED")
  try:return _send_with_retry(bu,body)
  except Exception as e:
-  # session.send allows DISPATCH_ARMED->NOT_SUBMITTED for classified pre_submit errors
   if isinstance(e,SOE) and getattr(e,"pre_submit",False):_st(cl,jid,_NS);raise
   _st(cl,jid,_OU);raise SOE(_OU,str(e),retryable=0) from e
 def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
@@ -163,7 +168,6 @@ def run_gemini_session_create(client,row,*,tenant_id,principal_id,prompt_text):
   link=_persist(c,j,t,p,cid,gid,gu,tab,_s(r.get("account")),bu,ts,None if ts else (pt,rep),fin=1,out=out)
   if link is not None:out["work_item_link"]=link
   return out
- # trg_session_create_receipt_state_transition & job_execution.py forbid POST_STARTED->NOT_SUBMITTED
  except Exception as e:_cr(c,j,_OU);raise SOE(_OU,str(e),retryable=0) from e
 def run_gemini_session_send(client,row,*,tenant_id,principal_id,conversation_id,prompt_text):
  c,j,i,t,p,pt=client,row["job_id"],conversation_id,tenant_id,principal_id,prompt_text;rt=_rt(c,i,t,p,j);gid,ae=rt["gemini_conv_id"],rt["account_email"]
@@ -181,3 +185,11 @@ def run_gemini_op(cl,row,tid,pid,ppath):
  with open(ppath) as f:pt=f.read()
  kw=dict(tenant_id=tid,principal_id=pid,prompt_text=pt)
  return run_gemini_session_send(cl,row,conversation_id=row[_C],**kw) if is_s else run_gemini_session_create(cl,row,**kw)
+def read_gemini_snapshot(cl,cid,tid,pid,acct,**kw):
+ with cl._connect() as c:
+  if not is_gemini_route(c,cid):return None
+  r=c.execute(f"SELECT messages_json,complete FROM {_SN} WHERE {_C}=? AND tenant_id=? AND principal_id=? AND account=?",(cid,tid,pid,acct)).fetchone()
+ try:m=json.loads(r[0]) if r else None
+ except Exception:m=None
+ if isinstance(m,list):return cl._paginate_normalized_messages(conversation_id=cid,raw_messages=m,complete=bool(r[1]),**kw)
+ raise SOE("NOT_FOUND",cid,retryable=0)

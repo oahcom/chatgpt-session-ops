@@ -529,12 +529,8 @@ class SnapshotSessionsMixin(SnapshotSessionStorageMixin):
             except SessionOpsError as exc:
                 if exc.code == "INVALID_ARGUMENT": return None
                 raise
-        from .gemini_bridge_runner import is_gemini_route
-        with self._connect() as c:
-            if is_gemini_route(c, conversation_id):
-                if (x := cached_fallback()) is not None:
-                    return x
-                raise SessionOpsError("NOT_FOUND", f"no gemini snapshot {conversation_id}", retryable=False)
+        from .gemini_bridge_runner import read_gemini_snapshot
+        if (x := read_gemini_snapshot(self, conversation_id, tenant_id, principal_id, owner["account"], after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id)) is not None: return x
         if self.execution_mode == "gateway":
             with self._connect() as conn:
                 snap_row = conn.execute(
