@@ -129,7 +129,7 @@ class SendGuardDecision:
 def _dec(ok: bool, code: str | None=None, *, retr: bool=False, jid: str | None=None, act: tuple[str, ...]=(), ph: str | None=None, rep: bool=False, unk: tuple[str, ...]=()) -> SendGuardDecision:
     return SendGuardDecision(ok=ok, error_code=code, retryable=retr, job_id=jid, unresolved_job_count=len(act), active_job_ids=act, prompt_sha256=ph, idempotent_replay=rep, has_unresolved_outcome_unknown=bool(unk), outcome_unknown_job_ids=unk)
 
-def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, req_acct: str | None, res_acct: str | None, args: Mapping[str, Any] | None) -> SendGuardDecision | None:
+def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, prompt: str, req_acct: str | None, res_acct: str | None, args: Mapping[str, Any] | None) -> SendGuardDecision | None:
     row = conn.execute('SELECT account FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?', (conv, tid, pid)).fetchone()
     if row is None:
         conn.execute('ROLLBACK')
@@ -138,9 +138,11 @@ def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, req_ac
     if not owner.strip() or owner == 'auto' or res_acct not in (None, owner):
         conn.execute('ROLLBACK')
         return _dec(False, 'CONFLICT')
-    arg_acct = args.get('account') if isinstance(args, Mapping) else None
+    is_m = isinstance(args, Mapping)
+    arg_acct = args.get('account') if is_m else None
+    bad_arg = is_m and (('prompt' in args and args['prompt'] != prompt) or ('conversation_id' in args and args['conversation_id'] != conv))
     bad_pair = req_acct not in (None, arg_acct) and arg_acct is not None
-    if bad_pair or any(a not in (None, 'auto', owner) for a in (req_acct, arg_acct)):
+    if bad_arg or bad_pair or any(a not in (None, 'auto', owner) for a in (req_acct, arg_acct)):
         conn.execute('ROLLBACK')
         return _dec(False, 'CONFLICT')
     return None
@@ -160,7 +162,8 @@ class SessionWriteGuard:
         ph = compute_prompt_sha256(prompt)
         req = dict(args or {})
         req.update(prompt=prompt, conversation_id=texts[2])
-        req.setdefault('account', texts[6] or 'auto')
+        if req.get('account') is None:
+            req['account'] = texts[6] or 'auto'
         payh = hashlib.sha256(_encode_utf8_strict(_dumps_json_strict({'operation': texts[5], 'arguments': req}))).hexdigest()
         return (ph, _dumps_json_strict(req), payh)
 
@@ -190,7 +193,7 @@ class SessionWriteGuard:
         rec_any = rec_run = False
         for r in rows:
             st = str(r[1])
-            dt = parse_utc_iso(r[3] if st == 'queued' else r[4] if r[4] is not None else r[3])
+            dt = parse_utc_iso(r[3]) if st == 'queued' else (parse_utc_iso(r[4]) or parse_utc_iso(r[3]))
             if dt is None or dt > cutoff:
                 continue
             run = st == 'running'
@@ -201,7 +204,7 @@ class SessionWriteGuard:
         return (rec_any, rec_run)
 
     def acquire_send(self, conn: sqlite3.Connection, tenant_id: str, principal_id: str, conversation_id: str, job_id: str, prompt: str, idempotency_key: str, *, operation: str=DEFAULT_SEND_OPERATION, requested_account: str | None=None, resolved_account: str | None=None, prompt_path: str | None=None, arguments: Mapping[str, Any] | None=None, block_on_outcome_unknown: bool=True, now: datetime | None=None) -> SendGuardDecision:
-        _require_non_empty_texts((('tenant_id', tenant_id), ('principal_id', principal_id), ('conversation_id', conversation_id), ('job_id', job_id), ('idempotency_key', idempotency_key), ('operation', operation)))
+        _require_non_empty_texts((('tenant_id', tenant_id), ('principal_id', principal_id), ('conversation_id', conversation_id), ('job_id', job_id), ('prompt', prompt), ('idempotency_key', idempotency_key), ('operation', operation)))
         dt = _normalize_utc(now)
         ts = dt.strftime('%Y-%m-%dT%H:%M:%SZ')
         try:
@@ -210,7 +213,7 @@ class SessionWriteGuard:
             return _dec(False, 'INVALID_UTF8_SURROGATE')
         _begin_immediate(conn)
         try:
-            denied = _check_owner(conn, tenant_id, principal_id, conversation_id, requested_account, resolved_account, arguments)
+            denied = _check_owner(conn, tenant_id, principal_id, conversation_id, prompt, requested_account, resolved_account, arguments)
             if denied is not None:
                 return denied
             unk = self._fetch_unknown_ids(conn, tenant_id, conversation_id)
@@ -227,7 +230,11 @@ class SessionWriteGuard:
             if block_on_outcome_unknown and unk:
                 conn.execute('COMMIT' if rec_a else 'ROLLBACK')
                 return _dec(False, 'OUTCOME_UNKNOWN_BLOCKED', unk=unk)
-            conn.execute(f"INSERT INTO {self.table_name}(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,resolved_account,prompt_path,created_at,started_at,completed_at,result_json,error_json,outcome_unknown,terminal_version,arguments_json,payload_hash)VALUES(?,?,?,?,?,'queued',?,?,?,?,?,NULL,NULL,NULL,NULL,0,0,?,?)", (job_id, tenant_id, principal_id, operation, idempotency_key, conversation_id, requested_account, resolved_account, prompt_path, ts, ajson, payh))
+            try:
+                conn.execute(f"INSERT INTO {self.table_name}(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,resolved_account,prompt_path,created_at,started_at,completed_at,result_json,error_json,outcome_unknown,terminal_version,arguments_json,payload_hash)VALUES(?,?,?,?,?,'queued',?,?,?,?,?,NULL,NULL,NULL,NULL,0,0,?,?)", (job_id, tenant_id, principal_id, operation, idempotency_key, conversation_id, requested_account, resolved_account, prompt_path, ts, ajson, payh))
+            except sqlite3.IntegrityError:
+                conn.execute('COMMIT' if rec_a else 'ROLLBACK')
+                return _dec(False, 'CONFLICT', ph=ph, unk=unk)
             conn.execute('COMMIT')
             return _dec(True, jid=job_id, ph=ph, unk=unk)
         except BaseException:
