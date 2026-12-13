@@ -312,6 +312,8 @@ class JobQueueRecoveryMixin:
                 raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
             if owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+            if self._get_submit_cooldown_until(owner["account"]) > time.time():
+                raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {owner['account']} is in submit cooldown", retryable=True)
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
         outstanding = conn.execute(
             "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
