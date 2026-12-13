@@ -51,56 +51,20 @@ class WorkItemIntentsEvidenceMixin:
         """
         if self._closed:
             raise SessionOpsError("SERVICE_UNAVAILABLE", "ChatGPT executor is shutting down")
-        self._canonical_uuid4(idempotency_key, "idempotency_key")
-        if (
-            not isinstance(tenant_id, str) or not tenant_id or len(tenant_id) > 128
-            or not isinstance(principal_id, str) or not principal_id or len(principal_id) > 128
-        ):
-            raise SessionOpsError("INVALID_ARGUMENT", "tenant_id and principal_id must be non-empty bounded strings")
-        if not isinstance(work_item_id, str) or not re.fullmatch(
-            r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
-            work_item_id,
-        ):
-            raise SessionOpsError("INVALID_ARGUMENT", "work_item_id must be a canonical wi_ UUIDv4")
-        try:
-            parsed_conversation = uuid.UUID(conversation_id)
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be a canonical UUID") from exc
-        if str(parsed_conversation) != conversation_id:
-            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be canonical")
-        if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
-            raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
-        if not isinstance(account, str) or (account != "auto" and not re.fullmatch(r"acct[1-9][0-9]*", account)):
-            raise SessionOpsError("INVALID_ARGUMENT", "account must be auto or a canonical acctN")
+        self._validate_submit_intent_args(
+            tenant_id=tenant_id, principal_id=principal_id,
+            work_item_id=work_item_id, conversation_id=conversation_id,
+            prompt=prompt, idempotency_key=idempotency_key, account=account,
+        )
 
         conn = self._connect()
         prompt_path = None
         try:
             conn.execute("BEGIN IMMEDIATE")
-            owner = conn.execute(
-                "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
-                (work_item_id,),
-            ).fetchone()
-            if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
-                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
-            item = conn.execute(
-                "SELECT created_at, status FROM work_items WHERE work_item_id=?",
-                (work_item_id,),
-            ).fetchone()
-            if not item:
-                raise SessionOpsError("NOT_FOUND", "WorkItem not found")
-            session_owner = conn.execute(
-                "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
-                (conversation_id,),
-            ).fetchone()
-            if (
-                not session_owner or session_owner["tenant_id"] != tenant_id
-                or session_owner["principal_id"] != principal_id
-            ):
-                raise SessionOpsError("NOT_FOUND", "conversation not found")
-            resolved_account = session_owner["account"]
-            if account != "auto" and account != resolved_account:
-                raise SessionOpsError("CONFLICT", "account does not match the recorded conversation owner")
+            item, resolved_account = self._resolve_submit_intent_ownership(
+                conn, tenant_id=tenant_id, principal_id=principal_id,
+                work_item_id=work_item_id, conversation_id=conversation_id, account=account,
+            )
             operation = "work_item.submit.v1"
             canonical_request = {
                 "operation": operation,
@@ -125,95 +89,13 @@ class WorkItemIntentsEvidenceMixin:
                 (tenant_id, principal_id, idempotency_key),
             ).fetchone()
             if existing_job:
-                if existing_job["operation"] != operation or existing_job["payload_hash"] != request_digest:
-                    raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
-                existing_attempt = conn.execute(
-                    "SELECT attempt_id, job_id, request_digest, account FROM chatgpt_work_item_attempts "
-                    "WHERE job_id=? AND tenant_id=? AND principal_id=? AND idempotency_key=?",
-                    (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
-                ).fetchone()
-                existing_receipt = conn.execute(
-                    "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, "
-                    "state, submitted_at, http_status, user_message_id "
-                    "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
-                    (existing_attempt["attempt_id"],) if existing_attempt else ("",),
-                ).fetchone()
-                if (
-                    not existing_attempt
-                    or not existing_receipt
-                    or existing_attempt["job_id"] != existing_job["job_id"]
-                    or existing_attempt["request_digest"] != request_digest
-                    or existing_attempt["account"] != resolved_account
-                    or existing_job["requested_account"] != resolved_account
-                    or existing_receipt["job_id"] != existing_job["job_id"]
-                    or existing_receipt["work_item_id"] != work_item_id
-                    or existing_receipt["tenant_id"] != tenant_id
-                    or existing_receipt["principal_id"] != principal_id
-                    or existing_receipt["account"] != resolved_account
-                    or existing_receipt["conversation_id"] != conversation_id
-                    or not existing_receipt["session_link_id"]
-                ):
-                    raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
-                accepted_reconcile_retry = False
-                finalization_retry = False
-                if (
-                    dispatch
-                    and existing_job["status"] == "failed"
-                    and bool(existing_job["outcome_unknown"])
-                    and existing_receipt["state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
-                    and existing_receipt["submitted_at"]
-                    and existing_receipt["http_status"] == 200
-                ):
-                    try:
-                        parsed_user_message_id = uuid.UUID(existing_receipt["user_message_id"])
-                        canonical_user_message_id = (
-                            parsed_user_message_id.version == 4
-                            and str(parsed_user_message_id) == existing_receipt["user_message_id"]
-                        )
-                    except (TypeError, ValueError, AttributeError):
-                        canonical_user_message_id = False
-                    if canonical_user_message_id:
-                        try:
-                            rotation = self._load_rotation_state()
-                            account_available = not self._cli.is_unavailable(
-                                rotation, resolved_account
-                            )
-                        except Exception:
-                            account_available = False
-                        if account_available:
-                            changed = conn.execute(
-                                "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
-                                "outcome_unknown=0,error_json=NULL "
-                                "WHERE job_id=? AND status='failed' AND outcome_unknown=1",
-                                (existing_job["job_id"],),
-                            )
-                            accepted_reconcile_retry = changed.rowcount == 1
-
-                if (
-                    dispatch
-                    and existing_job["status"] == "failed"
-                    and existing_receipt["state"] == "EVIDENCE_DURABLE"
-                ):
-                    try:
-                        prior_error = json.loads(existing_job["error_json"] or "{}")
-                    except (TypeError, ValueError):
-                        prior_error = {}
-                    finalization_retry = prior_error.get("code") == "FINALIZATION_PENDING"
-
-                conn.execute("COMMIT")
-                scheduled = False
-                if dispatch and (existing_job["status"] == "queued" or accepted_reconcile_retry):
-                    scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
-                elif finalization_retry:
-                    # Durable evidence can only be retried through local finalization.
-                    scheduled = self._dispatch_finalization_job(existing_job["job_id"])
-                result_status = "queued" if accepted_reconcile_retry else existing_job["status"]
-                return {
-                    "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
-                    "operation": operation, "status": result_status,
-                    "created_at": existing_job["created_at"], "conversation_id": conversation_id,
-                    "request_digest": request_digest, "scheduled": scheduled,
-                }
+                return self._handle_existing_submit_intent(
+                    conn, existing_job, operation=operation, work_item_id=work_item_id,
+                    tenant_id=tenant_id, principal_id=principal_id,
+                    conversation_id=conversation_id, idempotency_key=idempotency_key,
+                    resolved_account=resolved_account, request_digest=request_digest,
+                    dispatch=dispatch,
+                )
 
             rotation = self._load_rotation_state()
             if self._cli.is_unavailable(rotation, resolved_account):
@@ -291,13 +173,8 @@ class WorkItemIntentsEvidenceMixin:
                  resolved_account, conversation_id, session_link_id, now),
             )
             conn.execute("COMMIT")
-            scheduled = self._dispatch_queued_work_item_job(job_id) if dispatch else False
-            return {
-                "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
-                "status": "queued", "created_at": now,
-                "conversation_id": conversation_id, "request_digest": request_digest,
-                "scheduled": scheduled,
-            }
+            # The committed job row now owns prompt_path; never unlink it on post-COMMIT failure.
+            prompt_path = None
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -306,6 +183,183 @@ class WorkItemIntentsEvidenceMixin:
             raise
         finally:
             conn.close()
+        scheduled = self._dispatch_queued_work_item_job(job_id) if dispatch else False
+        return {
+            "attempt_id": attempt_id, "job_id": job_id, "operation": operation,
+            "status": "queued", "created_at": now,
+            "conversation_id": conversation_id, "request_digest": request_digest,
+            "scheduled": scheduled,
+        }
+
+    def _validate_submit_intent_args(
+        self, *, tenant_id, principal_id, work_item_id, conversation_id,
+        prompt, idempotency_key, account,
+    ):
+        self._canonical_uuid4(idempotency_key, "idempotency_key")
+        for value in (tenant_id, principal_id):
+            if not isinstance(value, str) or not value or len(value) > 128:
+                raise SessionOpsError("INVALID_ARGUMENT", "tenant_id and principal_id must be non-empty bounded strings")
+        if not isinstance(work_item_id, str) or not re.fullmatch(
+            r"wi_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",
+            work_item_id,
+        ):
+            raise SessionOpsError("INVALID_ARGUMENT", "work_item_id must be a canonical wi_ UUIDv4")
+        try:
+            parsed_conversation = uuid.UUID(conversation_id)
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be a canonical UUID") from exc
+        if str(parsed_conversation) != conversation_id:
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation_id must be canonical")
+        if not isinstance(prompt, str) or not prompt or len(prompt) > 32768:
+            raise SessionOpsError("INVALID_ARGUMENT", "prompt must contain 1..32768 characters")
+        if not isinstance(account, str) or (account != "auto" and not re.fullmatch(r"acct[1-9][0-9]*", account)):
+            raise SessionOpsError("INVALID_ARGUMENT", "account must be auto or a canonical acctN")
+
+    def _resolve_submit_intent_ownership(
+        self, conn, *, tenant_id, principal_id, work_item_id, conversation_id, account,
+    ):
+        owner = conn.execute(
+            "SELECT tenant_id, owner_principal_id FROM work_item_owners WHERE work_item_id=?",
+            (work_item_id,),
+        ).fetchone()
+        if not owner or owner["tenant_id"] != tenant_id or owner["owner_principal_id"] != principal_id:
+            raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+        item = conn.execute(
+            "SELECT created_at, status FROM work_items WHERE work_item_id=?",
+            (work_item_id,),
+        ).fetchone()
+        if not item:
+            raise SessionOpsError("NOT_FOUND", "WorkItem not found")
+        session_owner = conn.execute(
+            "SELECT tenant_id, principal_id, account FROM chatgpt_session_owners WHERE conversation_id=?",
+            (conversation_id,),
+        ).fetchone()
+        if (
+            not session_owner or session_owner["tenant_id"] != tenant_id
+            or session_owner["principal_id"] != principal_id
+        ):
+            raise SessionOpsError("NOT_FOUND", "conversation not found")
+        resolved_account = session_owner["account"]
+        if account != "auto" and account != resolved_account:
+            raise SessionOpsError("CONFLICT", "account does not match the recorded conversation owner")
+        return item, resolved_account
+
+    @staticmethod
+    def _verify_existing_submit_attempt_binding(
+        existing_job, existing_attempt, existing_receipt, *,
+        work_item_id, tenant_id, principal_id, conversation_id, resolved_account, request_digest,
+    ):
+        if not existing_attempt or not existing_receipt or not existing_receipt["session_link_id"]:
+            raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
+        expected_pairs = (
+            (existing_attempt["job_id"], existing_job["job_id"]),
+            (existing_attempt["request_digest"], request_digest),
+            (existing_attempt["account"], resolved_account),
+            (existing_job["requested_account"], resolved_account),
+            (existing_receipt["job_id"], existing_job["job_id"]),
+            (existing_receipt["work_item_id"], work_item_id),
+            (existing_receipt["tenant_id"], tenant_id),
+            (existing_receipt["principal_id"], principal_id),
+            (existing_receipt["account"], resolved_account),
+            (existing_receipt["conversation_id"], conversation_id),
+        )
+        if any(actual != expected for actual, expected in expected_pairs):
+            raise SessionOpsError("CONFLICT", "idempotency key has no matching immutable WorkItem Attempt")
+
+    def _maybe_requeue_accepted_reconcile_retry(
+        self, conn, existing_job, existing_receipt, *, dispatch, resolved_account,
+    ):
+        if not (
+            dispatch
+            and existing_job["status"] == "failed"
+            and bool(existing_job["outcome_unknown"])
+            and existing_receipt["state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
+            and existing_receipt["submitted_at"]
+            and existing_receipt["http_status"] == 200
+        ):
+            return False
+        try:
+            parsed_user_message_id = uuid.UUID(existing_receipt["user_message_id"])
+        except (TypeError, ValueError, AttributeError):
+            return False
+        if (
+            parsed_user_message_id.version != 4
+            or str(parsed_user_message_id) != existing_receipt["user_message_id"]
+        ):
+            return False
+        try:
+            rotation = self._load_rotation_state()
+            if self._cli.is_unavailable(rotation, resolved_account):
+                return False
+        except Exception:
+            return False
+        changed = conn.execute(
+            "UPDATE chatgpt_jobs SET status='queued',started_at=NULL,completed_at=NULL,"
+            "outcome_unknown=0,error_json=NULL "
+            "WHERE job_id=? AND status='failed' AND outcome_unknown=1",
+            (existing_job["job_id"],),
+        )
+        return changed.rowcount == 1
+
+    @staticmethod
+    def _is_finalization_retry_eligible(existing_job, existing_receipt, *, dispatch):
+        if (
+            not dispatch
+            or existing_job["status"] != "failed"
+            or existing_receipt["state"] != "EVIDENCE_DURABLE"
+        ):
+            return False
+        try:
+            prior_error = json.loads(existing_job["error_json"] or "{}")
+        except (TypeError, ValueError):
+            prior_error = {}
+        return isinstance(prior_error, dict) and prior_error.get("code") == "FINALIZATION_PENDING"
+
+    def _handle_existing_submit_intent(
+        self, conn, existing_job, *, operation, work_item_id, tenant_id,
+        principal_id, conversation_id, idempotency_key, resolved_account,
+        request_digest, dispatch,
+    ):
+        if existing_job["operation"] != operation or existing_job["payload_hash"] != request_digest:
+            raise SessionOpsError("CONFLICT", "idempotency key was already used for a different or unverifiable request")
+        existing_attempt = conn.execute(
+            "SELECT attempt_id, job_id, request_digest, account FROM chatgpt_work_item_attempts "
+            "WHERE job_id=? AND tenant_id=? AND principal_id=? AND idempotency_key=?",
+            (existing_job["job_id"], tenant_id, principal_id, idempotency_key),
+        ).fetchone()
+        existing_receipt = conn.execute(
+            "SELECT job_id, work_item_id, tenant_id, principal_id, account, conversation_id, session_link_id, "
+            "state, submitted_at, http_status, user_message_id "
+            "FROM chatgpt_work_item_submit_receipts WHERE attempt_id=?",
+            (existing_attempt["attempt_id"],) if existing_attempt else ("",),
+        ).fetchone()
+        self._verify_existing_submit_attempt_binding(
+            existing_job, existing_attempt, existing_receipt,
+            work_item_id=work_item_id, tenant_id=tenant_id, principal_id=principal_id,
+            conversation_id=conversation_id, resolved_account=resolved_account,
+            request_digest=request_digest,
+        )
+        accepted_reconcile_retry = self._maybe_requeue_accepted_reconcile_retry(
+            conn, existing_job, existing_receipt,
+            dispatch=dispatch, resolved_account=resolved_account,
+        )
+        finalization_retry = self._is_finalization_retry_eligible(
+            existing_job, existing_receipt, dispatch=dispatch,
+        )
+        conn.execute("COMMIT")
+        scheduled = False
+        if dispatch and (existing_job["status"] == "queued" or accepted_reconcile_retry):
+            scheduled = self._dispatch_queued_work_item_job(existing_job["job_id"])
+        elif finalization_retry:
+            # Durable evidence can only be retried through local finalization.
+            scheduled = self._dispatch_finalization_job(existing_job["job_id"])
+        result_status = "queued" if accepted_reconcile_retry else existing_job["status"]
+        return {
+            "attempt_id": existing_attempt["attempt_id"], "job_id": existing_job["job_id"],
+            "operation": operation, "status": result_status,
+            "created_at": existing_job["created_at"], "conversation_id": conversation_id,
+            "request_digest": request_digest, "scheduled": scheduled,
+        }
 
     def work_item_attempt_context(self, job_id):
         """Return immutable Attempt context only after cross-checking its job row."""
