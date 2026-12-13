@@ -78,10 +78,11 @@ def test_read_session_429_persists_retry_after_for_pinned_account(tmp_path):
     assert caught.value.code == "RESOURCE_EXHAUSTED"
     assert caught.value.retryable is True
     rotation = client._cli.load_rotation()
-    assert client._cli.is_unavailable(rotation, "acct1") is False
+    assert client._cli.is_unavailable(rotation, "acct1") is True
+    assert rotation["unavailable"]["acct1"]["reason"] == "HTTP 429 限速冷却"
     assert client._get_harvest_cooldown_until("acct1") >= time.time() + 70
     assert client._get_submit_cooldown_until("acct1") <= time.time()
-    assert "acct1" in client._active_accounts()
+    assert "acct1" not in client._active_accounts()
 
 
 def test_read_session_429_cooldown_persistence_failure_quarantines_pinned_account(tmp_path):
@@ -98,7 +99,7 @@ def test_read_session_429_cooldown_persistence_failure_quarantines_pinned_accoun
             return None, None, 429, "rate limited"
 
     with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()), patch.object(
-        client, "_persist_account_cooldown", return_value=False
+        client._cli, "mutate_rotation", return_value={}
     ):
         with pytest.raises(SessionOpsError) as caught:
             client.read_session(
@@ -159,9 +160,9 @@ def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pa
             assert result["status"] == "failed"
             assert result["outcome_unknown"] is False
             assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
-            assert client._get_submit_cooldown_until("acct1") > time.time()
-            assert client._get_harvest_cooldown_until("acct1") <= time.time()
-            assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
+            assert client._get_harvest_cooldown_until("acct1") > time.time()
+            assert client._get_submit_cooldown_until("acct1") <= time.time()
+            assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is True
 
             replay = client.enqueue(
                 principal_id="principal-a", tenant_id="tenant-a",
@@ -256,8 +257,8 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
         assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
         assert api.requirements_calls == 1
         assert api.send_calls == 0
-        assert client._get_submit_cooldown_until("acct1") > time.time()
-        assert client._get_harvest_cooldown_until("acct1") <= time.time()
-        assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
+        assert client._get_harvest_cooldown_until("acct1") > time.time()
+        assert client._get_submit_cooldown_until("acct1") <= time.time()
+        assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is True
     finally:
         client.stop()
