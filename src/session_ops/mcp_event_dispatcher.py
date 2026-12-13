@@ -135,13 +135,24 @@ class MCPEventDispatcher:
         remaining = self.delivery_batch_size
         if remaining <= 0 or stop_event.is_set():
             return delivered, had_error
+        probe_counts_fn = getattr(self.events_store, "deliver_pending_counts", None)
         try:
-            probe_delivered = int(
-                self.events_store.deliver_pending(
-                    limit=1,
-                    authorize=self.authorize,
+            if callable(probe_counts_fn):
+                probe_claimed, probe_delivered = map(
+                    int,
+                    probe_counts_fn(
+                        limit=1,
+                        authorize=self.authorize,
+                    ),
                 )
-            )
+            else:
+                probe_delivered = int(
+                    self.events_store.deliver_pending(
+                        limit=1,
+                        authorize=self.authorize,
+                    )
+                )
+                probe_claimed = probe_delivered
         except Exception as exc:
             had_error = True
             self._record_error(exc)
@@ -152,7 +163,7 @@ class MCPEventDispatcher:
             return delivered, had_error
         delivered += probe_delivered
         remaining -= 1
-        if probe_delivered == 0:
+        if probe_claimed == 0:
             return delivered, had_error
         while remaining > 0 and not stop_event.is_set():
             width = min(self.GLOBAL_CONCURRENCY, remaining)

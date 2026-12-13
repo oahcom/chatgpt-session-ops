@@ -614,6 +614,11 @@ class _EventsDeliveryWakeupMixin:
 
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
+        _, delivered = self._deliver_pending_locked_counts(limit=limit, authorize=authorize)
+        return delivered
+
+    def _deliver_pending_locked_counts(self, *, limit: int = 100, authorize: Any = None) -> tuple[int, int]:
+        """Claim and deliver bounded work, returning (claimed_count, delivered_count)."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
             raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
@@ -828,4 +833,4 @@ class _EventsDeliveryWakeupMixin:
                         )
             if state == "delivered":
                 delivered += 1
-        return delivered
+        return len(claimed), delivered

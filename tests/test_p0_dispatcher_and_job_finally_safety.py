@@ -9,8 +9,12 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import json
+from types import SimpleNamespace
+
 from src.session_ops.direct_client_pkg.job_execution import JobExecutionMixin
 from src.session_ops.mcp_event_dispatcher import MCPEventDispatcher
+from src.session_ops.mcp_events import MCPEventsStore
 
 
 class _CountingExecutor(ThreadPoolExecutor):
@@ -201,6 +205,89 @@ class P0DispatcherAndJobFinallyTests(unittest.TestCase):
             self.assertGreater(store.max_active, 1)
             self.assertLessEqual(store.max_active, dispatcher.GLOBAL_CONCURRENCY)
             self.assertGreater(executor.submit_count, 0)
+
+    def test_failed_http_probe_still_fans_out_without_head_of_line_blocking(self):
+        for fail_status, expected_state in ((500, "pending"), (403, "failed")):
+            with self.subTest(fail_status=fail_status):
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    db_path = str(Path(tmpdir) / "events.sqlite3")
+                    posted_jobs = []
+
+                    def post_json(url, body, headers):
+                        payload = json.loads(body.decode("utf-8"))
+                        if payload.get("type") == "verification":
+                            return 200, json.dumps({"challenge": payload["challenge"]}).encode("utf-8")
+                        job_id = payload["data"]["job_id"]
+                        posted_jobs.append(job_id)
+                        if job_id == "job-fail-first":
+                            return fail_status, b"{}"
+                        return 200, b"{}"
+
+                    store = MCPEventsStore(
+                        db_path,
+                        post_json=post_json,
+                        clock=lambda: 1000.0,
+                        encryption_key=b"a" * 32,
+                    )
+                    auth = SimpleNamespace(principal=SimpleNamespace(tenant_id="tenant-a", principal_id="owner-a"))
+                    sub = store.subscribe(
+                        auth,
+                        {
+                            "name": "chatgpt.job.completed",
+                            "delivery": {
+                                "mode": "webhook",
+                                "url": "https://example.invalid/hook",
+                                "secret": "whsec_" + "a" * 32,
+                            },
+                        },
+                    )
+                    sub_id = sub["id"]
+                    with sqlite3.connect(db_path) as db:
+                        for idx, (ev_id, job_id) in enumerate(
+                            (("ev-fail-1", "job-fail-first"), ("ev-ok-2", "job-ok-second"))
+                        ):
+                            db.execute(
+                                "INSERT INTO event_outbox(event_id,event_key,tenant_id,principal_id,"
+                                "name,data_json,created_at) VALUES(?,?,?,?,?,?,?)",
+                                (
+                                    ev_id,
+                                    f"k:{ev_id}",
+                                    "tenant-a",
+                                    "owner-a",
+                                    "chatgpt.job.completed",
+                                    json.dumps({"job_id": job_id, "status": "succeeded", "terminal_version": 1}),
+                                    1000 + idx,
+                                ),
+                            )
+                            db.execute(
+                                "INSERT INTO event_deliveries(event_id,subscription_id,generation,"
+                                "status,attempts,next_attempt_at) VALUES(?,?,1,'pending',0,0)",
+                                (ev_id, sub_id),
+                            )
+                    dispatcher = MCPEventDispatcher(store, delivery_batch_size=32)
+                    stop_event = threading.Event()
+                    with _CountingExecutor(max_workers=dispatcher.GLOBAL_CONCURRENCY) as executor:
+                        delivered, had_error = dispatcher._deliver_batch(executor, stop_event)
+                    self.assertEqual(delivered, 1)
+                    self.assertFalse(had_error)
+                    self.assertGreater(executor.submit_count, 0)
+                    self.assertEqual(set(posted_jobs), {"job-fail-first", "job-ok-second"})
+                    with sqlite3.connect(db_path) as db:
+                        db.row_factory = sqlite3.Row
+                        rows = {
+                            json.loads(r["data_json"])["job_id"]: dict(r)
+                            for r in db.execute(
+                                "SELECT d.status, d.last_status, d.next_attempt_at, o.data_json "
+                                "FROM event_deliveries d JOIN event_outbox o ON o.event_id=d.event_id"
+                            ).fetchall()
+                        }
+                    self.assertEqual(rows["job-fail-first"]["status"], expected_state)
+                    self.assertEqual(rows["job-fail-first"]["last_status"], fail_status)
+                    if expected_state == "pending":
+                        self.assertGreater(rows["job-fail-first"]["next_attempt_at"], 1000)
+                    else:
+                        self.assertEqual(rows["job-fail-first"]["next_attempt_at"], 0)
+                    self.assertEqual(rows["job-ok-second"]["status"], "delivered")
 
     def test_job_finally_releases_slot_and_preserves_prompt_on_select_lock(self):
         with tempfile.TemporaryDirectory() as tmpdir:
