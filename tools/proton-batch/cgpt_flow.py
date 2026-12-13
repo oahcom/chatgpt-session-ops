@@ -180,9 +180,15 @@ def _persist_flow_result(ctx, pg, store, account_id: int, email: str, chat_pw: s
     ctx.storage_state(path=state_path)
     if os.path.exists(state_path):
         os.chmod(state_path, 0o600)
+    token_path = f"{WORK}/cgpt_{account_id}.token"
+    session_path = f"{WORK}/cgpt_{account_id}.session.json"
     if token:
-        _write_secret_file(f"{WORK}/cgpt_{account_id}.token", token)
-        _write_secret_file(f"{WORK}/cgpt_{account_id}.session.json", json.dumps(sess, ensure_ascii=False, indent=1))
+        _write_secret_file(token_path, token)
+        _write_secret_file(session_path, json.dumps(sess, ensure_ascii=False, indent=1))
+    else:
+        for secret_path in (token_path, session_path):
+            if os.path.exists(secret_path):
+                os.chmod(secret_path, 0o600)
 
     store.update(account_id,
                  chatgpt_status="registered" if token else "session_missing",

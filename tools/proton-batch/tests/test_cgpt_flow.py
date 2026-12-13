@@ -112,5 +112,27 @@ class CgptFlowTests(unittest.TestCase):
             for p in (state_file, token_file, sess_file):
                 self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
 
+    def test_persist_flow_result_hardens_existing_secret_files_when_token_missing(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            work_dir = os.path.join(tmpdir, "work")
+            os.makedirs(work_dir, mode=0o755)
+            os.chmod(work_dir, 0o755)
+            state_file = os.path.join(work_dir, "cgpt_12.json")
+            token_file = os.path.join(work_dir, "cgpt_12.token")
+            sess_file = os.path.join(work_dir, "cgpt_12.session.json")
+            for p in (state_file, token_file, sess_file):
+                with open(p, "w", encoding="utf-8") as fh:
+                    fh.write("stale")
+                os.chmod(p, 0o644)
+            with mock.patch.object(MOD, "WORK", work_dir):
+                ctx = mock.MagicMock()
+                pg = mock.MagicMock()
+                store = mock.MagicMock()
+                pg.evaluate.return_value = {}
+                self.assertEqual(MOD._persist_flow_result(ctx, pg, store, 12, "m@proton.me", "pw"), 1)
+            self.assertEqual(os.stat(work_dir).st_mode & 0o777, 0o700)
+            for p in (state_file, token_file, sess_file):
+                self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+
 if __name__ == "__main__":
     unittest.main()
