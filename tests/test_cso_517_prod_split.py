@@ -23,6 +23,12 @@ class TestCSO517ProdSplit(unittest.TestCase):
         self.assertFalse(complete2)
         self.assertIn("未 end_turn", detail2)
 
+        empty_raw = "data: [DONE]\n"
+        text3, complete3, detail3 = chatgpt_send._scan_sse(empty_raw)
+        self.assertEqual(text3, "")
+        self.assertFalse(complete3)
+        self.assertIn("末段未 end_turn", detail3)
+
     def test_collect_turn_assistant_reply_lineage_and_disconnect(self):
         mapping = {
             "u": {"parent": None, "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["hi"]}}},
