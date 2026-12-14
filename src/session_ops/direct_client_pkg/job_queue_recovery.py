@@ -43,7 +43,10 @@ class JobQueueRecoveryMixin:
         # Recover stale 'running' Gemini jobs in isolated transactions (no nested write locks).
         for jid in stale_ids:
             with self._connect() as conn:
-                crossed = self._has_crossed_gemini_post_boundary(conn, jid)
+                crossed = (
+                    self._has_crossed_gemini_post_boundary(conn, jid)
+                    or self._has_triggered_gemini_fallback(conn, jid)
+                )
             if crossed:
                 self._record_job_failure_with_busy_retry(
                     jid, "OUTCOME_UNKNOWN", unknown=True, retryable=False
@@ -51,7 +54,10 @@ class JobQueueRecoveryMixin:
             else:
                 with self._db_lock, self._connect() as conn:
                     conn.execute("BEGIN IMMEDIATE")
-                    if not self._has_crossed_gemini_post_boundary(conn, jid):
+                    if not (
+                        self._has_crossed_gemini_post_boundary(conn, jid)
+                        or self._has_triggered_gemini_fallback(conn, jid)
+                    ):
                         conn.execute(
                             "UPDATE chatgpt_jobs SET status='queued', phase=NULL, started_at=NULL "
                             "WHERE job_id=? AND status='running'",

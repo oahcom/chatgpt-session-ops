@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import errno
 import http.client
 import json
 import os
@@ -152,10 +153,12 @@ class _InterruptibleHTTPConnection(http.client.HTTPConnection):
         *,
         timeout: float,
         register_socket: Callable[[socket.socket], None],
+        unregister_socket: Callable[[socket.socket | None], None],
         shutdown_event: threading.Event,
     ) -> None:
         super().__init__(host, port, timeout=timeout)
         self._register_socket = register_socket
+        self._unregister_socket = unregister_socket
         self._shutdown_event = shutdown_event
 
     def connect(self) -> None:
@@ -167,6 +170,8 @@ class _InterruptibleHTTPConnection(http.client.HTTPConnection):
             sock.setblocking(False)
             addr = (self.host, self.port, 0, 0) if family == socket.AF_INET6 else (self.host, self.port)
             err = sock.connect_ex(addr)
+            if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EAGAIN):
+                raise OSError(err, os.strerror(err))
             if err != 0:
                 while True:
                     if self._shutdown_event.is_set():
@@ -189,6 +194,7 @@ class _InterruptibleHTTPConnection(http.client.HTTPConnection):
             sock.settimeout(self.timeout)
             self.sock = sock
         except BaseException:
+            self._unregister_socket(sock)
             try:
                 sock.close()
             except OSError:
@@ -312,13 +318,13 @@ class InterruptibleHTTPClient:
                 raise socket.timeout("total response deadline exceeded")
             if sock is not None:
                 try:
-                    sock.settimeout(min(0.5, remaining))
+                    # Set full remaining deadline so Python's SocketIO is never
+                    # poisoned by an intermediate short timeout; SIGTERM wakes
+                    # blocked recv() immediately via close_active_sockets().
+                    sock.settimeout(remaining)
                 except OSError:
                     pass
-            try:
-                chunk = response.read(65536)
-            except socket.timeout:
-                continue
+            chunk = response.read(65536)
             if not chunk:
                 break
             total += len(chunk)
@@ -349,6 +355,7 @@ class InterruptibleHTTPClient:
             node.port,
             timeout=timeout_sec,
             register_socket=self._register_socket,
+            unregister_socket=self._unregister_socket,
             shutdown_event=self._shutdown_event,
         )
         sock: socket.socket | None = None
@@ -434,6 +441,7 @@ class InterruptibleHTTPClient:
             node.port,
             timeout=connect_timeout_sec,
             register_socket=self._register_socket,
+            unregister_socket=self._unregister_socket,
             shutdown_event=self._shutdown_event,
         )
         sock: socket.socket | None = None

@@ -46,6 +46,15 @@ class GeminiExecutionMixin:
         ).fetchone()
         return row is not None
 
+    def _has_triggered_gemini_fallback(self, conn, job_id: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM channel_dispatch_receipts "
+            "WHERE job_id=? AND state='FALLBACK_TRIGGERED' "
+            "LIMIT 1",
+            (job_id,),
+        ).fetchone()
+        return row is not None
+
     def _insert_channel_receipt(
         self,
         *,
@@ -299,10 +308,13 @@ class GeminiExecutionMixin:
             self._parse_job_channel_args(row)
         )
         with self._db_lock, self._connect() as conn:
-            if self._has_crossed_gemini_post_boundary(conn, job_id):
+            if (
+                self._has_crossed_gemini_post_boundary(conn, job_id)
+                or self._has_triggered_gemini_fallback(conn, job_id)
+            ):
                 raise SessionOpsError(
                     "OUTCOME_UNKNOWN",
-                    "Gemini job already crossed POST_STARTED boundary; refusing duplicate POST",
+                    "Gemini job already crossed POST_STARTED/FALLBACK boundary; refusing duplicate POST",
                 )
 
         def _can_fallback_to_chatgpt() -> bool:
