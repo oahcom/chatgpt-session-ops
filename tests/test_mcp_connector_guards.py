@@ -308,14 +308,19 @@ class TestMainAuthMissingExitCode(GuardAssertions, TmpAccountDirs):
 
 
 class TestRefactorBoundaryEquivalence(unittest.TestCase):
-    def test_inspect_status_zero_continues_while_exception_returns_early(self):
+    def test_inspect_status_zero_and_exception_both_return_early(self):
         seen = []
         with mock.patch.object(mcp_connector, "assert_safe_url"), \
              mock.patch.object(mcp_connector, "_request",
                                side_effect=lambda u, *a, **k: (seen.append(u) or (0, {}, "<err>"))):
             r0 = mcp_connector.inspect("https://example.com/mcp")
-        self.assertEqual((r0.error, len(seen)), ("MCP_UNREACHABLE", 2))
-        self.assertIn("https://example.com/.well-known/oauth-authorization-server", seen[1])
+        self.assertEqual(
+            (r0.error, r0.reachable, r0.status, seen),
+            ("MCP_UNREACHABLE", False, 0, ["https://example.com/mcp"]),
+        )
+        self.assertEqual(
+            r0.notes, ["transport failure before any HTTP status"]
+        )
 
         seen.clear()
         with mock.patch.object(mcp_connector, "assert_safe_url"), \

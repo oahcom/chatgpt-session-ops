@@ -208,14 +208,11 @@ def _parse_mcp_body(raw: str) -> dict | None:
 
 _MCP_JSON_HEADERS = {'Content-Type': 'application/json',
                      'Accept': 'application/json, text/event-stream'}
-
-
-def _build_initialize_body() -> bytes:
-    return json.dumps({
-        'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
-        'params': {'protocolVersion': '2024-11-05', 'capabilities': {},
-                   'clientInfo': {'name': 'mcp-connector-cli', 'version': '1.0'}},
-    }).encode()
+_INITIALIZE_BODY = json.dumps({
+    'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+    'params': {'protocolVersion': '2024-11-05', 'capabilities': {},
+               'clientInfo': {'name': 'mcp-connector-cli', 'version': '1.0'}},
+}).encode()
 
 
 @dataclass
@@ -248,7 +245,7 @@ def inspect(url: str) -> InspectResult:
     status, ok = _probe_endpoint(url, res)
     if not ok:
         return res
-    _discover_authorization_server(url, res)
+    res.authorization_server = _discover_authorization_server(url, res)
     _fetch_auth_server_metadata(res)
     _run_anonymous_handshake(url, status, res)
     return res
@@ -257,7 +254,7 @@ def inspect(url: str) -> InspectResult:
 def _probe_endpoint(url: str, res: InspectResult) -> tuple[int, bool]:
     try:
         status, headers, _ = _request(
-            url, 'POST', body=_build_initialize_body(),
+            url, 'POST', body=_INITIALIZE_BODY,
             headers=dict(_MCP_JSON_HEADERS),
         )
         res.status = status
@@ -265,6 +262,7 @@ def _probe_endpoint(url: str, res: InspectResult) -> tuple[int, bool]:
         if status == 0:
             res.error = 'MCP_UNREACHABLE'
             res.notes.append('transport failure before any HTTP status')
+            return 0, False
     except Exception as e:  # noqa: BLE001 - report as unreachable
         res.error = 'MCP_UNREACHABLE'
         res.notes.append(str(e)[:160])
@@ -291,34 +289,25 @@ def _fetch_safe_url(target_url: str, label: str, res: InspectResult) -> tuple[in
         return 0, ''
 
 
-def _load_resource_metadata_server(res: InspectResult) -> None:
-    if not res.resource_metadata:
-        return
-    try:
-        assert_safe_url(res.resource_metadata)
-        st, _, body = _request(res.resource_metadata)
-        if st != 200:
-            return
-        servers = (json.loads(body).get('authorization_servers') or [])
-        if servers:
-            res.authorization_server = servers[0]
-    except Exception as e:  # noqa: BLE001
-        res.notes.append(f'resource metadata: {str(e)[:100]}')
-
-
-def _discover_authorization_server(url: str, res: InspectResult) -> None:
-    _load_resource_metadata_server(res)
-    if res.authorization_server:
-        return
+def _discover_authorization_server(url: str, res: InspectResult) -> str:
+    if res.resource_metadata:
+        try:
+            assert_safe_url(res.resource_metadata)
+            st, _, body = _request(res.resource_metadata)
+            servers = (json.loads(body).get('authorization_servers') or []) if st == 200 else []
+            if servers:
+                return servers[0]
+        except Exception as e:  # noqa: BLE001
+            res.notes.append(f'resource metadata: {str(e)[:100]}')
     p = urlparse(url)
     guess = f'{p.scheme}://{p.netloc}/.well-known/oauth-authorization-server'
     st, body = _fetch_safe_url(guess, 'authorization metadata URL', res)
     if st != 200:
-        return
+        return ''
     try:
-        res.authorization_server = json.loads(body).get('issuer', '')
+        return json.loads(body).get('issuer', '')
     except json.JSONDecodeError:
-        pass
+        return ''
 
 
 def _fetch_auth_server_metadata(res: InspectResult) -> None:
@@ -340,34 +329,34 @@ def _fetch_auth_server_metadata(res: InspectResult) -> None:
 
 
 def _run_anonymous_handshake(url: str, status: int, res: InspectResult) -> None:
-    if not res.auth_required and status == 200:
-        payload = _parse_mcp_body(_request(
-            url, 'POST', body=_build_initialize_body(),
-            headers=dict(_MCP_JSON_HEADERS),
-        )[2])
-        if payload and 'result' in payload:
-            res.initialize = 'PASS'
-            res.server = (payload['result'].get('serverInfo') or {}).get('name', '')
-            st2, _, body2 = _request(
-                url, 'POST',
-                body=json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list',
-                                 'params': {}}).encode(),
-                headers=dict(_MCP_JSON_HEADERS),
-            )
-            tl = _parse_mcp_body(body2)
-            if st2 == 200 and tl and 'result' in tl:
-                res.tools_list = 'PASS'
-                res.tool_count = len(tl['result'].get('tools') or [])
-            else:
-                res.tools_list = 'FAIL'
-        else:
-            res.initialize = 'FAIL'
-        return
     if res.auth_required:
         res.notes.append('protocol handshake skipped: endpoint requires OAuth')
-    elif status != 200:
+        return
+    if status != 200:
         res.notes.append('protocol handshake skipped: endpoint answered %d, '
                          'not an MCP streamable HTTP response' % status)
+        return
+    payload = _parse_mcp_body(_request(
+        url, 'POST', body=_INITIALIZE_BODY,
+        headers=dict(_MCP_JSON_HEADERS),
+    )[2])
+    if not payload or 'result' not in payload:
+        res.initialize = 'FAIL'
+        return
+    res.initialize = 'PASS'
+    res.server = (payload['result'].get('serverInfo') or {}).get('name', '')
+    st2, _, body2 = _request(
+        url, 'POST',
+        body=json.dumps({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list',
+                         'params': {}}).encode(),
+        headers=dict(_MCP_JSON_HEADERS),
+    )
+    tl = _parse_mcp_body(body2)
+    if st2 == 200 and tl and 'result' in tl:
+        res.tools_list = 'PASS'
+        res.tool_count = len(tl['result'].get('tools') or [])
+    else:
+        res.tools_list = 'FAIL'
 
 
 # ---------------------------------------------------------------- accounts
@@ -390,25 +379,21 @@ def discover_accounts() -> list[str]:
     legacy_acct1_token = os.path.join(SKILL_DIR, 'access_token.txt')
     if (os.path.isdir(acct1_dir) and not os.path.islink(acct1_dir)) or os.path.isfile(legacy_acct1_token):
         names.append('acct1')
-    names.extend(_scan_extra_accounts())
-    return sorted(set(names), key=lambda name: int(name[4:]))
-
-
-def _scan_extra_accounts() -> list[str]:
     try:
         with os.scandir(ACCOUNTS_DIR) as entries:
-            return [
+            names.extend(
                 entry.name
                 for entry in entries
                 if (entry.name != 'acct1'
                     and re.fullmatch(r'acct[1-9][0-9]*', entry.name)
                     and entry.is_dir(follow_symlinks=False))
-            ]
+            )
     except FileNotFoundError:
-        return []
+        pass
     except OSError as exc:
         raise CheckError('ACCOUNT_DISCOVERY_FAILED',
                          f'cannot enumerate account directory: {ACCOUNTS_DIR}') from exc
+    return sorted(set(names), key=lambda name: int(name[4:]))
 
 
 def load_token(account: str) -> str:
@@ -477,7 +462,22 @@ def eligibility(account: str, capability: str = 'CUSTOM_MCP_FULL') -> Eligibilit
         out.status = 'ELIGIBILITY_UNKNOWN'
         out.reason = 'no account entry in accounts/check'
         return out
-    _apply_plan_eligibility(out, best[0], best[1], capability)
+    acc, ent = best
+    out.plan = (acc.get('plan_type') or '').lower()
+    out.subscription_plan = ent.get('subscription_plan') or ''
+    out.has_active_subscription = bool(ent.get('has_active_subscription'))
+    if out.plan in FULL_MCP_PLANS:
+        out.eligible = True
+        out.status = 'ELIGIBLE'
+        out.reason = 'plan supports full custom MCP connectors'
+    elif out.plan in LIMITED_MCP_PLANS:
+        out.eligible = capability == 'CUSTOM_MCP_READ_FETCH'
+        out.status = 'LIMITED' if out.eligible else 'PERMISSION_DENIED'
+        out.reason = ('pro grants read/fetch only, not full connector creation'
+                      if not out.eligible else 'pro read/fetch capability')
+    else:
+        out.status = 'PERMISSION_DENIED'
+        out.reason = 'PLAN_NOT_ELIGIBLE'
     return out
 
 
@@ -508,25 +508,6 @@ def _select_best_account_entry(data: dict) -> tuple[dict, dict] | None:
     return best
 
 
-def _apply_plan_eligibility(out: Eligibility, acc: dict, ent: dict, capability: str) -> None:
-    out.plan = (acc.get('plan_type') or '').lower()
-    out.subscription_plan = ent.get('subscription_plan') or ''
-    out.has_active_subscription = bool(ent.get('has_active_subscription'))
-
-    if out.plan in FULL_MCP_PLANS:
-        out.eligible = True
-        out.status = 'ELIGIBLE'
-        out.reason = 'plan supports full custom MCP connectors'
-    elif out.plan in LIMITED_MCP_PLANS:
-        out.eligible = capability == 'CUSTOM_MCP_READ_FETCH'
-        out.status = 'LIMITED' if out.eligible else 'PERMISSION_DENIED'
-        out.reason = ('pro grants read/fetch only, not full connector creation'
-                      if not out.eligible else 'pro read/fetch capability')
-    else:
-        out.status = 'PERMISSION_DENIED'
-        out.reason = 'PLAN_NOT_ELIGIBLE'
-
-
 # ---------------------------------------------------------------- cli
 
 def _print_inspect(r: InspectResult) -> None:
@@ -552,18 +533,6 @@ def _print_inspect(r: InspectResult) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
-    if args.cmd == 'inspect':
-        r = inspect(args.url)
-        if args.json:
-            print(json.dumps(asdict(r), indent=2, ensure_ascii=False))
-        else:
-            _print_inspect(r)
-        return 0 if not r.error else 1
-    return _run_eligibility_cli(args)
-
-
-def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description='MCP connector eligibility and inspection')
     sub = ap.add_subparsers(dest='cmd', required=True)
 
@@ -578,7 +547,16 @@ def _build_parser() -> argparse.ArgumentParser:
     p_el.add_argument('--capability', default='CUSTOM_MCP_FULL',
                       choices=['CUSTOM_MCP_FULL', 'CUSTOM_MCP_READ_FETCH'])
     p_el.add_argument('--json', action='store_true')
-    return ap
+
+    args = ap.parse_args(argv)
+    if args.cmd == 'inspect':
+        r = inspect(args.url)
+        if args.json:
+            print(json.dumps(asdict(r), indent=2, ensure_ascii=False))
+        else:
+            _print_inspect(r)
+        return 0 if not r.error else 1
+    return _run_eligibility_cli(args)
 
 
 def _run_eligibility_cli(args: argparse.Namespace) -> int:
