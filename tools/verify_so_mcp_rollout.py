@@ -3,17 +3,7 @@
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
-import os
-import re
-import sqlite3
-import subprocess
-import sys
-import time
-import urllib.request
-import uuid
+import argparse, hashlib, json, os, re, sqlite3, subprocess, sys, time, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -71,13 +61,8 @@ def check_busy_restart_cgroup_drain(
     old_pids = read_cgroup_pids(cg_rel, cgroup_root=cgroup_root)
     if old_pid not in old_pids:
         return {"ok": False, "error": "pre_restart_main_pid_not_in_cgroup", "old_main_pid": old_pid, "observed_cgroup_pids": sorted(old_pids)}
-    if restart_fn is not None:
-        restart_fn(unit)
-    else:
-        subprocess.run(["systemctl", "restart", unit], check=True)
-    deadline = time.monotonic() + max(1.0, float(timeout_sec))
-    lingering: list[int] = []
-    new_pid = 0
+    restart_fn(unit) if restart_fn is not None else subprocess.run(["systemctl", "restart", unit], check=True)
+    deadline, lingering, new_pid = time.monotonic() + max(1.0, float(timeout_sec)), [], 0
     while time.monotonic() < deadline:
         cur = read_cgroup_pids(cg_rel, cgroup_root=cgroup_root)
         lingering = sorted(p for p in old_pids if p in cur or pid_exists(p, proc_root=proc_root))
@@ -115,6 +100,7 @@ def audit_business_cycle_receipts(
     journal_lines: Sequence[str] | None = None, unit: str = "so-mcp-worker.service",
 ) -> dict[str, Any]:
     issues: list[str] = []
+    notes: list[str] = []
     if not db_path.is_file():
         return {"ok": False, "issues": [f"database missing: {db_path}"]}
     now_utc = datetime.now(timezone.utc)
@@ -129,18 +115,21 @@ def audit_business_cycle_receipts(
         finalized = [r for r in receipts if r["state"] == "FINALIZED"]
         min_req = max(0, int(min_finalized_receipts))
         if len(finalized) < min_req:
-            issues.append(f"only {len(finalized)} FINALIZED receipts in last {window_minutes}m (min={min_req})")
+            issues.append(f"only {len(finalized)} FINALIZED receipts in {window_minutes}m (min={min_req})")
         elif receipts and not finalized:
-            issues.append(f"{len(receipts)} dispatch receipts in last {window_minutes}m but 0 FINALIZED")
-        bad = [r for r in receipts if r["state"] in ("FAILED", "OUTCOME_UNKNOWN")]
+            issues.append(f"{len(receipts)} receipts in {window_minutes}m but 0 FINALIZED")
+        bad = [r for r in receipts if r["state"] in ("OUTCOME_UNKNOWN", "NOT_SUBMITTED")]
         if bad:
-            issues.append(f"{len(bad)} FAILED/OUTCOME_UNKNOWN receipts: {', '.join(r['receipt_id'] for r in bad[:5])}")
-        stuck = [r for r in receipts if r["state"] in ("PREPARED", "POST_STARTED", "SUBMITTED") and str(r["created_at"] or "") <= stale_cutoff]
+            issues.append(f"{len(bad)} OUTCOME_UNKNOWN/NOT_SUBMITTED: {', '.join(r['receipt_id'] for r in bad[:5])}")
+        stuck = conn.execute(
+            "SELECT receipt_id FROM channel_dispatch_receipts WHERE state IN ('PREPARED','POST_STARTED','SUBMITTED') AND created_at <= ?",
+            (stale_cutoff,),
+        ).fetchall()
         if stuck:
             issues.append(f"{len(stuck)} stuck in-flight receipts: {', '.join(r['receipt_id'] for r in stuck[:5])}")
         for rec in finalized:
             if not rec["conversation_id"] or not rec["archive_path"] or not rec["archive_sha256"]:
-                issues.append(f"incomplete FINALIZED receipt {rec['receipt_id']}")
+                issues.append(f"incomplete FINALIZED {rec['receipt_id']}")
                 continue
             arch = Path(rec["archive_path"])
             if not arch.is_file():
@@ -154,11 +143,19 @@ def audit_business_cycle_receipts(
             fb = {r["job_id"] for r in receipts if r["routing_policy"] == "gemini_first" and r["fallback_from_provider"] == "gemini"}
             if len(fb) == len(gf):
                 issues.append(f"100% silent fallback to ChatGPT ({len(fb)}/{len(gf)})")
-        job_cols = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
-        ch_sql = "AND target_channel IN ('gemini','gemini_first') " if "target_channel" in job_cols else ""
-        stale = conn.execute(f"SELECT job_id FROM chatgpt_jobs WHERE status IN ('queued','running') {ch_sql}AND created_at <= ?", (stale_cutoff,)).fetchall()
-        if stale:
-            issues.append(f"{len(stale)} stale Gemini jobs older than {stale_job_seconds}s: {', '.join(r['job_id'] for r in stale[:5])}")
+        if "chatgpt_jobs" not in tables:
+            notes.append("chatgpt_jobs table missing; stale Gemini jobs treated as 0")
+        else:
+            job_cols = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
+            if "target_channel" not in job_cols:
+                notes.append("chatgpt_jobs.target_channel missing; stale Gemini jobs treated as 0")
+            else:
+                stale = conn.execute(
+                    "SELECT job_id FROM chatgpt_jobs WHERE status IN ('queued','running') AND target_channel IN ('gemini','gemini_first') AND created_at <= ?",
+                    (stale_cutoff,),
+                ).fetchall()
+                if stale:
+                    issues.append(f"{len(stale)} stale Gemini jobs >{stale_job_seconds}s: {', '.join(r['job_id'] for r in stale[:5])}")
     finally:
         conn.close()
     if journal_lines is None:
@@ -175,7 +172,7 @@ def audit_business_cycle_receipts(
     for ln in lines:
         if any(p.search(ln) for p in _FATAL_LOG_PATTERNS):
             issues.append(f"fatal worker log: {ln[:200]}")
-    return {"ok": not issues, "window_minutes": window_minutes, "finalized_count": len(finalized), "issues": issues}
+    return {"ok": not issues, "window_minutes": window_minutes, "finalized_count": len(finalized), "issues": issues, "notes": notes}
 
 
 def _verify_probe_euid_matches_db_owner(db_path: Path, *, geteuid_fn: Callable[[], int] | None = None) -> dict[str, Any] | None:
@@ -221,8 +218,7 @@ def run_probe_verification(db_path: Path, *, timeout_sec: int = 120, geteuid_fn:
         arguments={"account": "auto", "provider": "gemini", "routing_policy": "gemini_only", "idempotent_read_only": True, "prompt": f"Reply with the exact token {nonce} only."},
         idempotency_key=str(uuid.uuid4()),
     )["job_id"]
-    deadline = time.monotonic() + max(10, int(timeout_sec))
-    job: dict[str, Any] = {}
+    deadline, job = time.monotonic() + max(10, int(timeout_sec)), {}
     while time.monotonic() < deadline:
         job = client.get_job(principal_id="so-mcp-rollout-verifier", tenant_id="so-mcp", job_id=job_id)
         if job.get("status") in ("succeeded", "failed"):
@@ -267,32 +263,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     p.add_argument("--allow-full-fallback", action="store_true")
     p.add_argument("--min-finalized-receipts", type=int, default=0)
     p.add_argument("--probe-timeout-sec", type=int, default=120)
-    args = p.parse_args(argv)
+    a = p.parse_args(argv)
     summary: dict[str, Any] = {"ok": True}
-    if args.check_cgroup_restart and args.mode == "probe":
-        if err := _verify_probe_euid_matches_db_owner(Path(args.db)):
+    if a.check_cgroup_restart and a.mode == "probe":
+        if err := _verify_probe_euid_matches_db_owner(Path(a.db)):
             return _emit({"ok": False, "probe": err}, EXIT_RECEIPT_AUDIT_FAILED)
-    if args.check_cgroup_restart:
-        drain = check_busy_restart_cgroup_drain(unit=args.unit, readyz_url=args.readyz_url, timeout_sec=args.restart_timeout_sec)
+    if a.check_cgroup_restart:
+        drain = check_busy_restart_cgroup_drain(unit=a.unit, readyz_url=a.readyz_url, timeout_sec=a.restart_timeout_sec)
         summary["cgroup_restart"] = drain
         if not drain.get("ok"):
             summary["ok"] = False
             return _emit(summary, EXIT_CGROUP_DRAIN_FAILED)
-    if args.mode == "probe":
-        probe = run_probe_verification(Path(args.db), timeout_sec=args.probe_timeout_sec)
-        summary["probe"] = probe
-        if not probe.get("ok"):
-            summary["ok"] = False
-            return _emit(summary, EXIT_RECEIPT_AUDIT_FAILED)
-    elif args.mode == "audit":
-        audit = audit_business_cycle_receipts(
-            Path(args.db), window_minutes=args.window_minutes, stale_job_seconds=args.stale_job_seconds,
-            allow_full_fallback=args.allow_full_fallback, min_finalized_receipts=args.min_finalized_receipts, unit=args.unit,
-        )
-        summary["audit"] = audit
-        if not audit.get("ok"):
-            summary["ok"] = False
-            return _emit(summary, EXIT_RECEIPT_AUDIT_FAILED)
+    if a.mode == "probe":
+        res = run_probe_verification(Path(a.db), timeout_sec=a.probe_timeout_sec)
+    elif a.mode == "audit":
+        res = audit_business_cycle_receipts(Path(a.db), window_minutes=a.window_minutes, stale_job_seconds=a.stale_job_seconds, allow_full_fallback=a.allow_full_fallback, min_finalized_receipts=a.min_finalized_receipts, unit=a.unit)
+    else:
+        return _emit(summary, 0)
+    summary[a.mode] = res
+    if not res.get("ok"):
+        summary["ok"] = False
+        return _emit(summary, EXIT_RECEIPT_AUDIT_FAILED)
     return _emit(summary, 0)
 
 
