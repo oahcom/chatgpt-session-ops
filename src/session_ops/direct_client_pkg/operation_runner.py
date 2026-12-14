@@ -179,7 +179,11 @@ class OperationRunnerMixin:
         prompt_path,
     ):
         # Re-check at execution: health can change after enqueue preflight.
-        active = self._validate_create_account(requested)
+        self._defer_submit_cooldown_in_validate = True
+        try:
+            active = self._validate_create_account(requested)
+        finally:
+            self._defer_submit_cooldown_in_validate = False
         acct_lock = self._get_account_submit_lock(requested if requested != "auto" else "create_rotation")
         job_id = row["job_id"]
         create_result = {}
@@ -200,10 +204,13 @@ class OperationRunnerMixin:
                             "tenant_id": tenant_id,
                             "principal_id": principal_id,
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=active, attempt_id=row["active_attempt_id"]
+                                job_id, account, message_id, allowed_accounts=self._admissible_accounts(active), attempt_id=row["active_attempt_id"]
                             ),
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
+                            ),
+                            "on_rate_limited": lambda account, seconds: self._cooldown_bound_account_after_429(
+                                account, cooldown_seconds=seconds, scope="submit"
                             ),
                             "return_after_submitted": True,
                             "defer_sse_drain": True,
@@ -223,10 +230,9 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            non_cooled = [
-                                acct for acct in active
-                                if self._get_harvest_cooldown_until(acct) <= now_epoch
-                            ]
+                            ok = self._admissible_accounts(active)
+                            if not ok: raise SessionOpsError("RESOURCE_EXHAUSTED", "no active logged-in accounts")
+                            non_cooled = [a for a in ok if self._get_submit_cooldown_until(a) <= now_epoch]
                             if not non_cooled:
                                 if getattr(self, "_db_lock", None) is not None:
                                     raise SessionOpsError(
@@ -235,17 +241,19 @@ class OperationRunnerMixin:
                                         retryable=True,
                                     )
                             else:
-                                base_pool = non_cooled
+                                base_pool = [a for a in non_cooled if self._get_harvest_cooldown_until(a) <= now_epoch] or non_cooled
+                        elif requested != "auto" and not self._admissible_accounts((requested,)): raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested} is unavailable")
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
-                            and self._get_harvest_cooldown_until(requested) > now_epoch
+                            and self._get_submit_cooldown_until(requested) > now_epoch
                         ):
                             self._wait_for_account_cooldown_or_raise(
                                 requested,
                                 error_detail="requested account is rate limited and cooling down",
                                 include_rotation=False,
                                 allow_wait=True,
+                                cooldown_scope="submit",
                             )
                         candidate_pool = base_pool
                         if requested == "auto" and base_pool and retry_number:
@@ -741,6 +749,8 @@ class OperationRunnerMixin:
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted(*, allow_wait: bool = False) -> None:
+            if not self._admissible_accounts((account,)):
+                raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
             self._wait_for_account_cooldown_or_raise(
                 account,
                 error_detail=(
@@ -749,12 +759,14 @@ class OperationRunnerMixin:
                 ),
                 include_rotation=True,
                 allow_wait=allow_wait,
+                cooldown_scope="submit",
             )
 
         def _raise_known_429_cooldown(cause: Exception | None = None) -> None:
             cooldown_persisted = self._cooldown_bound_account_after_429(
                 account,
                 cooldown_seconds=getattr(api, "last_failure_retry_after", None),
+                scope="submit",
             )
             detail = (
                 "upstream rejected send with HTTP 429; account cooldown recorded"
@@ -950,10 +962,10 @@ class OperationRunnerMixin:
         return get_send_cooldown_max_wait_seconds(self)
 
     def _resolve_deferrable_account_cooldown_until(
-        self, account: str, *, include_rotation: bool = True
+        self, account: str, *, include_rotation: bool = True, cooldown_scope: str = "harvest"
     ) -> tuple[bool, float | None]:
         return resolve_deferrable_account_cooldown_until(
-            self, account, include_rotation=include_rotation
+            self, account, include_rotation=include_rotation, cooldown_scope=cooldown_scope
         )
 
     def _wait_for_account_cooldown_or_raise(
@@ -963,6 +975,7 @@ class OperationRunnerMixin:
         error_detail: str,
         include_rotation: bool = True,
         allow_wait: bool = True,
+        cooldown_scope: str = "harvest",
     ) -> None:
         wait_for_account_cooldown_or_raise(
             self,
@@ -970,4 +983,5 @@ class OperationRunnerMixin:
             error_detail=error_detail,
             include_rotation=include_rotation,
             allow_wait=allow_wait,
+            cooldown_scope=cooldown_scope,
         )

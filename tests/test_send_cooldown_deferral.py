@@ -49,6 +49,7 @@ class TestSendCooldownDeferral(ClientTestCase):
         self.client._executor = SimpleNamespace(submit=lambda *a, **kw: None, shutdown=lambda **kw: None)
         self.client._store_owner(CONV_ID, "t1", "p1", "acct1")
         self.client._active_accounts = lambda: ("acct1",)
+        self.client._ensure_harvest_rate_limit_state()
 
     def _record_sleep(self, seconds: float) -> None:
         self.slept.append(seconds)
@@ -66,12 +67,11 @@ class TestSendCooldownDeferral(ClientTestCase):
     def test_short_harvest_cooldown_defers_and_admits_session_send(self):
         """(a) Account in short harvest cooldown -> deferred via sleep_fn & admitted after expiry."""
         cooldown_until = time.time() + 12.0
-        self.client._harvest_account_cooldowns["acct1"] = cooldown_until
 
         def sleep_and_expire(seconds: float) -> None:
             self.slept.append(seconds)
             # Simulate wall-clock passing past cooldown_until
-            self.client._harvest_account_cooldowns["acct1"] = 0.0
+            self.client._submit_account_cooldowns["acct1"] = 0.0
 
         self.client._sleep_fn = sleep_and_expire
 
@@ -93,6 +93,7 @@ class TestSendCooldownDeferral(ClientTestCase):
 
         self.client._cli = FakeCli
         job_id = self._enqueue_send("defer-short-harvest")
+        self.client._submit_account_cooldowns["acct1"] = cooldown_until
         self.client._execute_job(job_id)
 
         self.assertEqual(len(self.slept), 1)
@@ -151,7 +152,6 @@ class TestSendCooldownDeferral(ClientTestCase):
     def test_cooldown_exceeding_cap_fails_closed_with_resource_exhausted(self):
         """(b) Cooldown exceeding max wait cap -> fails closed cleanly with RESOURCE_EXHAUSTED."""
         self.client._send_cooldown_max_wait_seconds = 30.0
-        self.client._harvest_account_cooldowns["acct1"] = time.time() + 60.0
 
         class FakeCli(_FakeCliBase):
             ChatGPTAPI = Mock()
@@ -159,6 +159,7 @@ class TestSendCooldownDeferral(ClientTestCase):
 
         self.client._cli = FakeCli
         job_id = self._enqueue_send("exceed-cap-fail-closed")
+        self.client._submit_account_cooldowns["acct1"] = time.time() + 60.0
         self.client._execute_job(job_id)
 
         self.assertEqual(self.slept, [])
@@ -211,11 +212,10 @@ class TestSendCooldownDeferral(ClientTestCase):
 
     def test_post_deferral_uncertain_send_preserves_outcome_unknown_no_replay(self):
         """(c) Existing no-replay / OUTCOME_UNKNOWN invariants remain intact after cooldown deferral."""
-        self.client._harvest_account_cooldowns["acct1"] = time.time() + 5.0
 
         def sleep_and_expire(seconds: float) -> None:
             self.slept.append(seconds)
-            self.client._harvest_account_cooldowns["acct1"] = 0.0
+            self.client._submit_account_cooldowns["acct1"] = 0.0
 
         self.client._sleep_fn = sleep_and_expire
 
@@ -236,6 +236,7 @@ class TestSendCooldownDeferral(ClientTestCase):
 
         self.client._cli = FakeCli
         job_id = self._enqueue_send("defer-then-unknown")
+        self.client._submit_account_cooldowns["acct1"] = time.time() + 5.0
         self.client._execute_job(job_id)
 
         self.assertEqual(len(self.slept), 1)
@@ -248,11 +249,10 @@ class TestSendCooldownDeferral(ClientTestCase):
 
     def test_pinned_session_create_defers_short_cooldown_without_replay(self):
         """Pinned session.create defers short harvest cooldown before calling create_chat_rotating."""
-        self.client._harvest_account_cooldowns["acct1"] = time.time() + 8.0
 
         def sleep_and_expire(seconds: float) -> None:
             self.slept.append(seconds)
-            self.client._harvest_account_cooldowns["acct1"] = 0.0
+            self.client._submit_account_cooldowns["acct1"] = 0.0
 
         self.client._sleep_fn = sleep_and_expire
         create_calls = []
@@ -276,6 +276,7 @@ class TestSendCooldownDeferral(ClientTestCase):
             arguments={"account": "acct1", "prompt": "hi"},
             idempotency_key="pinned-create-defer",
         )
+        self.client._submit_account_cooldowns["acct1"] = time.time() + 8.0
         self.client._execute_job(queued["job_id"])
 
         self.assertEqual(len(self.slept), 1)
@@ -288,11 +289,10 @@ class TestSendCooldownDeferral(ClientTestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", None)
             self.assertEqual(self.client._get_send_cooldown_max_wait_seconds(), 105.0)
-            self.client._harvest_account_cooldowns["acct1"] = time.time() + 90.0
 
             def sleep_and_expire(seconds: float) -> None:
                 self.slept.append(seconds)
-                self.client._harvest_account_cooldowns["acct1"] = 0.0
+                self.client._submit_account_cooldowns["acct1"] = 0.0
 
             self.client._sleep_fn = sleep_and_expire
             api = SimpleNamespace(
@@ -313,6 +313,7 @@ class TestSendCooldownDeferral(ClientTestCase):
 
             self.client._cli = FakeCli
             job_id = self._enqueue_send("default-cap-defer-90s")
+            self.client._submit_account_cooldowns["acct1"] = time.time() + 90.0
             self.client._execute_job(job_id)
 
         self.assertEqual(len(self.slept), 1)
@@ -328,7 +329,6 @@ class TestSendCooldownDeferral(ClientTestCase):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("SO_MCP_SEND_COOLDOWN_MAX_WAIT_SEC", None)
             self.assertEqual(self.client._get_send_cooldown_max_wait_seconds(), 105.0)
-            self.client._harvest_account_cooldowns["acct1"] = time.time() + 120.0
 
             class FakeCli(_FakeCliBase):
                 ChatGPTAPI = Mock()
@@ -336,6 +336,7 @@ class TestSendCooldownDeferral(ClientTestCase):
 
             self.client._cli = FakeCli
             job_id = self._enqueue_send("default-cap-fail-closed-120s")
+            self.client._submit_account_cooldowns["acct1"] = time.time() + 120.0
             self.client._execute_job(job_id)
 
         self.assertEqual(self.slept, [])

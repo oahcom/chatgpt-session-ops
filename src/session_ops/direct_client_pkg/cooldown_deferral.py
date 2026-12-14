@@ -28,7 +28,7 @@ def get_send_cooldown_max_wait_seconds(client) -> float:
 
 
 def resolve_deferrable_account_cooldown_until(
-    client, account: str, *, include_rotation: bool = True
+    client, account: str, *, include_rotation: bool = True, cooldown_scope: str = "harvest"
 ) -> tuple[bool, float | None]:
     """Inspect whether an account is currently blocked by cooldown.
 
@@ -69,10 +69,11 @@ def resolve_deferrable_account_cooldown_until(
             deferrable_until = max(deferrable_until, rot_until)
 
     if getattr(client, "_db_lock", None) is not None:
-        harvest_until = float(client._get_harvest_cooldown_until(account) or 0.0)
-        if harvest_until > now:
+        getter = client._get_submit_cooldown_until if cooldown_scope == "submit" else client._get_harvest_cooldown_until
+        scoped_until = float(getter(account) or 0.0)
+        if scoped_until > now:
             blocked = True
-            deferrable_until = max(deferrable_until, harvest_until)
+            deferrable_until = max(deferrable_until, scoped_until)
 
     if not blocked:
         return False, None
@@ -86,6 +87,7 @@ def wait_for_account_cooldown_or_raise(
     error_detail: str,
     include_rotation: bool = True,
     allow_wait: bool = True,
+    cooldown_scope: str = "harvest",
 ) -> None:
     """Defer pre-POST admission until a bounded cooldown expires, else fail closed."""
     max_wait = client._get_send_cooldown_max_wait_seconds()
@@ -93,7 +95,7 @@ def wait_for_account_cooldown_or_raise(
     max_deferrals = DEFAULT_SEND_COOLDOWN_MAX_DEFERRALS
     for deferral_idx in range(max_deferrals + 1):
         blocked, cooldown_until = client._resolve_deferrable_account_cooldown_until(
-            account, include_rotation=include_rotation
+            account, include_rotation=include_rotation, cooldown_scope=cooldown_scope
         )
         if not blocked:
             return
