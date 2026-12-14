@@ -139,7 +139,7 @@ def check_busy_restart_cgroup_drain(
         if not lingering and new_main_pid > 0 and new_main_pid != old_main_pid:
             try:
                 ready = readyz_fn(readyz_url)
-                worker_info = ready.get("worker") or {}
+                worker_info = (ready.get("events") or {}).get("worker") or ready.get("worker") or {}
                 if (
                     ready.get("status") == "ready"
                     and worker_info.get("present") is True

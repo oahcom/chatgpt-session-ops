@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import asyncio
+import json
 import os
 import sqlite3
 import tempfile
@@ -10,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from src.session_ops.deployment_asgi import DeploymentASGI
 from tools.verify_so_mcp_rollout import (
     EXIT_RECEIPT_AUDIT_FAILED,
     audit_business_cycle_receipts,
@@ -17,6 +20,21 @@ from tools.verify_so_mcp_rollout import (
     main as rollout_main,
     run_probe_verification,
 )
+
+
+def _asgi_readyz(worker: dict[str, object]) -> dict[str, object]:
+    app = DeploymentASGI(
+        lambda *_a: None,
+        issuer="https://i.test",
+        audience="https://m.test/mcp",
+        readiness_snapshot=lambda: {"role": "gateway", "store": {"outbox": {}}, "worker": worker},
+    )
+    body: list[bytes] = []
+    async def _send(msg: dict[str, object]) -> None:
+        if msg.get("type") == "http.response.body":
+            body.append(msg.get("body", b""))  # type: ignore[arg-type]
+    asyncio.run(app({"type": "http", "method": "GET", "path": "/readyz"}, lambda: None, _send))
+    return json.loads(b"".join(body).decode("utf-8"))
 
 
 class RolloutVerifierTestCase(unittest.TestCase):
@@ -50,16 +68,38 @@ class RolloutVerifierTestCase(unittest.TestCase):
                 (proc_root / "1002").rmdir()
                 state["pid"] = 2001
 
+            ready_payload = _asgi_readyz({"present": True, "stale": False, "pid": 2001})
+            self.assertNotIn("worker", ready_payload)
+            self.assertEqual(ready_payload["events"]["worker"]["pid"], 2001)  # type: ignore[index]
             res = check_busy_restart_cgroup_drain(
                 cgroup_root=str(cg_root),
                 proc_root=str(proc_root),
                 systemctl_show_fn=lambda _u: (state["pid"], "/system.slice/so-mcp-worker.service"),
                 restart_fn=_restart,
-                readyz_fn=lambda _url: {"status": "ready", "worker": {"present": True, "stale": False, "pid": 2001}},
+                readyz_fn=lambda _url: ready_payload,
                 sleep_fn=lambda _s: None,
                 timeout_sec=5.0,
             )
             self.assertTrue(res["ok"], res)
+
+            for bad_worker in (
+                {"present": True, "stale": True, "pid": 2001},
+                {"present": True, "stale": False, "pid": 9999},
+            ):
+                (cg_dir / "cgroup.procs").write_text("1001\n", encoding="utf-8")
+                (proc_root / "1001").mkdir(); (proc_root / "1002").mkdir()
+                state["pid"] = 1001
+                bad = _asgi_readyz(bad_worker)
+                bad_res = check_busy_restart_cgroup_drain(
+                    cgroup_root=str(cg_root),
+                    proc_root=str(proc_root),
+                    systemctl_show_fn=lambda _u: (state["pid"], "/system.slice/so-mcp-worker.service"),
+                    restart_fn=_restart,
+                    readyz_fn=lambda _url, p=bad: p,
+                    sleep_fn=lambda _s: None,
+                    timeout_sec=1.0,
+                )
+                self.assertFalse(bad_res["ok"], bad_worker)
 
     def test_audit_business_cycle_receipts_and_fatal_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
