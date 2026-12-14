@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from .common import *  # noqa: F401,F403
+
+CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS = 0.5
+CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS = 1.0
 
 
 class LifecycleRuntimeMixin:
@@ -467,6 +472,88 @@ class LifecycleRuntimeMixin:
         except BaseException:
             conn.close()
             raise
+
+    @contextmanager
+    def _connect_readonly(
+        self,
+        *,
+        timeout_seconds: float = CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS,
+    ):
+        if isinstance(timeout_seconds, bool) or not isinstance(
+            timeout_seconds, (int, float)
+        ):
+            raise ValueError("timeout_seconds must be a finite number in (0, 1.0]")
+        timeout = float(timeout_seconds)
+        if (
+            not math.isfinite(timeout)
+            or timeout <= 0.0
+            or timeout > CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS
+        ):
+            raise ValueError("timeout_seconds must be a finite number in (0, 1.0]")
+        busy_timeout_ms = max(1, int(round(timeout * 1000)))
+        db_path = Path(os.path.abspath(os.fspath(self.database_path)))
+        database_uri = db_path.as_uri() + "?mode=ro"
+        # Read-only probes must never create directories/files, tighten permissions,
+        # or hold a 10s write-path busy_timeout on contention.
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        shm_fd: int | None = None
+        try:
+            shm_open_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NOFOLLOW", 0)
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+            )
+            for attempt in range(3):
+                try:
+                    wal_meta = wal_path.lstat()
+                except FileNotFoundError:
+                    break
+                if not stat.S_ISREG(wal_meta.st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL sidecar must be a regular non-symlink file"
+                    )
+                try:
+                    shm_fd = os.open(shm_path, shm_open_flags)
+                except FileNotFoundError as exc:
+                    # SQLite unlinks -shm immediately before -wal on a clean close;
+                    # re-check briefly so a concurrent writer close does not false-fail.
+                    if attempt < 2:
+                        time.sleep(0.005)
+                        continue
+                    try:
+                        wal_path.lstat()
+                    except FileNotFoundError:
+                        break
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                    ) from exc
+                except OSError as exc:
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                    ) from exc
+                if not stat.S_ISREG(os.fstat(shm_fd).st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
+                    )
+                break
+            conn = sqlite3.connect(
+                database_uri,
+                timeout=timeout,
+                uri=True,
+                isolation_level=None,
+            )
+        finally:
+            if shm_fd is not None:
+                os.close(shm_fd)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            conn.close()
 
     def _notify_events_dispatcher(self) -> None:
         events_store = getattr(self, "events_store", None)
