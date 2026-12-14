@@ -37,6 +37,11 @@ class DatabaseSchemaMixin:
                     cooldown_until TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chatgpt_account_harvest_pacing (
+                    account TEXT PRIMARY KEY,
+                    last_get_at REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS chatgpt_conversation_snapshots (
                     conversation_id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,

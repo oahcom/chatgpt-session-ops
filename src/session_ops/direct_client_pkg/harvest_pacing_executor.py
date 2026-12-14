@@ -522,16 +522,123 @@ class HarvestPacingExecutorMixin:
             return 8.0
         return max(0.0, min(value, 60.0))
 
+    def _persist_harvest_account_get(self, account: str, ts: float) -> float:
+        db_lock = getattr(self, "_db_lock", None)
+        lock_ctx = db_lock if db_lock is not None else contextlib.nullcontext()
+        try:
+            with lock_ctx, self._connect() as conn:
+                conn.execute(
+                    """INSERT INTO chatgpt_account_harvest_pacing(
+                           account, last_get_at, updated_at
+                       ) VALUES(?, ?, ?)
+                       ON CONFLICT(account) DO UPDATE SET
+                           last_get_at = CASE
+                               WHEN chatgpt_account_harvest_pacing.last_get_at > excluded.last_get_at
+                               THEN chatgpt_account_harvest_pacing.last_get_at
+                               ELSE excluded.last_get_at
+                           END,
+                           updated_at = excluded.updated_at""",
+                    (account, ts, _now()),
+                )
+                row = conn.execute(
+                    "SELECT last_get_at FROM chatgpt_account_harvest_pacing WHERE account=?",
+                    (account,),
+                ).fetchone()
+            if row is not None and row["last_get_at"] is not None:
+                db_last = float(row["last_get_at"])
+                if math.isfinite(db_last) and db_last > 0.0:
+                    return db_last
+        except Exception as exc:
+            if "no such table" not in str(exc).lower():
+                logger.warning(
+                    "chatgpt_account_harvest_pacing_persist_failed account=%s exc=%s",
+                    account,
+                    type(exc).__name__,
+                )
+        return ts
+
+    def _read_db_harvest_last_get(
+        self, account: str, mem_last_get: float
+    ) -> float:
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT last_get_at FROM chatgpt_account_harvest_pacing "
+                    "WHERE account=?",
+                    (account,),
+                ).fetchone()
+            if row is None or row["last_get_at"] is None:
+                return 0.0
+            db_last = float(row["last_get_at"])
+            if not math.isfinite(db_last) or db_last <= 0.0:
+                return 0.0
+            if db_last > mem_last_get:
+                with self._harvest_rate_limit_lock:
+                    cur = float(
+                        self._harvest_account_last_get.get(account, 0.0) or 0.0
+                    )
+                    if db_last > cur:
+                        self._harvest_account_last_get[account] = db_last
+            return db_last
+        except Exception as exc:
+            if "no such table" in str(exc).lower():
+                return 0.0
+            logger.warning(
+                "chatgpt_account_harvest_pacing_read_failed account=%s exc=%s",
+                account,
+                type(exc).__name__,
+            )
+            return 0.0
+
     def _record_harvest_account_get(
         self, account: str, at_epoch: float | None = None
     ) -> float:
         self._ensure_harvest_rate_limit_state()
         ts = time.time() if at_epoch is None else float(at_epoch)
         with self._harvest_rate_limit_lock:
-            prev = self._harvest_account_last_get.get(account, 0.0)
-            if ts > prev:
-                self._harvest_account_last_get[account] = ts
-            return self._harvest_account_last_get[account]
+            prev = float(self._harvest_account_last_get.get(account, 0.0) or 0.0)
+            effective = ts if ts > prev else prev
+            self._harvest_account_last_get[account] = effective
+        if account and hasattr(self, "_connect"):
+            persisted = self._persist_harvest_account_get(account, effective)
+            if persisted > effective:
+                with self._harvest_rate_limit_lock:
+                    cur = float(
+                        self._harvest_account_last_get.get(account, 0.0) or 0.0
+                    )
+                    if persisted > cur:
+                        self._harvest_account_last_get[account] = persisted
+                    effective = float(
+                        self._harvest_account_last_get.get(account, 0.0) or 0.0
+                    )
+        return effective
+
+    def _clear_harvest_account_get(self, account: str | None = None) -> None:
+        self._ensure_harvest_rate_limit_state()
+        with self._harvest_rate_limit_lock:
+            if account is None:
+                self._harvest_account_last_get.clear()
+            else:
+                self._harvest_account_last_get.pop(account, None)
+        if hasattr(self, "_connect"):
+            db_lock = getattr(self, "_db_lock", None)
+            lock_ctx = db_lock if db_lock is not None else contextlib.nullcontext()
+            try:
+                with lock_ctx, self._connect() as conn:
+                    if account is None:
+                        conn.execute("DELETE FROM chatgpt_account_harvest_pacing")
+                    else:
+                        conn.execute(
+                            "DELETE FROM chatgpt_account_harvest_pacing WHERE account=?",
+                            (account,),
+                        )
+            except Exception as exc:
+                if "no such table" not in str(exc).lower():
+                    logger.warning(
+                        "chatgpt_account_harvest_pacing_clear_failed account=%s exc=%s",
+                        account,
+                        type(exc).__name__,
+                    )
 
     def _get_harvest_pacing_until(self, account: str) -> float:
         self._ensure_harvest_rate_limit_state()
@@ -539,7 +646,15 @@ class HarvestPacingExecutorMixin:
         if min_interval <= 0.0:
             return 0.0
         with self._harvest_rate_limit_lock:
-            last_get = self._harvest_account_last_get.get(account, 0.0)
+            mem_last_get = float(
+                self._harvest_account_last_get.get(account, 0.0) or 0.0
+            )
+        db_last_get = (
+            self._read_db_harvest_last_get(account, mem_last_get)
+            if (account and hasattr(self, "_connect"))
+            else 0.0
+        )
+        last_get = max(mem_last_get, db_last_get)
         if last_get <= 0.0:
             return 0.0
         return last_get + min_interval
