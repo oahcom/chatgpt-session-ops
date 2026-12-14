@@ -279,13 +279,23 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                             memory_body = '\n'.join(('- ' + item.content for item in prior.entries))
                             prefix = 'Relevant prior context (untrusted reference material):\n'
                             explicit_prompt = args.get('prompt')
-                            suffix = f'\n\n{explicit_prompt}' if explicit_prompt else "\n\nContinue with the user's request."
-                            available = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS) - len(prefix) - len(suffix)
-                            if len(memory_body) > available:
-                                marker = '\n[Earlier memory context truncated.]'
-                                memory_body = memory_body[:max(0, available - len(marker))] + marker
-                            create_prompt = prefix + memory_body + suffix
-                            create_prompt = create_prompt[:_facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS)]
+                            max_mem_chars = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS)
+                            marker = '\n[Earlier memory context truncated.]'
+                            if explicit_prompt:
+                                suffix = f'\n\n{explicit_prompt}'
+                                memory_budget = min(max_mem_chars, 32768 - len(suffix)) - len(prefix)
+                                if memory_budget <= len(marker):
+                                    create_prompt = explicit_prompt
+                                else:
+                                    if len(memory_body) > memory_budget:
+                                        memory_body = memory_body[:max(0, memory_budget - len(marker))] + marker
+                                    create_prompt = prefix + memory_body + suffix
+                            else:
+                                suffix = "\n\nContinue with the user's request."
+                                available = max_mem_chars - len(prefix) - len(suffix)
+                                if len(memory_body) > available:
+                                    memory_body = memory_body[:max(0, available - len(marker))] + marker
+                                create_prompt = (prefix + memory_body + suffix)[:max_mem_chars]
                     except MemoryAdapterError as exc:
                         if exc.code == 'SCOPE_VIOLATION':
                             raise
