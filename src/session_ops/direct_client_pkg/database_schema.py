@@ -294,6 +294,10 @@ class DatabaseSchemaMixin:
             # Schema setup is required in every role. Gateway must not run
             # versioned migrations or mutate existing job/receipt state.
             ensure_reconciliation_schema(conn)
+            from .gemini_schema import ensure_channel_dispatch_schema
+            ensure_channel_dispatch_schema(
+                conn, allow_alter=(getattr(self, "execution_mode", "all") != "gateway")
+            )
             if getattr(self, "execution_mode", "all") == "gateway":
                 return
 

@@ -137,6 +137,15 @@ class OperationRunnerMixin:
         tenant_id, principal_id = row["tenant_id"], row["principal_id"]
         requested = row["requested_account"] or "auto"
         prompt_path = row["prompt_path"]
+        _, _, target_channel, _ = self._parse_job_channel_args(row)
+        if target_channel in ("gemini", "gemini_first"):
+            return self._run_gemini_operation(
+                row,
+                tenant_id=tenant_id,
+                principal_id=principal_id,
+                requested=requested,
+                prompt_path=prompt_path,
+            )
         if row["operation"] == "session.create":
             return self._run_session_create(
                 row,

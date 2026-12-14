@@ -19,6 +19,15 @@ class JobExecutionMixin:
                 conn.execute("COMMIT")
                 return None
 
+            if self._has_crossed_gemini_post_boundary(conn, job_id):
+                conn.execute(
+                    "UPDATE chatgpt_jobs SET status='failed',outcome_unknown=1,completed_at=?,error_json=? "
+                    "WHERE job_id=? AND status='queued'",
+                    (_now(), json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), job_id),
+                )
+                conn.execute("COMMIT")
+                return None
+
             if queued["operation"] == "session.send":
                 send_attempt = conn.execute(
                     "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
@@ -242,6 +251,8 @@ class JobExecutionMixin:
                     result = self._run_operation(row)
             else:
                 result = self._run_operation(row)
+            if isinstance(result, dict) and result.get("_requeued_for_shutdown"):
+                return
             if row["operation"] in ("work_item.submit.v1", "session.create") and isinstance(result, dict) and result.get("_reconcile_pending"):
                 # The HTTP-200 checkpoint and pending reconciliation row were
                 # committed in the response-header callback. Release this
@@ -488,12 +499,22 @@ class JobExecutionMixin:
             final_code = code
             final_retryable = bool(retryable)
             if job["operation"] == "session.create":
+                gemini_crossed = self._has_crossed_gemini_post_boundary(conn, job_id)
                 receipt = conn.execute(
                     "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
                     (job_id, expected_attempt),
                 ).fetchone()
                 state = receipt["state"] if receipt else None
-                if state == "PREPARED":
+                if gemini_crossed:
+                    conn.execute(
+                        "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN', updated_at=? "
+                        "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED')",
+                        (_now(), job_id),
+                    )
+                    final_code = "OUTCOME_UNKNOWN"
+                    outcome_unknown = True
+                    final_retryable = False
+                elif state == "PREPARED":
                     conn.execute(
                         "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
                         (job_id, expected_attempt),
@@ -636,8 +657,13 @@ class JobExecutionMixin:
         for attempt in range(len(delays) + 1):
             try:
                 with self._db_lock, self._connect() as conn:
+                    job_cols = {
+                        r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                    }
+                    has_channel = "target_channel" in job_cols
+                    channel_col = ", target_channel" if has_channel else ""
                     rows = conn.execute(
-                        """SELECT job_id, operation, active_attempt_id
+                        f"""SELECT job_id, operation, active_attempt_id, started_at{channel_col}
                            FROM chatgpt_jobs
                            WHERE status='running' AND phase='submitting'
                              AND started_at IS NOT NULL AND started_at <= ?
@@ -655,22 +681,45 @@ class JobExecutionMixin:
                 time.sleep(delays[attempt])
 
         recovered = 0
+        gemini_cfg = getattr(self, "_gemini_config", None)
+        gemini_timeout = (
+            float(gemini_cfg.total_timeout_sec) + 30.0
+            if gemini_cfg is not None
+            else 510.0
+        )
+        now_val = float(now_epoch) if now_epoch is not None else time.time()
+        gemini_cutoff = datetime.fromtimestamp(
+            now_val - gemini_timeout, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         for row in rows or []:
             job_id = row["job_id"]
+            target_channel = (
+                row["target_channel"]
+                if "target_channel" in row.keys()
+                else "chatgpt"
+            )
+            if target_channel in ("gemini", "gemini_first") and row["started_at"] > gemini_cutoff:
+                continue
             with active_lock:
                 if job_id in getattr(self, "_active_job_workers", set()):
                     continue
                 is_session_create = row["operation"] == "session.create"
+                if target_channel in ("gemini", "gemini_first"):
+                    with self._connect() as conn:
+                        crossed = self._has_crossed_gemini_post_boundary(conn, job_id)
+                    is_unknown = crossed or (not is_session_create)
+                    fail_code = "OUTCOME_UNKNOWN" if is_unknown else "DEPENDENCY_UNAVAILABLE"
+                    fail_retryable = not is_unknown
+                else:
+                    is_unknown = not is_session_create
+                    fail_code = "DEPENDENCY_UNAVAILABLE" if is_session_create else "OUTCOME_UNKNOWN"
+                    fail_retryable = is_session_create
                 try:
                     self._record_job_failure_with_busy_retry(
                         job_id,
-                        (
-                            "DEPENDENCY_UNAVAILABLE"
-                            if is_session_create
-                            else "OUTCOME_UNKNOWN"
-                        ),
-                        unknown=not is_session_create,
-                        retryable=is_session_create,
+                        fail_code,
+                        unknown=is_unknown,
+                        retryable=fail_retryable,
                         attempt_id=(
                             row["active_attempt_id"]
                             if is_session_create

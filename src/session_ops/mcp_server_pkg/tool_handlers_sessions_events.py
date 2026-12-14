@@ -217,7 +217,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
     elif name == 'chatgpt.session.create':
-        create_prompt = 'ping'
+        create_prompt = args.get('prompt') or 'ping'
         work_item_id = args.get('work_item_id')
         resolved_repository = args.get('repository')
         if work_item_id is not None:
@@ -292,6 +292,9 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
         create_arguments = {'account': args['account'], 'prompt': create_prompt, 'work_item_id': work_item_id}
         if resolved_repository is not None:
             create_arguments['repository'] = resolved_repository
+        for _opt_key in ('provider', 'routing_policy', 'idempotent_read_only'):
+            if _opt_key in args and args[_opt_key] is not None:
+                create_arguments[_opt_key] = args[_opt_key]
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._run_db(lambda: self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.create', arguments=create_arguments, idempotency_key=args['idempotency_key']), mutation=True), 'session.create')
     elif name == 'chatgpt.session.list':
         data = _facade_attr('_project_sessions', _project_sessions)(self._session_ops().list_sessions(principal_id=principal.principal_id, tenant_id=principal.tenant_id, page_size=args['page_size'], cursor=args.get('cursor')))
@@ -299,6 +302,9 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
         send_arguments = {'account': args['account'], 'prompt': args['prompt']}
         if args.get('conversation_id') is not None:
             send_arguments['conversation_id'] = args['conversation_id']
+        for _opt_key in ('provider', 'routing_policy', 'idempotent_read_only'):
+            if _opt_key in args and args[_opt_key] is not None:
+                send_arguments[_opt_key] = args[_opt_key]
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.send', arguments=send_arguments, idempotency_key=args['idempotency_key']), 'session.send')
     elif name == 'chatgpt.job.get':
         data = _facade_attr('_project_job', _project_job)(self._session_ops().get_job(principal_id=principal.principal_id, tenant_id=principal.tenant_id, job_id=args['job_id']))

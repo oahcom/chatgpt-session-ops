@@ -12,14 +12,54 @@ class JobQueueRecoveryMixin:
             with waiters:
                 waiters.notify_all()
 
+    def _submit_job_to_executor(self, job_id: str, target_channel: str = "chatgpt") -> bool:
+        """Dispatch a job_id to the isolated Gemini or ChatGPT ThreadPoolExecutor."""
+        if target_channel in ("gemini", "gemini_first") and getattr(self, "_gemini_executor", None) is not None:
+            executor = self._gemini_executor
+        else:
+            executor = self._executor
+        if executor is None:
+            return False
+        try:
+            executor.submit(self._execute_job, job_id)
+        except RuntimeError:
+            return False
+        return True
+
     def _recover_queued_jobs(self):
         """Resubmit durable jobs accepted before the previous process stopped."""
         with self._connect() as conn:
+            columns = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
+            has_channel = "target_channel" in columns
+            select_col = ", target_channel" if has_channel else ""
+            # Also recover stale 'running' Gemini jobs left by SIGKILL/OOMKill.
+            if has_channel:
+                stale_running = conn.execute(
+                    "SELECT job_id FROM chatgpt_jobs "
+                    "WHERE status='running' AND target_channel IN ('gemini','gemini_first')"
+                ).fetchall()
+                for stale in stale_running:
+                    jid = stale["job_id"]
+                    if self._has_crossed_gemini_post_boundary(conn, jid):
+                        self._record_job_failure_with_busy_retry(
+                            jid, "OUTCOME_UNKNOWN", unknown=True, retryable=False
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE chatgpt_jobs SET status='queued', phase=NULL, started_at=NULL "
+                            "WHERE job_id=? AND status='running'",
+                            (jid,),
+                        )
+                conn.commit()
+            limit = max(int(getattr(self, "max_workers", 1)), int(getattr(self, "_gemini_max_queue_size", 24))) * 2
             rows = conn.execute(
-                "SELECT job_id FROM chatgpt_jobs WHERE status='queued' ORDER BY created_at, job_id"
+                f"SELECT job_id{select_col} FROM chatgpt_jobs "
+                "WHERE status='queued' ORDER BY created_at, job_id LIMIT ?",
+                (limit,),
             ).fetchall()
         for row in rows:
-            self._executor.submit(self._execute_job, row["job_id"])
+            channel = row["target_channel"] if has_channel else "chatgpt"
+            self._submit_job_to_executor(row["job_id"], channel)
 
     def _recover_finalization_jobs(self):
         """Replay only local finalization for already durable WorkItem evidence."""
@@ -230,6 +270,28 @@ class JobQueueRecoveryMixin:
         if operation not in ("session.create", "session.send"):
             raise SessionOpsError("INVALID_ARGUMENT", "unsupported ChatGPT operation")
         args = dict(arguments or {})
+        from .gemini_config import resolve_routing_policy
+        default_policy = getattr(
+            getattr(self, "_gemini_config", None),
+            "default_routing_policy",
+            "chatgpt_only",
+        )
+        try:
+            routing_policy, target_channel = resolve_routing_policy(
+                provider=args.get("provider"),
+                routing_policy=args.get("routing_policy"),
+                default_routing_policy=default_policy,
+            )
+        except ValueError as exc:
+            raise SessionOpsError("INVALID_ARGUMENT", str(exc)) from exc
+        if "idempotent_read_only" in args and not isinstance(args["idempotent_read_only"], bool):
+            raise SessionOpsError("INVALID_ARGUMENT", "idempotent_read_only must be a boolean")
+        gemini_cfg = getattr(self, "_gemini_config", None)
+        if target_channel == "gemini" and gemini_cfg is not None and not gemini_cfg.enabled:
+            raise SessionOpsError(
+                "DEPENDENCY_UNAVAILABLE",
+                "Gemini channel is disabled (SO_MCP_GEMINI_ENABLED=0)",
+            )
         requested_account = args.get("account", "auto")
         effective_args = dict(args)
         effective_args.setdefault("account", "auto")
@@ -301,7 +363,7 @@ class JobQueueRecoveryMixin:
                 ).fetchone()
             return self._job_payload(existing)
         if operation == "session.create":
-            if not existing_checked:
+            if not existing_checked and target_channel == "chatgpt":
                 self._validate_create_account(requested_account)
         else:
             conversation_id = args.get("conversation_id")
@@ -310,32 +372,65 @@ class JobQueueRecoveryMixin:
             owner = self._owner(conversation_id, tenant_id, principal_id)
             if requested_account != "auto" and requested_account != owner["account"]:
                 raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-            if owner["account"] not in self._active_accounts():
+            if target_channel == "chatgpt" and owner["account"] not in self._active_accounts():
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
-        outstanding = conn.execute(
-            "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
-        ).fetchone()[0]
-        if outstanding >= self.max_queue_size:
-            raise SessionOpsError(
-                "RESOURCE_EXHAUSTED",
-                f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
-            )
-        if operation == "session.create" and prompt is not None:
+        job_cols = {
+            r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+        }
+        has_target_channel = "target_channel" in job_cols
+        if target_channel in ("gemini", "gemini_first") and has_target_channel:
+            gemini_limit = int(getattr(self, "_gemini_max_queue_size", 24))
+            outstanding = conn.execute(
+                "SELECT count(*) FROM chatgpt_jobs "
+                "WHERE status IN ('queued','running') AND target_channel IN ('gemini','gemini_first')"
+            ).fetchone()[0]
+            if outstanding >= gemini_limit:
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    f"Gemini job queue is full ({outstanding}/{gemini_limit}); retry after capacity is available",
+                    retryable=True,
+                )
+        else:
+            if has_target_channel:
+                outstanding = conn.execute(
+                    "SELECT count(*) FROM chatgpt_jobs "
+                    "WHERE status IN ('queued','running') AND target_channel='chatgpt'"
+                ).fetchone()[0]
+            else:
+                outstanding = conn.execute(
+                    "SELECT count(*) FROM chatgpt_jobs WHERE status IN ('queued','running')"
+                ).fetchone()[0]
+            if outstanding >= self.max_queue_size:
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    f"ChatGPT job queue is full ({outstanding}/{self.max_queue_size}); retry after capacity is available",
+                )
+        if operation == "session.create" and prompt is not None and target_channel == "chatgpt":
             prompt = _prepend_turn1_baseline(prompt, repository=args.get("repository"))
         prompt_path = self._write_prompt(prompt) if prompt is not None else None
         if prompt_path:
             created_prompt_paths.append(prompt_path)
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
-        conn.execute(
-            """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
-               conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json)
-               VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
-            (job_id, tenant_id, principal_id, operation, idempotency_key,
-             args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
-             json.dumps(args, ensure_ascii=False, sort_keys=True)),
-        )
+        if has_target_channel:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
+                   conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json,target_channel)
+                   VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
+                (job_id, tenant_id, principal_id, operation, idempotency_key,
+                 args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
+                 json.dumps(args, ensure_ascii=False, sort_keys=True), target_channel),
+            )
+        else:
+            conn.execute(
+                """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
+                   conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json)
+                   VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
+                (job_id, tenant_id, principal_id, operation, idempotency_key,
+                 args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
+                 json.dumps(args, ensure_ascii=False, sort_keys=True)),
+            )
         if operation == "session.create":
             aid = "sca_" + uuid.uuid4().hex
             conn.execute(
@@ -399,7 +494,23 @@ class JobQueueRecoveryMixin:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
-                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+                    from .gemini_config import resolve_routing_policy
+                    _args_copy = dict(arguments or {})
+                    _default_policy = getattr(
+                        getattr(self, "_gemini_config", None),
+                        "default_routing_policy",
+                        "chatgpt_only",
+                    )
+                    try:
+                        _rp, _tc = resolve_routing_policy(
+                            provider=_args_copy.get("provider"),
+                            routing_policy=_args_copy.get("routing_policy"),
+                            default_routing_policy=_default_policy,
+                        )
+                    except ValueError as exc:
+                        raise SessionOpsError("INVALID_ARGUMENT", str(exc)) from exc
+                    if _tc == "chatgpt":
+                        self._validate_create_account(_args_copy.get("account", "auto"))
 
                 # Phase 3: recheck idempotency and insert atomically. A job
                 # inserted by a racing caller is returned through the normal
@@ -427,11 +538,19 @@ class JobQueueRecoveryMixin:
                 Path(path).unlink(missing_ok=True)
             raise
         if result.get("status") == "queued":
-            if self._executor is not None:
-                try:
-                    self._executor.submit(self._execute_job, result["job_id"])
-                except RuntimeError:
-                    pass
+            from .gemini_config import resolve_routing_policy
+            _args_copy = dict(arguments or {})
+            _default_policy = getattr(
+                getattr(self, "_gemini_config", None),
+                "default_routing_policy",
+                "chatgpt_only",
+            )
+            _, _tc = resolve_routing_policy(
+                provider=_args_copy.get("provider"),
+                routing_policy=_args_copy.get("routing_policy"),
+                default_routing_policy=_default_policy,
+            )
+            self._submit_job_to_executor(result["job_id"], _tc)
             self._notify_job_waiters()
         return result
 
@@ -488,9 +607,14 @@ class JobQueueRecoveryMixin:
                 r["acct"] for r in submitting_rows
                 if r["acct"] and r["acct"] != "auto"
             }
+            job_cols = {
+                r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+            }
+            has_channel = "target_channel" in job_cols
+            channel_select = ", j.target_channel" if has_channel else ""
             rows = conn.execute(
-                """
-                SELECT j.job_id, j.requested_account, o.account AS owner_account
+                f"""
+                SELECT j.job_id, j.requested_account, o.account AS owner_account{channel_select}
                 FROM chatgpt_jobs j
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
                 WHERE j.status = 'queued'
@@ -533,7 +657,8 @@ class JobQueueRecoveryMixin:
                 if job_id in self._active_job_workers:
                     continue
 
-            if self._dispatch_queued_work_item_job(job_id):
+            channel = row["target_channel"] if has_channel else "chatgpt"
+            if self._submit_job_to_executor(job_id, channel):
                 dispatched += 1
                 if acct:
                     submitting_accounts.add(acct)

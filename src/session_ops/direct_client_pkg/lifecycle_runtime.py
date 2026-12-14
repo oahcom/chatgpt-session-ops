@@ -30,6 +30,7 @@ class LifecycleRuntimeMixin:
         completion_event_publisher: Any | None = None,
         memory_adapter_command: Any | None = None,
         execution_mode: str = "all",
+        gemini_config: Any | None = None,
     ):
         raw_database_path = os.fspath(database_path)
         if raw_database_path == ":memory:":
@@ -92,7 +93,14 @@ class LifecycleRuntimeMixin:
         self._rotation_lock = _CLI_GLOBAL_STATE_LOCK
         self._lifecycle_lock = threading.Lock()
         self._closed = False
+        self._shutdown_event = threading.Event()
         self._shutdown_timed_out = False
+        self._gemini_config = gemini_config
+        self._gemini_executor = None
+        self._gemini_router = None
+        self._gemini_max_queue_size = (
+            int(gemini_config.max_queue_size) if gemini_config is not None else 24
+        )
         self._locks_guard = threading.Lock()
         self._account_submit_locks: dict[str, threading.Lock] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
@@ -151,6 +159,16 @@ class LifecycleRuntimeMixin:
                     _PROCESS_CLI_OWNER_LOCK,
                 )
                 self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
+                if self._gemini_config is not None and getattr(self._gemini_config, "enabled", False):
+                    from .gemini_router import GeminiRouter
+                    self._gemini_executor = ThreadPoolExecutor(
+                        max_workers=int(self._gemini_config.max_workers),
+                        thread_name_prefix="gemini-session",
+                    )
+                    self._gemini_router = GeminiRouter(
+                        self._gemini_config,
+                        shutdown_event=self._shutdown_event,
+                    )
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
             self._cli = self._load_cli()
@@ -172,6 +190,12 @@ class LifecycleRuntimeMixin:
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             try:
+                gemini_router = getattr(self, "_gemini_router", None)
+                if gemini_router is not None:
+                    gemini_router.stop(wait_timeout=1.0)
+                gemini_executor = getattr(self, "_gemini_executor", None)
+                if gemini_executor is not None:
+                    gemini_executor.shutdown(wait=True, cancel_futures=True)
                 executor = getattr(self, "_executor", None)
                 if executor is not None:
                     executor.shutdown(wait=True, cancel_futures=True)
@@ -205,6 +229,16 @@ class LifecycleRuntimeMixin:
             qsize = max(9, min(512, int(raw_qsize))) if raw_qsize else max(64, workers * 4)
         except ValueError:
             qsize = max(64, workers * 4)
+        resolved_mode = (
+            execution_mode
+            if execution_mode is not None
+            else os.environ.get("SO_MCP_ROLE", "all")
+        )
+        from .gemini_config import load_gemini_config_from_env
+        gemini_cfg = load_gemini_config_from_env(
+            chatgpt_workers=workers,
+            execution_mode=resolved_mode,
+        )
         return cls(
             database_path,
             repository_root=root,
@@ -219,11 +253,8 @@ class LifecycleRuntimeMixin:
             enable_async_harvest=True,
             events_store=events_store,
             memory_adapter_command=memory_adapter_command,
-            execution_mode=(
-                execution_mode
-                if execution_mode is not None
-                else os.environ.get("SO_MCP_ROLE", "all")
-            ),
+            execution_mode=resolved_mode,
+            gemini_config=gemini_cfg,
         )
 
     def start(self) -> None:
@@ -250,6 +281,9 @@ class LifecycleRuntimeMixin:
             if self._closed:
                 return
             self._closed = True
+        self._shutdown_event.set()
+        if getattr(self, "_gemini_router", None) is not None:
+            self._gemini_router.stop(wait_timeout=1.0)
         # Queued jobs remain status='queued' in SQLite and are recovered on
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
@@ -257,6 +291,8 @@ class LifecycleRuntimeMixin:
         self._notify_job_waiters()
         try:
             if wait_timeout is None:
+                if getattr(self, "_gemini_executor", None) is not None:
+                    self._gemini_executor.shutdown(wait=True, cancel_futures=True)
                 if self._executor is not None:
                     self._executor.shutdown(wait=True, cancel_futures=True)
                     harvest_timeout = 5.0
@@ -265,11 +301,13 @@ class LifecycleRuntimeMixin:
             else:
                 bounded_timeout = max(0.0, float(wait_timeout))
                 deadline = time.monotonic() + bounded_timeout
+                threads = []
+                if getattr(self, "_gemini_executor", None) is not None:
+                    self._gemini_executor.shutdown(wait=False, cancel_futures=True)
+                    threads.extend(list(getattr(self._gemini_executor, "_threads", ())))
                 if self._executor is not None:
                     self._executor.shutdown(wait=False, cancel_futures=True)
-                    threads = list(getattr(self._executor, "_threads", ()))
-                else:
-                    threads = []
+                    threads.extend(list(getattr(self._executor, "_threads", ())))
                 for thread in threads:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
