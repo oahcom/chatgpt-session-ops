@@ -412,7 +412,7 @@ class SnapshotSessionReadMixin:
         if status == 429:
             cooldown_seconds = self._retry_after_seconds(api, upstream_error)
             cooldown_persisted = self._cooldown_bound_account_after_429(
-                account, cooldown_seconds=cooldown_seconds
+                account, cooldown_seconds=cooldown_seconds, scope="harvest"
             )
             cached = self._read_cached_snapshot_fallback(
                 conversation_id=conversation_id,
