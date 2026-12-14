@@ -33,14 +33,12 @@ def _validate_table_name(table_name: str) -> str:
 
 
 def utc_now_iso(now: datetime | None = None) -> str:
-    """Return an ISO-8601 UTC timestamp string with second precision."""
     cur = now if now is not None else datetime.now(timezone.utc)
     cur = cur.replace(tzinfo=timezone.utc) if cur.tzinfo is None else cur.astimezone(timezone.utc)
     return cur.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def canonicalize_receipt_prompt_text(text: str) -> str:
-    """Canonicalize prompt text with NFC Unicode, LF newlines, and stripped edges."""
     if not isinstance(text, str):
         raise ValueError("prompt text must be a string")
     return unicodedata.normalize("NFC", text).replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -54,7 +52,6 @@ def _encode_utf8_strict(text: str) -> bytes:
 
 
 def compute_receipt_prompt_sha256(prompt: str) -> str:
-    """Compute a deterministic SHA-256 fingerprint for a canonicalized user prompt."""
     return hashlib.sha256(_encode_utf8_strict(canonicalize_receipt_prompt_text(prompt))).hexdigest()
 
 
@@ -136,7 +133,6 @@ def _is_valid_id(val: Any) -> bool:
 
 @dataclass(frozen=True)
 class ReceiptVerificationResult:
-    """Result of verifying harvested turn fingerprints before durable commit."""
 
     ok: bool
     status: str
@@ -149,7 +145,6 @@ class ReceiptVerificationResult:
 
 
 class TurnReceiptVerifier:
-    """Verifies preceding user prompt SHA-256 binding before issuing durable receipts."""
 
     def __init__(self, table_name: str = DEFAULT_JOBS_TABLE) -> None:
         self.table_name = _validate_table_name(table_name)
@@ -270,7 +265,6 @@ class TurnReceiptVerifier:
         harvested_turns: Sequence[Mapping[str, Any]],
         now: datetime | None = None,
     ) -> ReceiptVerificationResult:
-        """Validate prompt SHA-256 binding and atomically commit succeeded or failed."""
         ts = utc_now_iso(now)
         user_txt, asst_txt, raw_sha, raw_txt = self._extract_latest_turn_pair(harvested_turns)
         obs, surr_err = self._hash_user(user_txt)
