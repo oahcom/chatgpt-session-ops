@@ -98,6 +98,8 @@ class GeminiNodeState:
 
     def record_failure(self, *, now: float, threshold: int, base_cooldown_sec: float) -> None:
         with self.lock:
+            if self.cb_state == "OPEN" and now < self.open_until:
+                return
             was_half_open = self.cb_state == "HALF_OPEN"
             self.half_open_in_flight = False
             self.consecutive_failures += 1
@@ -189,10 +191,7 @@ class GeminiRouter:
                 node.host_constrained = constrained
                 if ok and not constrained:
                     node.healthy = True
-                    if node.cb_state == "CLOSED":
-                        node.consecutive_failures = 0
-                        node.cooldown_multiplier = 1
-                    elif node.cb_state == "OPEN" and now >= node.open_until:
+                    if node.cb_state == "OPEN" and now >= node.open_until:
                         node.cb_state = "HALF_OPEN"
                         node.half_open_in_flight = False
                 elif not ok:
@@ -343,13 +342,15 @@ class GeminiRouter:
                 continue
 
             attempt_seq += 1
-            receipt_id = (
-                on_attempt_prepared(node.config.url, attempt_seq)
-                if on_attempt_prepared is not None
-                else None
-            )
+            receipt_id: str | None = None
+            probe_settled = False
             t0 = time.monotonic()
             try:
+                receipt_id = (
+                    on_attempt_prepared(node.config.url, attempt_seq)
+                    if on_attempt_prepared is not None
+                    else None
+                )
                 result = self.transport.send_prompt(
                     node.config,
                     prompt=prompt,
@@ -363,12 +364,11 @@ class GeminiRouter:
                     ),
                 )
                 node.record_success(result.latency_ms)
+                probe_settled = True
                 return result, node.config.url, receipt_id
             except GeminiBridgeError as exc:
                 latency_ms = int((time.monotonic() - t0) * 1000)
                 if exc.interrupted and exc.pre_submit:
-                    if is_probe:
-                        node.release_half_open_without_result()
                     if on_attempt_pre_submit_error is not None and receipt_id is not None:
                         on_attempt_pre_submit_error(receipt_id, exc, latency_ms)
                     raise
@@ -378,6 +378,7 @@ class GeminiRouter:
                         threshold=self.config.cb_failure_threshold,
                         base_cooldown_sec=self.config.cb_cooldown_sec,
                     )
+                    probe_settled = True
                     if on_attempt_pre_submit_error is not None and receipt_id is not None:
                         on_attempt_pre_submit_error(receipt_id, exc, latency_ms)
                     excluded_urls.add(node.config.url)
@@ -386,17 +387,17 @@ class GeminiRouter:
                 # pre_submit=False: remote side effect may have occurred. Never failover.
                 # Still record node failure (unless locally interrupted by SIGTERM)
                 # so half-open blackholes re-open the circuit instead of hammering it.
-                if exc.interrupted:
-                    if is_probe:
-                        node.release_half_open_without_result()
-                else:
+                if not exc.interrupted:
                     node.record_failure(
                         now=time.monotonic(),
                         threshold=self.config.cb_failure_threshold,
                         base_cooldown_sec=self.config.cb_cooldown_sec,
                     )
+                    probe_settled = True
                 if on_attempt_outcome_unknown is not None and receipt_id is not None:
                     on_attempt_outcome_unknown(receipt_id, exc, latency_ms)
                 raise
             finally:
+                if is_probe and not probe_settled:
+                    node.release_half_open_without_result()
                 self._release_node_slot(node)

@@ -174,7 +174,12 @@ class _InterruptibleHTTPConnection(http.client.HTTPConnection):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise socket.timeout("TCP connect timeout")
-                    _, writable, _ = select.select([], [sock], [], min(0.25, remaining))
+                    try:
+                        _, writable, _ = select.select([], [sock], [], min(0.25, remaining))
+                    except (OSError, ValueError) as exc:
+                        if self._shutdown_event.is_set():
+                            raise OSError("worker interrupted during TCP connect") from exc
+                        raise OSError(f"TCP connect select failed: {exc}") from exc
                     if writable:
                         so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                         if so_err != 0:

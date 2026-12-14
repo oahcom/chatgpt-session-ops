@@ -40,7 +40,7 @@ class GeminiExecutionMixin:
     def _has_crossed_gemini_post_boundary(self, conn, job_id: str) -> bool:
         row = conn.execute(
             "SELECT 1 FROM channel_dispatch_receipts "
-            "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN') "
+            "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED','FINALIZED','OUTCOME_UNKNOWN') "
             "LIMIT 1",
             (job_id,),
         ).fetchone()
