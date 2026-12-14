@@ -151,8 +151,11 @@ class RolloutVerifierTestCase(unittest.TestCase):
             c.commit()
             uf = lambda: os.lstat(db).st_uid
             def _run(cli: Any) -> dict[str, Any]:
+                cli.stop = mock.Mock()
                 with mock.patch(_FE, return_value=cli):
-                    return probe(db, geteuid_fn=uf)
+                    out = probe(db, geteuid_fn=uf)
+                cli.stop.assert_called_once()
+                return out
             unw = NS(enqueue=mock.Mock(), get_job=mock.Mock())
             res = _run(unw)
             self.assertEqual((res["ok"], res["error"]), (False, "gemini_runtime_not_enabled"))

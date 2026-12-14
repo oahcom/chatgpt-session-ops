@@ -211,38 +211,41 @@ def run_probe_verification(db_path: Path, *, timeout_sec: int = 120, geteuid_fn:
 
     nonce = f"probe-{uuid.uuid4().hex[:12]}"
     client = ChatGPTDirectClient.from_env(str(db_path), execution_mode="gateway")
-    if not _has_gemini_runtime_capability(client):
-        return {"ok": False, "error": "gemini_runtime_not_enabled"}
-    job_id = client.enqueue(
-        principal_id="so-mcp-rollout-verifier", tenant_id="so-mcp", operation="session.create",
-        arguments={"account": "auto", "provider": "gemini", "routing_policy": "gemini_only", "idempotent_read_only": True, "prompt": f"Reply with the exact token {nonce} only."},
-        idempotency_key=str(uuid.uuid4()),
-    )["job_id"]
-    deadline, job = time.monotonic() + max(10, int(timeout_sec)), {}
-    while time.monotonic() < deadline:
-        job = client.get_job(principal_id="so-mcp-rollout-verifier", tenant_id="so-mcp", job_id=job_id)
-        if job.get("status") in ("succeeded", "failed"):
-            break
-        time.sleep(1.0)
-    if job.get("status") != "succeeded":
-        return {"ok": False, "job_id": job_id, "error": f"probe job status={job.get('status')}", "detail": job.get("error")}
-    res = job.get("result") or {}
-    arch = Path(str(res.get("archive_path") or ""))
-    if not arch.is_file():
-        return {"ok": False, "job_id": job_id, "error": f"missing archive_path {arch}"}
-    sha, sz = _sha256_file(arch)
-    if sha != res.get("archive_sha256") or sz <= 0:
-        return {"ok": False, "job_id": job_id, "error": "archive sha256 mismatch or empty"}
-    if nonce not in arch.read_text(encoding="utf-8", errors="replace"):
-        return {"ok": False, "job_id": job_id, "error": f"probe nonce {nonce} missing from reply"}
-    conn = _connect_ro(db_path)
     try:
-        rec = conn.execute("SELECT receipt_id, conversation_id, archive_path, archive_sha256, archive_size FROM channel_dispatch_receipts WHERE job_id=? AND state='FINALIZED' LIMIT 1", (job_id,)).fetchone()
+        if not _has_gemini_runtime_capability(client):
+            return {"ok": False, "error": "gemini_runtime_not_enabled"}
+        job_id = client.enqueue(
+            principal_id="so-mcp-rollout-verifier", tenant_id="so-mcp", operation="session.create",
+            arguments={"account": "auto", "provider": "gemini", "routing_policy": "gemini_only", "idempotent_read_only": True, "prompt": f"Reply with the exact token {nonce} only."},
+            idempotency_key=str(uuid.uuid4()),
+        )["job_id"]
+        deadline, job = time.monotonic() + max(10, int(timeout_sec)), {}
+        while time.monotonic() < deadline:
+            job = client.get_job(principal_id="so-mcp-rollout-verifier", tenant_id="so-mcp", job_id=job_id)
+            if job.get("status") in ("succeeded", "failed"):
+                break
+            time.sleep(1.0)
+        if job.get("status") != "succeeded":
+            return {"ok": False, "job_id": job_id, "error": f"probe job status={job.get('status')}", "detail": job.get("error")}
+        res = job.get("result") or {}
+        arch = Path(str(res.get("archive_path") or ""))
+        if not arch.is_file():
+            return {"ok": False, "job_id": job_id, "error": f"missing archive_path {arch}"}
+        sha, sz = _sha256_file(arch)
+        if sha != res.get("archive_sha256") or sz <= 0:
+            return {"ok": False, "job_id": job_id, "error": "archive sha256 mismatch or empty"}
+        if nonce not in arch.read_text(encoding="utf-8", errors="replace"):
+            return {"ok": False, "job_id": job_id, "error": f"probe nonce {nonce} missing from reply"}
+        conn = _connect_ro(db_path)
+        try:
+            rec = conn.execute("SELECT receipt_id, conversation_id, archive_path, archive_sha256, archive_size FROM channel_dispatch_receipts WHERE job_id=? AND state='FINALIZED' LIMIT 1", (job_id,)).fetchone()
+        finally:
+            conn.close()
+        if rec is None or any(not str(rec[k] or "").strip() for k in ("conversation_id", "archive_path", "archive_sha256")) or rec["archive_sha256"] != sha or int(rec["archive_size"] or 0) != sz:
+            return {"ok": False, "job_id": job_id, "error": "missing or mismatched FINALIZED receipt"}
+        return {"ok": True, "job_id": job_id, "receipt_id": rec["receipt_id"], "node_url": res.get("node_url"), "archive_path": str(arch), "archive_size": sz}
     finally:
-        conn.close()
-    if rec is None or any(not str(rec[k] or "").strip() for k in ("conversation_id", "archive_path", "archive_sha256")) or rec["archive_sha256"] != sha or int(rec["archive_size"] or 0) != sz:
-        return {"ok": False, "job_id": job_id, "error": "missing or mismatched FINALIZED receipt"}
-    return {"ok": True, "job_id": job_id, "receipt_id": rec["receipt_id"], "node_url": res.get("node_url"), "archive_path": str(arch), "archive_size": sz}
+        getattr(client, "stop", lambda: None)()
 
 
 def _emit(summary: dict[str, Any], rc: int) -> int:
