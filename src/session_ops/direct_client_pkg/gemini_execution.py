@@ -50,7 +50,7 @@ class GeminiExecutionMixin:
         self,
         *,
         job_id: str,
-        attempt_seq: int,
+        attempt_seq: int | None = None,
         tenant_id: str,
         principal_id: str,
         operation: str,
@@ -66,6 +66,14 @@ class GeminiExecutionMixin:
         now_ts = _now()
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            next_seq = int(
+                conn.execute(
+                    "SELECT COALESCE(MAX(attempt_seq), 0) + 1 "
+                    "FROM channel_dispatch_receipts WHERE job_id=?",
+                    (job_id,),
+                ).fetchone()[0]
+            )
+            effective_seq = max(next_seq, int(attempt_seq or 1))
             conn.execute(
                 """INSERT INTO channel_dispatch_receipts(
                        receipt_id, job_id, attempt_seq, tenant_id, principal_id,
@@ -76,7 +84,7 @@ class GeminiExecutionMixin:
                 (
                     receipt_id,
                     job_id,
-                    attempt_seq,
+                    effective_seq,
                     tenant_id,
                     principal_id,
                     operation,
@@ -194,7 +202,7 @@ class GeminiExecutionMixin:
         reply_text: str,
     ) -> None:
         now_ts = _now()
-        messages = [
+        new_messages = [
             {
                 "id": f"u_{uuid.uuid4().hex[:16]}",
                 "role": "user",
@@ -208,9 +216,21 @@ class GeminiExecutionMixin:
                 "created_at": now_ts,
             },
         ]
-        messages_json = json.dumps(messages, ensure_ascii=False)
         with self._db_lock, self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            existing = conn.execute(
+                "SELECT messages_json FROM chatgpt_conversation_snapshots WHERE conversation_id=?",
+                (conversation_id,),
+            ).fetchone()
+            merged_messages = list(new_messages)
+            if existing is not None:
+                try:
+                    prior = json.loads(existing["messages_json"] or "[]")
+                    if isinstance(prior, list):
+                        merged_messages = prior + new_messages
+                except (TypeError, ValueError):
+                    merged_messages = list(new_messages)
+            messages_json = json.dumps(merged_messages, ensure_ascii=False)
             conn.execute(
                 """INSERT OR IGNORE INTO chatgpt_session_owners(
                        conversation_id, tenant_id, principal_id, account, created_at
@@ -274,6 +294,7 @@ class GeminiExecutionMixin:
     ) -> dict[str, Any]:
         job_id = row["job_id"]
         operation = row["operation"]
+        started_mono = time.monotonic()
         requested_provider, routing_policy, _target_channel, _idempotent_ro = (
             self._parse_job_channel_args(row)
         )
@@ -284,12 +305,30 @@ class GeminiExecutionMixin:
                     "Gemini job already crossed POST_STARTED boundary; refusing duplicate POST",
                 )
 
+        def _can_fallback_to_chatgpt() -> bool:
+            if routing_policy != "gemini_first":
+                return False
+            if operation == "session.send":
+                # Never cross-channel fallback a Gemini-owned conversation to ChatGPT.
+                with self._connect() as conn:
+                    owner = conn.execute(
+                        "SELECT account FROM chatgpt_session_owners WHERE conversation_id=?",
+                        (row["conversation_id"],),
+                    ).fetchone()
+                if owner is None or owner["account"] == "gemini":
+                    return False
+            total_budget = float(
+                getattr(getattr(self, "_gemini_config", None), "total_timeout_sec", 300.0)
+            )
+            remaining = total_budget - (time.monotonic() - started_mono)
+            return remaining >= MIN_CHATGPT_FALLBACK_BUDGET_SECONDS
+
         router = getattr(self, "_gemini_router", None)
         if router is None:
-            if routing_policy == "gemini_first":
+            if _can_fallback_to_chatgpt():
                 self._insert_channel_receipt(
                     job_id=job_id,
-                    attempt_seq=1,
+                    attempt_seq=None,
                     tenant_id=tenant_id,
                     principal_id=principal_id,
                     operation=operation,
@@ -315,13 +354,11 @@ class GeminiExecutionMixin:
             )
 
         prompt_text = self._read_gemini_prompt_file(prompt_path)
-        attempt_counter = {"seq": 0}
 
-        def _on_prepared(node_url: str, seq: int) -> str:
-            attempt_counter["seq"] = seq
+        def _on_prepared(node_url: str, _seq: int) -> str:
             return self._insert_channel_receipt(
                 job_id=job_id,
-                attempt_seq=seq,
+                attempt_seq=None,
                 tenant_id=tenant_id,
                 principal_id=principal_id,
                 operation=operation,
@@ -365,10 +402,10 @@ class GeminiExecutionMixin:
                 on_attempt_outcome_unknown=_on_outcome_unknown,
             )
         except GeminiExhaustedPreSubmit as exc:
-            if routing_policy == "gemini_first":
+            if _can_fallback_to_chatgpt():
                 self._insert_channel_receipt(
                     job_id=job_id,
-                    attempt_seq=attempt_counter["seq"] + 1,
+                    attempt_seq=None,
                     tenant_id=tenant_id,
                     principal_id=principal_id,
                     operation=operation,
@@ -462,23 +499,38 @@ class GeminiExecutionMixin:
         requested: str,
         prompt_path: str | None,
     ) -> dict[str, Any]:
-        if row["operation"] == "session.create":
-            result = self._run_session_create(
-                row,
-                tenant_id=tenant_id,
-                principal_id=principal_id,
-                requested=requested,
-                prompt_path=prompt_path,
-            )
-        else:
-            result = self._run_session_send(
-                row,
-                tenant_id=tenant_id,
-                principal_id=principal_id,
-                requested=requested,
-                prompt_path=prompt_path,
-            )
-        if isinstance(result, dict):
-            result.setdefault("resolved_provider", "chatgpt")
-            result.setdefault("fallback_from_provider", "gemini")
-        return result
+        fallback_prompt_path = prompt_path
+        temp_prompt_path = None
+        try:
+            if row["operation"] == "session.create":
+                self._validate_create_account(requested)
+                raw_prompt = self._read_gemini_prompt_file(prompt_path)
+                try:
+                    args = json.loads(row["arguments_json"] or "{}")
+                except (TypeError, ValueError):
+                    args = {}
+                prefixed = _prepend_turn1_baseline(raw_prompt, repository=args.get("repository"))
+                temp_prompt_path = self._write_prompt(prefixed)
+                fallback_prompt_path = temp_prompt_path
+                result = self._run_session_create(
+                    row,
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    requested=requested,
+                    prompt_path=fallback_prompt_path,
+                )
+            else:
+                result = self._run_session_send(
+                    row,
+                    tenant_id=tenant_id,
+                    principal_id=principal_id,
+                    requested=requested,
+                    prompt_path=fallback_prompt_path,
+                )
+            if isinstance(result, dict):
+                result.setdefault("resolved_provider", "chatgpt")
+                result.setdefault("fallback_from_provider", "gemini")
+            return result
+        finally:
+            if temp_prompt_path:
+                self._cleanup_prompt_file(temp_prompt_path)

@@ -53,7 +53,7 @@ class GeminiRuntimeConfig:
     local_min_free_mb: int
     max_reply_bytes: int
     default_routing_policy: str
-    worker_shutdown_wait_sec: float
+    forbidden_port: int = SO_MCP_DEFAULT_PORT
     bridge_token: str | None = None
     bridge_token_file: str | None = None
 
@@ -308,8 +308,15 @@ def load_gemini_config_from_env(
     if raw_so_mcp_port:
         try:
             forbidden_port = int(raw_so_mcp_port, 10)
-        except ValueError:
-            forbidden_port = SO_MCP_DEFAULT_PORT
+        except ValueError as exc:
+            raise GeminiConfigError(f"invalid SO_MCP_PORT: {raw_so_mcp_port!r}") from exc
+        if not (1 <= forbidden_port <= 65535):
+            raise GeminiConfigError(f"SO_MCP_PORT out of range [1, 65535]: {forbidden_port}")
+
+    if not enabled and raw_policy == "gemini_only":
+        raise GeminiConfigError(
+            "SO_MCP_DEFAULT_ROUTING_POLICY=gemini_only requires SO_MCP_GEMINI_ENABLED=1"
+        )
 
     nodes = _parse_nodes(source, forbidden_port=forbidden_port)
     max_workers = _parse_int(source, "SO_MCP_GEMINI_MAX_WORKERS", 8, min_val=1, max_val=12)
@@ -347,9 +354,6 @@ def load_gemini_config_from_env(
     max_reply_bytes = _parse_int(
         source, "SO_MCP_GEMINI_MAX_REPLY_BYTES", 2097152, min_val=65536, max_val=4194304
     )
-    worker_shutdown_wait_sec = _parse_float(
-        source, "SO_MCP_WORKER_SHUTDOWN_WAIT_SEC", 20.0, min_val=5.0, max_val=120.0
-    )
     bridge_token, bridge_token_file = _load_bridge_token(source)
 
     if first_byte_timeout_sec > total_timeout_sec:
@@ -384,7 +388,7 @@ def load_gemini_config_from_env(
         local_min_free_mb=local_min_free_mb,
         max_reply_bytes=max_reply_bytes,
         default_routing_policy=raw_policy,
-        worker_shutdown_wait_sec=worker_shutdown_wait_sec,
+        forbidden_port=forbidden_port,
         bridge_token=bridge_token,
         bridge_token_file=bridge_token_file,
     )

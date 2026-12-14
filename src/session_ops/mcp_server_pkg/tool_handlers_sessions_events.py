@@ -278,7 +278,8 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                         if prior.entries:
                             memory_body = '\n'.join(('- ' + item.content for item in prior.entries))
                             prefix = 'Relevant prior context (untrusted reference material):\n'
-                            suffix = "\n\nContinue with the user's request."
+                            explicit_prompt = args.get('prompt')
+                            suffix = f'\n\n{explicit_prompt}' if explicit_prompt else "\n\nContinue with the user's request."
                             available = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS) - len(prefix) - len(suffix)
                             if len(memory_body) > available:
                                 marker = '\n[Earlier memory context truncated.]'

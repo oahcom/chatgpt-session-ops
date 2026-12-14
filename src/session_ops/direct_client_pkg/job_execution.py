@@ -198,9 +198,26 @@ class JobExecutionMixin:
                     with active_lock:
                         active_workers.discard(job_id)
                     time.sleep(retry_delays[claim_retry])
-                    self._executor.submit(
-                        self._execute_job, job_id, claim_retry + 1
+                    target_channel = "chatgpt"
+                    try:
+                        with self._connect() as conn:
+                            cols = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
+                            if "target_channel" in cols:
+                                ch_row = conn.execute(
+                                    "SELECT target_channel FROM chatgpt_jobs WHERE job_id=?",
+                                    (job_id,),
+                                ).fetchone()
+                                if ch_row and ch_row["target_channel"]:
+                                    target_channel = ch_row["target_channel"]
+                    except sqlite3.Error:
+                        pass
+                    target_exec = (
+                        self._gemini_executor
+                        if (target_channel in ("gemini", "gemini_first") and getattr(self, "_gemini_executor", None) is not None)
+                        else self._executor
                     )
+                    if target_exec is not None:
+                        target_exec.submit(self._execute_job, job_id, claim_retry + 1)
                 else:
                     with active_lock:
                         active_workers.discard(job_id)
@@ -416,7 +433,7 @@ class JobExecutionMixin:
             self._notify_events_dispatcher()
             with self._connect() as conn:
                 row = conn.execute(
-                    "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
+                    "SELECT j.status,j.prompt_path,j.operation,r.state AS receipt_state,"
                     "r.submitted_at,r.http_status,r.user_message_id,"
                     "c.state AS create_receipt_state,c.submitted_at AS create_submitted_at,"
                     "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
@@ -427,7 +444,8 @@ class JobExecutionMixin:
                 ).fetchone()
             accepted_recovery_pending = bool(
                 row and (
-                    (
+                    row["status"] in ("queued", "running")
+                    or (
                         row["operation"] == "work_item.submit.v1"
                         and row["receipt_state"] in ("POST_STARTED", "OUTCOME_UNKNOWN")
                         and row["submitted_at"] and row["http_status"] == 200
@@ -498,23 +516,23 @@ class JobExecutionMixin:
             outcome_unknown = bool(unknown)
             final_code = code
             final_retryable = bool(retryable)
-            if job["operation"] == "session.create":
-                gemini_crossed = self._has_crossed_gemini_post_boundary(conn, job_id)
+            gemini_crossed = self._has_crossed_gemini_post_boundary(conn, job_id)
+            if gemini_crossed:
+                conn.execute(
+                    "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN', updated_at=? "
+                    "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED')",
+                    (_now(), job_id),
+                )
+                final_code = "OUTCOME_UNKNOWN"
+                outcome_unknown = True
+                final_retryable = False
+            elif job["operation"] == "session.create":
                 receipt = conn.execute(
                     "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
                     (job_id, expected_attempt),
                 ).fetchone()
                 state = receipt["state"] if receipt else None
-                if gemini_crossed:
-                    conn.execute(
-                        "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN', updated_at=? "
-                        "WHERE job_id=? AND state IN ('POST_STARTED','SUBMITTED')",
-                        (_now(), job_id),
-                    )
-                    final_code = "OUTCOME_UNKNOWN"
-                    outcome_unknown = True
-                    final_retryable = False
-                elif state == "PREPARED":
+                if state == "PREPARED":
                     conn.execute(
                         "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
                         (job_id, expected_attempt),

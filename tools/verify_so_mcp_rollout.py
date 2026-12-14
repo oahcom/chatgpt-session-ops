@@ -100,9 +100,22 @@ def check_busy_restart_cgroup_drain(
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     old_main_pid, cgroup_rel = systemctl_show_fn(unit)
+    cgroup_procs_file = Path(cgroup_root) / cgroup_rel.lstrip("/") / "cgroup.procs"
+    if old_main_pid <= 0 or not cgroup_procs_file.is_file():
+        return {
+            "ok": False,
+            "error": "pre_restart_worker_or_cgroup_missing",
+            "old_main_pid": old_main_pid,
+            "cgroup_procs_file": str(cgroup_procs_file),
+        }
     old_pids = read_cgroup_pids(cgroup_rel, cgroup_root=cgroup_root)
-    if old_main_pid > 0:
-        old_pids.add(old_main_pid)
+    if old_main_pid not in old_pids:
+        return {
+            "ok": False,
+            "error": "pre_restart_main_pid_not_in_cgroup",
+            "old_main_pid": old_main_pid,
+            "observed_cgroup_pids": sorted(old_pids),
+        }
 
     if restart_fn is not None:
         restart_fn(unit)
@@ -251,8 +264,15 @@ def audit_business_cycle_receipts(
                 text=True,
                 check=False,
             )
-            lines = proc.stdout.splitlines() if proc.returncode == 0 else []
-        except OSError:
+            if proc.returncode != 0:
+                issues.append(
+                    f"journalctl failed with rc={proc.returncode}: {(proc.stderr or '').strip()[:200]}"
+                )
+                lines = []
+            else:
+                lines = proc.stdout.splitlines()
+        except OSError as exc:
+            issues.append(f"journalctl unavailable: {exc}")
             lines = []
     else:
         lines = list(journal_lines)
@@ -318,9 +338,28 @@ def run_probe_verification(db_path: Path, *, timeout_sec: int = 120) -> dict[str
     reply_text = arch_path.read_text(encoding="utf-8", errors="replace")
     if nonce not in reply_text:
         return {"ok": False, "job_id": job_id, "error": f"probe nonce {nonce} missing from reply"}
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        rec = conn.execute(
+            "SELECT receipt_id, state, conversation_id, archive_path, archive_sha256, archive_size "
+            "FROM channel_dispatch_receipts WHERE job_id=? AND state='FINALIZED' LIMIT 1",
+            (job_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if (
+        rec is None
+        or rec["archive_sha256"] != actual_sha
+        or int(rec["archive_size"] or 0) != actual_size
+        or not rec["conversation_id"]
+    ):
+        return {"ok": False, "job_id": job_id, "error": "missing or mismatched FINALIZED channel_dispatch_receipts row"}
     return {
         "ok": True,
         "job_id": job_id,
+        "receipt_id": rec["receipt_id"],
         "node_url": res.get("node_url"),
         "archive_path": str(arch_path),
         "archive_size": actual_size,

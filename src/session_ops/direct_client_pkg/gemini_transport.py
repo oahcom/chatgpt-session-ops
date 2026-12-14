@@ -143,7 +143,7 @@ def terminate_process_group(
 
 
 class _InterruptibleHTTPConnection(http.client.HTTPConnection):
-    """HTTPConnection that registers its underlying socket for immediate SIGTERM shutdown."""
+    """HTTPConnection that registers its socket before connect() for immediate SIGTERM abort."""
 
     def __init__(
         self,
@@ -152,14 +152,43 @@ class _InterruptibleHTTPConnection(http.client.HTTPConnection):
         *,
         timeout: float,
         register_socket: Callable[[socket.socket], None],
+        shutdown_event: threading.Event,
     ) -> None:
         super().__init__(host, port, timeout=timeout)
         self._register_socket = register_socket
+        self._shutdown_event = shutdown_event
 
     def connect(self) -> None:
-        super().connect()
-        if self.sock is not None:
-            self._register_socket(self.sock)
+        family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        self._register_socket(sock)
+        deadline = time.monotonic() + float(self.timeout or 3.0)
+        try:
+            sock.setblocking(False)
+            addr = (self.host, self.port, 0, 0) if family == socket.AF_INET6 else (self.host, self.port)
+            err = sock.connect_ex(addr)
+            if err != 0:
+                while True:
+                    if self._shutdown_event.is_set():
+                        raise OSError("worker interrupted during TCP connect")
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise socket.timeout("TCP connect timeout")
+                    _, writable, _ = select.select([], [sock], [], min(0.25, remaining))
+                    if writable:
+                        so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                        if so_err != 0:
+                            raise OSError(so_err, os.strerror(so_err))
+                        break
+            sock.setblocking(True)
+            sock.settimeout(self.timeout)
+            self.sock = sock
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
 
 def _is_soft_rate_limit_reply(text: str) -> bool:
@@ -178,10 +207,12 @@ class InterruptibleHTTPClient:
         shutdown_event: threading.Event,
         max_reply_bytes: int = 2097152,
         bridge_token: str | None = None,
+        forbidden_port: int = 8791,
     ) -> None:
         self._shutdown_event = shutdown_event
         self._max_reply_bytes = max(65536, int(max_reply_bytes))
         self._bridge_token = bridge_token
+        self._forbidden_port = int(forbidden_port)
         self._sock_lock = threading.Lock()
         self._active_sockets: set[socket.socket] = set()
 
@@ -299,7 +330,7 @@ class InterruptibleHTTPClient:
 
     def probe_health(self, node: GeminiNodeConfig, *, timeout_sec: float) -> dict[str, Any]:
         """Probe GET /health on a loopback bridge node."""
-        validate_loopback_bridge_url(node.url)
+        validate_loopback_bridge_url(node.url, forbidden_port=self._forbidden_port)
         if self._shutdown_event.is_set():
             raise GeminiBridgeError(
                 "shutdown in progress",
@@ -313,6 +344,7 @@ class InterruptibleHTTPClient:
             node.port,
             timeout=timeout_sec,
             register_socket=self._register_socket,
+            shutdown_event=self._shutdown_event,
         )
         sock: socket.socket | None = None
         deadline = time.monotonic() + timeout_sec
@@ -381,7 +413,7 @@ class InterruptibleHTTPClient:
         on_before_post() is invoked AFTER TCP connect succeeds and BEFORE the
         first HTTP POST byte is written, guaranteeing durable POST_STARTED order.
         """
-        validate_loopback_bridge_url(node.url)
+        validate_loopback_bridge_url(node.url, forbidden_port=self._forbidden_port)
         if self._shutdown_event.is_set():
             raise GeminiBridgeError(
                 "worker shutting down before connect",
@@ -397,6 +429,7 @@ class InterruptibleHTTPClient:
             node.port,
             timeout=connect_timeout_sec,
             register_socket=self._register_socket,
+            shutdown_event=self._shutdown_event,
         )
         sock: socket.socket | None = None
         post_started = False
@@ -509,10 +542,16 @@ class InterruptibleHTTPClient:
                     retryable=False,
                     http_status=resp.status,
                 )
-            is_pre_submit = (
-                explicit_pre_submit
-                or (resp.status in (429, 503) and (parsed is None or parsed.get("preSubmit") is not False))
-                or (resp.status == 502 and err_code in _PRE_SUBMIT_ERROR_CODES)
+            is_pre_submit = bool(
+                parsed is not None
+                and (
+                    explicit_pre_submit
+                    or (
+                        resp.status in (429, 502, 503)
+                        and parsed.get("preSubmit") is not False
+                        and err_code in _PRE_SUBMIT_ERROR_CODES
+                    )
+                )
             )
             raise GeminiBridgeError(
                 f"bridge error HTTP {resp.status} ({err_code}): {err_msg}",

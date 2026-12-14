@@ -105,6 +105,18 @@ def ensure_channel_dispatch_schema(
         BEGIN
             SELECT RAISE(ABORT, 'channel_dispatch_receipts identity/finalized evidence is immutable');
         END;
+        CREATE TRIGGER IF NOT EXISTS trg_channel_dispatch_receipt_state_transition
+        BEFORE UPDATE OF state ON channel_dispatch_receipts
+        WHEN NOT (
+            OLD.state = NEW.state
+            OR (OLD.state = 'PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED','OUTCOME_UNKNOWN'))
+            OR (OLD.state = 'POST_STARTED' AND NEW.state IN ('SUBMITTED','FINALIZED','OUTCOME_UNKNOWN'))
+            OR (OLD.state = 'POST_STARTED' AND NEW.state = 'NOT_SUBMITTED' AND NEW.pre_submit = 1)
+            OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN'))
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'invalid channel_dispatch_receipts state transition');
+        END;
         """
     )
     if not allow_alter:

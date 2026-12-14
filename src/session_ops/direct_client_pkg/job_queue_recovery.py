@@ -28,29 +28,39 @@ class JobQueueRecoveryMixin:
 
     def _recover_queued_jobs(self):
         """Resubmit durable jobs accepted before the previous process stopped."""
+        stale_ids: list[str] = []
         with self._connect() as conn:
             columns = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
             has_channel = "target_channel" in columns
-            select_col = ", target_channel" if has_channel else ""
-            # Also recover stale 'running' Gemini jobs left by SIGKILL/OOMKill.
             if has_channel:
-                stale_running = conn.execute(
-                    "SELECT job_id FROM chatgpt_jobs "
-                    "WHERE status='running' AND target_channel IN ('gemini','gemini_first')"
-                ).fetchall()
-                for stale in stale_running:
-                    jid = stale["job_id"]
-                    if self._has_crossed_gemini_post_boundary(conn, jid):
-                        self._record_job_failure_with_busy_retry(
-                            jid, "OUTCOME_UNKNOWN", unknown=True, retryable=False
-                        )
-                    else:
+                stale_ids = [
+                    r["job_id"]
+                    for r in conn.execute(
+                        "SELECT job_id FROM chatgpt_jobs "
+                        "WHERE status='running' AND target_channel IN ('gemini','gemini_first')"
+                    ).fetchall()
+                ]
+        # Recover stale 'running' Gemini jobs in isolated transactions (no nested write locks).
+        for jid in stale_ids:
+            with self._connect() as conn:
+                crossed = self._has_crossed_gemini_post_boundary(conn, jid)
+            if crossed:
+                self._record_job_failure_with_busy_retry(
+                    jid, "OUTCOME_UNKNOWN", unknown=True, retryable=False
+                )
+            else:
+                with self._db_lock, self._connect() as conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    if not self._has_crossed_gemini_post_boundary(conn, jid):
                         conn.execute(
                             "UPDATE chatgpt_jobs SET status='queued', phase=NULL, started_at=NULL "
                             "WHERE job_id=? AND status='running'",
                             (jid,),
                         )
-                conn.commit()
+                    conn.execute("COMMIT")
+
+        with self._connect() as conn:
+            select_col = ", target_channel" if has_channel else ""
             limit = max(int(getattr(self, "max_workers", 1)), int(getattr(self, "_gemini_max_queue_size", 24))) * 2
             rows = conn.execute(
                 f"SELECT job_id{select_col} FROM chatgpt_jobs "
@@ -216,6 +226,8 @@ class JobQueueRecoveryMixin:
             return False
         if not failure.get("retryable") or existing["outcome_unknown"]:
             return False
+        if self._has_crossed_gemini_post_boundary(conn, existing["job_id"]):
+            return False
         prior = conn.execute(
             "SELECT state FROM chatgpt_session_create_receipts WHERE job_id=? "
             "AND attempt_id=(SELECT active_attempt_id FROM chatgpt_jobs WHERE job_id=?)",
@@ -232,9 +244,17 @@ class JobQueueRecoveryMixin:
                 repository = None
         created = _now()
         if prompt_path is None:
-            prompt_path = self._write_prompt(
-                _prepend_turn1_baseline(prompt, repository=repository)
+            existing_channel = (
+                existing["target_channel"]
+                if "target_channel" in existing.keys()
+                else "chatgpt"
             )
+            effective_prompt = (
+                _prepend_turn1_baseline(prompt, repository=repository)
+                if existing_channel == "chatgpt"
+                else prompt
+            )
+            prompt_path = self._write_prompt(effective_prompt)
             if created_prompt_paths is not None:
                 created_prompt_paths.append(prompt_path)
         attempt_id = "sca_" + uuid.uuid4().hex
@@ -324,7 +344,12 @@ class JobQueueRecoveryMixin:
                     "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
                     (existing["job_id"],),
                 ).fetchone()
-                if correlated_event and send_attempt and send_attempt["state"] == "NOT_SUBMITTED":
+                if (
+                    correlated_event
+                    and send_attempt
+                    and send_attempt["state"] == "NOT_SUBMITTED"
+                    and not self._has_crossed_gemini_post_boundary(conn, existing["job_id"])
+                ):
                     conn.execute(
                         "UPDATE chatgpt_session_send_attempts SET state='PREPARED',updated_at=? WHERE job_id=? AND state='NOT_SUBMITTED'",
                         (_now(), existing["job_id"]),
@@ -595,29 +620,35 @@ class JobQueueRecoveryMixin:
 
         dispatched = 0
         with self._connect() as conn:
-            submitting_rows = conn.execute(
-                """
-                SELECT DISTINCT COALESCE(NULLIF(j.resolved_account, ''), NULLIF(o.account, ''), NULLIF(j.requested_account, '')) AS acct
-                FROM chatgpt_jobs j
-                LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
-                WHERE j.status = 'running' AND j.phase = 'submitting'
-                """
-            ).fetchall()
-            submitting_accounts = {
-                r["acct"] for r in submitting_rows
-                if r["acct"] and r["acct"] != "auto"
-            }
             job_cols = {
                 r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
             }
             has_channel = "target_channel" in job_cols
-            channel_select = ", j.target_channel" if has_channel else ""
-            rows = conn.execute(
+            submitting_where = (
+                "WHERE j.status = 'running' AND j.phase = 'submitting' "
+                "AND j.target_channel = 'chatgpt'"
+                if has_channel
+                else "WHERE j.status = 'running' AND j.phase = 'submitting'"
+            )
+            submitting_rows = conn.execute(
                 f"""
-                SELECT j.job_id, j.requested_account, o.account AS owner_account{channel_select}
+                SELECT DISTINCT COALESCE(NULLIF(j.resolved_account, ''), NULLIF(o.account, ''), NULLIF(j.requested_account, '')) AS acct
                 FROM chatgpt_jobs j
                 LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
-                WHERE j.status = 'queued'
+                {submitting_where}
+                """
+            ).fetchall()
+            submitting_accounts = {
+                r["acct"] for r in submitting_rows
+                if r["acct"] and r["acct"] not in ("auto", "gemini")
+            }
+            chatgpt_filter = "AND j.target_channel = 'chatgpt'" if has_channel else ""
+            chatgpt_rows = conn.execute(
+                f"""
+                SELECT j.job_id, j.requested_account, o.account AS owner_account
+                FROM chatgpt_jobs j
+                LEFT JOIN chatgpt_session_owners o ON o.conversation_id = j.conversation_id
+                WHERE j.status = 'queued' {chatgpt_filter}
                   AND COALESCE(
                         NULLIF(o.account, ''),
                         CASE
@@ -634,14 +665,28 @@ class JobQueueRecoveryMixin:
                         WHERE s.status = 'running'
                           AND s.phase = 'submitting'
                           AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) IS NOT NULL
-                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) NOT IN ('', 'auto')
+                          AND COALESCE(NULLIF(s.resolved_account, ''), NULLIF(so.account, ''), NULLIF(s.requested_account, '')) NOT IN ('', 'auto', 'gemini')
                       )
                 ORDER BY j.created_at, j.job_id
                 LIMIT 50
                 """
             ).fetchall()
+            gemini_rows = (
+                conn.execute(
+                    """
+                    SELECT j.job_id, j.target_channel
+                    FROM chatgpt_jobs j
+                    WHERE j.status = 'queued'
+                      AND j.target_channel IN ('gemini', 'gemini_first')
+                    ORDER BY j.created_at, j.job_id
+                    LIMIT 50
+                    """
+                ).fetchall()
+                if has_channel
+                else []
+            )
 
-        for row in rows:
+        for row in chatgpt_rows:
             if self._closed:
                 break
 
@@ -657,10 +702,19 @@ class JobQueueRecoveryMixin:
                 if job_id in self._active_job_workers:
                     continue
 
-            channel = row["target_channel"] if has_channel else "chatgpt"
-            if self._submit_job_to_executor(job_id, channel):
+            if self._submit_job_to_executor(job_id, "chatgpt"):
                 dispatched += 1
                 if acct:
                     submitting_accounts.add(acct)
+
+        for row in gemini_rows:
+            if self._closed:
+                break
+            job_id = row["job_id"]
+            with self._active_job_workers_lock:
+                if job_id in self._active_job_workers:
+                    continue
+            if self._submit_job_to_executor(job_id, row["target_channel"]):
+                dispatched += 1
 
         return dispatched

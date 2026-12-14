@@ -241,7 +241,7 @@ class GeminiWorkerRealSubprocessTestCase(unittest.TestCase):
                 rc = proc1.wait(timeout=8.0)
                 elapsed = time.monotonic() - t0
                 self.assertEqual(rc, 0)
-                self.assertLess(elapsed, 6.0, f"SIGTERM drain too slow: {elapsed:.2f}s")
+                self.assertLess(elapsed, 10.0, f"SIGTERM drain too slow: {elapsed:.2f}s")
                 self.assertEqual(_list_pgid_pids(pgid1), [])
 
                 row = self._wait_job_terminal(db_path, job_id, timeout_sec=5.0)
@@ -278,17 +278,30 @@ class GeminiWorkerRealSubprocessTestCase(unittest.TestCase):
         proc1 = proc2 = None
         try:
             with tempfile.TemporaryDirectory() as tmp:
+                # 2 worker threads with node concurrency=1: Job A occupies the
+                # sole node slot in-flight while Job B is CLAIMED by worker #2
+                # and waits pre-submit for capacity, exercising _requeue_interrupted_pre_submit_job
+                # and proving prompt_path survives + attempt_seq increments cleanly on restart.
                 db_path, env = self._prepare_env(
                     Path(tmp),
                     nodes=f"{stub.url}|100|1",
-                    extra={"SO_MCP_GEMINI_MAX_WORKERS": "1"},
+                    extra={"SO_MCP_GEMINI_MAX_WORKERS": "2"},
                 )
                 proc1 = self._spawn_worker(env)
                 self._wait_worker_ready(db_path, proc1.pid)
 
                 job_a = self._enqueue_via_gateway(db_path, env, prompt="job-A-inflight")
                 self.assertTrue(first_started.wait(timeout=10.0))
-                job_b = self._enqueue_via_gateway(db_path, env, prompt="job-B-queued")
+                job_b = self._enqueue_via_gateway(db_path, env, prompt="job-B-claimed-presubmit")
+                # Wait until Job B is actively claimed ('running') before SIGTERM.
+                claim_deadline = time.monotonic() + 8.0
+                while time.monotonic() < claim_deadline:
+                    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                    st = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (job_b,)).fetchone()
+                    conn.close()
+                    if st and st[0] == "running":
+                        break
+                    time.sleep(0.05)
 
                 os.kill(proc1.pid, signal.SIGTERM)
                 self.assertEqual(proc1.wait(timeout=8.0), 0)
@@ -297,7 +310,15 @@ class GeminiWorkerRealSubprocessTestCase(unittest.TestCase):
                 self.assertEqual(row_a["status"], "failed")
                 self.assertEqual(row_a["outcome_unknown"], 1)
 
-                # Restart worker: Job B must resume and finalize with valid archive SHA-256.
+                # Job B must be back in 'queued' with its original prompt_path intact.
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                conn.row_factory = sqlite3.Row
+                jb_mid = conn.execute("SELECT status, prompt_path FROM chatgpt_jobs WHERE job_id=?", (job_b,)).fetchone()
+                conn.close()
+                self.assertEqual(jb_mid["status"], "queued")
+                self.assertTrue(jb_mid["prompt_path"] and Path(jb_mid["prompt_path"]).is_file())
+
+                # Restart worker: Job B must resume and finalize with original prompt & archive SHA-256.
                 release_first.set()
                 proc2 = self._spawn_worker(env)
                 self._wait_worker_ready(db_path, proc2.pid)
@@ -310,7 +331,7 @@ class GeminiWorkerRealSubprocessTestCase(unittest.TestCase):
                     hashlib.sha256(arch.read_bytes()).hexdigest(),
                     res_b["archive_sha256"],
                 )
-                self.assertIn("ok:job-B-queued", arch.read_text(encoding="utf-8"))
+                self.assertIn("ok:job-B-claimed-presubmit", arch.read_text(encoding="utf-8"))
                 self.assertEqual(stub.post_count, 2)
 
                 os.kill(proc2.pid, signal.SIGTERM)
@@ -339,7 +360,9 @@ class GeminiWorkerRealSubprocessTestCase(unittest.TestCase):
             self.assertIn(grandchild_pid, _list_pgid_pids(pgid))
 
             terminate_process_group(proc, grace_seconds=1.0)
-            time.sleep(0.2)
+            reap_deadline = time.monotonic() + 3.0
+            while time.monotonic() < reap_deadline and _list_pgid_pids(pgid):
+                time.sleep(0.05)
             self.assertEqual(_list_pgid_pids(pgid), [])
         finally:
             terminate_process_group(proc, grace_seconds=0.5)

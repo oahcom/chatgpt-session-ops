@@ -138,6 +138,7 @@ class GeminiRouter:
             shutdown_event=shutdown_event,
             max_reply_bytes=config.max_reply_bytes,
             bridge_token=config.bridge_token,
+            forbidden_port=config.forbidden_port,
         )
         self._mem_available_fn = mem_available_fn
         self._slot_cond = threading.Condition()
@@ -188,7 +189,10 @@ class GeminiRouter:
                 node.host_constrained = constrained
                 if ok and not constrained:
                     node.healthy = True
-                    if node.cb_state == "OPEN" and now >= node.open_until:
+                    if node.cb_state == "CLOSED":
+                        node.consecutive_failures = 0
+                        node.cooldown_multiplier = 1
+                    elif node.cb_state == "OPEN" and now >= node.open_until:
                         node.cb_state = "HALF_OPEN"
                         node.half_open_in_flight = False
                 elif not ok:
@@ -380,8 +384,17 @@ class GeminiRouter:
                     last_error = exc
                     continue
                 # pre_submit=False: remote side effect may have occurred. Never failover.
-                if is_probe:
-                    node.release_half_open_without_result()
+                # Still record node failure (unless locally interrupted by SIGTERM)
+                # so half-open blackholes re-open the circuit instead of hammering it.
+                if exc.interrupted:
+                    if is_probe:
+                        node.release_half_open_without_result()
+                else:
+                    node.record_failure(
+                        now=time.monotonic(),
+                        threshold=self.config.cb_failure_threshold,
+                        base_cooldown_sec=self.config.cb_cooldown_sec,
+                    )
                 if on_attempt_outcome_unknown is not None and receipt_id is not None:
                     on_attempt_outcome_unknown(receipt_id, exc, latency_ms)
                 raise
