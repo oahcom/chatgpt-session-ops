@@ -11,6 +11,9 @@ Enforces two Fail-Closed gates (exits non-zero on any failure):
      - --mode probe: submits a lightweight read-only Gemini probe via gateway
        mode, verifies nonce in reply, FINALIZED channel_dispatch_receipts, and
        archive SHA-256 match.
+       NOTE: sqlite_security.py enforces DB/parent owner UID == current euid.
+       Run --check-cgroup-restart --mode none as root, and run --mode probe
+       separately as the DB owner user (e.g. so-mcp with umask 0077).
      - --mode audit: inspects recent work-items.sqlite3 receipts and journald
        logs for >= 1 complete FINALIZED record, zero stale queued/running jobs,
        no unexpected 100% silent ChatGPT fallback, and zero fatal tracebacks.
@@ -291,8 +294,51 @@ def audit_business_cycle_receipts(
     }
 
 
-def run_probe_verification(db_path: Path, *, timeout_sec: int = 120) -> dict[str, Any]:
+def _verify_probe_euid_matches_db_owner(
+    db_path: Path,
+    *,
+    geteuid_fn: Callable[[], int] | None = None,
+) -> dict[str, Any] | None:
+    """Fail-Closed check that current euid matches DB and parent directory owner."""
+    euid_getter = geteuid_fn or getattr(os, "geteuid", None)
+    if euid_getter is None:
+        return None
+    current_euid = int(euid_getter())
+    abs_path = Path(os.path.abspath(os.path.expanduser(os.fspath(db_path))))
+    parent = abs_path.parent
+    if not parent.exists():
+        return {"ok": False, "error": "db_parent_missing", "path": str(parent)}
+    for target in (parent, abs_path):
+        if target == abs_path and not target.exists():
+            continue
+        st = os.lstat(target)
+        if st.st_uid != current_euid:
+            return {
+                "ok": False,
+                "error": "euid_mismatch",
+                "current_euid": current_euid,
+                "expected_uid": st.st_uid,
+                "path": str(target),
+                "hint": (
+                    "Run --check-cgroup-restart --mode none as root, and run "
+                    "--mode probe separately as the DB owner user (e.g. so-mcp) with umask 0077."
+                ),
+            }
+    return None
+
+
+def run_probe_verification(
+    db_path: Path,
+    *,
+    timeout_sec: int = 120,
+    geteuid_fn: Callable[[], int] | None = None,
+) -> dict[str, Any]:
     """Submit a live read-only Gemini nonce probe via gateway mode and verify receipt + archive."""
+    if hasattr(os, "umask"):
+        os.umask(0o077)
+    euid_err = _verify_probe_euid_matches_db_owner(db_path, geteuid_fn=geteuid_fn)
+    if euid_err is not None:
+        return euid_err
     repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
@@ -381,6 +427,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     summary: dict[str, Any] = {"ok": True}
+    if args.check_cgroup_restart and args.mode == "probe":
+        euid_err = _verify_probe_euid_matches_db_owner(Path(args.db))
+        if euid_err is not None:
+            summary["ok"] = False
+            summary["probe"] = euid_err
+            print(json.dumps(summary, ensure_ascii=False, indent=2))
+            return EXIT_RECEIPT_AUDIT_FAILED
+
     if args.check_cgroup_restart:
         drain = check_busy_restart_cgroup_drain(
             unit=args.unit,

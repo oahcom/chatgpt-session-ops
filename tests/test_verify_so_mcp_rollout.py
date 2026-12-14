@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.verify_so_mcp_rollout import (
+    EXIT_RECEIPT_AUDIT_FAILED,
     audit_business_cycle_receipts,
     check_busy_restart_cgroup_drain,
+    main as rollout_main,
+    run_probe_verification,
 )
 
 
@@ -82,6 +87,44 @@ class RolloutVerifierTestCase(unittest.TestCase):
             conn.close()
             self.assertTrue(audit_business_cycle_receipts(db_path, journal_lines=["ok"])["ok"])
             self.assertFalse(audit_business_cycle_receipts(db_path, journal_lines=["Traceback (most recent call last):"])["ok"])
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX euid required")
+    def test_probe_fails_closed_on_euid_mismatch_and_sets_umask(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "work-items.sqlite3"
+            db_path.write_bytes(b"")
+            old_umask = os.umask(0o022)
+            try:
+                res = run_probe_verification(db_path, geteuid_fn=lambda: os.geteuid() + 1)
+                applied = os.umask(old_umask)
+            finally:
+                os.umask(old_umask)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "euid_mismatch")
+            self.assertEqual(res["expected_uid"], os.geteuid())
+            self.assertEqual(applied, 0o077)
+
+    @unittest.skipUnless(hasattr(os, "geteuid"), "POSIX euid required")
+    def test_main_rejects_combined_root_cgroup_and_probe_before_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "work-items.sqlite3"
+            db_path.write_bytes(b"")
+            with mock.patch("os.geteuid", return_value=os.geteuid() + 1), mock.patch(
+                "tools.verify_so_mcp_rollout.check_busy_restart_cgroup_drain"
+            ) as mock_drain:
+                rc = rollout_main(["--db", str(db_path), "--check-cgroup-restart", "--mode", "probe"])
+            self.assertEqual(rc, EXIT_RECEIPT_AUDIT_FAILED)
+            mock_drain.assert_not_called()
+
+    def test_main_split_cgroup_restart_mode_none(self) -> None:
+        with mock.patch(
+            "tools.verify_so_mcp_rollout.check_busy_restart_cgroup_drain",
+            return_value={"ok": True, "old_main_pid": 100, "new_main_pid": 200},
+        ) as mock_drain, mock.patch("tools.verify_so_mcp_rollout.run_probe_verification") as mock_probe:
+            rc = rollout_main(["--check-cgroup-restart", "--mode", "none"])
+        self.assertEqual(rc, 0)
+        mock_drain.assert_called_once()
+        mock_probe.assert_not_called()
 
 
 if __name__ == "__main__":
