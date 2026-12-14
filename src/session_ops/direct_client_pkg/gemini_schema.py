@@ -106,6 +106,12 @@ def ensure_channel_dispatch_schema(
               OR OLD.archive_path IS NOT NEW.archive_path
               OR OLD.archive_sha256 IS NOT NEW.archive_sha256
               OR OLD.archive_size IS NOT NEW.archive_size
+              OR OLD.bridge_chat_id IS NOT NEW.bridge_chat_id
+              OR OLD.bridge_chat_url IS NOT NEW.bridge_chat_url
+              OR OLD.pre_submit IS NOT NEW.pre_submit
+              OR OLD.http_status IS NOT NEW.http_status
+              OR OLD.error_code IS NOT NEW.error_code
+              OR OLD.latency_ms IS NOT NEW.latency_ms
           ))
         BEGIN
             SELECT RAISE(ABORT, 'channel_dispatch_receipts identity/finalized evidence is immutable');

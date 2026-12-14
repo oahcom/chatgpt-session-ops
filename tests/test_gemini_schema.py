@@ -259,6 +259,33 @@ class GeminiSchemaTestCase(unittest.TestCase):
                     conn.rollback()
             conn.close()
 
+    def test_finalized_auxiliary_audit_columns_locked_on_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._setup_db(tmp, allow_alter=True)
+            now = "2099-01-01T00:00:00Z"
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,status,created_at,target_channel) VALUES('cgj_1','succeeded',?,'gemini')",
+                (now,),
+            )
+            self._insert_receipt(conn, "cdr_fin_aux", 1, "FINALIZED")
+            tamper_cases = (
+                ("bridge_chat_id", "chat_tampered"),
+                ("bridge_chat_url", "https://gemini.google.com/app/tampered"),
+                ("pre_submit", 1),
+                ("http_status", 500),
+                ("error_code", "TAMPERED_ERR"),
+                ("latency_ms", 9999),
+            )
+            for col, new_val in tamper_cases:
+                with self.subTest(column=col):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(
+                            f"UPDATE channel_dispatch_receipts SET {col}=? WHERE receipt_id='cdr_fin_aux'",
+                            (new_val,),
+                        )
+                    conn.rollback()
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
