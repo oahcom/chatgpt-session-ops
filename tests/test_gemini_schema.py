@@ -201,6 +201,64 @@ class GeminiSchemaTestCase(unittest.TestCase):
             self.assertIn("idx_chatgpt_jobs_status_channel", indexes_after)
             conn.close()
 
+    def test_requested_provider_and_finalized_non_blank_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._setup_db(tmp, allow_alter=True)
+            now = "2099-01-01T00:00:00Z"
+            conn.execute(
+                "INSERT INTO chatgpt_jobs(job_id,status,created_at,target_channel) VALUES('cgj_1','running',?,'gemini')",
+                (now,),
+            )
+            conn.commit()
+
+            for bad_provider in ("claude", "", "GEMINI"):
+                with self.subTest(bad_provider=bad_provider):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(
+                            """INSERT INTO channel_dispatch_receipts(
+                                   receipt_id, job_id, attempt_seq, tenant_id, principal_id, operation,
+                                   requested_provider, routing_policy, resolved_provider, state,
+                                   created_at, updated_at
+                               ) VALUES('cdr_bad_prov', 'cgj_1', 1, 'aimba', 'p1', 'session.create',
+                                        ?, 'gemini_only', 'gemini', 'PREPARED', ?, ?)""",
+                            (bad_provider, now, now),
+                        )
+                    conn.rollback()
+
+            for idx, ok_provider in enumerate(("chatgpt", "gemini", "auto"), start=1):
+                conn.execute(
+                    """INSERT INTO channel_dispatch_receipts(
+                           receipt_id, job_id, attempt_seq, tenant_id, principal_id, operation,
+                           requested_provider, routing_policy, resolved_provider, state,
+                           created_at, updated_at
+                       ) VALUES(?, 'cgj_1', ?, 'aimba', 'p1', 'session.create',
+                                ?, 'gemini_first', 'gemini', 'PREPARED', ?, ?)""",
+                    (f"cdr_ok_{idx}", idx, ok_provider, now, now),
+                )
+            conn.commit()
+
+            blank_cases = (
+                ("   ", "/tmp/r.md", "a" * 64),
+                ("11111111-1111-4111-8111-111111111111", "  ", "a" * 64),
+                ("11111111-1111-4111-8111-111111111111", "/tmp/r.md", ""),
+            )
+            for idx, (cid, apath, asha) in enumerate(blank_cases, start=10):
+                with self.subTest(cid=cid, apath=apath, asha=asha):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(
+                            """INSERT INTO channel_dispatch_receipts(
+                                   receipt_id, job_id, attempt_seq, tenant_id, principal_id, operation,
+                                   requested_provider, routing_policy, resolved_provider, state,
+                                   conversation_id, archive_path, archive_sha256, archive_size,
+                                   created_at, updated_at
+                               ) VALUES(?, 'cgj_1', ?, 'aimba', 'p1', 'session.create',
+                                        'gemini', 'gemini_only', 'gemini', 'FINALIZED',
+                                        ?, ?, ?, 10, ?, ?)""",
+                            (f"cdr_blank_{idx}", idx, cid, apath, asha, now, now),
+                        )
+                    conn.rollback()
+            conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()

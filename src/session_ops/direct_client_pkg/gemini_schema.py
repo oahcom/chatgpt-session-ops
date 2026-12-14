@@ -47,7 +47,7 @@ def ensure_channel_dispatch_schema(
             tenant_id TEXT NOT NULL,
             principal_id TEXT NOT NULL,
             operation TEXT NOT NULL CHECK(operation IN ('session.create','session.send')),
-            requested_provider TEXT NOT NULL,
+            requested_provider TEXT NOT NULL CHECK(requested_provider IN ('chatgpt','gemini','auto')),
             routing_policy TEXT NOT NULL CHECK(routing_policy IN ('chatgpt_only','gemini_only','gemini_first')),
             resolved_provider TEXT NOT NULL CHECK(resolved_provider IN ('chatgpt','gemini')),
             node_url TEXT,
@@ -70,9 +70,9 @@ def ensure_channel_dispatch_schema(
             updated_at TEXT NOT NULL,
             UNIQUE(job_id, attempt_seq),
             CHECK (state != 'FINALIZED' OR (
-                conversation_id IS NOT NULL
-                AND archive_path IS NOT NULL
-                AND archive_sha256 IS NOT NULL
+                conversation_id IS NOT NULL AND length(trim(conversation_id)) > 0
+                AND archive_path IS NOT NULL AND length(trim(archive_path)) > 0
+                AND archive_sha256 IS NOT NULL AND length(trim(archive_sha256)) > 0
                 AND archive_size IS NOT NULL
                 AND archive_size > 0
             ))
