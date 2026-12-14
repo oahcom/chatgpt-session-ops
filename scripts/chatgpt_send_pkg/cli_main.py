@@ -12,23 +12,24 @@ def _persist_cli_submit_cooldown(store, account, cooldown_seconds):
             "%Y-%m-%dT%H:%M:%SZ",
             time.gmtime(time.time() + max(5.0, min(float(cooldown_seconds), 3600.0))),
         )
-        if callable(getattr(store, "_connect", None)):
-            conn = store._connect()
+        if callable(getattr(store, "_connect", None)): conn = store._connect()
         else:
-            raw = os.environ.get("SO_MCP_SQLITE_BUSY_TIMEOUT_MS", "").strip()
-            t_ms = max(1000, min(int(raw), 300000)) if raw.lstrip("-").isdigit() else 30000
-            conn = sqlite3.connect(os.fspath(store), timeout=t_ms / 1000.0)
-            conn.execute(f"PRAGMA busy_timeout = {t_ms}")
-            conn.execute("PRAGMA synchronous = NORMAL")
+            try: from src.session_ops import sqlite_security as s
+            except ImportError:
+                try: from session_ops import sqlite_security as s
+                except ImportError: s = None
+            t = s.sqlite_busy_timeout_ms() if s else 30000
+            conn = sqlite3.connect(os.fspath(store), timeout=t / 1000.0)
+            if s: s.apply_sqlite_connection_pragmas(conn, foreign_keys=False)
+            else: [conn.execute("PRAGMA " + p) for p in (f"busy_timeout={t}", "temp_store=MEMORY", "synchronous=NORMAL")]
         try:
-            _sql_exec = conn.execute
-            def _upsert(sql, params):
-                try: return _sql_exec(sql, params)
+            def _u(s, p):
+                try: return conn.execute(s, p)
                 except sqlite3.OperationalError as e:
                     if "no such table" not in str(e).lower(): raise
-                    _sql_exec("CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns(account TEXT PRIMARY KEY,cooldown_until TEXT,updated_at TEXT NOT NULL)")
-                    return _sql_exec(sql, params)
-            _upsert(
+                    conn.execute("CREATE TABLE IF NOT EXISTS chatgpt_submit_account_cooldowns(account TEXT PRIMARY KEY,cooldown_until TEXT,updated_at TEXT NOT NULL)")
+                    return conn.execute(s, p)
+            _u(
                 "INSERT INTO chatgpt_submit_account_cooldowns(account,cooldown_until,updated_at) VALUES(?,?,?) "
                 "ON CONFLICT(account) DO UPDATE SET cooldown_until=CASE "
                 "WHEN chatgpt_submit_account_cooldowns.cooldown_until IS NULL "

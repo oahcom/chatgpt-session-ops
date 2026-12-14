@@ -454,15 +454,12 @@ class LifecycleRuntimeMixin:
         _facade_attr("_release_process_lock_files", _release_process_lock_files)(lock_files, suppress_errors=False)
 
     def _connect(self):
+        from src.session_ops import sqlite_security as s
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(
-            str(self.database_path),
-            timeout=sqlite_connect_timeout_seconds(),
-            factory=_ClosingSQLiteConnection,
-        )
+        conn = sqlite3.connect(str(self.database_path), timeout=s.sqlite_connect_timeout_seconds(), factory=_ClosingSQLiteConnection)
         try:
             conn.row_factory = sqlite3.Row
-            apply_sqlite_connection_pragmas(conn)
+            s.apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:

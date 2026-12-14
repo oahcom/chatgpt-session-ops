@@ -28,7 +28,8 @@ class StoreInitCoreMixin:
 
     def initialize(self) -> None:
         self._store.initialize()
-        run_with_sqlite_lock_retry(self._initialize_authority_schema)
+        from src.session_ops import sqlite_security as s
+        s.run_with_sqlite_lock_retry(self._initialize_authority_schema)
 
     def _initialize_authority_schema(self) -> None:
         conn = self._connect()
@@ -465,14 +466,15 @@ class StoreInitCoreMixin:
 
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database_path)
+        from src.session_ops import sqlite_security as s
         conn = sqlite3.connect(
             str(self.database_path),
             isolation_level=None,
-            timeout=sqlite_connect_timeout_seconds(),
+            timeout=s.sqlite_connect_timeout_seconds(),
         )
         try:
             conn.row_factory = sqlite3.Row
-            apply_sqlite_connection_pragmas(conn)
+            s.apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:

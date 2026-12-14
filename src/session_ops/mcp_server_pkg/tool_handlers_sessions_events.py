@@ -229,10 +229,10 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
                 raise SessionOpsError('DEPENDENCY_UNAVAILABLE', 'ChatGPT session queue and WorkItem authority must share one database')
 
             def validate_work_item_link():
-                from src.session_ops.sqlite_security import apply_sqlite_connection_pragmas, sqlite_connect_timeout_seconds
-                connection = sqlite3.connect(str(store_database), timeout=sqlite_connect_timeout_seconds())
+                from src.session_ops import sqlite_security as s
+                connection = sqlite3.connect(str(store_database), timeout=s.sqlite_connect_timeout_seconds())
                 connection.row_factory = sqlite3.Row
-                apply_sqlite_connection_pragmas(connection, foreign_keys=False, read_only=True)
+                s.apply_sqlite_connection_pragmas(connection, foreign_keys=False, read_only=True)
                 try:
                     work_item_columns = {row['name'] for row in connection.execute('PRAGMA table_info(work_items)')}
                     has_repo_col = 'github_repository_full_name' in work_item_columns

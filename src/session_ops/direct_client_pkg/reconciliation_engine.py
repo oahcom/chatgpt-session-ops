@@ -304,10 +304,7 @@ class ReconciliationEngineMixin:
                 deleted = cur.rowcount
                 conn.commit()
         except sqlite3.Error as exc:
-            logger.warning(
-                "chatgpt_reconciliation_prune_failed exc=%s",
-                type(exc).__name__,
-            )
+            logger.warning("chatgpt_reconciliation_prune_failed exc=%s sqlite_errorcode=%s sqlite_errorname=%s", type(exc).__name__, getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None))
             return 0
 
         with lock:
@@ -779,6 +776,8 @@ class ReconciliationEngineMixin:
             self._complete_reconciliation_claim(lease, job_id)
             logger.info("chatgpt_reconciliation_probe outcome=terminal_success latency_seconds=%.3f", time.monotonic() - probe_started)
         except Exception as exc:
+            if isinstance(exc, sqlite3.OperationalError):
+                logger.warning("chatgpt_reconciliation_sqlite_error sqlite_errorcode=%s sqlite_errorname=%s", getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None))
             status = getattr(exc, "status", None)
             permanent = status in (404, 401, 403)
             if status in (401, 403):
