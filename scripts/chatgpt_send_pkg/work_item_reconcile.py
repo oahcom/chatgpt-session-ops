@@ -361,6 +361,7 @@ def reconcile_session_create(
     lineage reaches that exact user message
     response. This function never issues a conversation POST.
     """
+    import logging
     deadline = (
         time.monotonic() + max(0.0, float(max_probe_seconds))
         if max_probe_seconds is not None else None
@@ -500,11 +501,18 @@ def reconcile_session_create(
             conversations, list_status, detail = api.list_conversations(**list_kwargs)
             _check_lease()
             if (
-                list_status == 200
-                or not _is_retryable_get_status(list_status)
+                (list_status == 200 and not detail)
+                or (list_status != 200 and not _is_retryable_get_status(list_status))
                 or retry_index == 3
             ):
                 break
+            if list_status == 200 and detail:
+                logging.getLogger(__name__).warning(
+                    "session_create_reconcile_list_incomplete_retry account=%s retry_index=%d detail=%s",
+                    account,
+                    retry_index,
+                    detail,
+                )
             _retry_sleep(_get_retry_delay(retry_index))
         if list_status != 200 or detail:
             err = WorkItemSubmitEvidenceError(
@@ -591,6 +599,13 @@ def reconcile_session_create(
             ):
                 break
             _retry_sleep(_get_retry_delay(retry_index))
+        if status == 404 and not conversation_id:
+            logging.getLogger(__name__).warning(
+                "session_create_reconcile_skip_deleted_candidate account=%s candidate_id=%s status=404",
+                account,
+                candidate_id,
+            )
+            continue
         if status != 200:
             err = WorkItemSubmitEvidenceError(
                 "OUTCOME_UNKNOWN",
