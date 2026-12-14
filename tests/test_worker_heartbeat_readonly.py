@@ -451,6 +451,70 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
                     pass
         sleep_mock2.assert_not_called()
 
+    def test_connect_readonly_allows_clean_close_on_final_attempt_access_race(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+        worker.stop()
+
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_path.write_bytes(b"")
+        shm_path.write_bytes(b"")
+        real_access = os.access
+        calls = 0
+
+        def _race_until_final_attempt(path, mode, *args, **kwargs):
+            nonlocal calls
+            if Path(path) == shm_path:
+                calls += 1
+                shm_path.unlink(missing_ok=True)
+                if calls == 3:
+                    wal_path.unlink(missing_ok=True)
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        def _recreate_shm(_delay):
+            shm_path.write_bytes(b"")
+
+        with (
+            mock.patch("os.access", side_effect=_race_until_final_attempt),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep",
+                side_effect=_recreate_shm,
+            ) as sleep_mock,
+        ):
+            with gateway._connect_readonly() as conn:
+                self.assertEqual(conn.execute("SELECT 1").fetchone()[0], 1)
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+
+        # If -wal still remains on attempt == 2, fail closed.
+        wal_path.write_bytes(b"")
+        shm_path.write_bytes(b"")
+        calls = 0
+
+        def _unlink_shm_only(path, mode, *args, **kwargs):
+            nonlocal calls
+            if Path(path) == shm_path:
+                calls += 1
+                shm_path.unlink(missing_ok=True)
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with (
+            mock.patch("os.access", side_effect=_unlink_shm_only),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep",
+                side_effect=_recreate_shm,
+            ) as sleep_mock2,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                with gateway._connect_readonly():
+                    pass
+        self.assertEqual(calls, 3)
+        self.assertEqual(sleep_mock2.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
