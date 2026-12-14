@@ -25,6 +25,12 @@ MARKER = "\n[Earlier memory context truncated.]"
 
 
 class SessionCreateMemoryTruncationTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        env_patcher = patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop("SO_MCP_DEFAULT_ROUTING_POLICY", None)
+
     def _auth(self) -> AuthContext:
         return AuthContext(
             principal=SimpleNamespace(
@@ -234,41 +240,39 @@ class SessionCreateMemoryTruncationTestCase(unittest.TestCase):
             SimpleNamespace(_gemini_router=None, _gemini_config=None),
             SimpleNamespace(_gemini_router=None, _gemini_config=SimpleNamespace(enabled=False)),
         )
-        with patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("SO_MCP_DEFAULT_ROUTING_POLICY", None)
-            for store in unwired_stores:
-                for provider in providers:
-                    for policy in policies:
-                        args = {}
-                        if provider is not None:
-                            args["provider"] = provider
-                        if policy is not None:
-                            args["routing_policy"] = policy
-                        expected_fail = (policy == "gemini_only") or (
-                            policy is None and provider == "gemini"
-                        )
-                        with self.subTest(provider=provider, routing_policy=policy):
-                            if expected_fail:
-                                with self.assertRaises(SessionOpsError) as ctx:
-                                    _guard_gemini_routing_args(store, args)
-                                self.assertEqual(ctx.exception.code, "DEPENDENCY_UNAVAILABLE")
-                            elif policy == "gemini_first":
-                                with self.assertLogs("so-mcp", level="WARNING") as logs:
-                                    _guard_gemini_routing_args(store, args)
-                                self.assertTrue(any("gemini_first" in m for m in logs.output))
-                            else:
+        for store in unwired_stores:
+            for provider in providers:
+                for policy in policies:
+                    args = {}
+                    if provider is not None:
+                        args["provider"] = provider
+                    if policy is not None:
+                        args["routing_policy"] = policy
+                    expected_fail = (policy == "gemini_only") or (
+                        policy is None and provider == "gemini"
+                    )
+                    with self.subTest(provider=provider, routing_policy=policy):
+                        if expected_fail:
+                            with self.assertRaises(SessionOpsError) as ctx:
                                 _guard_gemini_routing_args(store, args)
+                            self.assertEqual(ctx.exception.code, "DEPENDENCY_UNAVAILABLE")
+                        elif policy == "gemini_first":
+                            with self.assertLogs("so-mcp", level="WARNING") as logs:
+                                _guard_gemini_routing_args(store, args)
+                            self.assertTrue(any("gemini_first" in m for m in logs.output))
+                        else:
+                            _guard_gemini_routing_args(store, args)
 
-            for wired_store in (
-                SimpleNamespace(_gemini_router=object()),
-                SimpleNamespace(_gemini_config=SimpleNamespace(enabled=True)),
-            ):
-                for provider in providers:
-                    for policy in policies:
-                        _guard_gemini_routing_args(
-                            wired_store,
-                            {"provider": provider, "routing_policy": policy},
-                        )
+        for wired_store in (
+            SimpleNamespace(_gemini_router=object()),
+            SimpleNamespace(_gemini_config=SimpleNamespace(enabled=True)),
+        ):
+            for provider in providers:
+                for policy in policies:
+                    _guard_gemini_routing_args(
+                        wired_store,
+                        {"provider": provider, "routing_policy": policy},
+                    )
 
     def test_provider_gemini_with_gemini_first_falls_back_in_dispatch(self) -> None:
         service, client = self._make_service(entries=())
