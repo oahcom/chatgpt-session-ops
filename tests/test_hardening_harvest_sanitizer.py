@@ -15,9 +15,7 @@ from src.session_ops.hardening import (
     strip_display_jsx_tags,
 )
 
-
 class TestHarvestSanitizer(unittest.TestCase):
-    """Verify provenance, JSX/JSON cleaning, and truncation guards."""
 
     def setUp(self) -> None:
         self.sanitizer = HarvestSanitizer()
@@ -60,14 +58,12 @@ class TestHarvestSanitizer(unittest.TestCase):
             self.assertEqual(decision.display_text, "Existing full reply")
             self.assertEqual(decision.raw_text, payload)
             self.assertEqual(decision.raw_sha256, compute_reply_sha256(payload))
-
         jsx_wrapped = '<box>{"path": "/a.py"}</box>'
         wrapped_dec = self.sanitizer.sanitize_assistant_reply(jsx_wrapped, "Keep prev")
         self.assertFalse(wrapped_dec.accepted)
         self.assertEqual(wrapped_dec.warning_code, "RAW_TOOL_JSON_REJECTED")
         self.assertEqual(wrapped_dec.display_text, "Keep prev")
         self.assertGreaterEqual(wrapped_dec.stripped_jsx_tags, 2)
-
         for valid_text in (
             'Here is the expected payload:\n\n```json\n{"path": "/a.py"}\n```\n',
             '{"path": "/a.py"}\nExplanation follows after JSON.',
@@ -103,19 +99,14 @@ class TestHarvestSanitizer(unittest.TestCase):
             self.assertFalse(dec.accepted)
             self.assertEqual(dec.warning_code, "TRUNCATED_OVERWRITE_REJECTED")
             self.assertEqual(dec.display_text, full_reply)
-
-        # Short valid substrings must not be falsely rejected
         for short_reply in ("done", "Fix", "on", "Rollout Strategy", "Add atomic SQLite write"):
             self.assertFalse(is_truncated_regression(short_reply, full_reply))
             dec = self.sanitizer.sanitize_assistant_reply(short_reply, full_reply)
             self.assertTrue(dec.accepted)
             self.assertEqual(dec.display_text, short_reply)
-
-        # Ratio threshold: >= 24 chars and >= 25% caught
         medium_prev = "Header line of medium reply.\nSecond line of medium reply.\nThird line of medium reply."
         self.assertTrue(is_truncated_regression("Header line of medium reply.", medium_prev))
         self.assertFalse(is_truncated_regression("Header line of medium re", medium_prev + " " + "x" * 60))
-
         expanded = full_reply + "\n\n6. Post-Deployment Audit\nVerify zero timeouts."
         accepted = self.sanitizer.sanitize_assistant_reply(expanded, full_reply)
         self.assertTrue(accepted.accepted)
@@ -150,7 +141,6 @@ class TestHarvestSanitizer(unittest.TestCase):
         preserved_xml, xml_count = strip_display_jsx_tags(structured_xml)
         self.assertEqual(preserved_xml, structured_xml)
         self.assertEqual(xml_count, 0)
-
         technical = (
             "XML element: <title>Invoice</title>\n"
             "HTML control: <button type=\"submit\">Save</button>\n"
@@ -162,7 +152,6 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertNotIn('<button type="primary">', cleaned)
         self.assertIn("Continue", cleaned)
         self.assertEqual(count, 2)
-
         for src, exp in (
             ('<box><button type="primary">Continue</button></box>', ("Continue", 4)),
             ('<button type="primary">Continue</button>', ("Continue", 2)),
@@ -170,7 +159,6 @@ class TestHarvestSanitizer(unittest.TestCase):
             ('<button type="submit">Send</button>', ('<button type="submit">Send</button>', 0)),
         ):
             self.assertEqual(strip_display_jsx_tags(src), exp)
-
         hard_break = "First line  \nSecond   line with    redundant spaces"
         normalized, _ = strip_display_jsx_tags(hard_break)
         self.assertEqual(normalized, "First line  \nSecond line with redundant spaces")
@@ -182,7 +170,6 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(decision.warning_code, "EMPTY_AFTER_SANITIZE")
         self.assertEqual(decision.display_text, "Keep previous")
         self.assertGreaterEqual(decision.stripped_jsx_tags, 3)
-
         bad_surrogate = "corrupted \ud800 reply"
         with self.assertRaises(ValueError):
             compute_reply_sha256(bad_surrogate)
@@ -191,7 +178,6 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertEqual(surr_dec.warning_code, "INVALID_UTF8_SURROGATE")
         self.assertEqual(surr_dec.raw_sha256, "")
         self.assertEqual(surr_dec.display_text, "Safe prev")
-
         filtered = self.sanitizer.filter_harvested_messages([
             {"role": "user", "content": "hi"},
             {"role": "assistant", "content": bad_surrogate},
@@ -228,13 +214,11 @@ class TestHarvestSanitizer(unittest.TestCase):
             self.assertLess(time.perf_counter() - t0, 0.5)
             self.assertEqual(count, expected_count)
             self.assertTrue(cleaned)
-
         deep_json = "[" * 1000 + "]" * 1000
         self.assertFalse(is_raw_tool_json_payload(deep_json))
         self.assertTrue(self.sanitizer.sanitize_assistant_reply(deep_json).accepted)
         self.assertFalse(is_raw_tool_json_payload('{"tool_name":"x","n":' + "9" * 5000 + "}"))
         self.assertEqual(strip_display_jsx_tags("hello \ud800 world"), ("hello \ud800 world", 0))
-
         prev_lines = [f"line-{i:04d} payload content" for i in range(2000)]
         large_prev = "\n".join(prev_lines)
         middle_cand = "\n".join(prev_lines[600:1400])
@@ -242,7 +226,5 @@ class TestHarvestSanitizer(unittest.TestCase):
         self.assertTrue(is_truncated_regression(middle_cand, large_prev))
         self.assertFalse(is_truncated_regression(middle_cand + "\nextra-line", large_prev))
         self.assertLess(time.perf_counter() - t0, 0.5)
-
-
 if __name__ == "__main__":
     unittest.main()
