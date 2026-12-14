@@ -92,6 +92,37 @@ class GeminiSchemaTestCase(unittest.TestCase):
                 conn.execute("UPDATE channel_dispatch_receipts SET archive_sha256=? WHERE receipt_id='cdr_1'", ("b" * 64,))
             conn.close()
 
+    def test_immutable_attribution_columns_locked_on_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conn = self._setup_db(tmp, allow_alter=True)
+            now = "2099-01-01T00:00:00Z"
+            conn.execute("INSERT INTO chatgpt_jobs(job_id,status,created_at,target_channel) VALUES('cgj_1','running',?,'gemini_first')", (now,))
+            conn.execute("INSERT INTO chatgpt_jobs(job_id,status,created_at,target_channel) VALUES('cgj_2','running',?,'chatgpt')", (now,))
+            self._insert_receipt(conn, "cdr_attr", 1, "PREPARED")
+            tamper_cases = (
+                ("receipt_id", "cdr_other"),
+                ("job_id", "cgj_2"),
+                ("attempt_seq", 2),
+                ("tenant_id", "other-tenant"),
+                ("principal_id", "p2"),
+                ("operation", "session.send"),
+                ("requested_provider", "chatgpt"),
+                ("routing_policy", "chatgpt_only"),
+                ("resolved_provider", "chatgpt"),
+                ("node_url", "http://127.0.0.1:3393"),
+                ("fallback_from_provider", "gemini"),
+                ("created_at", "2099-01-02T00:00:00Z"),
+            )
+            for col, new_val in tamper_cases:
+                with self.subTest(column=col):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        conn.execute(
+                            f"UPDATE channel_dispatch_receipts SET {col}=? WHERE receipt_id='cdr_attr'",
+                            (new_val,),
+                        )
+                    conn.rollback()
+            conn.close()
+
     def test_state_transition_full_matrix_including_fallback_triggered(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             conn = self._setup_db(tmp, allow_alter=True)

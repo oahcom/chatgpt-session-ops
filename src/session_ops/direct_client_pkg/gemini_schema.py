@@ -94,6 +94,11 @@ def ensure_channel_dispatch_schema(
           OR OLD.tenant_id IS NOT NEW.tenant_id
           OR OLD.principal_id IS NOT NEW.principal_id
           OR OLD.operation IS NOT NEW.operation
+          OR OLD.requested_provider IS NOT NEW.requested_provider
+          OR OLD.routing_policy IS NOT NEW.routing_policy
+          OR OLD.resolved_provider IS NOT NEW.resolved_provider
+          OR OLD.node_url IS NOT NEW.node_url
+          OR OLD.fallback_from_provider IS NOT NEW.fallback_from_provider
           OR OLD.created_at IS NOT NEW.created_at
           OR (OLD.state = 'FINALIZED' AND (
               OLD.state IS NOT NEW.state
