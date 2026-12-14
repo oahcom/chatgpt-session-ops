@@ -3876,3 +3876,18 @@ def test_mcp_session_create_post_429_e2e(tmp_path, monkeypatch):
                 with er("invalid WorkItem"): cn.execute(f"UPDATE chatgpt_work_item_submit_receipts SET {s} WHERE attempt_id='a'")
     finally:
         c.stop()
+
+
+def test_session_create_mixed_429_and_none_not_resource_exhausted(tmp_path, monkeypatch):
+    c = make_client(tmp_path)
+    try:
+        with patch.object(c, "_execute_job"):
+            j = c.enqueue(principal_id="p", tenant_id="t", operation="session.create", arguments={"account": "auto", "prompt": "k"}, idempotency_key="k_mix")["job_id"]
+        monkeypatch.setattr(c._cli, "create_chat_rotating", lambda *a, result_out=None, **kw: (result_out.update({"terminal_cause": "ALL_ACCOUNTS_FAILED", "attempts": [{"account": "acct1", "status": 429}, {"account": "acct2", "status": None}]}) if result_out is not None else None) or 1)
+        monkeypatch.setattr(c._cli, "load_rotation", lambda: {"unavailable": {"acct1": {"reason": "HTTP 429"}, "acct2": {"reason": "timeout"}}})
+        c._execute_job(j)
+        with c._connect() as cn:
+            err = json.loads(cn.execute("SELECT error_json FROM chatgpt_jobs WHERE job_id=?", (j,)).fetchone()[0])
+        assert err["code"] == "DEPENDENCY_UNAVAILABLE"
+    finally:
+        c.stop()

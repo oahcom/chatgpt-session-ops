@@ -102,10 +102,7 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
         # An exception after entering send_prompt does not prove that the
         # remote POST was never accepted. Stop account rotation: another
         # account could create a duplicate remote session for this intent.
-        if (
-            getattr(e, "status", None) == 429
-            or getattr(api, "last_failure_status", None) == 429
-        ):
+        if getattr(e, "status", None) == 429 or getattr(api, "last_failure_status", None) == 429:
             ttl = getattr(api, "last_failure_retry_after", None)
             if not isinstance(ttl, (int, float)) or isinstance(ttl, bool) or not math.isfinite(float(ttl)) or ttl <= 0:
                 retry_after = getattr(api, "_retry_after", None)
@@ -116,16 +113,15 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
             if not math.isfinite(float(ttl)) or float(ttl) <= 0:
                 ttl = float(COOLDOWN_429)
             cooldown_seconds = int(max(5.0, min(float(ttl), 3600.0)))
-            rate_limit_cb = (
-                work_item_context.get("on_rate_limited")
-                if isinstance(work_item_context, dict) else None
-            )
+            rate_limit_cb = work_item_context.get("on_rate_limited") if isinstance(work_item_context, dict) else None
             cb_ok = False
             if callable(rate_limit_cb):
                 try:
                     cb_ok = bool(rate_limit_cb(name, float(cooldown_seconds)))
-                except Exception:
+                except Exception as cb_exc:
                     cb_ok = False
+                    import logging
+                    logging.getLogger(__name__).warning("on_rate_limited callback failed for %s (%s: %s)", name, type(cb_exc).__name__, cb_exc)
             def _post_429_cooldown(s):
                 s["failures"][name] = s.get("failures", {}).get(name, 0) + 1
                 if not cb_ok:
@@ -134,47 +130,19 @@ def _attempt_create(st, name, prompt_file, attempts, thinking=None, work_item_co
                 if name in primary and s.get("cursor", 0) % len(primary) == primary.index(name):
                     s["cursor"] = (primary.index(name) + 1) % len(primary)
             cooldown_persisted = cb_ok
+            stage = getattr(api, "last_failure_stage", None) or "conversation_post"
             try:
                 st.update(mutate_rotation(_post_429_cooldown))
                 cooldown_persisted = True
-            except OSError as persist_exc:
-                LAST_CREATE_FAILURE = {
-                    "account": name,
-                    "stage": getattr(api, "last_failure_stage", None) or "conversation_post",
-                    "submitted": None,
-                    "status": 429,
-                    "cooldown_persisted": cooldown_persisted,
-                    "cooldown_seconds": cooldown_seconds,
-                    "detail": "%s: %s" % (type(persist_exc).__name__, persist_exc),
-                }
+            except (OSError, ValueError) as persist_exc:
+                detail = "%s: %s" % (type(persist_exc).__name__, persist_exc)
+                LAST_CREATE_FAILURE = {"account": name, "stage": stage, "submitted": None, "status": 429, "cooldown_persisted": cooldown_persisted, "cooldown_seconds": cooldown_seconds, "detail": detail}
                 if not cb_ok:
-                    attempts.append({
-                        "account": name,
-                        "status": "COOLDOWN_PERSISTENCE_FAILED",
-                        "http_status": 429,
-                        "stage": LAST_CREATE_FAILURE["stage"],
-                        "cooldown_persisted": False,
-                        "detail": LAST_CREATE_FAILURE["detail"],
-                    })
-                    print(
-                        "CRITICAL: %s %s 429 cooldown could not be persisted; stop account rotation"
-                        % (name, LAST_CREATE_FAILURE["stage"]),
-                        flush=True,
-                    )
+                    attempts.append({"account": name, "status": "COOLDOWN_PERSISTENCE_FAILED", "http_status": 429, "stage": stage, "cooldown_persisted": False, "detail": detail})
+                    print("CRITICAL: %s %s 429 cooldown could not be persisted; stop account rotation" % (name, stage), flush=True)
                     return "COOLDOWN_PERSISTENCE_FAILED", None
-            attempts.append({
-                "account": name,
-                "status": "OUTCOME_UNKNOWN",
-                "http_status": 429,
-                "stage": getattr(api, "last_failure_stage", None) or "conversation_post",
-                "cooldown_persisted": cooldown_persisted,
-                "detail": "%s: %s" % (type(e).__name__, e),
-            })
-            print(
-                "rotate: %s conversation POST 返回 HTTP 429（远端副作用未知）；已记录冷却并推进游标，停止本次轮转"
-                % name,
-                flush=True,
-            )
+            attempts.append({"account": name, "status": "OUTCOME_UNKNOWN", "http_status": 429, "stage": stage, "cooldown_persisted": cooldown_persisted, "detail": "%s: %s" % (type(e).__name__, e)})
+            print("rotate: %s conversation POST 返回 HTTP 429（远端副作用未知）；已记录冷却并推进游标，停止本次轮转" % name, flush=True)
             return "OUTCOME_UNKNOWN", None
         attempts.append({
             "account": name,

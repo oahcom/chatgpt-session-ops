@@ -568,6 +568,11 @@ class AID2026011Tests(unittest.TestCase):
         with p1, p2, P(m, "mutate_rotation", side_effect=OSError("disk")), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), bp:
             er2 = {}; eq(m.create_chat_rotating("p.md", work_item_context={"on_rate_limited": lambda *_a: True}, result_out=er2), 2)
         eq((er2["terminal_cause"], m.LAST_CREATE_FAILURE["cooldown_persisted"]), ("OUTCOME_UNKNOWN", True))
+        cs.clear()
+        with p1, p2, P(m, "mutate_rotation", side_effect=json.JSONDecodeError("bad", "", 0)), P(m, "load_rotation", return_value=dict(cursor=0, created={}, failures={}, unavailable={})), self.assertLogs(level="WARNING") as lg, bp:
+            er3 = {}; eq(m.create_chat_rotating("p.md", work_item_context={"on_rate_limited": lambda *_a: (_ for _ in ()).throw(RuntimeError("cb-boom"))}, result_out=er3), 5)
+        eq(er3["terminal_cause"], "COOLDOWN_PERSISTENCE_FAILED")
+        self.assertTrue(any("RuntimeError" in r and "cb-boom" in r for r in lg.output))
 
     def test_401_403_429_preserve_failure_and_cooldown_behavior(self):
         """Assert failure counts, unavailable reasons, and existing TTLs."""
