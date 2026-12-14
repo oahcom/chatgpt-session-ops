@@ -2206,10 +2206,10 @@ def test_work_item_429_distinguishes_preflight_from_ambiguous_conversation_post(
     assert exc.value.code == expected_code
 
     rotation = client._cli.load_rotation()
-    assert ("acct1" in rotation["unavailable"]) is expect_cooldown
+    assert "acct1" not in rotation["unavailable"]
     if expect_cooldown:
         expected_ttl = 75 if retry_after_behavior == "valid" else client._cli.COOLDOWN_429
-        assert rotation["unavailable"]["acct1"]["ttl"] == expected_ttl
+        assert client._get_submit_cooldown_until("acct1") >= client._cli.time.time() + expected_ttl - 2 and client._get_harvest_cooldown_until("acct1") <= client._cli.time.time()
     assert "acct2" not in rotation["unavailable"]
 
     client._record_job_failure(
@@ -2240,7 +2240,8 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
 
     # LockTimeout is swallowed by mutate_rotation and can surface as an
     # empty state mapping rather than an exception; this is the critical path.
-    monkeypatch.setattr(client._cli, "mutate_rotation", lambda _mutator: {})
+    mutations = []
+    monkeypatch.setattr(client._cli, "mutate_rotation", lambda _m: mutations.append(True))
     monkeypatch.setattr(
         client,
         "_quarantine_account",
@@ -2248,15 +2249,17 @@ def test_work_item_429_quarantine_preserves_retry_after_when_cooldown_write_fail
             (account, reason, kwargs)
         ),
     )
+    monkeypatch.setattr(client, "_connect", lambda: (_ for _ in ()).throw(OSError("sqlite unavailable")))
     try:
         assert client._cooldown_bound_account_after_429(
-            "acct1", cooldown_seconds=75
+            "acct1", cooldown_seconds=75, scope="submit"
         ) is False
         assert len(quarantines) == 1
         account, reason, kwargs = quarantines[0]
         assert account == "acct1"
         assert "cooldown persistence failed" in reason
         assert kwargs["cooldown_seconds"] == 75
+        assert not mutations and client._get_submit_cooldown_until("acct1") > client._cli.time.time()
     finally:
         client.stop()
 
@@ -2291,28 +2294,26 @@ def test_work_item_429_quarantine_preserves_retry_after_on_real_rotation_lock_ti
     )
     try:
         assert client._cooldown_bound_account_after_429(
-            "acct1", cooldown_seconds=3600
-        ) is False
-        assert len(lock_attempts) == 3
-        assert len(quarantines) == 1
-        account, reason, kwargs = quarantines[0]
-        assert account == "acct1"
-        assert "cooldown persistence failed" in reason
-        assert kwargs["cooldown_seconds"] == 3600
+            "acct1", cooldown_seconds=3600, scope="submit"
+        ) is True
+        assert not lock_attempts and not quarantines and client._get_submit_cooldown_until("acct1") > client._cli.time.time()
     finally:
         client.stop()
 
 
 
-def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path):
+def test_work_item_admission_rejects_pinned_account_in_429_cooldown(tmp_path, monkeypatch):
     client, principal, work_item, conversation_id = make_runtime(tmp_path)
     try:
-        assert client._cooldown_bound_account_after_429("acct1") is True
+        assert client._cooldown_bound_account_after_429("acct1", scope="submit"); ms = monkeypatch.setattr
+        it = submit(client, principal, work_item, conversation_id, str(uuid.uuid4())); row = client._claim_job(it["job_id"]); assert row
+        ms(client._cli, "ChatGPTAPI", lambda account: SimpleNamespace(session=SimpleNamespace(close=lambda: None)))
+        ms(client._cli, "execute_work_item_submit", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
         with pytest.raises(SessionOpsError) as exc:
-            submit(client, principal, work_item, conversation_id, str(uuid.uuid4()))
+            client._run_work_item_submit(row)
         assert exc.value.code == "RESOURCE_EXHAUSTED"
         with db_connection(client._connect()) as conn:
-            assert conn.execute("SELECT count(*) FROM chatgpt_jobs").fetchone()[0] == 0
+            assert conn.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (it["job_id"],)).fetchone()[0] == "PREPARED"
     finally:
         client.stop()
 
@@ -3169,9 +3170,10 @@ def test_accepted_reconciliation_rechecks_pinned_eligibility_before_get(
         ).fetchone())
 
     try:
-        with pytest.raises(SessionOpsError) as exc:
-            restarted._run_work_item_submit(row)
-        assert exc.value.code == "OUTCOME_UNKNOWN"
+        if eligibility_failure == "cooldown": assert restarted._run_work_item_submit(row).get("_reconcile_pending")
+        else:
+            with pytest.raises(SessionOpsError) as exc: restarted._run_work_item_submit(row)
+            assert exc.value.code == "OUTCOME_UNKNOWN"
         assert calls == []
         with db_connection(restarted._connect()) as conn:
             after = dict(conn.execute(
@@ -3286,8 +3288,10 @@ def test_reconciliation_get_429_persists_bounded_retry_after_on_original_pinned_
         assert exc.value.code == "OUTCOME_UNKNOWN"
         assert calls == ["GET"]
         rotation = restarted._cli.load_rotation()
-        assert rotation["unavailable"]["acct1"]["ttl"] == 75
+        assert "acct1" not in rotation["unavailable"]
         assert "acct2" not in rotation["unavailable"]
+        assert restarted._get_harvest_cooldown_until("acct1") > restarted._cli.time.time() >= restarted._get_submit_cooldown_until("acct1")
+        with restarted._connect() as conn: assert conn.execute("SELECT 1 FROM chatgpt_account_cooldowns WHERE account='acct1'").fetchone()
         restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
         with db_connection(restarted._connect()) as conn:
             job = conn.execute(
@@ -3333,10 +3337,7 @@ def test_reconciliation_get_429_cooldown_persistence_failure_is_explicit_and_qua
 
     api = FakeAPI()
     monkeypatch.setattr(restarted._cli, "ChatGPTAPI", lambda account: api)
-    monkeypatch.setattr(
-        restarted._cli, "mutate_rotation",
-        lambda _mutator: (_ for _ in ()).throw(OSError("rotation persistence unavailable")),
-    )
+    with restarted._connect() as conn: conn.execute("CREATE TRIGGER fail_hc BEFORE INSERT ON chatgpt_account_cooldowns BEGIN SELECT RAISE(ABORT,'x'); END")
     monkeypatch.setattr(
         restarted._cli, "execute_work_item_submit",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("accepted reconciliation must not POST")),
@@ -3346,10 +3347,11 @@ def test_reconciliation_get_429_cooldown_persistence_failure_is_explicit_and_qua
         with pytest.raises(SessionOpsError) as exc:
             restarted._run_work_item_submit(row)
         assert exc.value.code == "COOLDOWN_PERSISTENCE_FAILED"
-        assert "quarantined" in str(exc.value)
+        assert not exc.value.retryable
         assert calls == ["GET"]
         assert restarted._account_health("acct1")[0] == "cooldown_persistence_failed"
-        restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=False)
+        assert restarted._get_harvest_cooldown_until("acct1") > restarted._cli.time.time() >= restarted._get_submit_cooldown_until("acct1") and "acct1" not in restarted._active_accounts()
+        restarted._record_job_failure(intent["job_id"], exc.value.code, unknown=True)
         with db_connection(restarted._connect()) as conn:
             job = conn.execute(
                 "SELECT status,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?",
@@ -3367,6 +3369,54 @@ def test_reconciliation_get_429_cooldown_persistence_failure_is_explicit_and_qua
         assert receipt["submitted_at"] and receipt["http_status"] == 200
     finally:
         restarted.stop()
+
+
+@pytest.mark.parametrize("mode", ["submit_cd", "harvest_accepted", "harvest_collector"])
+def test_wi_cooldown_lanes(tmp_path, monkeypatch, mode):
+    c, p, wi, cid = make_runtime(tmp_path); ms, u, cl, sn, cs = monkeypatch.setattr, lambda: str(uuid.uuid4()), c._cli, SimpleNamespace, []
+    uid, it = u(), submit(c, p, wi, cid, u()); jid, ex = it["job_id"], "execute_work_item_submit"
+    ms(cl, "ChatGPTAPI", lambda account: sn(session=sn(close=lambda: None), base_dir=f"{c.runtime_dir}/accounts/acct1", account="acct1"))
+    ms(cl, "reconcile_work_item_submit", lambda *a: (cs.append("GET"), make_durable_evidence(c, it, wi, cid)[1])[1], raising=False)
+    if mode != "harvest_collector":
+        assert c._claim_job(jid) and c.mark_work_item_submit_post_started(jid, it["attempt_id"], uid); c.mark_work_item_submit_submitted(jid, it["attempt_id"], uid, 200)
+        with db_connection(c._connect()) as db: db.execute("UPDATE chatgpt_jobs SET status='queued',phase='queued' WHERE job_id=?", (jid,)); db.commit()
+        ms(cl, ex, lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+    else: ms(cl, ex, lambda *a, before_post=None, on_submitted=None, **k: (cs.append("POST"), before_post(uid), on_submitted(uid, 200, {}), (_ for _ in ()).throw(cl.WorkItemSubmitEvidenceError("OUTCOME_UNKNOWN", "SSE", True))))
+    try:
+        assert c._cooldown_bound_account_after_429("acct1", cooldown_seconds=60, scope="submit" if mode == "submit_cd" else "harvest"); c._execute_job(jid)
+        with db_connection(c._connect()) as db:
+            q, rt = lambda s: db.execute(s, (jid,)).fetchone(), "chatgpt_job_reconciliations"
+            if mode == "submit_cd": assert cs == ["GET"] and c._get_submit_cooldown_until("acct1") > cl.time.time() >= c._get_harvest_cooldown_until("acct1")
+            else:
+                ha = mode == "harvest_accepted"
+                assert cs == ([] if ha else ["POST"]) and tuple(q("SELECT status,phase,outcome_unknown FROM chatgpt_jobs WHERE job_id=?")) == ("running", "RECONCILE_PENDING", 0) and q(f"SELECT state FROM {rt} WHERE job_id=?")[0] == "pending"
+                db.execute(f"UPDATE {rt} SET next_probe_at='2000-01-01T00:00:00Z' WHERE job_id=?", (jid,)); db.commit(); ms(c, "_get_harvest_cooldown_until", lambda a: 0.0); c._run_reconciliation_account("acct1")
+                assert cs == (["GET"] if ha else ["POST", "GET"]) and q(f"SELECT state FROM {rt} WHERE job_id=?")[0] == "completed"
+            assert tuple(q("SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?")) == ("succeeded", 0)
+    finally: c.stop()
+
+def test_wi_submit_lock_and_timeout(tmp_path, monkeypatch):
+    c, p, wi1, c1 = make_runtime(tmp_path); ms, u, cl, sn, ent, rel, cs, er = monkeypatch.setattr, lambda: str(uuid.uuid4()), c._cli, SimpleNamespace, threading.Event(), threading.Event(), [], {}
+    try:
+        au = _attempt_authority(tmp_path); wi2, c2, pv = au.create_work_item(p), u(), "att_" + u()
+        c._store_owner(c2, p.tenant_id, p.principal_id, "acct1"); _record_attempt_landing(au, c2, wi2.work_item_id, pv); au.link_session(p, c2, wi2.work_item_id, pv)
+        i1, i2 = submit(c, p, wi1, c1, u()), submit(c, p, wi2, c2, u()); r1, r2 = c._claim_job(i1["job_id"]), c._claim_job(i2["job_id"]); assert r1 and r2
+        ms(cl, "ChatGPTAPI", lambda account: sn(session=sn(close=lambda: None), _retry_after=lambda f, b=None: 90, last_body="{}"))
+        def _e(_a, aid, *a, **k):
+            cs.append(aid)
+            if aid == i1["attempt_id"]: ent.set(); assert rel.wait(5); raise cl.WorkItemSubmitEvidenceError("NOT_SUBMITTED", "429", False, status=429)
+            raise AssertionError()
+        def _r(k, r):
+            try: c._run_work_item_submit(r)
+            except Exception as e: er[k] = e
+        ex = "execute_work_item_submit"; ms(cl, ex, _e); t1, t2 = [threading.Thread(target=_r, args=(k, r), daemon=True) for k, r in ((1, r1), (2, r2))]
+        t1.start(); assert ent.wait(5); t2.start(); cl.time.sleep(0.08); assert cs == [i1["attempt_id"]] and 2 not in er
+        rel.set(); t1.join(5); t2.join(5); assert not (t1.is_alive() or t2.is_alive()) and cs == [i1["attempt_id"]] and er[1].code == er[2].code == "RESOURCE_EXHAUSTED" and er[2].retryable
+        with db_connection(c._connect()) as db: assert db.execute("SELECT state FROM chatgpt_work_item_submit_receipts WHERE job_id=?", (i2["job_id"],)).fetchone()[0] == "PREPARED"
+        ms(c, "_get_account_submit_lock", lambda _a: type("B", (), {"__enter__": lambda s: (_ for _ in ()).throw(cl.LockTimeout("x")), "__exit__": lambda *a: False})()); ms(cl, ex, lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        with pytest.raises(SessionOpsError) as exc: c._run_work_item_submit(r2)
+        assert exc.value.code == "DEPENDENCY_UNAVAILABLE" and exc.value.retryable
+    finally: rel.set(); c.stop()
 _QUEUE_SCHEMA_COLUMNS = {
     "chatgpt_jobs": {
         "job_id", "tenant_id", "principal_id", "operation", "status", "outcome_unknown",
