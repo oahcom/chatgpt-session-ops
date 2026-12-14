@@ -233,27 +233,39 @@ def _load_bridge_token(env: Mapping[str, str]) -> tuple[str | None, str | None]:
     path = Path(raw_path)
     if not path.is_absolute():
         raise GeminiConfigError("SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be an absolute path")
+    if os.name == "nt" and path.is_symlink():
+        raise GeminiConfigError("SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be a regular non-symlink file")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        info = path.lstat()
+        fd = os.open(str(path), flags)
     except OSError as exc:
         raise GeminiConfigError(
-            f"cannot stat SO_MCP_GEMINI_BRIDGE_TOKEN_FILE {raw_path!r}: {exc}"
+            f"cannot open SO_MCP_GEMINI_BRIDGE_TOKEN_FILE {raw_path!r}: {exc}"
         ) from exc
-    if not stat.S_ISREG(info.st_mode):
-        raise GeminiConfigError("SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be a regular non-symlink file")
-    if os.name != "nt":
-        if stat.S_IMODE(info.st_mode) & 0o077:
-            raise GeminiConfigError(
-                "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must have permissions 0600 or stricter"
-            )
-        if info.st_uid != os.geteuid():
-            raise GeminiConfigError(
-                "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be owned by the service user"
-            )
     try:
-        token = path.read_text(encoding="utf-8").strip()
-    except OSError as exc:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise GeminiConfigError("SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be a regular non-symlink file")
+        if os.name != "nt":
+            if stat.S_IMODE(info.st_mode) & 0o077:
+                raise GeminiConfigError(
+                    "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must have permissions 0600 or stricter"
+                )
+            if info.st_uid != os.geteuid():
+                raise GeminiConfigError(
+                    "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must be owned by the service user"
+                )
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            token = fh.read().strip()
+    except (OSError, UnicodeDecodeError) as exc:
         raise GeminiConfigError(f"failed reading SO_MCP_GEMINI_BRIDGE_TOKEN_FILE: {exc}") from exc
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
     if not token:
         raise GeminiConfigError("SO_MCP_GEMINI_BRIDGE_TOKEN_FILE must not be empty")
     return token, str(path)

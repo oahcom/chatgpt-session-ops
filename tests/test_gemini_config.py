@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
 from src.session_ops.direct_client_pkg.gemini_config import (
     GeminiConfigError,
+    _load_bridge_token,
     load_gemini_config_from_env,
     resolve_routing_policy,
     validate_loopback_bridge_url,
@@ -78,6 +82,50 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                     load_gemini_config_from_env(env, chatgpt_workers=8, execution_mode="worker")
         self.assertEqual(resolve_routing_policy(provider="gemini", routing_policy=None), ("gemini_only", "gemini"))
         self.assertEqual(resolve_routing_policy(provider="gemini", routing_policy="gemini_first"), ("gemini_first", "gemini_first"))
+
+    def test_bridge_token_file_security_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            valid_file = tmp_dir / "bridge.token"
+            valid_file.write_text("  secret-token-value \n", encoding="utf-8")
+            os.chmod(valid_file, 0o600)
+
+            token, path_str = _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(valid_file)})
+            self.assertEqual(token, "secret-token-value")
+            self.assertEqual(path_str, str(valid_file))
+
+            cfg = load_gemini_config_from_env(
+                {
+                    "SO_MCP_GEMINI_ENABLED": "1",
+                    "SO_MCP_GEMINI_NODES": "http://127.0.0.1:3394|100|8",
+                    "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(valid_file),
+                },
+                chatgpt_workers=8,
+                execution_mode="worker",
+            )
+            self.assertEqual(cfg.bridge_token, "secret-token-value")
+            self.assertEqual(cfg.bridge_token_file, str(valid_file))
+
+            with self.assertRaises(GeminiConfigError):
+                _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": "relative/bridge.token"})
+
+            empty_file = tmp_dir / "empty.token"
+            empty_file.write_text("   \n", encoding="utf-8")
+            os.chmod(empty_file, 0o600)
+            with self.assertRaises(GeminiConfigError):
+                _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(empty_file)})
+
+            if os.name != "nt":
+                loose_file = tmp_dir / "loose.token"
+                loose_file.write_text("secret", encoding="utf-8")
+                os.chmod(loose_file, 0o644)
+                with self.assertRaises(GeminiConfigError):
+                    _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(loose_file)})
+
+                link_file = tmp_dir / "link.token"
+                link_file.symlink_to(valid_file)
+                with self.assertRaises(GeminiConfigError):
+                    _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(link_file)})
 
 
 if __name__ == "__main__":
