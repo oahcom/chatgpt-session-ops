@@ -147,6 +147,22 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                 with self.assertRaises(GeminiConfigError):
                     _load_bridge_token({"SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(link_file)})
 
+    def test_resolve_routing_policy_rejects_invalid_default_routing_policy(self) -> None:
+        for invalid_default in ("bogus", "", None, 123):
+            with self.subTest(default_routing_policy=invalid_default):
+                with self.assertRaises(ValueError):
+                    resolve_routing_policy(
+                        provider=None,
+                        routing_policy=None,
+                        default_routing_policy=invalid_default,  # type: ignore[arg-type]
+                    )
+                with self.assertRaises(ValueError):
+                    resolve_routing_policy(
+                        provider="auto",
+                        routing_policy=None,
+                        default_routing_policy=invalid_default,  # type: ignore[arg-type]
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

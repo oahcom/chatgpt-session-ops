@@ -278,6 +278,11 @@ def resolve_routing_policy(
     default_routing_policy: str = "chatgpt_only",
 ) -> tuple[str, str]:
     """Validate and resolve (routing_policy, target_channel) for a job."""
+    if (
+        not isinstance(default_routing_policy, str)
+        or default_routing_policy not in VALID_ROUTING_POLICIES
+    ):
+        raise ValueError(f"invalid default_routing_policy: {default_routing_policy!r}")
     if provider is not None:
         if not isinstance(provider, str) or provider not in VALID_PROVIDERS:
             raise ValueError(f"invalid provider: {provider!r}")
