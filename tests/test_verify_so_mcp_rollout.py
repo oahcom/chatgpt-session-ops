@@ -34,16 +34,13 @@ class RolloutVerifierTestCase(unittest.TestCase):
             )
             self.assertFalse(missing["ok"])
 
-            (cg_dir / "cgroup.procs").write_text("1001
-1002
-", encoding="utf-8")
+            (cg_dir / "cgroup.procs").write_text("1001\n1002\n", encoding="utf-8")
             (proc_root / "1001").mkdir()
             (proc_root / "1002").mkdir()
             state = {"pid": 1001}
 
             def _restart(_unit: str) -> None:
-                (cg_dir / "cgroup.procs").write_text("2001
-", encoding="utf-8")
+                (cg_dir / "cgroup.procs").write_text("2001\n", encoding="utf-8")
                 (proc_root / "1001").rmdir()
                 (proc_root / "1002").rmdir()
                 state["pid"] = 2001
