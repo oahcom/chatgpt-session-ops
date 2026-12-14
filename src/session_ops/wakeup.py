@@ -141,6 +141,106 @@ def normalize_event_type(source_event_type):
     return mapping[source_event_type]
 
 
+_NESTED_INT_FIELDS = frozenset({"version", "attempt_count", "pr_number", "chain_depth"})
+_WORK_ITEM_STATUSES = frozenset({"active", "paused", "completed", "cancelled"})
+_EXECUTION_STATUSES = frozenset({"queued", "running", "succeeded", "failed"})
+_GITHUB_STATES = frozenset({"open", "closed", "merged"})
+_GITHUB_CHECK_STATUSES = frozenset({
+    "queued", "in_progress", "completed", "pending",
+    "success", "failure", "neutral", "cancelled",
+})
+_RESEARCH_CLASSIFICATIONS = frozenset({"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"})
+_COMPATIBLE_RECEIPT_STATES = MappingProxyType({
+    "CONTINUE": frozenset({None, "queued", "running", "in_progress", "review_pending", "verification_pending"}),
+    "RETRY": frozenset({None, "queued", "running", "in_progress", "failed"}),
+    "ESCALATE": frozenset({None, "blocked", "escalated", "reconciliation_blocked"}),
+    "FINISH": frozenset({None, "completed"}),
+    "BLOCK": frozenset({None, "blocked", "reconciliation_blocked"}),
+})
+
+
+def _is_bounded_protocol_string(value: Any, *, require_non_blank: bool = False) -> bool:
+    if type(value) is not str or not value or len(value) > MAX_PROTOCOL_STRING:
+        return False
+    if require_non_blank and not value.strip():
+        return False
+    return not any(ord(char) < 32 for char in value)
+
+
+def _validate_result_ref(ref: Any, *, invalid_msg: str, traversal_msg: str) -> None:
+    if (type(ref) is not str or not RESULT_REF_RE.fullmatch(ref)
+            or ref.split(":", 1)[0] in {"http", "https"}):
+        raise ValueError(invalid_msg)
+    if ".." in ref.split(":", 1)[1].split("/"):
+        raise ValueError(traversal_msg)
+
+
+def _validate_nested_field(name: str, key: str, item: Any) -> None:
+    if key in _NESTED_INT_FIELDS:
+        upper = MAX_CHAIN_DEPTH if key == "chain_depth" else 2**31 - 1
+        if type(item) is not int or item < 0 or item > upper:
+            raise ValueError(name + "." + key + " must be a bounded non-negative integer")
+        return
+    if key == "allowed_actions":
+        if (type(item) is not list or len(item) > len(ALLOWED_DECISIONS)
+                or any(type(v) is not str or v not in ALLOWED_DECISIONS for v in item)
+                or len(set(item)) != len(item)):
+            raise ValueError("decision.allowed_actions is invalid")
+        return
+    if not _is_bounded_protocol_string(item):
+        raise ValueError(name + "." + key + " must be a bounded non-empty string")
+
+
+def _validate_nested_routing(result: Mapping[str, Any]) -> None:
+    target_role = result.get("target_role")
+    if type(target_role) is not str or target_role not in VALID_ROLES:
+        raise ValueError("routing.target_role is not an allowed role")
+    current_role = result.get("current_role")
+    if current_role is not None and current_role not in VALID_ROLES:
+        raise ValueError("routing.current_role is not an allowed role")
+
+
+def _validate_nested_work_item(result: Mapping[str, Any]) -> None:
+    if type(result.get("work_item_id")) is not str or not result["work_item_id"].strip():
+        raise ValueError("work_item.work_item_id is required")
+    if result.get("status") is not None and result["status"] not in _WORK_ITEM_STATUSES:
+        raise ValueError("work_item.status is invalid")
+
+
+def _validate_nested_execution(result: Mapping[str, Any]) -> None:
+    if result.get("status") is not None and result["status"] not in _EXECUTION_STATUSES:
+        raise ValueError("execution.status is invalid")
+
+
+def _validate_nested_github(result: Mapping[str, Any]) -> None:
+    if result.get("state") is not None and result["state"] not in _GITHUB_STATES:
+        raise ValueError("github.state is invalid")
+    if result.get("check_status") is not None and result["check_status"] not in _GITHUB_CHECK_STATUSES:
+        raise ValueError("github.check_status is invalid")
+
+
+def _validate_nested_decision(result: Mapping[str, Any]) -> None:
+    if result.get("decision") is not None and result["decision"] not in ALLOWED_DECISIONS:
+        raise ValueError("decision.decision is invalid")
+    if result.get("expected_state") is not None and result["expected_state"] not in ALLOWED_EXPECTED_STATES:
+        raise ValueError("decision.expected_state is invalid")
+    if result.get("result_ref") is not None:
+        _validate_result_ref(
+            result["result_ref"],
+            invalid_msg="decision.result_ref is invalid",
+            traversal_msg="decision.result_ref is invalid",
+        )
+
+
+_NESTED_POST_VALIDATORS: Mapping[str, Callable[[Mapping[str, Any]], None]] = MappingProxyType({
+    "routing": _validate_nested_routing,
+    "work_item": _validate_nested_work_item,
+    "execution": _validate_nested_execution,
+    "github": _validate_nested_github,
+    "decision": _validate_nested_decision,
+})
+
+
 def _validate_nested(name: str, value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ValueError(name + " must be an object")
@@ -149,43 +249,10 @@ def _validate_nested(name: str, value: Any) -> dict[str, Any]:
         raise ValueError(name + " fields do not match closed schema")
     result = dict(value)
     for key, item in result.items():
-        if key in {"version", "attempt_count", "pr_number", "chain_depth"}:
-            if type(item) is not int or item < 0 or item > (MAX_CHAIN_DEPTH if key == "chain_depth" else 2**31 - 1):
-                raise ValueError(name + "." + key + " must be a bounded non-negative integer")
-        elif key == "allowed_actions":
-            if type(item) is not list or len(item) > len(ALLOWED_DECISIONS) or any(type(v) is not str or v not in ALLOWED_DECISIONS for v in item) or len(set(item)) != len(item):
-                raise ValueError("decision.allowed_actions is invalid")
-        else:
-            if type(item) is not str or not item or len(item) > MAX_PROTOCOL_STRING or any(ord(c) < 32 for c in item):
-                raise ValueError(name + "." + key + " must be a bounded non-empty string")
-    if name == "routing":
-        for role_key in ("target_role", "current_role"):
-            role = result.get(role_key)
-            if role_key == "target_role" and (type(role) is not str or role not in VALID_ROLES):
-                raise ValueError("routing.target_role is not an allowed role")
-            if role_key == "current_role" and role is not None and role not in VALID_ROLES:
-                raise ValueError("routing.current_role is not an allowed role")
-    if name == "work_item" and (type(result.get("work_item_id")) is not str or not result["work_item_id"].strip()):
-        raise ValueError("work_item.work_item_id is required")
-    if name == "work_item" and result.get("status") is not None and result["status"] not in {"active", "paused", "completed", "cancelled"}:
-        raise ValueError("work_item.status is invalid")
-    if name == "execution" and result.get("status") is not None and result["status"] not in {"queued", "running", "succeeded", "failed"}:
-        raise ValueError("execution.status is invalid")
-    if name == "github" and result.get("state") is not None and result["state"] not in {"open", "closed", "merged"}:
-        raise ValueError("github.state is invalid")
-    if name == "github" and result.get("check_status") is not None and result["check_status"] not in {"queued", "in_progress", "completed", "pending", "success", "failure", "neutral", "cancelled"}:
-        raise ValueError("github.check_status is invalid")
-    if name == "decision":
-        if result.get("decision") is not None and result["decision"] not in ALLOWED_DECISIONS:
-            raise ValueError("decision.decision is invalid")
-        if result.get("expected_state") is not None and result["expected_state"] not in ALLOWED_EXPECTED_STATES:
-            raise ValueError("decision.expected_state is invalid")
-        if result.get("result_ref") is not None:
-            ref = result["result_ref"]
-            if (type(ref) is not str or not RESULT_REF_RE.fullmatch(ref)
-                    or ref.split(":", 1)[0] in {"http", "https"}
-                    or ".." in ref.split(":", 1)[1].split("/")):
-                raise ValueError("decision.result_ref is invalid")
+        _validate_nested_field(name, key, item)
+    post_validator = _NESTED_POST_VALIDATORS.get(name)
+    if post_validator is not None:
+        post_validator(result)
     return result
 
 
@@ -272,11 +339,7 @@ def build_transport_input(payload, *, work_item_id, account, target_role):
     }
 
 
-def parse_decision_receipt(
-    value, *, expected_wakeup_id, expected_event_id, expected_work_item_id,
-    target_role="Implementer", current_role=None, chain_depth=0,
-    now=None, expires_at=None, research_gate=None,
-):
+def _decode_receipt_object(value: Any) -> dict[str, Any]:
     if isinstance(value, bytes):
         try:
             value = value.decode("utf-8")
@@ -289,37 +352,48 @@ def parse_decision_receipt(
             raise ValueError("receipt is not valid JSON") from exc
     if type(value) is not dict or set(value) != RECEIPT_FIELDS:
         raise ValueError("DECISION_RECEIPT_V1 fields do not match schema")
-    for field, expected in (("wakeup_id", expected_wakeup_id), ("event_id", expected_event_id), ("work_item_id", expected_work_item_id)):
-        if (type(value.get(field)) is not str or not value[field]
-                or len(value[field]) > MAX_PROTOCOL_STRING
-                or any(ord(char) < 32 for char in value[field]) or value[field] != expected):
+    return value
+
+
+def _validate_receipt_identity(
+    value: Mapping[str, Any], *, expected_wakeup_id: Any, expected_event_id: Any, expected_work_item_id: Any,
+) -> None:
+    for field, expected in (
+        ("wakeup_id", expected_wakeup_id),
+        ("event_id", expected_event_id),
+        ("work_item_id", expected_work_item_id),
+    ):
+        if not _is_bounded_protocol_string(value.get(field)) or value[field] != expected:
             raise ValueError("receipt %s does not match request" % field)
     decision = value.get("decision")
     if not isinstance(decision, str) or decision not in ALLOWED_DECISIONS:
         raise ValueError("receipt decision is invalid")
-    if (type(value.get("reason")) is not str or not value["reason"].strip()
-            or len(value["reason"]) > MAX_PROTOCOL_STRING
-            or any(ord(char) < 32 for char in value["reason"])):
+    if not _is_bounded_protocol_string(value.get("reason"), require_non_blank=True):
         raise ValueError("receipt reason is required and bounded")
-    if type(target_role) is not str or target_role not in VALID_ROLES:
-        raise ValueError("target_role is not an allowed role")
-    source_role = current_role if current_role is not None else target_role
-    if type(source_role) is not str or source_role not in VALID_ROLES:
-        raise ValueError("current_role is not an allowed role")
-    if type(chain_depth) is not int or not 0 <= chain_depth <= MAX_CHAIN_DEPTH:
-        raise ValueError("receipt chain depth is invalid")
+
+
+def _validate_receipt_research_gate(target_role: str, source_role: str, research_gate: Any) -> None:
+    has_valid_gate = (
+        type(research_gate) is dict
+        and research_gate.get("classification") in _RESEARCH_CLASSIFICATIONS
+    )
     if target_role == "Implementer" and source_role in {"Coordinator", "Planner"}:
-        if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
+        if not has_valid_gate:
             raise ValueError("persisted ShouldResearch decision is required for Implementer handoff")
         if research_gate.get("decision_status") != "READY":
             raise ValueError("research gate is not READY; Implementer dispatch rejected")
     if target_role == "Planner" and source_role in {"Coordinator", "Researcher"}:
-        if type(research_gate) is not dict or research_gate.get("classification") not in {"SKIP_RESEARCH", "LIGHT_RESEARCH", "DEEP_RESEARCH"}:
+        if not has_valid_gate:
             raise ValueError("persisted ShouldResearch decision is required before Planner handoff")
         if research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
             raise ValueError("DEEP_RESEARCH BLOCKED requires Researcher path before Planner")
-    if target_role == "Planner" and isinstance(research_gate, dict) and research_gate.get("classification") == "DEEP_RESEARCH" and research_gate.get("decision_status") != "READY":
+    if (target_role == "Planner" and isinstance(research_gate, dict)
+            and research_gate.get("classification") == "DEEP_RESEARCH"
+            and research_gate.get("decision_status") != "READY"):
         raise ValueError("DEEP_RESEARCH BLOCKED requires Researcher path before Planner")
+
+
+def _validate_receipt_transition(value: Mapping[str, Any], *, source_role: str, chain_depth: int) -> None:
     next_role = value.get("next_role")
     if value["decision"] in ("CONTINUE", "RETRY", "ESCALATE"):
         if chain_depth >= MAX_CHAIN_DEPTH:
@@ -330,29 +404,49 @@ def parse_decision_receipt(
             raise ValueError("receipt role transition is not permitted")
     elif next_role is not None:
         raise ValueError("receipt next_role must be null for terminal decisions")
+
+
+def _validate_receipt_outcome_and_ttl(value: Mapping[str, Any], *, now: Any, expires_at: Any) -> None:
     result_ref = value.get("result_ref")
     if result_ref is not None:
-        if (type(result_ref) is not str or not RESULT_REF_RE.fullmatch(result_ref)
-                or result_ref.split(":", 1)[0] in {"http", "https"}):
-            raise ValueError("receipt result_ref is invalid")
-        if ".." in result_ref.split(":", 1)[1].split("/"):
-            raise ValueError("receipt result_ref contains path traversal")
+        _validate_result_ref(
+            result_ref,
+            invalid_msg="receipt result_ref is invalid",
+            traversal_msg="receipt result_ref contains path traversal",
+        )
     expected_state = value.get("expected_state")
     if expected_state is not None and (type(expected_state) is not str or expected_state not in ALLOWED_EXPECTED_STATES):
         raise ValueError("receipt expected_state is invalid")
-    compatible_states = {
-        "CONTINUE": {None, "queued", "running", "in_progress", "review_pending", "verification_pending"},
-        "RETRY": {None, "queued", "running", "in_progress", "failed"},
-        "ESCALATE": {None, "blocked", "escalated", "reconciliation_blocked"},
-        "FINISH": {None, "completed"},
-        "BLOCK": {None, "blocked", "reconciliation_blocked"},
-    }
-    if expected_state not in compatible_states[value["decision"]]:
+    if expected_state not in _COMPATIBLE_RECEIPT_STATES[value["decision"]]:
         raise ValueError("receipt decision is incompatible with expected_state")
     if expires_at is not None:
         current = int(time.time()) if now is None else now
         if type(expires_at) is not int or type(current) is not int or expires_at <= current:
             raise ValueError("receipt has expired")
+
+
+def parse_decision_receipt(
+    value, *, expected_wakeup_id, expected_event_id, expected_work_item_id,
+    target_role="Implementer", current_role=None, chain_depth=0,
+    now=None, expires_at=None, research_gate=None,
+):
+    value = _decode_receipt_object(value)
+    _validate_receipt_identity(
+        value,
+        expected_wakeup_id=expected_wakeup_id,
+        expected_event_id=expected_event_id,
+        expected_work_item_id=expected_work_item_id,
+    )
+    if type(target_role) is not str or target_role not in VALID_ROLES:
+        raise ValueError("target_role is not an allowed role")
+    source_role = current_role if current_role is not None else target_role
+    if type(source_role) is not str or source_role not in VALID_ROLES:
+        raise ValueError("current_role is not an allowed role")
+    if type(chain_depth) is not int or not 0 <= chain_depth <= MAX_CHAIN_DEPTH:
+        raise ValueError("receipt chain depth is invalid")
+    _validate_receipt_research_gate(target_role, source_role, research_gate)
+    _validate_receipt_transition(value, source_role=source_role, chain_depth=chain_depth)
+    _validate_receipt_outcome_and_ttl(value, now=now, expires_at=expires_at)
     _canonical(value)
     return value
 
@@ -434,6 +528,99 @@ def _open_artifact_file(dir_fd: int, name: str, flags: int, mode: int = 0o600) -
     except BaseException:
         os.close(fd)
         raise
+
+
+def _decode_output_text(raw: Any) -> str:
+    text = raw or ""
+    return text.decode("utf-8", "replace") if isinstance(text, bytes) else text
+
+
+def _unlink_ignore_missing(dir_fd: int, name: str) -> None:
+    try:
+        os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _cleanup_transport_artifacts(
+    dir_fd: int | None, prompt_name: str | None, log_name: str | None,
+    temp_dir: Path, owned_temp: bool,
+) -> None:
+    if dir_fd is not None:
+        try:
+            for name in (n for n in (prompt_name, log_name) if n is not None):
+                _unlink_ignore_missing(dir_fd, name)
+        finally:
+            os.close(dir_fd)
+    if owned_temp:
+        try:
+            temp_dir.rmdir()
+        except OSError:
+            pass
+
+
+def _write_log_and_check_verdict(
+    dir_fd: int, log_name: str, log_path: Path, prompt_path: Path,
+    script: Path, root: Path, stdout: str, stderr: str, runner,
+) -> str | None:
+    log_fd = os.open(
+        log_name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) |
+        getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd,
+    )
+    try:
+        log_stat = os.fstat(log_fd)
+        if not stat.S_ISREG(log_stat.st_mode) or log_stat.st_nlink != 1:
+            raise PermissionError("wakeup log target must be a private regular file")
+        os.fchmod(log_fd, 0o600)
+        os.ftruncate(log_fd, 0)
+        with os.fdopen(log_fd, "w", encoding="utf-8") as log_file:
+            log_fd = -1
+            log_file.write(stdout + "\n" + stderr)
+            log_file.flush()
+            os.fsync(log_file.fileno())
+    finally:
+        if log_fd >= 0:
+            os.close(log_fd)
+    try:
+        checked = runner(
+            [sys.executable, str(script), "--check-send-log", str(log_path), "--prompt", str(prompt_path)],
+            cwd=str(root), text=True, capture_output=True, timeout=30, check=False,
+        )
+        combined = _decode_output_text(checked.stdout) + "\n" + _decode_output_text(checked.stderr)
+        match = re.search(r'"verdict"\s*:\s*"(SENT|TRUNCATED|IN_FLIGHT|NOT_SENT)"', combined)
+        return match.group(1) if match else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _read_saved_reply(stdout: str, stderr: str, returncode: int, replies_dir: Path, reply_reader):
+    conv_match = NEW_CONV_RE.search(stdout)
+    saved_match = SAVED_REPLY_RE.search(stdout)
+    if conv_match is None or saved_match is None:
+        raise TransportFailure(
+            FAIL_SENT_LINK_ERROR,
+            "message was accepted but session/reply correlation is incomplete",
+            False, delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
+            stderr=stderr, returncode=returncode,
+        )
+    conversation_id = conv_match.group(1)
+    relative = Path(saved_match.group(1))
+    if relative.is_absolute() or ".." in relative.parts:
+        raise TransportFailure(
+            FAIL_SENT_LINK_ERROR, "saved reply path is not trusted", False,
+            delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
+            stderr=stderr, returncode=returncode,
+        )
+    reply_path = replies_dir / relative.name
+    try:
+        reply = reply_path.read_bytes() if reply_reader is None else reply_reader(reply_path)
+    except (OSError, FileNotFoundError) as exc:
+        raise TransportFailure(
+            FAIL_SENT_LINK_ERROR, "message sent but saved reply is unavailable",
+            False, delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
+            stderr=stderr, returncode=returncode,
+        ) from exc
+    return conversation_id, reply
 
 
 def _run_session_transport(
@@ -530,108 +717,18 @@ def _run_session_transport(
                 False, delivery_status="OUTCOME_UNKNOWN",
             ) from exc
 
-        stdout = completed.stdout or ""
-        stderr = completed.stderr or ""
-        if isinstance(stdout, bytes):
-            stdout = stdout.decode("utf-8", "replace")
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode("utf-8", "replace")
-        # The log is opened relative to the already validated directory fd;
-        # O_NOFOLLOW prevents a swapped symlink from redirecting the write.
-        log_fd = os.open(
-            log_name, os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) |
-            getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0), dir_fd=dir_fd,
+        stdout = _decode_output_text(completed.stdout)
+        stderr = _decode_output_text(completed.stderr)
+        verdict = _write_log_and_check_verdict(
+            dir_fd, log_name, log_path, prompt_path, script, root, stdout, stderr, runner,
         )
-        try:
-            log_stat = os.fstat(log_fd)
-            if not stat.S_ISREG(log_stat.st_mode) or log_stat.st_nlink != 1:
-                raise PermissionError("wakeup log target must be a private regular file")
-            os.fchmod(log_fd, 0o600)
-            os.ftruncate(log_fd, 0)
-            with os.fdopen(log_fd, "w", encoding="utf-8") as log_file:
-                log_fd = -1
-                log_file.write(stdout + "\n" + stderr)
-                log_file.flush()
-                os.fsync(log_file.fileno())
-        finally:
-            if log_fd >= 0:
-                os.close(log_fd)
-
-        verdict = None
-        try:
-            checked = runner(
-                [
-                    sys.executable, str(script),
-                    "--check-send-log", str(log_path),
-                    "--prompt", str(prompt_path),
-                ],
-                cwd=str(root), text=True, capture_output=True,
-                timeout=30, check=False,
-            )
-            check_stdout = checked.stdout or ""
-            check_stderr = checked.stderr or ""
-            if isinstance(check_stdout, bytes):
-                check_stdout = check_stdout.decode("utf-8", "replace")
-            if isinstance(check_stderr, bytes):
-                check_stderr = check_stderr.decode("utf-8", "replace")
-            match = re.search(
-                r'"verdict"\s*:\s*"(SENT|TRUNCATED|IN_FLIGHT|NOT_SENT)"',
-                check_stdout + "\n" + check_stderr,
-            )
-            if match:
-                verdict = match.group(1)
-        except (OSError, subprocess.SubprocessError):
-            # Missing classifier evidence is ambiguous, never permission to POST again.
-            verdict = None
-
         failure = classify_send_failure(stdout, completed.returncode, verdict)
         if failure is not None:
             failure.stderr = stderr
             raise failure
-
-        conv_match = NEW_CONV_RE.search(stdout)
-        saved_match = SAVED_REPLY_RE.search(stdout)
-        if conv_match is None or saved_match is None:
-            raise TransportFailure(
-                FAIL_SENT_LINK_ERROR,
-                "message was accepted but session/reply correlation is incomplete",
-                False, delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
-                stderr=stderr, returncode=completed.returncode,
-            )
-        conversation_id = conv_match.group(1)
-        relative = Path(saved_match.group(1))
-        if relative.is_absolute() or ".." in relative.parts:
-            raise TransportFailure(
-                FAIL_SENT_LINK_ERROR, "saved reply path is not trusted", False,
-                delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
-                stderr=stderr, returncode=completed.returncode,
-            )
-        reply_path = replies_dir / relative.name
-        try:
-            reply = reply_path.read_bytes() if reply_reader is None else reply_reader(reply_path)
-        except (OSError, FileNotFoundError) as exc:
-            raise TransportFailure(
-                FAIL_SENT_LINK_ERROR, "message sent but saved reply is unavailable",
-                False, delivery_status="SENT_WITH_LINK_ERROR", stdout=stdout,
-                stderr=stderr, returncode=completed.returncode,
-            ) from exc
-        return conversation_id, reply
+        return _read_saved_reply(stdout, stderr, completed.returncode, replies_dir, reply_reader)
     finally:
-        if dir_fd is not None:
-            try:
-                for name in (prompt_name, log_name):
-                    if name is not None:
-                        try:
-                            os.unlink(name, dir_fd=dir_fd)
-                        except FileNotFoundError:
-                            pass
-            finally:
-                os.close(dir_fd)
-        if owned_temp:
-            try:
-                temp_dir.rmdir()
-            except OSError:
-                pass
+        _cleanup_transport_artifacts(dir_fd, prompt_name, log_name, temp_dir, owned_temp)
 
 class WakeupReceipt(dict):
     """Validated DECISION_RECEIPT_V1 plus non-schema transport correlation."""
