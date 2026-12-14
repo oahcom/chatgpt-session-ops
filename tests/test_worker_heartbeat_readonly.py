@@ -412,6 +412,45 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
             finally:
                 os.close(lock_fd)
 
+    def test_connect_readonly_retries_when_shm_unlinked_between_lstat_and_access(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+        worker.stop()
+
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_path.write_bytes(b"")
+        shm_path.write_bytes(b"")
+        real_access = os.access
+
+        def _unlink_on_shm_access(path, mode, *args, **kwargs):
+            if Path(path) == shm_path:
+                shm_path.unlink(missing_ok=True)
+                wal_path.unlink(missing_ok=True)
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with (
+            mock.patch("os.access", side_effect=_unlink_on_shm_access),
+            mock.patch("src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep") as sleep_mock,
+        ):
+            with gateway._connect_readonly() as conn:
+                self.assertEqual(conn.execute("SELECT 1").fetchone()[0], 1)
+        sleep_mock.assert_called_once_with(0.005)
+
+        # If -shm still exists but is unreadable, fail closed immediately without retrying.
+        wal_path.write_bytes(b"")
+        shm_path.write_bytes(b"")
+        with (
+            mock.patch("os.access", side_effect=lambda p, m, *a, **kw: False if Path(p) == shm_path else real_access(p, m, *a, **kw)),
+            mock.patch("src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep") as sleep_mock2,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                with gateway._connect_readonly():
+                    pass
+        sleep_mock2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
