@@ -18,14 +18,28 @@ from src.session_ops.direct_client_pkg.gemini_config import (
 
 class GeminiConfigBoundsTestCase(unittest.TestCase):
     def test_default_disabled_config_loads_cleanly(self) -> None:
-        cfg = load_gemini_config_from_env({}, chatgpt_workers=16, execution_mode="worker")
+        cfg = load_gemini_config_from_env({}, chatgpt_workers=16)
         self.assertFalse(cfg.enabled)
         self.assertEqual(cfg.nodes, ())
         self.assertEqual(cfg.default_routing_policy, "chatgpt_only")
 
+    def test_disabled_mode_ignores_stale_bridge_token_file(self) -> None:
+        for token_path in ("/nonexistent/stale/bridge.token", "relative/stale.token"):
+            with self.subTest(token_path=token_path):
+                cfg = load_gemini_config_from_env(
+                    {
+                        "SO_MCP_GEMINI_ENABLED": "0",
+                        "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": token_path,
+                    },
+                    chatgpt_workers=16,
+                )
+                self.assertFalse(cfg.enabled)
+                self.assertIsNone(cfg.bridge_token)
+                self.assertIsNone(cfg.bridge_token_file)
+
     def test_enabled_requires_nodes_and_combined_worker_cap(self) -> None:
         with self.assertRaises(GeminiConfigError):
-            load_gemini_config_from_env({"SO_MCP_GEMINI_ENABLED": "1"}, chatgpt_workers=16, execution_mode="worker")
+            load_gemini_config_from_env({"SO_MCP_GEMINI_ENABLED": "1"}, chatgpt_workers=16)
         with self.assertRaises(GeminiConfigError):
             load_gemini_config_from_env(
                 {
@@ -34,27 +48,6 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                     "SO_MCP_GEMINI_MAX_WORKERS": "12",
                 },
                 chatgpt_workers=18,
-                execution_mode="worker",
-            )
-
-    def test_gateway_mode_fails_closed_when_gemini_enabled_with_invalid_config(self) -> None:
-        cfg_disabled = load_gemini_config_from_env({}, chatgpt_workers=16, execution_mode="gateway")
-        self.assertFalse(cfg_disabled.enabled)
-        with self.assertRaises(GeminiConfigError):
-            load_gemini_config_from_env(
-                {"SO_MCP_GEMINI_ENABLED": "1"},
-                chatgpt_workers=16,
-                execution_mode="gateway",
-            )
-        with self.assertRaises(GeminiConfigError):
-            load_gemini_config_from_env(
-                {
-                    "SO_MCP_GEMINI_ENABLED": "1",
-                    "SO_MCP_GEMINI_NODES": "http://127.0.0.1:3394|100|8",
-                    "SO_MCP_GEMINI_MAX_WORKERS": "12",
-                },
-                chatgpt_workers=18,
-                execution_mode="gateway",
             )
         cfg_ok = load_gemini_config_from_env(
             {
@@ -63,7 +56,6 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                 "SO_MCP_GEMINI_MAX_WORKERS": "8",
             },
             chatgpt_workers=16,
-            execution_mode="gateway",
         )
         self.assertTrue(cfg_ok.enabled)
         self.assertEqual(len(cfg_ok.nodes), 1)
@@ -77,7 +69,6 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                 "SO_MCP_GEMINI_MAX_QUEUE_SIZE": "24",
             },
             chatgpt_workers=16,
-            execution_mode="worker",
         )
         self.assertTrue(cfg.enabled)
         self.assertEqual(len(cfg.nodes), 2)
@@ -89,7 +80,6 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
             load_gemini_config_from_env(
                 {"SO_MCP_GEMINI_ENABLED": "1", "SO_MCP_GEMINI_NODES": "http://127.0.0.1:3393|20|3"},
                 chatgpt_workers=8,
-                execution_mode="worker",
             )
 
     def test_ssrf_and_non_loopback_urls_fail_closed(self) -> None:
@@ -110,7 +100,7 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
         ):
             with self.subTest(env=env):
                 with self.assertRaises(GeminiConfigError):
-                    load_gemini_config_from_env(env, chatgpt_workers=8, execution_mode="worker")
+                    load_gemini_config_from_env(env, chatgpt_workers=8)
         self.assertEqual(resolve_routing_policy(provider="gemini", routing_policy=None), ("gemini_only", "gemini"))
         self.assertEqual(resolve_routing_policy(provider="gemini", routing_policy="gemini_first"), ("gemini_first", "gemini_first"))
 
@@ -132,7 +122,6 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                     "SO_MCP_GEMINI_BRIDGE_TOKEN_FILE": str(valid_file),
                 },
                 chatgpt_workers=8,
-                execution_mode="worker",
             )
             self.assertEqual(cfg.bridge_token, "secret-token-value")
             self.assertEqual(cfg.bridge_token_file, str(valid_file))

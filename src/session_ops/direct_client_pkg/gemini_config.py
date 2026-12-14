@@ -303,7 +303,6 @@ def load_gemini_config_from_env(
     env: Mapping[str, str] | None = None,
     *,
     chatgpt_workers: int = 16,
-    execution_mode: str = "all",
 ) -> GeminiRuntimeConfig:
     """Parse and strictly validate Gemini channel settings from environment."""
     source = os.environ if env is None else env
@@ -366,7 +365,10 @@ def load_gemini_config_from_env(
     max_reply_bytes = _parse_int(
         source, "SO_MCP_GEMINI_MAX_REPLY_BYTES", 2097152, min_val=65536, max_val=4194304
     )
-    bridge_token, bridge_token_file = _load_bridge_token(source)
+    if enabled:
+        bridge_token, bridge_token_file = _load_bridge_token(source)
+    else:
+        bridge_token, bridge_token_file = None, None
 
     if first_byte_timeout_sec > total_timeout_sec:
         raise GeminiConfigError(
