@@ -82,24 +82,24 @@ class RolloutVerifierTestCase(unittest.TestCase):
             )
             self.assertTrue(res["ok"], res)
 
-            for bad_worker in (
-                {"present": True, "stale": True, "pid": 2001},
-                {"present": True, "stale": False, "pid": 9999},
+            for label, bad_payload in (
+                ("stale_worker", _asgi_readyz({"present": True, "stale": True, "pid": 2001})),
+                ("wrong_pid", _asgi_readyz({"present": True, "stale": False, "pid": 9999})),
+                ("missing_events_worker", {"status": "ready", "events": {"enabled": True, "role": "gateway"}}),
             ):
                 (cg_dir / "cgroup.procs").write_text("1001\n", encoding="utf-8")
                 (proc_root / "1001").mkdir(); (proc_root / "1002").mkdir()
                 state["pid"] = 1001
-                bad = _asgi_readyz(bad_worker)
                 bad_res = check_busy_restart_cgroup_drain(
                     cgroup_root=str(cg_root),
                     proc_root=str(proc_root),
                     systemctl_show_fn=lambda _u: (state["pid"], "/system.slice/so-mcp-worker.service"),
                     restart_fn=_restart,
-                    readyz_fn=lambda _url, p=bad: p,
+                    readyz_fn=lambda _url, p=bad_payload: p,
                     sleep_fn=lambda _s: None,
                     timeout_sec=1.0,
                 )
-                self.assertFalse(bad_res["ok"], bad_worker)
+                self.assertFalse(bad_res["ok"], label)
 
     def test_audit_business_cycle_receipts_and_fatal_log(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

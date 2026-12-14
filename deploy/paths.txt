@@ -78,6 +78,7 @@ requirements-mcp.txt
 
 # Deployment integrity verifier
 tools/verify_deploy.py
+tools/verify_so_mcp_rollout.py
 src/session_ops/mcp_auth_claims.py
 src/session_ops/mcp_auth_fetch.py
 src/session_ops/mcp_auth_jwks.py
@@ -129,4 +130,3 @@ src/session_ops/direct_client_pkg/work_item_intents_evidence.py
 src/session_ops/direct_client_pkg/work_item_submit.py
 src/session_ops/hardening/__init__.py
 src/session_ops/hardening/write_guard.py
-tools/verify_so_mcp_rollout.py
