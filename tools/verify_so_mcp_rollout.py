@@ -128,7 +128,7 @@ def audit_business_cycle_receipts(
         if stuck:
             issues.append(f"{len(stuck)} stuck in-flight receipts: {', '.join(r['receipt_id'] for r in stuck[:5])}")
         for rec in finalized:
-            if not rec["conversation_id"] or not rec["archive_path"] or not rec["archive_sha256"]:
+            if any(not str(rec[k] or "").strip() for k in ("conversation_id", "archive_path", "archive_sha256")):
                 issues.append(f"incomplete FINALIZED {rec['receipt_id']}")
                 continue
             arch = Path(rec["archive_path"])
@@ -237,10 +237,10 @@ def run_probe_verification(db_path: Path, *, timeout_sec: int = 120, geteuid_fn:
         return {"ok": False, "job_id": job_id, "error": f"probe nonce {nonce} missing from reply"}
     conn = _connect_ro(db_path)
     try:
-        rec = conn.execute("SELECT receipt_id, conversation_id, archive_sha256, archive_size FROM channel_dispatch_receipts WHERE job_id=? AND state='FINALIZED' LIMIT 1", (job_id,)).fetchone()
+        rec = conn.execute("SELECT receipt_id, conversation_id, archive_path, archive_sha256, archive_size FROM channel_dispatch_receipts WHERE job_id=? AND state='FINALIZED' LIMIT 1", (job_id,)).fetchone()
     finally:
         conn.close()
-    if rec is None or rec["archive_sha256"] != sha or int(rec["archive_size"] or 0) != sz or not rec["conversation_id"]:
+    if rec is None or any(not str(rec[k] or "").strip() for k in ("conversation_id", "archive_path", "archive_sha256")) or rec["archive_sha256"] != sha or int(rec["archive_size"] or 0) != sz:
         return {"ok": False, "job_id": job_id, "error": "missing or mismatched FINALIZED receipt"}
     return {"ok": True, "job_id": job_id, "receipt_id": rec["receipt_id"], "node_url": res.get("node_url"), "archive_path": str(arch), "archive_size": sz}
 
