@@ -167,7 +167,7 @@ def _build_stuck_job_entry(
         return None
     age_origin, origin_name = _resolve_age_origin(job, created)
     age_seconds = (current - age_origin).total_seconds()
-    if not (age_seconds >= stuck_seconds):
+    if age_seconds < stuck_seconds:
         return None
     return {
         "job_id": job["job_id"],
@@ -181,6 +181,16 @@ def _build_stuck_job_entry(
     }
 
 
+def _validate_report_bounds(
+    hours: float | None,
+    stuck_seconds: float,
+) -> None:
+    if hours is not None and (not math.isfinite(hours) or hours <= 0):
+        raise ValueError("hours must be a finite number greater than zero")
+    if not math.isfinite(stuck_seconds) or stuck_seconds < 0:
+        raise ValueError("stuck_seconds must be a finite non-negative number")
+
+
 def build_latency_report(
     db_path: str | Path,
     *,
@@ -189,10 +199,7 @@ def build_latency_report(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Build a JSON-serializable report using read-only SQLite access."""
-    if hours is not None and hours <= 0:
-        raise ValueError("hours must be greater than zero")
-    if stuck_seconds < 0:
-        raise ValueError("stuck_seconds cannot be negative")
+    _validate_report_bounds(hours, stuck_seconds)
 
     current = _normalize_now(now)
     cutoff = current - timedelta(hours=hours) if hours is not None else None

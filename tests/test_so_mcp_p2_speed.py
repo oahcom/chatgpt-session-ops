@@ -592,19 +592,30 @@ class TestLatencyReport(unittest.TestCase):
         self.assertEqual(report["summary"]["jobs"], 0)
 
     def test_invalid_hours(self):
-        with self.assertRaises(ValueError):
-            self.build(hours=0)
+        for bad in (0, -1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(hours=bad):
+                with self.assertRaises(ValueError):
+                    self.build(hours=bad)
+        for arg in ("0", "-5", "nan", "inf", "-inf"):
+            with self.subTest(cli_arg=arg):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = latency.main(["--db", str(self.db), f"--hours={arg}"])
+                self.assertEqual(rc, 2)
+                self.assertIn("hours", err.getvalue())
 
-    def test_negative_stuck_seconds_and_cli_error_exit(self):
-        with self.assertRaises(ValueError):
-            self.build(stuck_seconds=-1)
-        nan_report = self.build(stuck_seconds=float("nan"))
-        self.assertEqual(nan_report["stuck_jobs"], [])
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            rc = latency.main(["--db", str(self.db), "--stuck-seconds", "-5"])
-        self.assertEqual(rc, 2)
-        self.assertIn("stuck_seconds cannot be negative", err.getvalue())
+    def test_invalid_stuck_seconds_and_cli_error_exit(self):
+        for bad in (-1, float("nan"), float("inf"), float("-inf")):
+            with self.subTest(stuck_seconds=bad):
+                with self.assertRaises(ValueError):
+                    self.build(stuck_seconds=bad)
+        for arg in ("-5", "nan", "inf", "-inf"):
+            with self.subTest(cli_arg=arg):
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    rc = latency.main(["--db", str(self.db), f"--stuck-seconds={arg}"])
+                self.assertEqual(rc, 2)
+                self.assertIn("stuck_seconds", err.getvalue())
 
     def test_stuck_age_origin_fallbacks_and_minimal_schema(self):
         minimal_db = Path(self.tmp.name) / "minimal.sqlite3"
