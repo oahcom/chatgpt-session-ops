@@ -30,7 +30,11 @@ class JobQueueRecoveryMixin:
         """Resubmit durable jobs accepted before the previous process stopped."""
         stale_ids: list[str] = []
         with self._connect() as conn:
-            columns = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
+            columns = {
+                (r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1])
+                for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                if (hasattr(r, "keys") and "name" in r.keys()) or (not isinstance(r, dict) and len(r) > 1)
+            }
             has_channel = "target_channel" in columns
             if has_channel:
                 stale_ids = [
@@ -407,7 +411,9 @@ class JobQueueRecoveryMixin:
                 raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         prompt = args.get("prompt", "ping" if operation == "session.create" else None)
         job_cols = {
-            r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+            (r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1])
+            for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+            if (hasattr(r, "keys") and "name" in r.keys()) or (not isinstance(r, dict) and len(r) > 1)
         }
         has_target_channel = "target_channel" in job_cols
         if target_channel in ("gemini", "gemini_first") and has_target_channel:
@@ -627,7 +633,9 @@ class JobQueueRecoveryMixin:
         dispatched = 0
         with self._connect() as conn:
             job_cols = {
-                r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                (r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1])
+                for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                if (hasattr(r, "keys") and "name" in r.keys()) or (not isinstance(r, dict) and len(r) > 1)
             }
             has_channel = "target_channel" in job_cols
             submitting_where = (

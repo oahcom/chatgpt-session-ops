@@ -16,10 +16,15 @@ class GeminiExecutionMixin:
     def _parse_job_channel_args(self, row) -> tuple[str, str, str, bool]:
         """Return (requested_provider, routing_policy, target_channel, idempotent_read_only)."""
         try:
-            args = json.loads(row["arguments_json"] or "{}")
+            raw_args = (
+                row["arguments_json"]
+                if hasattr(row, "keys") and "arguments_json" in row.keys()
+                else None
+            )
+            args = json.loads(raw_args or "{}")
             if not isinstance(args, dict):
                 args = {}
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             args = {}
         provider = args.get("provider")
         raw_policy = args.get("routing_policy")

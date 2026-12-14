@@ -201,7 +201,11 @@ class JobExecutionMixin:
                     target_channel = "chatgpt"
                     try:
                         with self._connect() as conn:
-                            cols = {r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()}
+                            cols = {
+                                (r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1])
+                                for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                                if (hasattr(r, "keys") and "name" in r.keys()) or (not isinstance(r, dict) and len(r) > 1)
+                            }
                             if "target_channel" in cols:
                                 ch_row = conn.execute(
                                     "SELECT target_channel FROM chatgpt_jobs WHERE job_id=?",
@@ -676,7 +680,9 @@ class JobExecutionMixin:
             try:
                 with self._db_lock, self._connect() as conn:
                     job_cols = {
-                        r[1] for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                        (r["name"] if hasattr(r, "keys") and "name" in r.keys() else r[1])
+                        for r in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
+                        if (hasattr(r, "keys") and "name" in r.keys()) or (not isinstance(r, dict) and len(r) > 1)
                     }
                     has_channel = "target_channel" in job_cols
                     channel_col = ", target_channel" if has_channel else ""
