@@ -405,12 +405,16 @@ class AccountHealthRotationMixin:
             raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested_account} is in submit cooldown", retryable=True)
         return active
 
-    def _is_account_admissible(self, account: str) -> bool:
+    def _admissible_accounts(self, accounts) -> list[str]:
         if getattr(self, "_quarantine_storage_failed", False) or (hasattr(self, "_quarantine_fatal_path") and os.path.lexists(self._quarantine_fatal_path)):
             raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "account quarantine persistence failed; sends disabled")
         if hasattr(self, "_emergency_quarantine_path") and hasattr(getattr(self, "_cli", None), "_file_lock"):
             self._refresh_emergency_quarantine()
-        return account not in getattr(self, "_emergency_unavailable_accounts", ()) and (not hasattr(self, "database_path") or self._account_health(account)[0] == "active")
+        cand = [a for a in accounts if a not in getattr(self, "_emergency_unavailable_accounts", ())]
+        if not cand or not hasattr(self, "database_path"): return cand
+        with self._connect() as conn:
+            st = {r["account"]: r["state"] for r in conn.execute(f"SELECT account,state FROM chatgpt_account_health WHERE account IN ({','.join('?' * len(cand))})", cand)}
+        return [a for a in cand if st.get(a, "active") == "active"]
 
     def _available_credential_accounts(self):
         self._sync_runtime_accounts()

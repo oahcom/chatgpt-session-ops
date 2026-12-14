@@ -2357,7 +2357,7 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
     try:
         with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
             client._cli, "send_prompt", side_effect=fake_send
-        ), patch.object(client._cli, "mutate_rotation", side_effect=OSError("disk unavailable")):
+        ), patch.object(client, "_record_submit_rate_limit", return_value=False):
             first = client.enqueue(
                 principal_id="principal-a", tenant_id="tenant-a",
                 operation="session.send",

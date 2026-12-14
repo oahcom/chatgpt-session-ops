@@ -195,7 +195,7 @@ class OperationRunnerMixin:
                             "tenant_id": tenant_id,
                             "principal_id": principal_id,
                             "before_post": lambda account, message_id: self.mark_session_create_post_started(
-                                job_id, account, message_id, allowed_accounts=[a for a in active if self._is_account_admissible(a)], attempt_id=row["active_attempt_id"]
+                                job_id, account, message_id, allowed_accounts=self._admissible_accounts(active), attempt_id=row["active_attempt_id"]
                             ),
                             "on_submitted": lambda account, message_id, status, _headers: self.mark_session_create_submitted(
                                 job_id, account, message_id, status, attempt_id=row["active_attempt_id"], initial_probe_delay_seconds=25.0
@@ -221,7 +221,7 @@ class OperationRunnerMixin:
                         base_pool = active
                         now_epoch = time.time()
                         if requested == "auto" and active:
-                            ok = [a for a in active if self._is_account_admissible(a)]
+                            ok = self._admissible_accounts(active)
                             if not ok: raise SessionOpsError("RESOURCE_EXHAUSTED", "no active logged-in accounts")
                             non_cooled = [a for a in ok if self._get_submit_cooldown_until(a) <= now_epoch]
                             if not non_cooled:
@@ -233,7 +233,7 @@ class OperationRunnerMixin:
                                     )
                             else:
                                 base_pool = [a for a in non_cooled if self._get_harvest_cooldown_until(a) <= now_epoch] or non_cooled
-                        elif requested != "auto" and not self._is_account_admissible(requested): raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested} is unavailable")
+                        elif requested != "auto" and not self._admissible_accounts((requested,)): raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested} is unavailable")
                         elif (
                             requested != "auto"
                             and getattr(self, "_db_lock", None) is not None
@@ -739,7 +739,7 @@ class OperationRunnerMixin:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
         def _ensure_account_send_admitted() -> None:
             rotation = self._load_rotation_state()
-            if not self._is_account_admissible(account): raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+            if not self._admissible_accounts((account,)): raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
             if self._cli.is_unavailable(rotation, account) or (
                 getattr(self, "_db_lock", None) is not None
                 and self._get_submit_cooldown_until(account) > time.time()
