@@ -111,7 +111,7 @@ def ensure_channel_dispatch_schema(
             OLD.state = NEW.state
             OR (OLD.state = 'PREPARED' AND NEW.state IN ('POST_STARTED','NOT_SUBMITTED','OUTCOME_UNKNOWN','FALLBACK_TRIGGERED'))
             OR (OLD.state = 'POST_STARTED' AND NEW.state IN ('SUBMITTED','FINALIZED','OUTCOME_UNKNOWN'))
-            OR (OLD.state = 'POST_STARTED' AND NEW.state = 'NOT_SUBMITTED' AND NEW.pre_submit = 1)
+            OR (OLD.state = 'POST_STARTED' AND NEW.state = 'NOT_SUBMITTED' AND NEW.pre_submit IS 1)
             OR (OLD.state = 'SUBMITTED' AND NEW.state IN ('FINALIZED','OUTCOME_UNKNOWN'))
             OR (OLD.state = 'NOT_SUBMITTED' AND NEW.state = 'FALLBACK_TRIGGERED')
             OR (OLD.state = 'FALLBACK_TRIGGERED' AND NEW.state IN ('POST_STARTED','SUBMITTED','FINALIZED','NOT_SUBMITTED','OUTCOME_UNKNOWN'))
