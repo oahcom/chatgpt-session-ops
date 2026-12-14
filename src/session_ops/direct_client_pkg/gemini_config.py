@@ -372,7 +372,7 @@ def load_gemini_config_from_env(
         raise GeminiConfigError(
             "SO_MCP_GEMINI_FIRST_BYTE_TIMEOUT_SEC must be <= SO_MCP_GEMINI_TOTAL_TIMEOUT_SEC"
         )
-    if enabled and execution_mode != "gateway":
+    if enabled:
         if not nodes:
             raise GeminiConfigError(
                 "SO_MCP_GEMINI_ENABLED=1 requires non-empty SO_MCP_GEMINI_NODES"

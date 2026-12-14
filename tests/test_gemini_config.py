@@ -37,6 +37,37 @@ class GeminiConfigBoundsTestCase(unittest.TestCase):
                 execution_mode="worker",
             )
 
+    def test_gateway_mode_fails_closed_when_gemini_enabled_with_invalid_config(self) -> None:
+        cfg_disabled = load_gemini_config_from_env({}, chatgpt_workers=16, execution_mode="gateway")
+        self.assertFalse(cfg_disabled.enabled)
+        with self.assertRaises(GeminiConfigError):
+            load_gemini_config_from_env(
+                {"SO_MCP_GEMINI_ENABLED": "1"},
+                chatgpt_workers=16,
+                execution_mode="gateway",
+            )
+        with self.assertRaises(GeminiConfigError):
+            load_gemini_config_from_env(
+                {
+                    "SO_MCP_GEMINI_ENABLED": "1",
+                    "SO_MCP_GEMINI_NODES": "http://127.0.0.1:3394|100|8",
+                    "SO_MCP_GEMINI_MAX_WORKERS": "12",
+                },
+                chatgpt_workers=18,
+                execution_mode="gateway",
+            )
+        cfg_ok = load_gemini_config_from_env(
+            {
+                "SO_MCP_GEMINI_ENABLED": "1",
+                "SO_MCP_GEMINI_NODES": "http://127.0.0.1:3394|100|8",
+                "SO_MCP_GEMINI_MAX_WORKERS": "8",
+            },
+            chatgpt_workers=16,
+            execution_mode="gateway",
+        )
+        self.assertTrue(cfg_ok.enabled)
+        self.assertEqual(len(cfg_ok.nodes), 1)
+
     def test_valid_nhong_and_vm43_nodes(self) -> None:
         cfg = load_gemini_config_from_env(
             {
