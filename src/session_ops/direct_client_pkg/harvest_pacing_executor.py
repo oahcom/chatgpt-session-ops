@@ -51,6 +51,17 @@ class HarvestPacingExecutorMixin:
             return 0.0
 
     @staticmethod
+    def _get_harvest_early_backoff_min_seconds() -> float:
+        raw = os.getenv("SO_MCP_HARVEST_EARLY_BACKOFF_MIN_SEC", "15.0")
+        try:
+            value = float(raw)
+            if not math.isfinite(value):
+                return 15.0
+        except (TypeError, ValueError, OverflowError):
+            return 15.0
+        return max(2.0, min(value, 45.0))
+
+    @staticmethod
     def _compute_harvest_backoff_seconds(
         attempts: int,
         elapsed_seconds: float,
@@ -63,21 +74,29 @@ class HarvestPacingExecutorMixin:
         elapsed = max(0.0, float(elapsed_seconds))
         strikes = max(0, int(strikes))
 
+        early_min = HarvestPacingExecutorMixin._get_harvest_early_backoff_min_seconds()
         if elapsed < 60.0:
-            early = (4.0, 5.0, 6.0, 7.0, 8.0, 10.0)
+            early = tuple(
+                min(45.0, early_min + step)
+                for step in (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+            )
             delay = early[min(attempts - 1, len(early) - 1)]
         elif elapsed < 120.0:
-            delay = min(14.0, 8.0 + max(0, attempts - 6) * 0.5)
+            mid_base = min(45.0, early_min + 5.0)
+            mid_cap = max(30.0, mid_base + 10.0)
+            delay = min(mid_cap, mid_base + max(0, attempts - 6) * 1.0)
         elif elapsed < 180.0:
-            delay = min(30.0, 14.0 + max(0, attempts - 10) * 1.5)
+            late_base = min(45.0, early_min + 10.0)
+            delay = min(35.0, late_base + max(0, attempts - 10) * 1.5)
         else:
-            delay = min(45.0, 20.0 + max(0, attempts - 14) * 2.0)
+            tail_base = min(45.0, early_min + 15.0)
+            delay = min(45.0, tail_base + max(0, attempts - 14) * 2.0)
 
         if strikes:
             delay *= 1.0 + 0.5 * min(strikes, 2)
 
         if is_error:
-            error_cap = 25.0 if elapsed < 120.0 and strikes == 0 else 50.0
+            error_cap = 35.0 if elapsed < 120.0 and strikes == 0 else 50.0
             delay = min(error_cap, delay + 5.0)
             return max(2.0, min(error_cap, delay))
 
@@ -94,7 +113,7 @@ class HarvestPacingExecutorMixin:
     def _get_effective_harvest_min_interval_seconds(self, account: str) -> float:
         base = self._get_harvest_account_min_interval_seconds()
         strikes = self._get_harvest_rate_limit_strikes(account)
-        return min(60.0, base * (2 ** min(strikes, 2)))
+        return min(90.0, base * (2 ** min(strikes, 2)))
 
     def _reset_harvest_clean_200_streak(self, account: str) -> None:
         self._ensure_harvest_rate_limit_state()
@@ -176,6 +195,8 @@ class HarvestPacingExecutorMixin:
         account: str,
         effective_cooldown: float,
         effective_interval: float,
+        *,
+        rate_limited_job_id: str | None = None,
     ) -> float:
         job_cols = {
             col["name"]
@@ -183,11 +204,17 @@ class HarvestPacingExecutorMixin:
                 "PRAGMA table_info(chatgpt_jobs)"
             ).fetchall()
         }
-        order_expr = (
-            "COALESCE(submitted_at, created_at) ASC, created_at ASC, job_id ASC"
+        due_expr = (
+            "COALESCE(harvest_after, submitted_at, created_at) ASC"
             if "submitted_at" in job_cols
-            else "created_at ASC, job_id ASC"
+            else "COALESCE(harvest_after, created_at) ASC"
         )
+        attempts_expr = (
+            ", COALESCE(harvest_attempts, 0) ASC"
+            if "harvest_attempts" in job_cols
+            else ""
+        )
+        order_expr = f"{due_expr}{attempts_expr}, job_id ASC"
         rows = conn.execute(
             "SELECT job_id, harvest_after FROM chatgpt_jobs "
             "WHERE status='running' AND resolved_account=? "
@@ -195,6 +222,11 @@ class HarvestPacingExecutorMixin:
             f"ORDER BY {order_expr}",
             (account,),
         ).fetchall()
+        if rate_limited_job_id and len(rows) > 1:
+            others = [row for row in rows if row["job_id"] != rate_limited_job_id]
+            hit = [row for row in rows if row["job_id"] == rate_limited_job_id]
+            if hit:
+                rows = others + hit
 
         target_base = effective_cooldown + self._jitter_fn(1.0, 3.0)
         first_foreground_target: float | None = None
@@ -300,6 +332,7 @@ class HarvestPacingExecutorMixin:
         retry_after: float | None = None,
         *,
         return_persisted: bool = False,
+        rate_limited_job_id: str | None = None,
     ) -> tuple[float, float] | tuple[float, float, bool]:
         self._ensure_harvest_rate_limit_state()
         cooldown_until, cooldown_seconds = (
@@ -318,7 +351,11 @@ class HarvestPacingExecutorMixin:
                     conn, account, effective_cooldown
                 )
                 reconcile_base = self._clamp_harvesting_jobs(
-                    conn, account, effective_cooldown, effective_interval
+                    conn,
+                    account,
+                    effective_cooldown,
+                    effective_interval,
+                    rate_limited_job_id=rate_limited_job_id,
                 )
                 self._clamp_reconcile_jobs(
                     conn, account, reconcile_base, effective_interval
@@ -368,12 +405,12 @@ class HarvestPacingExecutorMixin:
             self._harvest_account_clean_streaks[account] = (
                 self._harvest_account_clean_streaks.get(account, 0) + 1
             )
-            last_429 = self._harvest_account_last_429.get(account, 0.0)
-            old_enough = last_429 > 0 and time.time() - last_429 >= 120.0
+            last_429 = float(self._harvest_account_last_429.get(account, 0.0) or 0.0)
+            old_enough = last_429 <= 0.0 or (time.time() - last_429 >= 300.0)
             clean_enough = (
-                self._harvest_account_clean_streaks[account] >= 2
+                self._harvest_account_clean_streaks[account] >= 5
             )
-            if not (clean_enough or old_enough):
+            if not (clean_enough and old_enough):
                 return True
 
             strikes -= 1
@@ -498,29 +535,29 @@ class HarvestPacingExecutorMixin:
         raw = getattr(
             self,
             "_harvest_account_min_interval_seconds",
-            os.getenv("SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC", "8.0"),
+            os.getenv("SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC", "20.0"),
         )
         try:
             value = float(raw)
             if not math.isfinite(value):
-                return 8.0
+                return 20.0
         except (TypeError, ValueError, OverflowError):
-            return 8.0
-        return max(0.0, min(value, 60.0))
+            return 20.0
+        return max(0.0, min(value, 90.0))
 
     def _get_harvest_initial_delay_seconds(self) -> float:
         raw = getattr(
             self,
             "_harvest_initial_delay_seconds",
-            os.getenv("SO_MCP_HARVEST_INITIAL_DELAY_SEC", "8.0"),
+            os.getenv("SO_MCP_HARVEST_INITIAL_DELAY_SEC", "20.0"),
         )
         try:
             value = float(raw)
             if not math.isfinite(value):
-                return 8.0
+                return 20.0
         except (TypeError, ValueError, OverflowError):
-            return 8.0
-        return max(0.0, min(value, 60.0))
+            return 20.0
+        return max(0.0, min(value, 90.0))
 
     def _persist_harvest_account_get(self, account: str, ts: float) -> float:
         db_lock = getattr(self, "_db_lock", None)

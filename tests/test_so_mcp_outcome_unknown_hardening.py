@@ -1501,8 +1501,8 @@ class TestHarvestAccountPacing(ClientTestCase):
             },
             clear=False,
         ):
-            self.assertEqual(self.client._get_harvest_account_min_interval_seconds(), 8.0)
-            self.assertEqual(self.client._get_harvest_initial_delay_seconds(), 8.0)
+            self.assertEqual(self.client._get_harvest_account_min_interval_seconds(), 20.0)
+            self.assertEqual(self.client._get_harvest_initial_delay_seconds(), 20.0)
 
         with patch.dict(
             os.environ,

@@ -44,15 +44,21 @@ def test_snapshot_refresh_200_uses_gradual_strike_decay(tmp_path: Path):
         client._record_harvest_rate_limit("acct1")
         assert client._get_harvest_rate_limit_strikes("acct1") == 2
         gen = client._get_harvest_rate_limit_generation("acct1")
+        for _ in range(4):
+            client._record_harvest_incomplete_200("acct1", gen)
+            assert client._get_harvest_rate_limit_strikes("acct1") == 2
+        # Even 5 clean 200s before 300s have elapsed must not decay strikes.
         client._record_harvest_incomplete_200("acct1", gen)
         assert client._get_harvest_rate_limit_strikes("acct1") == 2
+        # Once >= 300s have elapsed and clean_streaks >= 5, decay by 1 strike.
+        client._harvest_account_last_429["acct1"] -= 301.0
         client._record_harvest_incomplete_200("acct1", gen)
         assert client._get_harvest_rate_limit_strikes("acct1") == 1
     finally:
         client.stop()
 
 
-def test_harvest_clamp_orders_oldest_job_first_edf(tmp_path: Path):
+def test_harvest_clamp_orders_fair_round_robin(tmp_path: Path):
     client = _make_client(tmp_path)
     try:
         now_dt = datetime.now(timezone.utc)
@@ -72,9 +78,9 @@ def test_harvest_clamp_orders_oldest_job_first_edf(tmp_path: Path):
         with client._connect() as conn:
             head = conn.execute("SELECT harvest_after FROM chatgpt_jobs WHERE job_id='cgj_head'").fetchone()
             starved = conn.execute("SELECT harvest_after FROM chatgpt_jobs WHERE job_id='cgj_starved'").fetchone()
-            # EDF fairness: the older job (t_old) must be scheduled ahead of the
-            # newer job (t_new) after 429 cooldown even if its prior backoff was later.
-            assert head["harvest_after"] < starved["harvest_after"]
+            # Fair round-robin: the job with the earlier harvest_after (cgj_starved)
+            # must be scheduled ahead of cgj_head to prevent FIFO head-of-line starvation.
+            assert starved["harvest_after"] < head["harvest_after"]
     finally:
         client.stop()
 

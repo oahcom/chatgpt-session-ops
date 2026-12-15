@@ -416,9 +416,8 @@ class HarvestWorkerRecoveryMixin:
                         """SELECT * FROM chatgpt_jobs
                            WHERE status='running' AND phase='harvesting'
                              AND (harvest_after IS NULL OR harvest_after <= ?)
-                           ORDER BY COALESCE(submitted_at, created_at) ASC,
-                                    created_at ASC,
-                                    COALESCE(harvest_after, submitted_at, created_at) ASC,
+                           ORDER BY COALESCE(harvest_after, submitted_at, created_at) ASC,
+                                    COALESCE(harvest_attempts, 0) ASC,
                                     job_id ASC
                            LIMIT 50""",
                         (now_ts,),

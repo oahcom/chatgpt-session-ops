@@ -52,14 +52,14 @@ class TestHarvestBackoff(ClientTestCase):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
         values = [fn(n, n * 5) for n in range(1, 10)]
         self.assertGreater(len(set(values)), 2)
-        self.assertTrue(all(2.0 <= x <= 15.0 for x in values))
-        self.assertTrue(any(x <= 5.0 for x in values))
+        self.assertTrue(all(15.0 <= x <= 25.0 for x in values))
+        self.assertTrue(any(x <= 17.0 for x in values))
 
     def test_mid_window(self):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
         values = [fn(n, elapsed) for n, elapsed in
                   ((10, 60), (15, 90), (20, 119))]
-        self.assertTrue(all(2.0 <= x <= 15.0 for x in values))
+        self.assertTrue(all(20.0 <= x <= 30.0 for x in values))
 
     def test_late_window(self):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
@@ -72,7 +72,7 @@ class TestHarvestBackoff(ClientTestCase):
         normal = fn(5, 30)
         error = fn(5, 30, is_error=True)
         self.assertGreaterEqual(error, normal)
-        self.assertLessEqual(error, 25.0)
+        self.assertLessEqual(error, 35.0)
 
     def test_clamping(self):
         fn = ChatGPTDirectClient._compute_harvest_backoff_seconds

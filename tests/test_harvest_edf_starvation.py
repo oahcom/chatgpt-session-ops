@@ -38,7 +38,7 @@ class TestHarvestEdfAndStarvationProtection(ClientTestCase):
         with self.client._connect() as conn:
             return conn.execute("SELECT * FROM chatgpt_jobs WHERE job_id=?", (jid,)).fetchone()
 
-    def test_harvest_loop_dispatches_oldest_submitted_job_first_edf(self):
+    def test_harvest_loop_dispatches_earliest_due_and_lowest_attempts_first(self):
         now = time.time()
         self._ins("job-old", now - 1200, now - 5, 2)
         self._ins("job-new", now - 60, now - 30, 0)
@@ -57,17 +57,17 @@ class TestHarvestEdfAndStarvationProtection(ClientTestCase):
             self.client._harvest_wakeup.set()
             t.join(timeout=5.0)
             self.client._closed = False
-        self.assertEqual(got[0], "job-old")
+        self.assertEqual(got[0], "job-new")
 
-    def test_rate_limit_stagger_moves_older_tail_job_ahead_of_newer_job(self):
+    def test_rate_limit_stagger_preserves_fair_round_robin_order(self):
         now = time.time()
         self._ins("job-old-tail", now - 1500, now + 500, 3)
         self._ins("job-new-front", now - 30, now + 10, 0)
         cd, _ = self.client._record_harvest_rate_limit("acct1")
         old_ep, new_ep = _ep(self._get("job-old-tail")["harvest_after"]), _ep(self._get("job-new-front")["harvest_after"])
-        self.assertGreaterEqual(old_ep, cd)
-        self.assertLess(old_ep, new_ep)
-        self.assertGreaterEqual(new_ep - old_ep, 16.0)
+        self.assertGreaterEqual(new_ep, cd)
+        self.assertLess(new_ep, old_ep)
+        self.assertGreaterEqual(old_ep - new_ep, 40.0)
 
     def test_rate_limit_stagger_respects_newer_db_cooldown(self):
         now = time.time()

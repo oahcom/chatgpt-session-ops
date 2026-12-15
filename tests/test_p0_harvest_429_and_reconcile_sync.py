@@ -225,19 +225,20 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
         fn = HarvestPacingExecutorMixin._compute_harvest_backoff_seconds
         self.assertEqual(
             [fn(n, 0) for n in range(1, 7)],
-            [4.0, 5.0, 6.0, 7.0, 8.0, 10.0],
+            [15.0, 17.0, 19.0, 21.0, 23.0, 25.0],
         )
-        self.assertEqual(fn(6, 60), 8.0)
-        self.assertEqual(fn(10, 120), 14.0)
-        self.assertEqual(fn(14, 180), 20.0)
-        self.assertEqual(fn(6, 60, strikes=1), 12.0)
-        self.assertEqual(fn(6, 60, strikes=2), 16.0)
+        self.assertEqual(fn(6, 60), 20.0)
+        self.assertEqual(fn(10, 120), 25.0)
+        self.assertEqual(fn(14, 180), 30.0)
+        self.assertEqual(fn(6, 60, strikes=1), 30.0)
+        self.assertEqual(fn(6, 60, strikes=2), 40.0)
         self.assertLessEqual(fn(100, 300), 45.0)
         self.assertLessEqual(
             fn(100, 300, is_error=True, strikes=2), 50.0
         )
 
-    def test_invalid_interval_configuration_defaults_to_eight(self):
+    def test_invalid_interval_configuration_defaults_to_twenty(self):
+        del self.stub._harvest_account_min_interval_seconds
         with patch.dict(
             os.environ,
             {
@@ -249,12 +250,12 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
             self.assertEqual(
                 HarvestPacingExecutorMixin
                 ._get_harvest_account_min_interval_seconds(self.stub),
-                8.0,
+                20.0,
             )
             self.assertEqual(
                 HarvestPacingExecutorMixin
                 ._get_harvest_initial_delay_seconds(self.stub),
-                8.0,
+                20.0,
             )
 
     def test_rate_limit_clamps_both_operations_and_staggers_jobs(self):
@@ -316,16 +317,21 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
             cooldown_until,
         )
 
-    def test_incomplete_200_decays_strike_after_two_clean_observations(self):
+    def test_incomplete_200_requires_hysteresis_streak_and_elapsed_window(self):
         self.stub._record_harvest_rate_limit("acct-a")
         generation = self.stub._get_harvest_rate_limit_generation("acct-a")
 
-        self.assertTrue(
-            self.stub._record_harvest_incomplete_200("acct-a", generation)
-        )
-        self.assertEqual(
-            self.stub._get_harvest_rate_limit_strikes("acct-a"), 1
-        )
+        # Two (and even five) clean 200s before 300s elapsed must not decay strikes.
+        for _ in range(5):
+            self.assertTrue(
+                self.stub._record_harvest_incomplete_200("acct-a", generation)
+            )
+            self.assertEqual(
+                self.stub._get_harvest_rate_limit_strikes("acct-a"), 1
+            )
+
+        # Once >= 300s have elapsed with clean_streaks >= 5, the strike decays.
+        self.stub._harvest_account_last_429["acct-a"] -= 301.0
         self.assertTrue(
             self.stub._record_harvest_incomplete_200("acct-a", generation)
         )
@@ -341,10 +347,18 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
             )
         )
 
-    def test_incomplete_200_decays_after_120_seconds(self):
+    def test_incomplete_200_does_not_decay_on_elapsed_time_alone(self):
         self.stub._record_harvest_rate_limit("acct-a")
         generation = self.stub._get_harvest_rate_limit_generation("acct-a")
-        self.stub._harvest_account_last_429["acct-a"] -= 121.0
+        self.stub._harvest_account_last_429["acct-a"] -= 301.0
+
+        for _ in range(4):
+            self.assertTrue(
+                self.stub._record_harvest_incomplete_200("acct-a", generation)
+            )
+            self.assertEqual(
+                self.stub._get_harvest_rate_limit_strikes("acct-a"), 1
+            )
 
         self.assertTrue(
             self.stub._record_harvest_incomplete_200("acct-a", generation)
@@ -382,7 +396,7 @@ class TestP0Harvest429AndReconcileSync(ClientTestCase):
         )
         self.stub._harvest_account_min_interval_seconds = 60.0
         self.assertEqual(
-            self.stub._get_harvest_pacing_until("acct-a"), 1060.0
+            self.stub._get_harvest_pacing_until("acct-a"), 1090.0
         )
 
     def test_cleanup_reconciles_unknown_when_job_succeeded(self):
