@@ -413,13 +413,14 @@ class HarvestWorkerRecoveryMixin:
                 now_ts = _now()
                 with self._db_lock, self._connect() as conn:
                     due = conn.execute(
-                        """SELECT * FROM chatgpt_jobs
-                           WHERE status='running' AND phase='harvesting'
-                             AND (harvest_after IS NULL OR harvest_after <= ?)
-                           ORDER BY COALESCE(harvest_after, submitted_at, created_at) ASC,
-                                    COALESCE(harvest_attempts, 0) ASC,
-                                    job_id ASC
-                           LIMIT 50""",
+                        "SELECT * FROM (SELECT *,ROW_NUMBER() OVER ("
+                        "PARTITION BY CASE WHEN COALESCE(resolved_account,'')='' THEN job_id ELSE resolved_account END "
+                        "ORDER BY COALESCE(harvest_after,submitted_at,created_at) ASC,"
+                        "COALESCE(harvest_attempts,0) ASC,job_id ASC) AS _acct_rn "
+                        "FROM chatgpt_jobs WHERE status='running' AND phase='harvesting' "
+                        "AND (harvest_after IS NULL OR harvest_after<=?)) WHERE _acct_rn=1 "
+                        "ORDER BY COALESCE(harvest_after,submitted_at,created_at) ASC,"
+                        "COALESCE(harvest_attempts,0) ASC,job_id ASC LIMIT 50",
                         (now_ts,),
                     ).fetchall()
                 if due:
