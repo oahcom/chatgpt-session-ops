@@ -19,6 +19,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -281,11 +282,12 @@ import sys
 import time
 from pathlib import Path
 
-repo_root, db_path, accounts_dir, runtime_dir, stop_flag_path = sys.argv[1:6]
+repo_root, db_path, accounts_dir, runtime_dir, ready_flag_path, stop_flag_path = sys.argv[1:7]
 sys.path.insert(0, repo_root)
 
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 
+ready_flag = Path(ready_flag_path)
 stop_flag = Path(stop_flag_path)
 worker = ChatGPTDirectClient(
     Path(db_path),
@@ -300,6 +302,9 @@ checkpoints = 0
 errors = []
 hard_deadline = time.monotonic() + 25.0
 try:
+    worker._record_worker_heartbeat(force=True)
+    writes += 1
+    ready_flag.write_text("ready", encoding="utf-8")
     while not stop_flag.exists() and time.monotonic() < hard_deadline:
         try:
             worker._record_worker_heartbeat(force=True)
@@ -408,23 +413,8 @@ class SQLiteWalMultiprocessConcurrencyTests(unittest.TestCase):
             gateway_runtime = root / "gateway_runtime"
             gateway_runtime.mkdir(mode=0o700)
 
-            # Seed DB schema + initial worker heartbeat before spawning peers.
-            from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
-
-            seed = ChatGPTDirectClient(
-                db_path,
-                repository_root=REPO_ROOT,
-                accounts_dir=accounts_dir,
-                runtime_dir=worker_runtime,
-                execution_mode="worker",
-                enable_async_harvest=False,
-            )
-            try:
-                seed._record_worker_heartbeat(force=True)
-            finally:
-                seed.stop()
-
             duration_s = "2.5"
+            ready_flag = root / "worker.ready"
             stop_flag = root / "worker.stop"
             worker_proc = subprocess.Popen(
                 [
@@ -435,11 +425,21 @@ class SQLiteWalMultiprocessConcurrencyTests(unittest.TestCase):
                     str(db_path),
                     str(accounts_dir),
                     str(worker_runtime),
+                    str(ready_flag),
                     str(stop_flag),
                 ],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
+            )
+            ready_deadline = time.monotonic() + 15.0
+            while not ready_flag.exists() and time.monotonic() < ready_deadline:
+                if worker_proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                ready_flag.exists(),
+                f"Worker did not write initial heartbeat before startup deadline",
             )
             gateway_proc = subprocess.Popen(
                 [
