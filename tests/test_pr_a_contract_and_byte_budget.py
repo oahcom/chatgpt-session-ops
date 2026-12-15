@@ -129,6 +129,7 @@ class TestPRABudgets(ClientTestCase):
         client = self.make_client(
             execution_mode="all", enable_async_harvest=False
         )
+        client._harvest_account_min_interval_seconds = 0.0
         source = "漢" * 25000
 
         class FakeAPI:
@@ -262,6 +263,7 @@ class TestPRABudgets(ClientTestCase):
         client = self.make_client(
             execution_mode="all", enable_async_harvest=False
         )
+        client._harvest_account_min_interval_seconds = 0.0
         original = "原" * 25000
         rows = [
             ("new-message", "assistant", "new"),
@@ -361,6 +363,7 @@ class TestPRABudgets(ClientTestCase):
 
     def test_read_session_forward_last_page_budget_trim_sets_next_after(self):
         client = self.make_client(execution_mode="all", enable_async_harvest=False)
+        client._harvest_account_min_interval_seconds = 0.0
         ids = ["anchor", "one", "two", "three"]
 
         class FakeAPI:
@@ -393,6 +396,7 @@ class TestPRABudgets(ClientTestCase):
 
     def test_read_session_message_id_past_eof_offset_returns_empty_not_not_found(self):
         client = self.make_client(execution_mode="all", enable_async_harvest=False)
+        client._harvest_account_min_interval_seconds = 0.0
 
         class FakeAPI:
             def live_tail_once(self, conversation_id, timeout):
