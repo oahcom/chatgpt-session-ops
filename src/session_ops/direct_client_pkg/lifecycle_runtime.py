@@ -534,7 +534,7 @@ class LifecycleRuntimeMixin:
                     "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
                 )
             if not os.access(shm_path, os.R_OK):
-                if not shm_path.exists():
+                if not os.path.lexists(shm_path):
                     if attempt < 2:
                         time.sleep(0.005)
                         continue
