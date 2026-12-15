@@ -344,16 +344,28 @@ class HarvestWorkerRecoveryMixin:
         *,
         stale_after_seconds: float = CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS,
     ) -> dict[str, Any]:
-        with self._connect_readonly() as conn:
-            row = conn.execute(
-                """
-                SELECT worker_role, pid, loop_seq, updated_at
-                FROM chatgpt_worker_heartbeat
-                WHERE worker_role IN ('worker', 'all')
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """
-            ).fetchone()
+        row = None
+        for attempt in range(3):
+            try:
+                with self._connect_readonly() as conn:
+                    row = conn.execute(
+                        """
+                        SELECT worker_role, pid, loop_seq, updated_at
+                        FROM chatgpt_worker_heartbeat
+                        WHERE worker_role IN ('worker', 'all')
+                        ORDER BY updated_at DESC
+                        LIMIT 1
+                        """
+                    ).fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    attempt < 2
+                    and "unable to open database file" in str(exc).lower()
+                ):
+                    time.sleep(0.01)
+                    continue
+                raise
 
         if row is None:
             return {

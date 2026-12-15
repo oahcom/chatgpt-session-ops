@@ -438,16 +438,29 @@ class ReconciliationEngineMixin:
         metrics = self._reconciliation_metrics_snapshot()
         self._maybe_log_reconciliation_metrics(metrics)
         now_ts = _now()
-        with self._db_lock, self._connect() as conn:
-            accounts = conn.execute(
-                "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
-                "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
-                "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
-                "WHERE (r.state='pending' AND r.next_probe_at<=?) OR "
-                "(r.state='leased' AND (l.expires_at IS NULL OR l.expires_at<=?)) "
-                "ORDER BY r.account_id LIMIT 64",
-                (now_ts, now_ts),
-            ).fetchall()
+        connect_ro = getattr(self, "_connect_readonly", self._connect)
+        accounts = []
+        for attempt in range(3):
+            try:
+                with connect_ro() as conn:
+                    accounts = conn.execute(
+                        "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
+                        "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
+                        "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
+                        "WHERE (r.state='pending' AND r.next_probe_at<=?) OR "
+                        "(r.state='leased' AND (l.expires_at IS NULL OR l.expires_at<=?)) "
+                        "ORDER BY r.account_id LIMIT 64",
+                        (now_ts, now_ts),
+                    ).fetchall()
+                break
+            except sqlite3.OperationalError as exc:
+                if (
+                    attempt < 2
+                    and "unable to open database file" in str(exc).lower()
+                ):
+                    time.sleep(0.01)
+                    continue
+                raise
         executor = self._get_harvest_executor()
         if executor is None:
             return 0
