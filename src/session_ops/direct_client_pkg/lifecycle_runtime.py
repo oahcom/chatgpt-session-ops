@@ -13,6 +13,7 @@ CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS = 1.0
 SQLITE_CANTOPEN_MAX_ATTEMPTS = 3
 SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS = (0.01, 0.02)
 _INIT_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
+_STOP_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
 
 _T = TypeVar("_T")
 
@@ -365,9 +366,7 @@ class LifecycleRuntimeMixin:
             if wait_timeout is None:
                 if self._executor is not None:
                     self._executor.shutdown(wait=True, cancel_futures=True)
-                    harvest_timeout = 5.0
-                else:
-                    harvest_timeout = 0.0
+                harvest_timeout = _STOP_HARVEST_JOIN_TIMEOUT_SECONDS
             else:
                 bounded_timeout = max(0.0, float(wait_timeout))
                 deadline = time.monotonic() + bounded_timeout
@@ -393,11 +392,11 @@ class LifecycleRuntimeMixin:
                 harvest_timeout = max(0.0, deadline - time.monotonic())
             if self._harvest_thread is not None and self._harvest_thread.is_alive():
                 self._harvest_thread.join(timeout=harvest_timeout)
-                if wait_timeout is not None and self._harvest_thread.is_alive():
+                if self._harvest_thread.is_alive():
                     self._shutdown_timed_out = True
                     logger.warning(
                         "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
-                        bounded_timeout,
+                        bounded_timeout if wait_timeout is not None else harvest_timeout,
                     )
             with self._lifecycle_lock:
                 harvest_executor = self._harvest_executor
