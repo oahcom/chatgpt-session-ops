@@ -225,11 +225,26 @@ class JobExecutionMixin:
                 result = self._run_work_item_submit(row)
             elif row["operation"] == "session.create":
                 with self._connect() as conn:
-                    create_receipt = conn.execute(
-                        "SELECT state,submitted_at,http_status,user_message_id "
-                        "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
-                        (job_id, row["active_attempt_id"]),
-                    ).fetchone()
+                    has_health = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_account_health'"
+                        ).fetchone()
+                        is not None
+                    )
+                    if has_health:
+                        create_receipt = conn.execute(
+                            "SELECT r.account,r.state,r.submitted_at,r.http_status,r.user_message_id,h.state AS health_state "
+                            "FROM chatgpt_session_create_receipts r "
+                            "LEFT JOIN chatgpt_account_health h ON h.account=r.account "
+                            "WHERE r.job_id=? AND r.attempt_id=?",
+                            (job_id, row["active_attempt_id"]),
+                        ).fetchone()
+                    else:
+                        create_receipt = conn.execute(
+                            "SELECT account,state,submitted_at,http_status,user_message_id,NULL AS health_state "
+                            "FROM chatgpt_session_create_receipts WHERE job_id=? AND attempt_id=?",
+                            (job_id, row["active_attempt_id"]),
+                        ).fetchone()
                 if (
                     create_receipt
                     and create_receipt["state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
@@ -237,6 +252,19 @@ class JobExecutionMixin:
                     and create_receipt["http_status"] == 200
                     and create_receipt["user_message_id"]
                 ):
+                    if create_receipt["health_state"] in ("auth_unavailable", "operator_disabled"):
+                        logger.warning(
+                            "chatgpt_create_reconcile_skipped_auth_blocked job_id=%s account=%s health_state=%s",
+                            job_id,
+                            create_receipt["account"],
+                            create_receipt["health_state"],
+                        )
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            f"session.create reconciliation skipped: account {create_receipt['account']} is {create_receipt['health_state']}",
+                            retryable=False,
+                            status=401,
+                        )
                     result = self._reconcile_session_create(row)
                 else:
                     result = self._run_operation(row)
