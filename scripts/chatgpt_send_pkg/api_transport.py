@@ -231,12 +231,12 @@ class ChatGPTAPITransportMixin:
     @staticmethod
     def _read_bounded_http_error_body(e, *, max_bytes=2048, deadline=None):
         """Read at most max_bytes from an HTTPError without blocking past a short timeout."""
-        read_timeout = 2.0
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return b""
-            read_timeout = max(0.05, min(2.0, remaining))
+        if max_bytes <= 0:
+            return b""
+        if deadline is not None and time.monotonic() >= deadline:
+            return b""
+        chunks = []
+        total_read = 0
         try:
             fp = getattr(e, "fp", None)
             sock = (
@@ -246,12 +246,30 @@ class ChatGPTAPITransportMixin:
                     getattr(getattr(fp, "fp", None), "raw", None), "_sock", None
                 )
             )
-            if sock is not None and hasattr(sock, "settimeout"):
-                sock.settimeout(read_timeout)
-            data = e.read(max_bytes)
-            return data if isinstance(data, (bytes, bytearray)) else b""
+            if deadline is not None and (sock is None or not hasattr(sock, "settimeout")):
+                return b""
+            reader = getattr(e, "read1", None) or getattr(fp, "read1", None) or e.read
+            chunk_cap = 512
+            while total_read < max_bytes:
+                if deadline is not None:
+                    now = time.monotonic()
+                    remaining = deadline - now
+                    if now >= deadline or remaining <= 0:
+                        break
+                    sock.settimeout(min(2.0, remaining))
+                elif sock is not None and hasattr(sock, "settimeout"):
+                    sock.settimeout(2.0)
+                chunk = reader(min(chunk_cap, max_bytes - total_read))
+                if not chunk or not isinstance(chunk, (bytes, bytearray)):
+                    break
+                chunk_bytes = bytes(chunk)
+                chunks.append(chunk_bytes)
+                total_read += len(chunk_bytes)
+                if deadline is not None and time.monotonic() >= deadline:
+                    break
+            return b"".join(chunks)[:max_bytes]
         except Exception:
-            return b""
+            return b"".join(chunks)[:max_bytes]
 
     @staticmethod
     def _read_stream_until_ack(resp, sink, deadline=None, until_done=False):

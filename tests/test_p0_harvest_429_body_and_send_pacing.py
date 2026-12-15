@@ -8,7 +8,7 @@ import time
 import urllib.error
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from scripts import chatgpt_send
 from tests.test_so_mcp_p2_speed import ClientTestCase
@@ -37,9 +37,15 @@ class _FakeSock:
 
 
 class _TrackedBodyFP(io.BytesIO):
-    def __init__(self, payload: bytes, *, raise_on_read: Exception | None = None):
+    def __init__(
+        self,
+        payload: bytes,
+        *,
+        raise_on_read: Exception | None = None,
+        with_sock: bool = True,
+    ):
         super().__init__(payload)
-        self.raw = SimpleNamespace(_sock=_FakeSock())
+        self.raw = SimpleNamespace(_sock=_FakeSock() if with_sock else None)
         self.read_sizes: list[int | None] = []
         self.closed_flag = False
         self._raise_on_read = raise_on_read
@@ -49,6 +55,9 @@ class _TrackedBodyFP(io.BytesIO):
         if self._raise_on_read is not None:
             raise self._raise_on_read
         return super().read(size)
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
 
     def close(self) -> None:
         self.closed_flag = True
@@ -107,7 +116,8 @@ class TestP0Harvest429BodyAndSendPacing(ClientTestCase):
         self.assertEqual(status, 429)
         self.assertIn("resets_in", text)
         self.assertEqual(api.last_failure_retry_after, 135.0)
-        self.assertEqual(fp.read_sizes, [2048])
+        self.assertTrue(fp.read_sizes)
+        self.assertTrue(all(0 < s <= 512 for s in fp.read_sizes))
         self.assertTrue(fp.closed_flag)
         self.assertTrue(fp.raw._sock.timeouts)
         self.assertLessEqual(fp.raw._sock.timeouts[0], 2.0)
@@ -140,6 +150,55 @@ class TestP0Harvest429BodyAndSendPacing(ClientTestCase):
         self.assertEqual(text_500, "")
         self.assertEqual(fp_500.read_sizes, [])
         self.assertTrue(fp_500.closed_flag)
+
+    def test_http_429_without_sock_skips_body_read_and_falls_back_to_retry_after_header(self):
+        payload = json.dumps({"detail": {"rate_limit": {"resets_in": 999}}}).encode("utf-8")
+        fp = _TrackedBodyFP(payload, with_sock=False)
+        api = _make_bare_api(_FakeHTTPErrorOpener(429, {"Retry-After": "77"}, fp))
+        status, text = api.req(
+            "GET", "https://chatgpt.com/backend-api/conversation/" + CONV_ID, timeout=30, total_timeout=15.0
+        )
+        self.assertEqual(status, 429)
+        self.assertEqual(text, "")
+        self.assertEqual(fp.read_sizes, [])
+        self.assertEqual(api.last_failure_retry_after, 77.0)
+        self.assertTrue(fp.closed_flag)
+
+    def test_http_429_slow_trickle_body_aborts_at_total_deadline(self):
+        clock = [100.0]
+        chunks = [
+            b'{"detail":',
+            b'{"rate_limit":',
+            b'{"resets_in":',
+            b"999",
+            b"}}}",
+        ]
+
+        class _TrickleBodyFP(_TrackedBodyFP):
+            def __init__(self):
+                super().__init__(b"")
+                self._idx = 0
+
+            def read(self, size: int | None = -1) -> bytes:
+                self.read_sizes.append(size)
+                clock[0] += 0.35
+                if self._idx >= len(chunks):
+                    return b""
+                out = chunks[self._idx]
+                self._idx += 1
+                return out
+
+        fp = _TrickleBodyFP()
+        api = _make_bare_api(_FakeHTTPErrorOpener(429, {"Retry-After": "66"}, fp))
+        with patch.object(chatgpt_send.time, "monotonic", side_effect=lambda: clock[0]):
+            status, _ = api.req(
+                "GET", "https://chatgpt.com/backend-api/conversation/" + CONV_ID, timeout=30, total_timeout=1.0
+            )
+        self.assertEqual(status, 429)
+        self.assertEqual(len(fp.read_sizes), 3)
+        self.assertEqual([round(t, 2) for t in fp.raw._sock.timeouts], [1.0, 0.65, 0.30])
+        self.assertEqual(api.last_failure_retry_after, 66.0)
+        self.assertTrue(fp.closed_flag)
 
     def test_session_send_records_shared_harvest_pacing_window(self):
         now = time.time()
