@@ -955,6 +955,199 @@ class SQLiteWalAnchorLifecycleTests(unittest.TestCase):
             self.assertIsNone(client._wal_anchor_conn)
             self.assertFalse(shm_path.exists())
 
+    @unittest.skipIf(os.name != "posix", "POSIX flock verification requires POSIX")
+    def test_init_failure_stops_and_joins_harvest_thread_before_closing_wal_anchor_and_lock(
+        self,
+    ):
+        import fcntl
+        import threading
+        from unittest.mock import patch
+
+        from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            shm_path = Path(f"{db_path}-shm")
+            lock_path = Path(f"{db_path}.lock")
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+
+            harvest_entered = threading.Event()
+            harvest_exited = threading.Event()
+            anchor_open_on_exit: list[bool] = []
+            captured: list[ChatGPTDirectClient] = []
+
+            def _fake_harvest_loop(client_self):
+                harvest_entered.set()
+                client_self._harvest_wakeup.wait(timeout=5.0)
+                anchor_open_on_exit.append(client_self._wal_anchor_conn is not None)
+                harvest_exited.set()
+
+            def _failing_recover(client_self):
+                self.assertTrue(
+                    harvest_entered.wait(timeout=5.0),
+                    "harvest thread did not start before _recover_queued_jobs",
+                )
+                captured.append(client_self)
+                raise RuntimeError("injected_recover_queued_jobs_failure")
+
+            with (
+                patch.object(ChatGPTDirectClient, "_harvest_loop", _fake_harvest_loop),
+                patch.object(
+                    ChatGPTDirectClient, "_recover_queued_jobs", _failing_recover
+                ),
+            ):
+                with self.assertRaisesRegex(
+                    RuntimeError, "injected_recover_queued_jobs_failure"
+                ):
+                    ChatGPTDirectClient(
+                        db_path,
+                        repository_root=REPO_ROOT,
+                        accounts_dir=accounts_dir,
+                        runtime_dir=runtime_dir,
+                        execution_mode="worker",
+                        enable_async_harvest=True,
+                    )
+
+            self.assertEqual(len(captured), 1)
+            client = captured[0]
+            self.assertTrue(client._closed)
+            self.assertTrue(harvest_exited.is_set())
+            self.assertEqual(anchor_open_on_exit, [True])
+            self.assertIsNotNone(client._harvest_thread)
+            self.assertFalse(client._harvest_thread.is_alive())
+            self.assertIsNone(client._wal_anchor_conn)
+            self.assertFalse(shm_path.exists())
+            self.assertEqual(client._process_lock_files, ())
+
+            # Process lock must be released so a fresh flock succeeds immediately.
+            fd = os.open(lock_path, os.O_RDWR)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @unittest.skipIf(os.name != "posix", "POSIX flock verification requires POSIX")
+    def test_init_failure_preserves_wal_anchor_and_lock_when_harvest_join_times_out(
+        self,
+    ):
+        import fcntl
+        import threading
+        from unittest.mock import patch
+
+        from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+        from src.session_ops.direct_client_pkg import lifecycle_runtime
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            shm_path = Path(f"{db_path}-shm")
+            lock_path = Path(f"{db_path}.lock")
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+
+            harvest_entered = threading.Event()
+            release_harvest = threading.Event()
+            harvest_exited = threading.Event()
+            captured: list[tuple[ChatGPTDirectClient, sqlite3.Connection, object]] = []
+
+            def _stuck_harvest_loop(_client_self):
+                harvest_entered.set()
+                release_harvest.wait(timeout=10.0)
+                harvest_exited.set()
+
+            def _failing_recover(client_self):
+                self.assertTrue(
+                    harvest_entered.wait(timeout=5.0),
+                    "harvest thread did not start before _recover_queued_jobs",
+                )
+                captured.append(
+                    (
+                        client_self,
+                        client_self._wal_anchor_conn,
+                        client_self._wal_anchor_finalizer,
+                    )
+                )
+                raise RuntimeError("injected_recover_timeout_failure")
+
+            try:
+                with (
+                    patch.object(
+                        lifecycle_runtime,
+                        "_INIT_HARVEST_JOIN_TIMEOUT_SECONDS",
+                        0.05,
+                    ),
+                    patch.object(
+                        ChatGPTDirectClient, "_harvest_loop", _stuck_harvest_loop
+                    ),
+                    patch.object(
+                        ChatGPTDirectClient, "_recover_queued_jobs", _failing_recover
+                    ),
+                    self.assertLogs(
+                        lifecycle_runtime.logger, level="WARNING"
+                    ) as log_cm,
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "injected_recover_timeout_failure"
+                    ):
+                        ChatGPTDirectClient(
+                            db_path,
+                            repository_root=REPO_ROOT,
+                            accounts_dir=accounts_dir,
+                            runtime_dir=runtime_dir,
+                            execution_mode="worker",
+                            enable_async_harvest=True,
+                        )
+
+                self.assertEqual(len(captured), 1)
+                client, anchor_conn, anchor_finalizer = captured[0]
+                self.assertTrue(
+                    any(
+                        "chatgpt_direct_client_init_harvest_stop_timed_out" in msg
+                        for msg in log_cm.output
+                    ),
+                    f"Expected init harvest timeout warning, got {log_cm.output!r}",
+                )
+                self.assertTrue(client._closed)
+                self.assertIsNotNone(client._harvest_thread)
+                self.assertTrue(client._harvest_thread.is_alive())
+                self.assertIs(client._wal_anchor_conn, anchor_conn)
+                self.assertIsNone(client._wal_anchor_finalizer)
+                self.assertFalse(anchor_finalizer.alive)
+                self.assertEqual(anchor_conn.execute("SELECT 1").fetchone()[0], 1)
+                self.assertFalse(anchor_conn.in_transaction)
+                self.assertTrue(shm_path.exists())
+                self.assertTrue(client._process_lock_files)
+
+                # Process lock must still be held so no second worker can start concurrently.
+                fd = os.open(lock_path, os.O_RDWR)
+                try:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    os.close(fd)
+            finally:
+                release_harvest.set()
+                if captured:
+                    client = captured[0][0]
+                    if client._harvest_thread is not None:
+                        client._harvest_thread.join(timeout=5.0)
+                    client._close_wal_anchor()
+                    client._release_process_lock()
+
+            self.assertTrue(harvest_exited.is_set())
+            self.assertFalse(captured[0][0]._harvest_thread.is_alive())
+            self.assertIsNone(captured[0][0]._wal_anchor_conn)
+            self.assertFalse(shm_path.exists())
+
     def test_multiprocess_wal_anchor_concurrent_rw_and_ro_zero_cantopen_zero_sigbus(
         self,
     ):
