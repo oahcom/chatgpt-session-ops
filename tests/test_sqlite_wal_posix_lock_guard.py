@@ -178,7 +178,14 @@ class _SQLiteRawOpenScanner(ast.NodeVisitor):
         func_name = _dotted_name(node.func)
         tainted = self._tainted
 
-        if func_name in ("os.open", "open", "io.open", "builtins.open"):
+        if func_name in (
+            "os.open",
+            "open",
+            "io.open",
+            "builtins.open",
+            "io.FileIO",
+            "FileIO",
+        ):
             target_arg: ast.AST | None = node.args[0] if node.args else None
             if target_arg is None:
                 for kw in node.keywords:
@@ -192,11 +199,30 @@ class _SQLiteRawOpenScanner(ast.NodeVisitor):
                     f"{self.rel_path}:{node.lineno}: forbidden {func_name}() "
                     f"on SQLite DB/sidecar path. {_POSIX_LOCK_REASON}"
                 )
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "open":
+        elif func_name in ("shutil.copy", "shutil.copy2", "shutil.copyfile"):
+            candidate_args: list[ast.AST] = list(node.args[:2])
+            for kw in node.keywords:
+                if kw.arg in ("src", "dst"):
+                    candidate_args.append(kw.value)
+            if any(
+                _expr_references_sqlite_path(arg, tainted) for arg in candidate_args
+            ):
+                self.violations.append(
+                    f"{self.rel_path}:{node.lineno}: forbidden {func_name}() "
+                    f"on SQLite DB/sidecar path. {_POSIX_LOCK_REASON}"
+                )
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in (
+            "open",
+            "read_bytes",
+            "read_text",
+            "write_bytes",
+            "write_text",
+        ):
             if _expr_references_sqlite_path(node.func.value, tainted):
                 self.violations.append(
-                    f"{self.rel_path}:{node.lineno}: forbidden Path.open() "
-                    f"on SQLite DB/sidecar path. {_POSIX_LOCK_REASON}"
+                    f"{self.rel_path}:{node.lineno}: forbidden "
+                    f"Path.{node.func.attr}() on SQLite DB/sidecar path. "
+                    f"{_POSIX_LOCK_REASON}"
                 )
 
         self.generic_visit(node)
@@ -251,6 +277,55 @@ class SQLiteWalPosixLockAstGuardTests(unittest.TestCase):
                 "def f():\n"
                 "    fd = os.open('/tmp/so_mcp.sqlite3', os.O_RDONLY)\n"
                 "    os.close(fd)\n",
+            ),
+            (
+                "path_read_bytes_shm",
+                "from pathlib import Path\n"
+                "def f(db_path):\n"
+                "    return Path(f'{db_path}-shm').read_bytes()\n",
+            ),
+            (
+                "path_read_text_wal",
+                "from pathlib import Path\n"
+                "def f(db_path):\n"
+                "    return Path(f'{db_path}-wal').read_text()\n",
+            ),
+            (
+                "path_write_bytes_shm",
+                "from pathlib import Path\n"
+                "def f(db_path):\n"
+                "    Path(f'{db_path}-shm').write_bytes(b'')\n",
+            ),
+            (
+                "path_write_text_wal",
+                "from pathlib import Path\n"
+                "def f(db_path):\n"
+                "    Path(f'{db_path}-wal').write_text('')\n",
+            ),
+            (
+                "io_fileio_shm",
+                "import io\nfrom pathlib import Path\n"
+                "def f(db_path):\n"
+                "    shm_path = Path(f'{db_path}-shm')\n"
+                "    return io.FileIO(shm_path, 'rb')\n",
+            ),
+            (
+                "shutil_copy_sqlite",
+                "import shutil\n"
+                "def f(db_path):\n"
+                "    shutil.copy(db_path, '/tmp/backup.bin')\n",
+            ),
+            (
+                "shutil_copy2_wal",
+                "import shutil\n"
+                "def f(wal_path):\n"
+                "    shutil.copy2(wal_path, '/tmp/backup-wal')\n",
+            ),
+            (
+                "shutil_copyfile_shm",
+                "import shutil\n"
+                "def f(shm_path):\n"
+                "    shutil.copyfile('/tmp/src.bin', shm_path)\n",
             ),
         ]
         for label, code in bad_samples:

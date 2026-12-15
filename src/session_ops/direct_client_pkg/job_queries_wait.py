@@ -545,19 +545,30 @@ class JobQueriesWaitMixin:
         stall_reason: str | None = None
 
         if status in ("queued", "running"):
-            hb = self.worker_heartbeat_snapshot()
-            if self.execution_mode == "gateway":
-                worker_heartbeat_stale = bool(not hb.get("present") or hb.get("stale"))
-            elif hb.get("present"):
-                worker_heartbeat_stale = bool(hb.get("stale"))
-            else:
-                worker_heartbeat_stale = False
+            try:
+                hb = self.worker_heartbeat_snapshot()
+            except sqlite3.OperationalError:
+                logger.warning(
+                    "Unable to read worker heartbeat snapshot for job diagnostics; "
+                    "degrading heartbeat diagnostics",
+                    exc_info=True,
+                )
+                hb = None
+            if hb is not None:
+                if self.execution_mode == "gateway":
+                    worker_heartbeat_stale = bool(
+                        not hb.get("present") or hb.get("stale")
+                    )
+                elif hb.get("present"):
+                    worker_heartbeat_stale = bool(hb.get("stale"))
+                else:
+                    worker_heartbeat_stale = False
             account_cooldown_remaining = self._resolve_active_job_cooldown(
-                account, worker_heartbeat_stale=worker_heartbeat_stale
+                account, worker_heartbeat_stale=bool(worker_heartbeat_stale)
             )
             stall_warning, stall_reason = self._resolve_stall_status(
                 status=status,
-                worker_heartbeat_stale=worker_heartbeat_stale,
+                worker_heartbeat_stale=bool(worker_heartbeat_stale),
                 account_cooldown_remaining=account_cooldown_remaining,
                 elapsed_seconds=elapsed_seconds,
                 age_seconds=age_seconds,

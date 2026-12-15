@@ -506,46 +506,50 @@ class LifecycleRuntimeMixin:
                 wal_meta = wal_path.lstat()
             except FileNotFoundError:
                 break
+            except OSError as exc:
+                raise sqlite3.OperationalError(
+                    "SQLite WAL sidecar is inaccessible"
+                ) from exc
             if not stat.S_ISREG(wal_meta.st_mode):
                 raise sqlite3.OperationalError(
                     "SQLite WAL sidecar must be a regular non-symlink file"
                 )
+            shm_missing_exc: FileNotFoundError | None = None
             try:
                 shm_meta = shm_path.lstat()
             except FileNotFoundError as exc:
-                # SQLite unlinks -shm immediately before -wal on a clean close;
-                # re-check briefly so a concurrent writer close does not false-fail.
-                if attempt < 2:
-                    time.sleep(0.005)
-                    continue
-                try:
-                    wal_path.lstat()
-                except FileNotFoundError:
-                    break
-                raise sqlite3.OperationalError(
-                    "SQLite WAL shared-memory sidecar is missing or inaccessible"
-                ) from exc
+                shm_missing_exc = exc
             except OSError as exc:
                 raise sqlite3.OperationalError(
                     "SQLite WAL shared-memory sidecar is missing or inaccessible"
                 ) from exc
-            if not stat.S_ISREG(shm_meta.st_mode):
+            else:
+                if not stat.S_ISREG(shm_meta.st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
+                    )
+                if os.access(shm_path, os.R_OK):
+                    break
+                if os.path.lexists(shm_path):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                    )
+            # SQLite unlinks -shm immediately before -wal on a clean close;
+            # re-check briefly so a concurrent writer close does not false-fail.
+            if attempt < 2:
+                time.sleep(0.005)
+                continue
+            try:
+                wal_path.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
                 raise sqlite3.OperationalError(
-                    "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
-                )
-            if not os.access(shm_path, os.R_OK):
-                if not os.path.lexists(shm_path):
-                    if attempt < 2:
-                        time.sleep(0.005)
-                        continue
-                    try:
-                        wal_path.lstat()
-                    except FileNotFoundError:
-                        break
-                raise sqlite3.OperationalError(
-                    "SQLite WAL shared-memory sidecar is missing or inaccessible"
-                )
-            break
+                    "SQLite WAL sidecar is inaccessible"
+                ) from exc
+            raise sqlite3.OperationalError(
+                "SQLite WAL shared-memory sidecar is missing or inaccessible"
+            ) from shm_missing_exc
         conn = sqlite3.connect(
             database_uri,
             timeout=timeout,

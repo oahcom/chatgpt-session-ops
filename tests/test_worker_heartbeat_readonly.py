@@ -515,6 +515,235 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertEqual(calls, 3)
         self.assertEqual(sleep_mock2.call_count, 2)
 
+    def test_worker_heartbeat_snapshot_retries_transient_execute_open_error(self):
+        from contextlib import contextmanager
+
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+
+        real_connect_readonly = gateway._connect_readonly
+        connect_calls = 0
+        closed_flags: list[bool] = []
+
+        class _FailFirstExecuteConn:
+            def __init__(self, conn):
+                self._conn = conn
+
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("unable to open database file")
+
+        @contextmanager
+        def _flaky_connect_readonly(*args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            attempt = connect_calls
+            with real_connect_readonly(*args, **kwargs) as conn:
+                try:
+                    if attempt == 1:
+                        yield _FailFirstExecuteConn(conn)
+                    else:
+                        yield conn
+                finally:
+                    closed_flags.append(True)
+
+        with (
+            mock.patch.object(
+                gateway, "_connect_readonly", side_effect=_flaky_connect_readonly
+            ),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.harvest_worker_recovery.time.sleep"
+            ) as sleep_mock,
+        ):
+            snapshot = gateway.worker_heartbeat_snapshot()
+
+        self.assertTrue(snapshot["present"])
+        self.assertFalse(snapshot["stale"])
+        self.assertEqual(connect_calls, 2)
+        self.assertEqual(len(closed_flags), 2)
+        sleep_mock.assert_called_once_with(0.01)
+
+    def test_dispatch_due_reconciliations_retries_transient_execute_open_error(self):
+        from contextlib import contextmanager
+
+        worker = self._make_client(execution_mode="worker")
+        real_connect_readonly = worker._connect_readonly
+        connect_calls = 0
+        closed_flags: list[bool] = []
+
+        class _FailFirstExecuteConn:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("unable to open database file")
+
+        @contextmanager
+        def _flaky_connect_readonly(*args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            attempt = connect_calls
+            with real_connect_readonly(*args, **kwargs) as conn:
+                try:
+                    if attempt == 1:
+                        yield _FailFirstExecuteConn()
+                    else:
+                        yield conn
+                finally:
+                    closed_flags.append(True)
+
+        with (
+            mock.patch.object(
+                worker, "_connect_readonly", side_effect=_flaky_connect_readonly
+            ),
+            mock.patch.object(worker, "_get_harvest_executor", return_value=None),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.reconciliation_engine.time.sleep"
+            ) as sleep_mock,
+        ):
+            submitted = worker._dispatch_due_reconciliations()
+
+        self.assertEqual(submitted, 0)
+        self.assertEqual(connect_calls, 2)
+        self.assertEqual(len(closed_flags), 2)
+        sleep_mock.assert_called_once_with(0.01)
+
+    def test_job_payload_with_diagnostics_degrades_on_exhausted_heartbeat_open_error(
+        self,
+    ):
+        from contextlib import contextmanager
+
+        gateway = self._make_client(execution_mode="gateway")
+        connect_calls = 0
+
+        class _AlwaysFailExecuteConn:
+            def execute(self, *args, **kwargs):
+                raise sqlite3.OperationalError("unable to open database file")
+
+        @contextmanager
+        def _always_fail_connect_readonly(*args, **kwargs):
+            nonlocal connect_calls
+            connect_calls += 1
+            yield _AlwaysFailExecuteConn()
+
+        now_iso = "2026-12-15T11:00:00Z"
+        row = {
+            "job_id": "cgj_diag_degrade",
+            "operation": "session.send",
+            "status": "running",
+            "terminal_version": 0,
+            "conversation_id": "conv-1",
+            "created_at": now_iso,
+            "started_at": now_iso,
+            "completed_at": None,
+            "result_json": None,
+            "error_json": None,
+            "outcome_unknown": 0,
+            "phase": "harvesting",
+            "harvest_attempts": 1,
+            "rate_limit_deferrals": 0,
+            "harvest_after": None,
+            "resolved_account": "acct1",
+            "requested_account": "acct1",
+        }
+
+        with (
+            mock.patch.object(
+                gateway, "_connect_readonly", side_effect=_always_fail_connect_readonly
+            ),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.harvest_worker_recovery.time.sleep"
+            ) as sleep_mock,
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            payload = gateway._job_payload_with_diagnostics(row)
+
+        self.assertEqual(connect_calls, 3)
+        self.assertEqual(sleep_mock.call_count, 2)
+        self.assertEqual(payload["job_id"], "cgj_diag_degrade")
+        self.assertEqual(payload["status"], "running")
+        self.assertIsNone(payload["worker_heartbeat_stale"])
+        self.assertTrue(
+            any("heartbeat" in msg.lower() for msg in logs.output),
+            f"Expected warning log about heartbeat degradation, got: {logs.output}",
+        )
+
+    def test_connect_readonly_wraps_wal_lstat_oserror_as_operational_error(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+        worker.stop()
+
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        real_lstat = Path.lstat
+
+        def _eperm_wal_lstat(path_self):
+            if path_self == wal_path:
+                raise PermissionError(errno.EACCES, "wal lstat denied")
+            return real_lstat(path_self)
+
+        with mock.patch.object(Path, "lstat", _eperm_wal_lstat):
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                with gateway._connect_readonly():
+                    pass
+        self.assertIsInstance(ctx.exception.__cause__, PermissionError)
+
+        # Also verify the final-attempt wal_path.lstat() re-check wraps OSError.
+        wal_path.write_bytes(b"")
+        shm_path.unlink(missing_ok=True)
+        wal_calls = 0
+
+        def _eio_on_final_wal_lstat(path_self):
+            nonlocal wal_calls
+            if path_self == wal_path:
+                wal_calls += 1
+                if wal_calls == 4:
+                    raise OSError(errno.EIO, "wal lstat io error")
+            return real_lstat(path_self)
+
+        with (
+            mock.patch.object(Path, "lstat", _eio_on_final_wal_lstat),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+            ),
+        ):
+            with self.assertRaises(sqlite3.OperationalError) as ctx2:
+                with gateway._connect_readonly():
+                    pass
+        self.assertEqual(wal_calls, 4)
+        self.assertIsInstance(ctx2.exception.__cause__, OSError)
+
+    def test_connect_readonly_dangling_shm_symlink_race_hits_lexists_fail_closed(self):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        worker._record_worker_heartbeat(force=True)
+        worker.stop()
+
+        wal_path = Path(f"{self.db_path}-wal")
+        shm_path = Path(f"{self.db_path}-shm")
+        wal_path.write_bytes(b"")
+        shm_path.write_bytes(b"")
+        real_access = os.access
+
+        def _swap_to_dangling_symlink(path, mode, *args, **kwargs):
+            if Path(path) == shm_path:
+                shm_path.unlink(missing_ok=True)
+                os.symlink(self.root / "nonexistent-shm-target", shm_path)
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with (
+            mock.patch("os.access", side_effect=_swap_to_dangling_symlink),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+            ) as sleep_mock,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                with gateway._connect_readonly():
+                    pass
+
+        self.assertFalse(os.path.exists(shm_path))
+        self.assertTrue(os.path.lexists(shm_path))
+        sleep_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
