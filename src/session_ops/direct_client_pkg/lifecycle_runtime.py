@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from contextlib import contextmanager
 from typing import Callable, TypeVar
 
@@ -11,6 +12,7 @@ CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS = 0.5
 CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS = 1.0
 SQLITE_CANTOPEN_MAX_ATTEMPTS = 3
 SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS = (0.01, 0.02)
+_INIT_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
 
 _T = TypeVar("_T")
 
@@ -252,6 +254,11 @@ class LifecycleRuntimeMixin:
                 self._recover_finalization_jobs()
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
+            self._closed = True
+            harvest_wakeup = getattr(self, "_harvest_wakeup", None)
+            if harvest_wakeup is not None:
+                harvest_wakeup.set()
+            harvest_thread = getattr(self, "_harvest_thread", None)
             try:
                 executor = getattr(self, "_executor", None)
                 if executor is not None:
@@ -259,14 +266,29 @@ class LifecycleRuntimeMixin:
                 harvest_executor = getattr(self, "_harvest_executor", None)
                 if harvest_executor is not None:
                     harvest_executor.shutdown(wait=True, cancel_futures=True)
+                if harvest_thread is not None and harvest_thread.is_alive():
+                    harvest_thread.join(timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS)
             finally:
+                harvest_still_alive = bool(
+                    harvest_thread is not None and harvest_thread.is_alive()
+                )
                 try:
-                    self._close_wal_anchor()
+                    if not harvest_still_alive:
+                        try:
+                            self._close_wal_anchor()
+                        finally:
+                            self._release_process_lock()
+                    else:
+                        logger.warning(
+                            "chatgpt_direct_client_init_harvest_stop_timed_out timeout=%.2f",
+                            _INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
+                        )
+                        finalizer = getattr(self, "_wal_anchor_finalizer", None)
+                        self._wal_anchor_finalizer = None
+                        if finalizer is not None and finalizer.alive:
+                            finalizer.detach()
                 finally:
-                    try:
-                        self._release_process_lock()
-                    finally:
-                        self._release_process_cli_owner()
+                    self._release_process_cli_owner()
             raise
 
     @classmethod
@@ -452,7 +474,8 @@ class LifecycleRuntimeMixin:
                     isolation_level=None,
                     check_same_thread=False,
                 )
-                row = conn.execute("PRAGMA journal_mode").fetchone()
+                with contextlib.closing(conn.execute("PRAGMA journal_mode")) as cur:
+                    row = cur.fetchone()
                 journal_mode = (
                     str(row[0]).strip().lower()
                     if row and row[0] is not None
@@ -461,7 +484,10 @@ class LifecycleRuntimeMixin:
                 if journal_mode != "wal":
                     conn.close()
                     return
-                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                with contextlib.closing(
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+                ) as cur:
+                    cur.fetchone()
                 secure_sqlite_artifacts(self.database_path)
                 self._wal_anchor_conn = conn
                 self._wal_anchor_finalizer = weakref.finalize(
