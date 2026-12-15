@@ -24,6 +24,16 @@ def _is_sqlite_cantopen_error(exc: sqlite3.OperationalError) -> bool:
     return "unable to open database file" in str(exc).lower()
 
 
+def _close_wal_anchor_conn(conn: sqlite3.Connection | None) -> None:
+    """Close an idle WAL anchor connection safely (used by weakref.finalize)."""
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
 def _run_sqlite_cantopen_retry(
     owner: Any,
     fn: Callable[[sqlite3.Connection], _T],
@@ -161,6 +171,8 @@ class LifecycleRuntimeMixin:
         self._lifecycle_lock = threading.Lock()
         self._closed = False
         self._shutdown_timed_out = False
+        self._wal_anchor_conn: sqlite3.Connection | None = None
+        self._wal_anchor_finalizer: weakref.finalize | None = None
         self._locks_guard = threading.Lock()
         self._account_submit_locks: dict[str, threading.Lock] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
@@ -221,6 +233,7 @@ class LifecycleRuntimeMixin:
                 self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
+            self._open_wal_anchor()
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
             if self.execution_mode != "gateway":
@@ -248,9 +261,12 @@ class LifecycleRuntimeMixin:
                     harvest_executor.shutdown(wait=True, cancel_futures=True)
             finally:
                 try:
-                    self._release_process_lock()
+                    self._close_wal_anchor()
                 finally:
-                    self._release_process_cli_owner()
+                    try:
+                        self._release_process_lock()
+                    finally:
+                        self._release_process_cli_owner()
             raise
 
     @classmethod
@@ -390,15 +406,95 @@ class LifecycleRuntimeMixin:
                 self._clear_worker_heartbeat()
             try:
                 # A timed-out worker may still have live threads using the
-                # database. Keep its process lock until process exit so a
+                # database. Keep its WAL anchor and process lock until process
+                # exit so closing the anchor fd cannot drop POSIX
+                # fcntl(F_SETLK) WAL locks held by live threads and a
                 # replacement Worker cannot start concurrently.
                 if not getattr(self, "_shutdown_timed_out", False):
-                    self._release_process_lock()
+                    try:
+                        self._close_wal_anchor()
+                    finally:
+                        self._release_process_lock()
+                else:
+                    finalizer = getattr(self, "_wal_anchor_finalizer", None)
+                    self._wal_anchor_finalizer = None
+                    if finalizer is not None and finalizer.alive:
+                        finalizer.detach()
             finally:
                 try:
                     self._release_process_cli_owner()
                 finally:
                     _ACTIVE_DIRECT_CLIENTS.discard(self)
+
+    def _open_wal_anchor(self) -> None:
+        """Keep one idle autocommit connection open on WAL databases.
+
+        Preventing SQLite's last-connection ``walClose()`` from unlinking
+        ``-shm``/``-wal`` eliminates the race where an external root
+        ``?mode=ro`` reader recreates ``-shm`` with ``0600 root:root`` before
+        ``fchown()``, which causes ``SQLITE_CANTOPEN`` (code 14) for service
+        connections. Because ``isolation_level=None`` is used and no
+        transaction is ever left open, ``in_transaction`` stays False and
+        ``PRAGMA wal_checkpoint(TRUNCATE)`` is never blocked.
+        """
+        if getattr(self, "_wal_anchor_conn", None) is not None:
+            return
+        if os.fspath(self.database_path) == ":memory:":
+            return
+        attempts = max(1, int(SQLITE_CANTOPEN_MAX_ATTEMPTS))
+        retry_delays = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS
+        for attempt in range(attempts):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(
+                    str(self.database_path),
+                    timeout=10,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                journal_mode = (
+                    str(row[0]).strip().lower()
+                    if row and row[0] is not None
+                    else ""
+                )
+                if journal_mode != "wal":
+                    conn.close()
+                    return
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                secure_sqlite_artifacts(self.database_path)
+                self._wal_anchor_conn = conn
+                self._wal_anchor_finalizer = weakref.finalize(
+                    self, _close_wal_anchor_conn, conn
+                )
+                return
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    _close_wal_anchor_conn(conn)
+                if attempt < attempts - 1 and _is_sqlite_cantopen_error(exc):
+                    delay = (
+                        retry_delays[attempt]
+                        if attempt < len(retry_delays)
+                        else (retry_delays[-1] if retry_delays else 0.01)
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except BaseException:
+                if conn is not None:
+                    _close_wal_anchor_conn(conn)
+                raise
+
+    def _close_wal_anchor(self) -> None:
+        """Close and detach the idle WAL anchor connection idempotently."""
+        finalizer = getattr(self, "_wal_anchor_finalizer", None)
+        self._wal_anchor_finalizer = None
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
+        conn = getattr(self, "_wal_anchor_conn", None)
+        self._wal_anchor_conn = None
+        if conn is not None:
+            _close_wal_anchor_conn(conn)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):

@@ -815,5 +815,251 @@ class SQLiteWalMultiprocessConcurrencyTests(unittest.TestCase):
             self.assertGreaterEqual(g_data["counts"]["heartbeats"], 30)
 
 
+_EXTERNAL_RO_STRESS_SCRIPT = r"""
+import json
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+db_path, duration_s = sys.argv[1:3]
+db_uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+stop_at = time.monotonic() + float(duration_s)
+ro_reads = 0
+errors = []
+while time.monotonic() < stop_at:
+    conn = None
+    try:
+        conn = sqlite3.connect(db_uri, timeout=1.0, uri=True, isolation_level=None)
+        conn.execute("PRAGMA busy_timeout=1000")
+        conn.execute("PRAGMA query_only=ON")
+        rows = conn.execute(
+            "SELECT loop_seq FROM chatgpt_worker_heartbeat LIMIT 1"
+        ).fetchall()
+        if rows:
+            ro_reads += 1
+    except Exception as exc:
+        errors.append(f"{type(exc).__name__}: {exc}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+print(json.dumps({"ro_reads": ro_reads, "errors": errors}))
+sys.exit(0 if not errors else 2)
+"""
+
+
+class SQLiteWalAnchorLifecycleTests(unittest.TestCase):
+    def test_wal_anchor_pins_shm_without_blocking_truncate_checkpoint_and_cleans_on_stop(
+        self,
+    ):
+        from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            wal_path = Path(f"{db_path}-wal")
+            shm_path = Path(f"{db_path}-shm")
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+
+            client = ChatGPTDirectClient(
+                db_path,
+                repository_root=REPO_ROOT,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+                execution_mode="worker",
+                enable_async_harvest=False,
+            )
+            try:
+                self.assertIsNotNone(client._wal_anchor_conn)
+                self.assertFalse(client._wal_anchor_conn.in_transaction)
+                self.assertTrue(shm_path.exists())
+
+                # Short-lived _connect() write & read close immediately, yet -shm stays pinned.
+                client._record_worker_heartbeat(force=True)
+                with client._connect() as conn:
+                    rows = conn.execute(
+                        "SELECT loop_seq FROM chatgpt_worker_heartbeat"
+                    ).fetchall()
+                    self.assertEqual(len(rows), 1)
+                self.assertTrue(shm_path.exists())
+                self.assertFalse(client._wal_anchor_conn.in_transaction)
+
+                # An independent connection must be able to TRUNCATE-checkpoint without blocking.
+                other_conn = sqlite3.connect(str(db_path), isolation_level=None)
+                try:
+                    ckpt = tuple(
+                        other_conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                    )
+                finally:
+                    other_conn.close()
+                self.assertEqual(ckpt, (0, 0, 0))
+                self.assertTrue(wal_path.exists())
+                self.assertEqual(wal_path.stat().st_size, 0)
+                self.assertTrue(shm_path.exists())
+            finally:
+                client.stop()
+
+            self.assertIsNone(client._wal_anchor_conn)
+            self.assertFalse(shm_path.exists())
+            self.assertFalse(wal_path.exists())
+
+    def test_wal_anchor_preserved_on_timed_out_shutdown_for_posix_lock_safety(self):
+        from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            shm_path = Path(f"{db_path}-shm")
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+
+            client = ChatGPTDirectClient(
+                db_path,
+                repository_root=REPO_ROOT,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+                execution_mode="worker",
+                enable_async_harvest=False,
+            )
+            try:
+                anchor_conn = client._wal_anchor_conn
+                anchor_finalizer = client._wal_anchor_finalizer
+                self.assertIsNotNone(anchor_conn)
+                self.assertIsNotNone(anchor_finalizer)
+                self.assertTrue(anchor_finalizer.alive)
+                self.assertTrue(shm_path.exists())
+
+                # Simulate bounded stop() timing out while worker threads are still alive.
+                client._shutdown_timed_out = True
+                client.stop()
+
+                # Anchor connection must remain open (and its finalizer detached) so
+                # closing the -shm fd cannot drop POSIX fcntl(F_SETLK) locks on live threads.
+                self.assertIs(client._wal_anchor_conn, anchor_conn)
+                self.assertFalse(anchor_finalizer.alive)
+                self.assertEqual(anchor_conn.execute("SELECT 1").fetchone()[0], 1)
+                self.assertFalse(anchor_conn.in_transaction)
+                self.assertTrue(shm_path.exists())
+            finally:
+                client._close_wal_anchor()
+                client._release_process_lock()
+
+            self.assertIsNone(client._wal_anchor_conn)
+            self.assertFalse(shm_path.exists())
+
+    def test_multiprocess_wal_anchor_concurrent_rw_and_ro_zero_cantopen_zero_sigbus(
+        self,
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            worker_runtime = root / "worker_runtime"
+            worker_runtime.mkdir(mode=0o700)
+            gateway_runtime = root / "gateway_runtime"
+            gateway_runtime.mkdir(mode=0o700)
+
+            duration_s = "2.5"
+            ready_flag = root / "worker.ready"
+            stop_flag = root / "worker.stop"
+            worker_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _BEGIN_IMMEDIATE_WORKER_STRESS_SCRIPT,
+                    str(REPO_ROOT),
+                    str(db_path),
+                    str(accounts_dir),
+                    str(worker_runtime),
+                    str(ready_flag),
+                    str(stop_flag),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ready_deadline = time.monotonic() + 15.0
+            while not ready_flag.exists() and time.monotonic() < ready_deadline:
+                if worker_proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                ready_flag.exists(),
+                "Worker did not write initial heartbeat before startup deadline",
+            )
+            gateway_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _GATEWAY_STRESS_SCRIPT,
+                    str(REPO_ROOT),
+                    str(db_path),
+                    str(accounts_dir),
+                    str(gateway_runtime),
+                    duration_s,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ext_ro_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _EXTERNAL_RO_STRESS_SCRIPT,
+                    str(db_path),
+                    duration_s,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            try:
+                g_out, g_err = gateway_proc.communicate(timeout=30)
+                r_out, r_err = ext_ro_proc.communicate(timeout=30)
+            finally:
+                stop_flag.write_text("stop", encoding="utf-8")
+            w_out, w_err = worker_proc.communicate(timeout=30)
+
+            sigbus_rc = -getattr(signal, "SIGBUS", 7)
+            for label, proc, out, err in (
+                ("worker", worker_proc, w_out, w_err),
+                ("gateway", gateway_proc, g_out, g_err),
+                ("external_ro", ext_ro_proc, r_out, r_err),
+            ):
+                self.assertNotEqual(
+                    proc.returncode,
+                    sigbus_rc,
+                    f"{label} crashed with SIGBUS! stderr={err!r}",
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    f"{label} failed rc={proc.returncode} out={out!r} err={err!r}",
+                )
+
+            w_data = json.loads(w_out.strip().splitlines()[-1])
+            g_data = json.loads(g_out.strip().splitlines()[-1])
+            r_data = json.loads(r_out.strip().splitlines()[-1])
+            self.assertEqual(w_data["errors"], [])
+            self.assertEqual(g_data["errors"], [])
+            self.assertEqual(r_data["errors"], [])
+            self.assertGreaterEqual(w_data["counts"]["cleanup"], 10)
+            self.assertGreaterEqual(g_data["counts"]["rw_reads"], 20)
+            self.assertGreaterEqual(g_data["counts"]["heartbeats"], 30)
+            self.assertGreaterEqual(r_data["ro_reads"], 50)
+
+
 if __name__ == "__main__":
     unittest.main()

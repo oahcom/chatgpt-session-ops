@@ -218,6 +218,8 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         worker = self._make_client(execution_mode="worker")
         gateway = self._make_client(execution_mode="gateway")
         worker._record_worker_heartbeat(force=True)
+        worker._close_wal_anchor()
+        gateway._close_wal_anchor()
 
         # Switch this test DB to DELETE journal mode so a real BEGIN EXCLUSIVE
         # write transaction blocks concurrent readers deterministically across SQLite builds.
@@ -417,6 +419,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         gateway = self._make_client(execution_mode="gateway")
         worker._record_worker_heartbeat(force=True)
         worker.stop()
+        gateway._close_wal_anchor()
 
         wal_path = Path(f"{self.db_path}-wal")
         shm_path = Path(f"{self.db_path}-shm")
@@ -456,6 +459,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         gateway = self._make_client(execution_mode="gateway")
         worker._record_worker_heartbeat(force=True)
         worker.stop()
+        gateway._close_wal_anchor()
 
         wal_path = Path(f"{self.db_path}-wal")
         shm_path = Path(f"{self.db_path}-shm")
@@ -704,6 +708,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         gateway = self._make_client(execution_mode="gateway")
         worker._record_worker_heartbeat(force=True)
         worker.stop()
+        gateway._close_wal_anchor()
 
         wal_path = Path(f"{self.db_path}-wal")
         shm_path = Path(f"{self.db_path}-shm")
@@ -750,6 +755,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         gateway = self._make_client(execution_mode="gateway")
         worker._record_worker_heartbeat(force=True)
         worker.stop()
+        gateway._close_wal_anchor()
 
         wal_path = Path(f"{self.db_path}-wal")
         shm_path = Path(f"{self.db_path}-shm")
