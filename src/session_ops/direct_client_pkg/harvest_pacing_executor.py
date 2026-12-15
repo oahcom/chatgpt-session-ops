@@ -75,6 +75,10 @@ class HarvestPacingExecutorMixin:
         strikes = max(0, int(strikes))
 
         early_min = HarvestPacingExecutorMixin._get_harvest_early_backoff_min_seconds()
+        mid_base = min(45.0, early_min + 5.0)
+        mid_cap = max(30.0, mid_base + 10.0)
+        mid_120_cap = max(35.0, mid_cap)
+        late_cap = max(45.0, mid_120_cap)
         if elapsed < 60.0:
             early = tuple(
                 min(45.0, early_min + step)
@@ -82,15 +86,13 @@ class HarvestPacingExecutorMixin:
             )
             delay = early[min(attempts - 1, len(early) - 1)]
         elif elapsed < 120.0:
-            mid_base = min(45.0, early_min + 5.0)
-            mid_cap = max(30.0, mid_base + 10.0)
             delay = min(mid_cap, mid_base + max(0, attempts - 6) * 1.0)
         elif elapsed < 180.0:
             late_base = min(45.0, early_min + 10.0)
-            delay = min(35.0, late_base + max(0, attempts - 10) * 1.5)
+            delay = min(mid_120_cap, late_base + max(0, attempts - 10) * 1.5)
         else:
             tail_base = min(45.0, early_min + 15.0)
-            delay = min(45.0, tail_base + max(0, attempts - 14) * 2.0)
+            delay = min(late_cap, tail_base + max(0, attempts - 14) * 2.0)
 
         if strikes:
             delay *= 1.0 + 0.5 * min(strikes, 2)

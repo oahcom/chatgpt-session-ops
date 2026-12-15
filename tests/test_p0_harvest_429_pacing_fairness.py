@@ -73,3 +73,17 @@ class TestP0Harvest429PacingAndFairness(ClientTestCase):
         self.assertLess(eps["j2"], eps["j0"])
         self.assertGreaterEqual(eps["j2"] - eps["j1"], 40.0)
         self.assertGreaterEqual(eps["j0"] - eps["j2"], 40.0)
+
+    def test_high_early_backoff_min_is_monotonic_across_windows(self):
+        fn = ChatGPTDirectClient._compute_harvest_backoff_seconds
+        with patch.dict(os.environ, {"SO_MCP_HARVEST_EARLY_BACKOFF_MIN_SEC": "15.0"}):
+            self.assertEqual([fn(1, 0), fn(6, 0), fn(6, 60), fn(16, 60), fn(10, 120), fn(17, 120), fn(14, 180), fn(22, 180)],
+                             [15.0, 25.0, 20.0, 30.0, 25.0, 35.0, 30.0, 45.0])
+        for early_min in ("35.0", "45.0"):
+            with patch.dict(os.environ, {"SO_MCP_HARVEST_EARLY_BACKOFF_MIN_SEC": early_min}):
+                caps = [max(fn(a, e) for a in range(1, 30)) for e in (30.0, 90.0, 150.0, 200.0)]
+                self.assertEqual(caps, sorted(caps))
+                for attempts in (1, 6, 10, 14, 20):
+                    vals = [fn(attempts, e) for e in (30.0, 90.0, 150.0, 200.0)]
+                    self.assertGreaterEqual(vals[2], vals[1])
+                    self.assertGreaterEqual(vals[3], vals[2])
