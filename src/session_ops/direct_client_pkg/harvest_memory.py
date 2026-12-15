@@ -414,7 +414,9 @@ class HarvestMemoryMixin:
                         if status == 429:
                             # Publish the cooldown before releasing the per-account GET lock.
                             rate_limit_result = self._record_harvest_rate_limit(
-                                account, getattr(api, "last_failure_retry_after", None)
+                                account,
+                                getattr(api, "last_failure_retry_after", None),
+                                rate_limited_job_id=job_id,
                             )
                         elif status == 401:
                             auth_failed = True

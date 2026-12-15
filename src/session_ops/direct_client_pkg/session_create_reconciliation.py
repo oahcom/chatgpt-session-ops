@@ -344,7 +344,9 @@ class SessionCreateReconciliationMixin:
             if status == 429:
                 rate_limit_account = (receipt or initial_receipt)["account"]
                 _cooldown_until, cooldown_seconds = self._record_harvest_rate_limit(
-                    rate_limit_account, getattr(exc, "retry_after", None)
+                    rate_limit_account,
+                    getattr(exc, "retry_after", None),
+                    rate_limited_job_id=job_id,
                 )
                 logger.warning(
                     "chatgpt_create_reconcile_rate_limited job_id=%s account=%s conv_id=%s cooldown=%.1fs defer_to_harvest=%s",

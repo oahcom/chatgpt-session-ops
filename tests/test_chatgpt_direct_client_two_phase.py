@@ -49,6 +49,17 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
                 client.stop()
 
     def test_fast_submit_releases_worker_and_async_harvest_completes_and_recovers_on_restart(self):
+        with patch.dict(
+            os.environ,
+            {
+                "SO_MCP_HARVEST_ACCOUNT_MIN_INTERVAL_SEC": "0",
+                "SO_MCP_HARVEST_INITIAL_DELAY_SEC": "0",
+            },
+            clear=False,
+        ):
+            self._run_fast_submit_restart_recovery_test()
+
+    def _run_fast_submit_restart_recovery_test(self):
         client = ChatGPTDirectClient(
             self.db_path,
             repository_root=Path(__file__).resolve().parents[1],
