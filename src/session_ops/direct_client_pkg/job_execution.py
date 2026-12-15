@@ -272,6 +272,10 @@ class JobExecutionMixin:
                 ack_account = result["account"]
                 now_ts = _now()
                 now_epoch = time.time()
+                if row["operation"] == "session.send" and ack_account:
+                    self._record_harvest_account_get(
+                        ack_account, at_epoch=now_epoch
+                    )
                 cooldown_until = self._get_harvest_cooldown_until(ack_account)
                 if cooldown_until > now_epoch:
                     harvest_after = self._format_harvest_after(
@@ -352,6 +356,12 @@ class JobExecutionMixin:
                 )
             else:
                 harvest_reply = result.pop("_harvest_reply", None) if isinstance(result, dict) else None
+                if (
+                    row["operation"] == "session.send"
+                    and isinstance(result, dict)
+                    and result.get("account")
+                ):
+                    self._record_harvest_account_get(result["account"])
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))

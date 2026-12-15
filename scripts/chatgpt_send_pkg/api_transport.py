@@ -165,18 +165,41 @@ class ChatGPTAPITransportMixin:
             # never retain the exception object across retry attempts.
             error_headers = dict(e.headers or {})
             try:
-                rraw = b"" if total_deadline is not None else e.read(4096)
+                if total_deadline is not None:
+                    if e.code == 429:
+                        rraw = self._read_bounded_http_error_body(
+                            e, max_bytes=2048, deadline=total_deadline
+                        )
+                    else:
+                        rraw = b""
+                else:
+                    rraw = e.read(4096)
             finally:
                 e.close()
             rraw = self._decompress(rraw, error_headers.get("Content-Encoding"))
             self.last_headers = {k.lower(): v for k, v in error_headers.items()}
             self.quota = self._quota_from_headers(self.last_headers)
-            text = rraw.decode("utf-8", "replace")[:300]
+            full_text = rraw.decode("utf-8", "replace")
+            text = full_text[:300]
             self.last_body = text
             self.last_status = e.code
             if e.code == 429:
-                self.last_failure_retry_after = _as_float(
+                header_retry_after = _as_float(
                     self.last_headers.get("retry-after"), None
+                )
+                body_retry_after = None
+                if full_text:
+                    try:
+                        parsed_body = json.loads(full_text)
+                    except Exception:
+                        parsed_body = None
+                    rate_fn = getattr(self, "_rate_seconds_from", None)
+                    if callable(rate_fn) and parsed_body is not None:
+                        body_retry_after = _as_float(rate_fn(parsed_body), None)
+                self.last_failure_retry_after = (
+                    body_retry_after
+                    if body_retry_after is not None
+                    else header_retry_after
                 )
             return e.code, text
         except http.client.IncompleteRead as e:
@@ -205,6 +228,31 @@ class ChatGPTAPITransportMixin:
             self.last_body = ""
             self.last_status = 0
             return 0, "EXC " + str(e)
+    @staticmethod
+    def _read_bounded_http_error_body(e, *, max_bytes=2048, deadline=None):
+        """Read at most max_bytes from an HTTPError without blocking past a short timeout."""
+        read_timeout = 2.0
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return b""
+            read_timeout = max(0.05, min(2.0, remaining))
+        try:
+            fp = getattr(e, "fp", None)
+            sock = (
+                getattr(getattr(fp, "raw", None), "_sock", None)
+                or getattr(fp, "_sock", None)
+                or getattr(
+                    getattr(getattr(fp, "fp", None), "raw", None), "_sock", None
+                )
+            )
+            if sock is not None and hasattr(sock, "settimeout"):
+                sock.settimeout(read_timeout)
+            data = e.read(max_bytes)
+            return data if isinstance(data, (bytes, bytearray)) else b""
+        except Exception:
+            return b""
+
     @staticmethod
     def _read_stream_until_ack(resp, sink, deadline=None, until_done=False):
         """Read SSE chunks until a valid conversation_id frame (or [DONE] when until_done=True) is confirmed."""
