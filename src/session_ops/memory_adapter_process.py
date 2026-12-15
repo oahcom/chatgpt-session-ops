@@ -67,6 +67,242 @@ def _run_bounded_process(
         "Windows Memory Adapter execution is disabled until a retained primary-thread "
         "handle and cancellable overlapped pipe I/O are implemented and verified"
     )
+
+
+def _kill_direct_child(process: subprocess.Popen[bytes]) -> None:
+    try:
+        process.kill()
+    except OSError:
+        pass
+
+
+def _wait_child_once(process: subprocess.Popen[bytes], timeout: float) -> bool:
+    try:
+        process.wait(timeout=timeout)
+        return True
+    except ChildProcessError:
+        process.returncode = -signal.SIGCHLD
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+@dataclass
+class _PosixBoundedProcess:
+    process: subprocess.Popen[bytes]
+    selector: selectors.BaseSelector
+    deadline: float
+    request: bytes | bytearray
+    request_view: memoryview
+    stdout: bytearray
+    stderr: bytearray
+    offset: int = 0
+    timed_out: bool = False
+    overflow: bool = False
+    io_error: bool = False
+    group_identity_held: bool = True
+
+    def register_pipe(self, pipe: Any, events: int, kind: str) -> None:
+        os.set_blocking(pipe.fileno(), False)
+        self.selector.register(pipe, events, kind)
+
+    def close_pipe(self, pipe: Any) -> None:
+        try:
+            self.selector.unregister(pipe)
+        except (KeyError, ValueError):
+            pass
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
+    def _terminate_direct_child_after_identity_error(self) -> None:
+        self.group_identity_held = False
+        self.io_error = True
+        _kill_direct_child(self.process)
+        if _wait_child_once(self.process, 1.0):
+            return
+        _kill_direct_child(self.process)
+        try:
+            self.process.wait(timeout=1.0)
+        except ChildProcessError:
+            self.process.returncode = -signal.SIGCHLD
+
+    def _verify_group_identity(self) -> bool:
+        identity_deadline = min(self.deadline, time.monotonic() + 0.05)
+        interrupted = 0
+        while True:
+            try:
+                os.waitid(
+                    os.P_PID,
+                    self.process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                )
+                return True
+            except InterruptedError:
+                interrupted += 1
+                if interrupted >= 16 or time.monotonic() >= identity_deadline:
+                    # EINTR does not consume the child's wait status. Popen.wait
+                    # has not run, and exclusive wait ownership is a precondition,
+                    # so the unreaped leader still pins this private PGID. Kill the
+                    # group now, before reaping the leader, rather than leaking
+                    # descendants via a direct-child-only fallback.
+                    self.io_error = True
+                    return True
+            except ChildProcessError:
+                # If the leader is no longer waitable, the numeric PGID may have
+                # been reused. Fail closed: never signal without fresh identity proof.
+                self.group_identity_held = False
+                self.process.returncode = -signal.SIGCHLD
+                self.io_error = True
+                return False
+            except OSError:
+                # The identity check failed for a reason other than ECHILD.
+                # Do not signal the group; kill and reap only the still-waitable
+                # direct child, then surface the transport failure.
+                self._terminate_direct_child_after_identity_error()
+                return False
+
+    def stop_group(self) -> None:
+        if not self.group_identity_held or not self._verify_group_identity():
+            return
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError:
+            self.io_error = True
+            _kill_direct_child(self.process)
+
+    def _handle_stdin_write(self, pipe: Any) -> bool:
+        try:
+            written = os.write(pipe.fileno(), self.request_view[self.offset:self.offset + 8192])
+        except BlockingIOError:
+            return False
+        except OSError:
+            self.io_error = self.offset < len(self.request)
+            self.close_pipe(pipe)
+            return self.io_error
+        if written <= 0:
+            self.io_error = self.offset < len(self.request)
+            self.close_pipe(pipe)
+            return self.io_error
+        self.offset += written
+        if self.offset >= len(self.request):
+            self.close_pipe(pipe)
+        return False
+
+    def _handle_pipe_read(self, pipe: Any, kind: str) -> bool:
+        target = self.stdout if kind == "stdout" else self.stderr
+        limit = MAX_STDOUT_BYTES if kind == "stdout" else MAX_STDERR_BYTES
+        remaining_bytes = limit + 1 - len(target)
+        try:
+            chunk = os.read(pipe.fileno(), min(8192, remaining_bytes))
+        except BlockingIOError:
+            return False
+        except OSError:
+            self.io_error = True
+            self.close_pipe(pipe)
+            return True
+        if not chunk:
+            self.close_pipe(pipe)
+            return False
+        target.extend(chunk)
+        if len(target) > limit:
+            self.overflow = True
+            return True
+        return False
+
+    def pump_io(self) -> None:
+        self.register_pipe(self.process.stdout, selectors.EVENT_READ, "stdout")
+        self.register_pipe(self.process.stderr, selectors.EVENT_READ, "stderr")
+        if self.request:
+            self.register_pipe(self.process.stdin, selectors.EVENT_WRITE, "stdin")
+        else:
+            self.process.stdin.close()
+
+        while self.selector.get_map():
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                self.timed_out = True
+                break
+            events = self.selector.select(remaining)
+            if not events:
+                self.timed_out = True
+                break
+            for key, _ in events:
+                should_break = (
+                    self._handle_stdin_write(key.fileobj)
+                    if key.data == "stdin"
+                    else self._handle_pipe_read(key.fileobj, key.data)
+                )
+                if should_break:
+                    break
+            if self.overflow or self.io_error:
+                break
+
+    def wait_for_exit(self) -> None:
+        # Observe exit without reaping. The unreaped session leader keeps its
+        # PID/PGID reserved, so killpg cannot target a reused numeric group ID.
+        # Always tear down the private group before Popen.wait() releases it;
+        # this also catches descendants that deliberately closed every pipe.
+        while True:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                self.timed_out = True
+                return
+            try:
+                child_state = os.waitid(
+                    os.P_PID,
+                    self.process.pid,
+                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
+                )
+            except InterruptedError:
+                continue
+            except ChildProcessError:
+                # Another reaper consumed the leader's wait status. Its
+                # numeric PID/PGID is no longer safe to signal.
+                self.group_identity_held = False
+                self.process.returncode = -signal.SIGCHLD
+                self.io_error = True
+                return
+            if child_state is not None and child_state.si_pid == self.process.pid:
+                self.stop_group()
+                return
+            time.sleep(min(0.01, remaining))
+
+    def reap_child(self, *, on_abort: bool = False) -> None:
+        if self.process.returncode is not None or not self.group_identity_held:
+            return
+        if on_abort:
+            self.stop_group()
+        wait_timeout = (
+            1.0
+            if on_abort or self.timed_out or self.overflow or self.io_error
+            else max(0.0, self.deadline - time.monotonic())
+        )
+        try:
+            self.process.wait(timeout=wait_timeout)
+            self.group_identity_held = False
+        except ChildProcessError:
+            self.group_identity_held = False
+            self.process.returncode = -signal.SIGCHLD
+            self.io_error = True
+        except subprocess.TimeoutExpired:
+            if not on_abort:
+                self.timed_out = True
+                self.stop_group()
+            self.process.kill()
+            self.process.wait(timeout=1.0)
+            self.group_identity_held = False
+
+    def cleanup(self) -> None:
+        for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
+            if pipe is not None:
+                self.close_pipe(pipe)
+        self.selector.close()
+
+
 def _run_bounded_process_posix(
     command: Sequence[str], request: bytes | bytearray, timeout_seconds: float
 ) -> tuple[int, bytearray, bytearray, bool, bool, bool]:
@@ -90,234 +326,106 @@ def _run_bounded_process_posix(
     except BaseException:
         selector.close()
         raise
-    stdout = bytearray()
-    stderr = bytearray()
-    offset = 0
-    request_view = memoryview(request)
-    timed_out = False
-    overflow = False
-    io_error = False
-    group_identity_held = True
-
-    def register_pipe(pipe, events: int, kind: str) -> None:
-        os.set_blocking(pipe.fileno(), False)
-        selector.register(pipe, events, kind)
-
-    def close_pipe(pipe) -> None:
-        try:
-            selector.unregister(pipe)
-        except (KeyError, ValueError):
-            pass
-        try:
-            pipe.close()
-        except OSError:
-            pass
-
-    def stop_group() -> None:
-        nonlocal group_identity_held, io_error
-        if not group_identity_held:
-            return
-        def terminate_direct_child_after_identity_error() -> None:
-            nonlocal group_identity_held, io_error
-            group_identity_held = False
-            io_error = True
-            try:
-                process.kill()
-            except OSError:
-                pass
-            try:
-                process.wait(timeout=1.0)
-            except ChildProcessError:
-                process.returncode = -signal.SIGCHLD
-            except subprocess.TimeoutExpired:
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    process.wait(timeout=1.0)
-                except ChildProcessError:
-                    process.returncode = -signal.SIGCHLD
-
-        identity_deadline = min(deadline, time.monotonic() + 0.05)
-        interrupted = 0
-        while True:
-            try:
-                os.waitid(
-                    os.P_PID, process.pid,
-                    os.WEXITED | os.WNOHANG | os.WNOWAIT,
-                )
-                break
-            except InterruptedError:
-                interrupted += 1
-                if interrupted >= 16 or time.monotonic() >= identity_deadline:
-                    # EINTR does not consume the child's wait status. Popen.wait
-                    # has not run, and exclusive wait ownership is a precondition,
-                    # so the unreaped leader still pins this private PGID. Kill the
-                    # group now, before reaping the leader, rather than leaking
-                    # descendants via a direct-child-only fallback.
-                    io_error = True
-                    break
-                continue
-            except ChildProcessError:
-                # If the leader is no longer waitable, the numeric PGID may have
-                # been reused. Fail closed: never signal without fresh identity proof.
-                group_identity_held = False
-                process.returncode = -signal.SIGCHLD
-                io_error = True
-                return
-            except OSError:
-                # The identity check failed for a reason other than ECHILD.
-                # Do not signal the group; kill and reap only the still-waitable
-                # direct child, then surface the transport failure.
-                terminate_direct_child_after_identity_error()
-                return
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            io_error = True
-            try:
-                process.kill()
-            except OSError:
-                pass
-
+    runner = _PosixBoundedProcess(
+        process=process,
+        selector=selector,
+        deadline=deadline,
+        request=request,
+        request_view=memoryview(request),
+        stdout=bytearray(),
+        stderr=bytearray(),
+    )
     try:
-        register_pipe(process.stdout, selectors.EVENT_READ, "stdout")
-        register_pipe(process.stderr, selectors.EVENT_READ, "stderr")
-        if request:
-            register_pipe(process.stdin, selectors.EVENT_WRITE, "stdin")
-        else:
-            process.stdin.close()
-
-        while selector.get_map():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                timed_out = True
-                break
-            events = selector.select(remaining)
-            if not events:
-                timed_out = True
-                break
-            for key, _ in events:
-                pipe = key.fileobj
-                kind = key.data
-                if kind == "stdin":
-                    try:
-                        written = os.write(pipe.fileno(), request_view[offset:offset + 8192])
-                    except BlockingIOError:
-                        continue
-                    except OSError:
-                        io_error = offset < len(request)
-                        close_pipe(pipe)
-                        if io_error:
-                            break
-                        continue
-                    if written <= 0:
-                        io_error = offset < len(request)
-                        close_pipe(pipe)
-                        if io_error:
-                            break
-                        continue
-                    offset += written
-                    if offset >= len(request):
-                        close_pipe(pipe)
-                    continue
-
-                target = stdout if kind == "stdout" else stderr
-                limit = MAX_STDOUT_BYTES if kind == "stdout" else MAX_STDERR_BYTES
-                remaining_bytes = limit + 1 - len(target)
-                try:
-                    chunk = os.read(pipe.fileno(), min(8192, remaining_bytes))
-                except BlockingIOError:
-                    continue
-                except OSError:
-                    io_error = True
-                    close_pipe(pipe)
-                    break
-                if not chunk:
-                    close_pipe(pipe)
-                    continue
-                target.extend(chunk)
-                if len(target) > limit:
-                    overflow = True
-                    break
-            if overflow or io_error:
-                break
-
-        if not timed_out and not overflow and not io_error:
-            # Observe exit without reaping. The unreaped session leader keeps its
-            # PID/PGID reserved, so killpg cannot target a reused numeric group ID.
-            # Always tear down the private group before Popen.wait() releases it;
-            # this also catches descendants that deliberately closed every pipe.
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
-                    break
-                try:
-                    child_state = os.waitid(
-                        os.P_PID, process.pid,
-                        os.WEXITED | os.WNOHANG | os.WNOWAIT,
-                    )
-                except InterruptedError:
-                    continue
-                except ChildProcessError:
-                    # Another reaper consumed the leader's wait status. Its
-                    # numeric PID/PGID is no longer safe to signal.
-                    group_identity_held = False
-                    process.returncode = -signal.SIGCHLD
-                    io_error = True
-                    break
-                if child_state is not None and child_state.si_pid == process.pid:
-                    stop_group()
-                    break
-                time.sleep(min(0.01, remaining))
-
-        if timed_out or overflow or io_error:
-            stop_group()
-
-        if process.returncode is None and group_identity_held:
-            try:
-                process.wait(timeout=1.0 if timed_out or overflow or io_error else max(0.0, deadline - time.monotonic()))
-                group_identity_held = False
-            except ChildProcessError:
-                group_identity_held = False
-                process.returncode = -signal.SIGCHLD
-                io_error = True
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                stop_group()
-                process.kill()
-                process.wait(timeout=1.0)
-                group_identity_held = False
+        runner.pump_io()
+        if not runner.timed_out and not runner.overflow and not runner.io_error:
+            runner.wait_for_exit()
+        if runner.timed_out or runner.overflow or runner.io_error:
+            runner.stop_group()
+        runner.reap_child()
     except BaseException:
-        if process.returncode is None and group_identity_held:
-            stop_group()
-            try:
-                process.wait(timeout=1.0)
-                group_identity_held = False
-            except ChildProcessError:
-                group_identity_held = False
-                process.returncode = -signal.SIGCHLD
-                io_error = True
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=1.0)
-                group_identity_held = False
+        runner.reap_child(on_abort=True)
         raise
     finally:
-        for pipe in (process.stdin, process.stdout, process.stderr):
-            if pipe is not None:
-                close_pipe(pipe)
-        selector.close()
+        runner.cleanup()
 
-    return process.returncode, stdout, stderr, timed_out, overflow, io_error
+    return (
+        runner.process.returncode,
+        runner.stdout,
+        runner.stderr,
+        runner.timed_out,
+        runner.overflow,
+        runner.io_error,
+    )
 MAX_CAPABILITY_KEY_FILE_BYTES = 4096
 MIN_CAPABILITY_KEY_BYTES = 32
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 _ASCII_WS_BYTES = b" \t\r\n"
+
+
+def _read_capability_key_posix(path_str: str) -> bytes:
+    import stat as _stat
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        raise ValueError(
+            "POSIX O_NOFOLLOW and O_NONBLOCK are required to safely load SO_MCP_MEMORY_CAPABILITY_KEY_FILE"
+        )
+    fd = os.open(path_str, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not _stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
+            )
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise ValueError(
+                "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be owned by the current service user"
+            )
+        if (_stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise ValueError(
+                "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must have mode 0600 or stricter"
+            )
+        fh = os.fdopen(fd, "rb", closefd=True)
+        fd = -1
+        with fh:
+            return fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _read_capability_key_non_posix(path_str: str) -> bytes:
+    from pathlib import Path as _Path
+    kp = _Path(path_str)
+    if kp.is_symlink() or not kp.is_file():
+        raise ValueError(
+            "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
+        )
+    with kp.open("rb") as fh:
+        return fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+
+
+def _decode_capability_key_bytes(raw: bytes) -> bytes:
+    if len(raw) > MAX_CAPABILITY_KEY_FILE_BYTES:
+        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY_FILE exceeds maximum size")
+
+    stripped = raw.strip(_ASCII_WS_BYTES)
+    if (
+        len(stripped) >= MIN_CAPABILITY_KEY_BYTES * 2
+        and len(stripped) % 2 == 0
+        and all(b in _HEX_BYTES for b in stripped)
+    ):
+        return bytes.fromhex(stripped.decode("ascii"))
+
+    if len(raw) == MIN_CAPABILITY_KEY_BYTES:
+        return raw
+
+    if len(raw) > MIN_CAPABILITY_KEY_BYTES and not all(
+        b in _HEX_BYTES or b in _ASCII_WS_BYTES for b in raw
+    ):
+        return raw
+
+    raise ValueError(
+        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain at least 32 raw bytes or a valid hex-encoded key"
+    )
 
 
 def load_capability_key_file(key_file: str) -> bytes:
@@ -344,43 +452,9 @@ def load_capability_key_file(key_file: str) -> bytes:
 
     try:
         if os.name == "posix":
-            import stat as _stat
-            if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
-                raise ValueError(
-                    "POSIX O_NOFOLLOW and O_NONBLOCK are required to safely load SO_MCP_MEMORY_CAPABILITY_KEY_FILE"
-                )
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            fd = os.open(path_str, flags)
-            try:
-                st = os.fstat(fd)
-                if not _stat.S_ISREG(st.st_mode):
-                    raise ValueError(
-                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
-                    )
-                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
-                    raise ValueError(
-                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be owned by the current service user"
-                    )
-                if (_stat.S_IMODE(st.st_mode) & 0o077) != 0:
-                    raise ValueError(
-                        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must have mode 0600 or stricter"
-                    )
-                fh = os.fdopen(fd, "rb", closefd=True)
-                fd = -1
-                with fh:
-                    raw = fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
-            finally:
-                if fd >= 0:
-                    os.close(fd)
+            raw = _read_capability_key_posix(path_str)
         else:
-            from pathlib import Path as _Path
-            kp = _Path(path_str)
-            if kp.is_symlink() or not kp.is_file():
-                raise ValueError(
-                    "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must reference a regular non-symlink file"
-                )
-            with kp.open("rb") as fh:
-                raw = fh.read(MAX_CAPABILITY_KEY_FILE_BYTES + 1)
+            raw = _read_capability_key_non_posix(path_str)
     except ValueError:
         raise
     except OSError as exc:
@@ -388,28 +462,7 @@ def load_capability_key_file(key_file: str) -> bytes:
             "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must be a readable key file"
         ) from exc
 
-    if len(raw) > MAX_CAPABILITY_KEY_FILE_BYTES:
-        raise ValueError("SO_MCP_MEMORY_CAPABILITY_KEY_FILE exceeds maximum size")
-
-    stripped = raw.strip(_ASCII_WS_BYTES)
-    if (
-        len(stripped) >= MIN_CAPABILITY_KEY_BYTES * 2
-        and len(stripped) % 2 == 0
-        and all(b in _HEX_BYTES for b in stripped)
-    ):
-        return bytes.fromhex(stripped.decode("ascii"))
-
-    if len(raw) == MIN_CAPABILITY_KEY_BYTES:
-        return raw
-
-    if len(raw) > MIN_CAPABILITY_KEY_BYTES and not all(
-        b in _HEX_BYTES or b in _ASCII_WS_BYTES for b in raw
-    ):
-        return raw
-
-    raise ValueError(
-        "SO_MCP_MEMORY_CAPABILITY_KEY_FILE must contain at least 32 raw bytes or a valid hex-encoded key"
-    )
+    return _decode_capability_key_bytes(raw)
 
 
 

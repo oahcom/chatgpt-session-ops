@@ -32,6 +32,123 @@ class NotAuthorized(AuthorityError):
         self.details = {}
 
 
+_JOB_EVENT_STATUS = {
+    "chatgpt.job.completed": "succeeded",
+    "chatgpt.job.failed": "failed",
+    "chatgpt.job.cancelled": "cancelled",
+}
+_WORK_ITEM_TERMINAL_EVENTS = frozenset((
+    "chatgpt.work_item.completed",
+    "chatgpt.work_item.cancelled",
+))
+
+
+def _parse_job_row_event_meta(row: Any) -> Optional[Tuple[str, Optional[str]]]:
+    try:
+        error = json.loads(row["error_json"]) if row["error_json"] is not None else {}
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(error, dict):
+        return None
+    persisted_code = error.get("code")
+    expected_error_code = persisted_code if isinstance(persisted_code, str) else None
+    if row["status"] == "succeeded":
+        return ("chatgpt.job.completed", expected_error_code)
+    if row["status"] == "failed":
+        authoritative_event = (
+            "chatgpt.job.cancelled" if persisted_code == "CANCELLED"
+            else "chatgpt.job.failed"
+        )
+        return (authoritative_event, expected_error_code)
+    return None
+
+
+def _job_event_data_matches(
+    row: Any, *, event_name: str, job_id: str, event_data: Mapping[str, Any],
+    authoritative_event: str, expected_error_code: Optional[str],
+) -> bool:
+    version = row["terminal_version"]
+    persisted_unknown = row["outcome_unknown"]
+    if type(persisted_unknown) is not int or persisted_unknown not in (0, 1):
+        return False
+    if authoritative_event != event_name or type(version) is not int or version < 1:
+        return False
+    if type(event_data.get("terminal_version")) is not int or event_data.get("terminal_version") != version:
+        return False
+    if event_data.get("job_id") != job_id or event_data.get("status") != _JOB_EVENT_STATUS[event_name]:
+        return False
+    if "completed_at" not in event_data or event_data["completed_at"] != row["completed_at"]:
+        return False
+    if type(event_data.get("outcome_unknown")) is not bool or event_data["outcome_unknown"] is not bool(persisted_unknown):
+        return False
+    if expected_error_code is None:
+        return "error_code" not in event_data
+    return "error_code" in event_data and event_data["error_code"] == expected_error_code
+
+
+def _authorize_job_event(
+    store: Any, *, tenant_id: str, principal_id: str, event_name: str,
+    job_id: Optional[str], work_item_id: Optional[str],
+    event_data: Optional[Mapping[str, Any]],
+) -> bool:
+    if not isinstance(job_id, str) or not job_id:
+        return False
+    # Existing event schemas are typed and disallow cross-resource fields.
+    if not isinstance(event_data, Mapping):
+        return False
+    if work_item_id is not None or "work_item_id" in event_data:
+        return False
+    db = store._connect()
+    try:
+        row = db.execute(
+            """SELECT job_id,tenant_id,principal_id,status,terminal_version,
+                      completed_at,outcome_unknown,error_json
+               FROM chatgpt_jobs WHERE job_id=?""",
+            (job_id,),
+        ).fetchone()
+    finally:
+        db.close()
+    if (
+        row is None or row["job_id"] != job_id
+        or row["tenant_id"] != tenant_id
+        or row["principal_id"] != principal_id
+    ):
+        return False
+    parsed = _parse_job_row_event_meta(row)
+    if parsed is None:
+        return False
+    authoritative_event, expected_error_code = parsed
+    return _job_event_data_matches(
+        row,
+        event_name=event_name,
+        job_id=job_id,
+        event_data=event_data,
+        authoritative_event=authoritative_event,
+        expected_error_code=expected_error_code,
+    )
+
+
+def _authorize_work_item_event(
+    store: Any, principal: Principal, *, event_name: str,
+    job_id: Optional[str], work_item_id: Optional[str],
+    event_data: Optional[Mapping[str, Any]],
+) -> bool:
+    if not isinstance(work_item_id, str) or not work_item_id:
+        return False
+    if job_id is not None or not isinstance(event_data, Mapping) or "job_id" in event_data:
+        return False
+    if event_data.get("work_item_id") != work_item_id:
+        return False
+    expected_status = event_name.rsplit(".", 1)[1]
+    if event_data.get("status") != expected_status:
+        return False
+    try:
+        work_item = store.get_work_item(principal, work_item_id)
+    except (NotAuthorized, InvalidIdentifier):
+        return False
+    return work_item.status == expected_status
+
+
 def authorize_event_resources(
     store: Any, *, tenant_id: str, principal_id: str, event_name: str,
     job_id: Optional[str], work_item_id: Optional[str],
@@ -39,93 +156,26 @@ def authorize_event_resources(
 ) -> bool:
     """Authorize an event against its typed, authoritative terminal resource."""
     principal = Principal(tenant_id, principal_id)
-    job_event_status = {
-        "chatgpt.job.completed": "succeeded",
-        "chatgpt.job.failed": "failed",
-        "chatgpt.job.cancelled": "cancelled",
-    }
-    if event_name in job_event_status:
-        if not isinstance(job_id, str) or not job_id:
-            return False
-        # Existing event schemas are typed and disallow cross-resource fields.
-        if not isinstance(event_data, Mapping):
-            return False
-        if work_item_id is not None or "work_item_id" in event_data:
-            return False
-        db = store._connect()
-        try:
-            row = db.execute(
-                """SELECT job_id,tenant_id,principal_id,status,terminal_version,
-                          completed_at,outcome_unknown,error_json
-                   FROM chatgpt_jobs WHERE job_id=?""",
-                (job_id,),
-            ).fetchone()
-        finally:
-            db.close()
-        if (
-            row is None or row["job_id"] != job_id
-            or row["tenant_id"] != tenant_id
-            or row["principal_id"] != principal_id
-        ):
-            return False
-        try:
-            error = json.loads(row["error_json"]) if row["error_json"] is not None else {}
-        except (TypeError, ValueError):
-            return False
-        if not isinstance(error, dict):
-            return False
-        persisted_code = error.get("code")
-        expected_error_code = persisted_code if isinstance(persisted_code, str) else None
-        if row["status"] == "succeeded":
-            authoritative_event = "chatgpt.job.completed"
-        elif row["status"] == "failed":
-            authoritative_event = (
-                "chatgpt.job.cancelled" if persisted_code == "CANCELLED"
-                else "chatgpt.job.failed"
-            )
-        else:
-            return False
-        version = row["terminal_version"]
-        persisted_unknown = row["outcome_unknown"]
-        if type(persisted_unknown) is not int or persisted_unknown not in (0, 1):
-            return False
-        if (
-            authoritative_event != event_name
-            or type(version) is not int or version < 1
-            or type(event_data.get("terminal_version")) is not int
-            or event_data.get("terminal_version") != version
-            or event_data.get("job_id") != job_id
-            or event_data.get("status") != job_event_status[event_name]
-            or "completed_at" not in event_data
-            or event_data["completed_at"] != row["completed_at"]
-            or type(event_data.get("outcome_unknown")) is not bool
-            or event_data["outcome_unknown"] is not bool(persisted_unknown)
-            or (expected_error_code is not None and (
-                "error_code" not in event_data
-                or event_data["error_code"] != expected_error_code
-            ))
-            or (expected_error_code is None and "error_code" in event_data)
-        ):
-            return False
-    elif event_name in ("chatgpt.work_item.completed", "chatgpt.work_item.cancelled"):
-        if not isinstance(work_item_id, str) or not work_item_id:
-            return False
-        if job_id is not None or not isinstance(event_data, Mapping) or "job_id" in event_data:
-            return False
-        if event_data.get("work_item_id") != work_item_id:
-            return False
-        expected_status = event_name.rsplit(".", 1)[1]
-        if event_data.get("status") != expected_status:
-            return False
-        try:
-            work_item = store.get_work_item(principal, work_item_id)
-        except (NotAuthorized, InvalidIdentifier):
-            return False
-        if work_item.status != expected_status:
-            return False
-    else:
-        return False
-    return True
+    if event_name in _JOB_EVENT_STATUS:
+        return _authorize_job_event(
+            store,
+            tenant_id=tenant_id,
+            principal_id=principal_id,
+            event_name=event_name,
+            job_id=job_id,
+            work_item_id=work_item_id,
+            event_data=event_data,
+        )
+    if event_name in _WORK_ITEM_TERMINAL_EVENTS:
+        return _authorize_work_item_event(
+            store,
+            principal,
+            event_name=event_name,
+            job_id=job_id,
+            work_item_id=work_item_id,
+            event_data=event_data,
+        )
+    return False
 
 
 class UnconfirmedSession(AuthorityError):
