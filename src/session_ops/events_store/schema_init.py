@@ -253,22 +253,8 @@ class _EventsSchemaInitMixin:
                     )
                     """
                 )
-            subscription_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_subscriptions)")}
-            if "generation" not in subscription_columns:
-                db.execute("ALTER TABLE event_subscriptions ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
-            delivery_columns = {row["name"] for row in db.execute("PRAGMA table_info(event_deliveries)")}
-            if "generation" not in delivery_columns:
-                db.execute("ALTER TABLE event_deliveries ADD COLUMN generation INTEGER NOT NULL DEFAULT 1")
-            if "ack_idempotency_key" not in delivery_columns:
-                db.execute(
-                    "ALTER TABLE event_deliveries "
-                    "ADD COLUMN ack_idempotency_key TEXT"
-                )
-            if "ack_outcome" not in delivery_columns:
-                db.execute(
-                    "ALTER TABLE event_deliveries "
-                    "ADD COLUMN ack_outcome TEXT"
-                )
+            self._ensure_table_columns(db, "event_subscriptions", (("generation", "INTEGER NOT NULL DEFAULT 1"),))
+            self._ensure_table_columns(db, "event_deliveries", (("generation", "INTEGER NOT NULL DEFAULT 1"), ("ack_idempotency_key", "TEXT"), ("ack_outcome", "TEXT")))
             db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_event_deliveries_ack_key "
                 "ON event_deliveries(ack_idempotency_key) "
@@ -285,143 +271,13 @@ class _EventsSchemaInitMixin:
                 "CREATE INDEX IF NOT EXISTS idx_callback_verifications_verified_until ON callback_verifications(verified_until)",
             ):
                 db.execute(ddl)
-            key_metadata = db.execute(
-                "SELECT key_check FROM event_key_metadata WHERE singleton=1"
-            ).fetchone()
-            if key_metadata is None:
-                # Upgrade older event databases only after proving that the
-                # supplied key can decrypt every existing subscription secret.
-                encrypted_rows = db.execute(
-                    "SELECT id, secret_enc, secret_prev_enc FROM event_subscriptions"
-                ).fetchall()
-                try:
-                    for encrypted_row in encrypted_rows:
-                        self._decrypt_secret(encrypted_row["id"], encrypted_row["secret_enc"])
-                        if encrypted_row["secret_prev_enc"] is not None:
-                            self._decrypt_secret(encrypted_row["id"], encrypted_row["secret_prev_enc"])
-                except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
-                    raise RuntimeError(
-                        "MCP Events encryption key does not decrypt existing subscriptions; "
-                        "restore the matching key or require re-subscription"
-                    ) from exc
-                db.execute(
-                    "INSERT INTO event_key_metadata(singleton, key_check) VALUES (1, ?)",
-                    (self._key_check,),
-                )
-            elif (
-                not isinstance(key_metadata["key_check"], bytes)
-                or len(key_metadata["key_check"]) != 32
-                or not hmac.compare_digest(key_metadata["key_check"], self._key_check)
-            ):
-                raise RuntimeError(
-                    "MCP Events encryption key does not match the database; "
-                    "restore the matching key or require re-subscription"
-                )
-            schema_metadata = db.execute(
-                "SELECT version FROM event_schema_metadata WHERE singleton=1"
-            ).fetchone()
-            current_schema_version = int(schema_metadata["version"]) if schema_metadata else 1
-            if current_schema_version > EVENT_SCHEMA_VERSION:
-                raise RuntimeError("MCP Events database schema is newer than this server")
-            if current_schema_version < 2:
-                # Version 2 removes the application-defined destination
-                # conversation_id filter. ChatGPT's callback URL is the
-                # destination bound to the subscribed Work chat. Old
-                # subscriptions used the former, misleading filter semantics;
-                # deactivate them and require ChatGPT to subscribe again.
-                legacy_ids = db.execute(
-                    "SELECT id FROM event_subscriptions WHERE active=1"
-                ).fetchall()
-                for legacy in legacy_ids:
-                    db.execute(
-                        "UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id=?",
-                        (legacy["id"],),
-                    )
-                    db.execute(
-                        "UPDATE event_deliveries SET status='failed', last_status=410, next_attempt_at=0, lease_until=NULL, lease_token=NULL WHERE subscription_id=? AND status IN ('pending','sending')",
-                        (legacy["id"],),
-                    )
-            if current_schema_version < 4:
-                # Version 4 binds the 24-hour callback verification cache to
-                # the exact subscription ID and signing secret. Version 3
-                # stored only secret_fingerprint; add a new column rather
-                # than renaming/dropping it so existing v3 databases migrate
-                # without losing their historical cache evidence. The new
-                # column defaults empty, forcing one fresh challenge.
-                verification_columns = {
-                    row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
-                }
-                if "verification_fingerprint" not in verification_columns:
-                    db.execute(
-                        "ALTER TABLE callback_verifications ADD COLUMN verification_fingerprint TEXT NOT NULL DEFAULT ''"
-                    )
-                db.execute(
-                    "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
-                    "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
-                    (4,),
-                )
-            else:
-                verification_columns = {
-                    row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
-                }
-                if "verification_fingerprint" not in verification_columns:
-                    raise RuntimeError("MCP Events callback verification schema is incomplete")
-            # Version 6 adds session delivery targets and durable
-            # reconciliation records. Existing webhook subscriptions
-            # remain webhook subscriptions.
-            if current_schema_version < 6:
-                subscription_columns = {
-                    row["name"]
-                    for row in db.execute("PRAGMA table_info(event_subscriptions)")
-                }
-                for column, declaration in (
-                    ("target_kind", "TEXT NOT NULL DEFAULT 'webhook'"),
-                    ("target_account", "TEXT"),
-                    ("target_role", "TEXT"),
-                ):
-                    if column not in subscription_columns:
-                        db.execute(
-                            "ALTER TABLE event_subscriptions ADD COLUMN "
-                            + column + " " + declaration
-                        )
-
-                db.execute("""
-                    CREATE TABLE IF NOT EXISTS session_wakeup_inflight (
-                        wakeup_id TEXT PRIMARY KEY,
-                        event_id TEXT NOT NULL,
-                        subscription_id TEXT NOT NULL,
-                        state TEXT NOT NULL CHECK(state IN (
-                            'prepared', 'sending', 'accepted',
-                            'delivered', 'uncertain', 'dead'
-                        )),
-                        last_error TEXT,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        UNIQUE(event_id, subscription_id),
-                        FOREIGN KEY(event_id, subscription_id)
-                            REFERENCES event_deliveries(event_id, subscription_id)
-                            ON DELETE CASCADE
-                    )
-                """)
-
-                db.execute("""
-                    CREATE INDEX IF NOT EXISTS
-                    idx_session_wakeup_recovery
-                    ON session_wakeup_inflight(state, updated_at)
-                """)
-
-                db.execute(
-                    "UPDATE event_schema_metadata SET version=6 WHERE singleton=1"
-                )
+            self._verify_key_metadata_in_tx(db)
+            current_schema_version = self._migrate_schema_v2_to_v6_in_tx(db)
 
             # Version 5 adds stable logical identity without changing any
             # existing external event_id. Historical events are assigned a
             # non-replay namespace based on their already-persisted ID.
-            outbox_columns = {
-                row["name"] for row in db.execute("PRAGMA table_info(event_outbox)")
-            }
-            if "event_key" not in outbox_columns:
-                db.execute("ALTER TABLE event_outbox ADD COLUMN event_key TEXT")
+            self._ensure_table_columns(db, "event_outbox", (("event_key", "TEXT"),))
             db.execute(
                 "UPDATE event_outbox SET event_key='legacy:event:' || event_id "
                 "WHERE event_key IS NULL OR event_key=''"
@@ -444,15 +300,7 @@ class _EventsSchemaInitMixin:
                 "BEGIN SELECT RAISE(ABORT, 'event_outbox.event_key is required'); END"
             )
             if current_schema_version < 7:
-                inflight_columns = {
-                    row["name"]
-                    for row in db.execute("PRAGMA table_info(session_wakeup_inflight)")
-                }
-                if "created_at" not in inflight_columns:
-                    db.execute(
-                        "ALTER TABLE session_wakeup_inflight "
-                        "ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"
-                    )
+                self._ensure_table_columns(db, "session_wakeup_inflight", (("created_at", "INTEGER NOT NULL DEFAULT 0"),))
 
                 # Rebuild the legacy table: prompt_path, send_log_path and
                 # conversation_id are unused, and their NOT NULL constraints
@@ -686,6 +534,137 @@ class _EventsSchemaInitMixin:
                 (EVENT_SCHEMA_VERSION,),
             )
             db.commit()
+
+    @staticmethod
+    def _ensure_table_columns(db: sqlite3.Connection, table: str, specs: tuple[tuple[str, str], ...]) -> None:
+        existing = {row["name"] for row in db.execute(f"PRAGMA table_info({table})")}
+        for column, declaration in specs:
+            if column not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {declaration}")
+
+    def _verify_existing_subscription_secrets(self, db: sqlite3.Connection) -> None:
+        encrypted_rows = db.execute(
+            "SELECT id, secret_enc, secret_prev_enc FROM event_subscriptions"
+        ).fetchall()
+        try:
+            for encrypted_row in encrypted_rows:
+                self._decrypt_secret(encrypted_row["id"], encrypted_row["secret_enc"])
+                if encrypted_row["secret_prev_enc"] is not None:
+                    self._decrypt_secret(encrypted_row["id"], encrypted_row["secret_prev_enc"])
+        except (InvalidTag, ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError(
+                "MCP Events encryption key does not decrypt existing subscriptions; "
+                "restore the matching key or require re-subscription"
+            ) from exc
+
+    def _verify_key_metadata_in_tx(self, db: sqlite3.Connection) -> None:
+        key_metadata = db.execute(
+            "SELECT key_check FROM event_key_metadata WHERE singleton=1"
+        ).fetchone()
+        if key_metadata is None:
+            # Upgrade older event databases only after proving that the
+            # supplied key can decrypt every existing subscription secret.
+            self._verify_existing_subscription_secrets(db)
+            db.execute(
+                "INSERT INTO event_key_metadata(singleton, key_check) VALUES (1, ?)",
+                (self._key_check,),
+            )
+        elif (
+            not isinstance(key_metadata["key_check"], bytes)
+            or len(key_metadata["key_check"]) != 32
+            or not hmac.compare_digest(key_metadata["key_check"], self._key_check)
+        ):
+            raise RuntimeError(
+                "MCP Events encryption key does not match the database; "
+                "restore the matching key or require re-subscription"
+            )
+
+    def _migrate_schema_v2_to_v6_in_tx(self, db: sqlite3.Connection) -> int:
+        schema_metadata = db.execute(
+            "SELECT version FROM event_schema_metadata WHERE singleton=1"
+        ).fetchone()
+        current_schema_version = int(schema_metadata["version"]) if schema_metadata else 1
+        if current_schema_version > EVENT_SCHEMA_VERSION:
+            raise RuntimeError("MCP Events database schema is newer than this server")
+        if current_schema_version < 2:
+            # Version 2 removes the application-defined destination
+            # conversation_id filter. ChatGPT's callback URL is the
+            # destination bound to the subscribed Work chat. Old
+            # subscriptions used the former, misleading filter semantics;
+            # deactivate them and require ChatGPT to subscribe again.
+            legacy_ids = db.execute(
+                "SELECT id FROM event_subscriptions WHERE active=1"
+            ).fetchall()
+            for legacy in legacy_ids:
+                db.execute(
+                    "UPDATE event_subscriptions SET active=0, generation=generation+1 WHERE id=?",
+                    (legacy["id"],),
+                )
+                db.execute(
+                    "UPDATE event_deliveries SET status='failed', last_status=410, next_attempt_at=0, lease_until=NULL, lease_token=NULL WHERE subscription_id=? AND status IN ('pending','sending')",
+                    (legacy["id"],),
+                )
+        if current_schema_version < 4:
+            # Version 4 binds the 24-hour callback verification cache to
+            # the exact subscription ID and signing secret. Version 3
+            # stored only secret_fingerprint; add a new column rather
+            # than renaming/dropping it so existing v3 databases migrate
+            # without losing their historical cache evidence. The new
+            # column defaults empty, forcing one fresh challenge.
+            verification_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+            }
+            if "verification_fingerprint" not in verification_columns:
+                db.execute(
+                    "ALTER TABLE callback_verifications ADD COLUMN verification_fingerprint TEXT NOT NULL DEFAULT ''"
+                )
+            db.execute(
+                "INSERT INTO event_schema_metadata(singleton, version) VALUES (1, ?) "
+                "ON CONFLICT(singleton) DO UPDATE SET version=excluded.version",
+                (4,),
+            )
+        else:
+            verification_columns = {
+                row["name"] for row in db.execute("PRAGMA table_info(callback_verifications)")
+            }
+            if "verification_fingerprint" not in verification_columns:
+                raise RuntimeError("MCP Events callback verification schema is incomplete")
+        # Version 6 adds session delivery targets and durable
+        # reconciliation records. Existing webhook subscriptions
+        # remain webhook subscriptions.
+        if current_schema_version < 6:
+            self._ensure_table_columns(db, "event_subscriptions", (("target_kind", "TEXT NOT NULL DEFAULT 'webhook'"), ("target_account", "TEXT"), ("target_role", "TEXT")))
+
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS session_wakeup_inflight (
+                    wakeup_id TEXT PRIMARY KEY,
+                    event_id TEXT NOT NULL,
+                    subscription_id TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK(state IN (
+                        'prepared', 'sending', 'accepted',
+                        'delivered', 'uncertain', 'dead'
+                    )),
+                    last_error TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    UNIQUE(event_id, subscription_id),
+                    FOREIGN KEY(event_id, subscription_id)
+                        REFERENCES event_deliveries(event_id, subscription_id)
+                        ON DELETE CASCADE
+                )
+            """)
+
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS
+                idx_session_wakeup_recovery
+                ON session_wakeup_inflight(state, updated_at)
+            """)
+
+            db.execute(
+                "UPDATE event_schema_metadata SET version=6 WHERE singleton=1"
+            )
+        return current_schema_version
+
     def _connect(self) -> sqlite3.Connection:
         prepare_private_sqlite_path(self.database)
         db = sqlite3.connect(self.database, timeout=10.0)
@@ -755,21 +734,23 @@ class _EventsSchemaInitMixin:
             return status, response
         finally:
             elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
-            with self._metrics_lock:
-                self._process_metrics["callback_count"] += 1
-                self._process_metrics["callback_latency_ms_total"] += elapsed_ms
-                self._process_metrics["callback_latency_ms_max"] = max(
-                    self._process_metrics["callback_latency_ms_max"], elapsed_ms
-                )
-                status_code = status if isinstance(status, int) and not isinstance(status, bool) else 599
-                status_class = status_code // 100
-                metric = "callback_status_%dxx" % status_class
-                if metric in self._process_metrics:
-                    self._process_metrics[metric] += 1
-                if status_code == 410:
-                    self._process_metrics["callback_status_410"] += 1
-                elif status_code == 413:
-                    self._process_metrics["callback_status_413"] += 1
+            self._record_callback_metrics(status, elapsed_ms)
+
+    def _record_callback_metrics(self, status: Any, elapsed_ms: int) -> None:
+        status_code = status if isinstance(status, int) and not isinstance(status, bool) else 599
+        metric = "callback_status_%dxx" % (status_code // 100)
+        with self._metrics_lock:
+            self._process_metrics["callback_count"] += 1
+            self._process_metrics["callback_latency_ms_total"] += elapsed_ms
+            self._process_metrics["callback_latency_ms_max"] = max(
+                self._process_metrics["callback_latency_ms_max"], elapsed_ms
+            )
+            if metric in self._process_metrics:
+                self._process_metrics[metric] += 1
+            if status_code == 410:
+                self._process_metrics["callback_status_410"] += 1
+            elif status_code == 413:
+                self._process_metrics["callback_status_413"] += 1
 
     def health_snapshot(self) -> dict[str, Any]:
         """Return bounded aggregate health data; never expose IDs, URLs, or payloads."""

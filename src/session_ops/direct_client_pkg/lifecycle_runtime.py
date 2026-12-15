@@ -2,7 +2,88 @@
 
 from __future__ import annotations
 
+import contextlib
+from contextlib import contextmanager
+from typing import Callable, TypeVar
+
 from .common import *  # noqa: F401,F403
+
+CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS = 0.5
+CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS = 1.0
+SQLITE_CANTOPEN_MAX_ATTEMPTS = 3
+SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS = (0.01, 0.02)
+_INIT_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
+_STOP_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
+
+_T = TypeVar("_T")
+
+
+def _is_sqlite_cantopen_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True if *exc* represents SQLite SQLITE_CANTOPEN (code 14)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    cantopen_code = getattr(sqlite3, "SQLITE_CANTOPEN", None)
+    if code is not None and cantopen_code is not None:
+        return code == cantopen_code or (code & 0xFF) == cantopen_code
+    return "unable to open database file" in str(exc).lower()
+
+
+def _close_wal_anchor_conn(conn: sqlite3.Connection | None) -> None:
+    """Close an idle WAL anchor connection safely (used by weakref.finalize)."""
+    if conn is None:
+        return
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _run_sqlite_cantopen_retry(
+    owner: Any,
+    fn: Callable[[sqlite3.Connection], _T],
+    *,
+    readonly: bool = False,
+    with_db_lock: bool = True,
+    begin_immediate: bool = False,
+    timeout_seconds: float | None = None,
+    max_attempts: int = SQLITE_CANTOPEN_MAX_ATTEMPTS,
+    retry_delays: tuple[float, ...] = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS,
+) -> _T:
+    """Execute *fn(conn)* with bounded retry on transient SQLITE_CANTOPEN.
+
+    Each retry rebuilds the SQLite connection so SQLite re-runs
+    ``unixShmMap()`` after a concurrent WAL clean-close unlinks ``-shm``/``-wal``.
+    """
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            if readonly:
+                conn_cm = (
+                    owner._connect_readonly(timeout_seconds=timeout_seconds)
+                    if timeout_seconds is not None
+                    else owner._connect_readonly()
+                )
+                with conn_cm as conn:
+                    return fn(conn)
+            if with_db_lock and hasattr(owner, "_db_lock"):
+                with owner._db_lock:
+                    with owner._connect() as conn:
+                        if begin_immediate:
+                            conn.execute("BEGIN IMMEDIATE")
+                        return fn(conn)
+            with owner._connect() as conn:
+                if begin_immediate:
+                    conn.execute("BEGIN IMMEDIATE")
+                return fn(conn)
+        except sqlite3.OperationalError as exc:
+            if attempt < attempts - 1 and _is_sqlite_cantopen_error(exc):
+                delay = (
+                    retry_delays[attempt]
+                    if attempt < len(retry_delays)
+                    else (retry_delays[-1] if retry_delays else 0.01)
+                )
+                time.sleep(delay)
+                continue
+            raise
 
 
 class LifecycleRuntimeMixin:
@@ -93,6 +174,8 @@ class LifecycleRuntimeMixin:
         self._lifecycle_lock = threading.Lock()
         self._closed = False
         self._shutdown_timed_out = False
+        self._wal_anchor_conn: sqlite3.Connection | None = None
+        self._wal_anchor_finalizer: weakref.finalize | None = None
         self._locks_guard = threading.Lock()
         self._account_submit_locks: dict[str, threading.Lock] = {}
         self._conv_locks: dict[str, threading.Lock] = {}
@@ -153,6 +236,7 @@ class LifecycleRuntimeMixin:
                 self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
             self._initialize_database(legacy_database_path)
+            self._open_wal_anchor()
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
             if self.execution_mode != "gateway":
@@ -171,6 +255,11 @@ class LifecycleRuntimeMixin:
                 self._recover_finalization_jobs()
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
+            self._closed = True
+            harvest_wakeup = getattr(self, "_harvest_wakeup", None)
+            if harvest_wakeup is not None:
+                harvest_wakeup.set()
+            harvest_thread = getattr(self, "_harvest_thread", None)
             try:
                 executor = getattr(self, "_executor", None)
                 if executor is not None:
@@ -178,9 +267,27 @@ class LifecycleRuntimeMixin:
                 harvest_executor = getattr(self, "_harvest_executor", None)
                 if harvest_executor is not None:
                     harvest_executor.shutdown(wait=True, cancel_futures=True)
+                if harvest_thread is not None and harvest_thread.is_alive():
+                    harvest_thread.join(timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS)
             finally:
+                harvest_still_alive = bool(
+                    harvest_thread is not None and harvest_thread.is_alive()
+                )
                 try:
-                    self._release_process_lock()
+                    if not harvest_still_alive:
+                        try:
+                            self._close_wal_anchor()
+                        finally:
+                            self._release_process_lock()
+                    else:
+                        logger.warning(
+                            "chatgpt_direct_client_init_harvest_stop_timed_out timeout=%.2f",
+                            _INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
+                        )
+                        finalizer = getattr(self, "_wal_anchor_finalizer", None)
+                        self._wal_anchor_finalizer = None
+                        if finalizer is not None and finalizer.alive:
+                            finalizer.detach()
                 finally:
                     self._release_process_cli_owner()
             raise
@@ -259,9 +366,7 @@ class LifecycleRuntimeMixin:
             if wait_timeout is None:
                 if self._executor is not None:
                     self._executor.shutdown(wait=True, cancel_futures=True)
-                    harvest_timeout = 5.0
-                else:
-                    harvest_timeout = 0.0
+                harvest_timeout = _STOP_HARVEST_JOIN_TIMEOUT_SECONDS
             else:
                 bounded_timeout = max(0.0, float(wait_timeout))
                 deadline = time.monotonic() + bounded_timeout
@@ -287,11 +392,11 @@ class LifecycleRuntimeMixin:
                 harvest_timeout = max(0.0, deadline - time.monotonic())
             if self._harvest_thread is not None and self._harvest_thread.is_alive():
                 self._harvest_thread.join(timeout=harvest_timeout)
-                if wait_timeout is not None and self._harvest_thread.is_alive():
+                if self._harvest_thread.is_alive():
                     self._shutdown_timed_out = True
                     logger.warning(
                         "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
-                        bounded_timeout,
+                        bounded_timeout if wait_timeout is not None else harvest_timeout,
                     )
             with self._lifecycle_lock:
                 harvest_executor = self._harvest_executor
@@ -322,15 +427,99 @@ class LifecycleRuntimeMixin:
                 self._clear_worker_heartbeat()
             try:
                 # A timed-out worker may still have live threads using the
-                # database. Keep its process lock until process exit so a
+                # database. Keep its WAL anchor and process lock until process
+                # exit so closing the anchor fd cannot drop POSIX
+                # fcntl(F_SETLK) WAL locks held by live threads and a
                 # replacement Worker cannot start concurrently.
                 if not getattr(self, "_shutdown_timed_out", False):
-                    self._release_process_lock()
+                    try:
+                        self._close_wal_anchor()
+                    finally:
+                        self._release_process_lock()
+                else:
+                    finalizer = getattr(self, "_wal_anchor_finalizer", None)
+                    self._wal_anchor_finalizer = None
+                    if finalizer is not None and finalizer.alive:
+                        finalizer.detach()
             finally:
                 try:
                     self._release_process_cli_owner()
                 finally:
                     _ACTIVE_DIRECT_CLIENTS.discard(self)
+
+    def _open_wal_anchor(self) -> None:
+        """Keep one idle autocommit connection open on WAL databases.
+
+        Preventing SQLite's last-connection ``walClose()`` from unlinking
+        ``-shm``/``-wal`` eliminates the race where an external root
+        ``?mode=ro`` reader recreates ``-shm`` with ``0600 root:root`` before
+        ``fchown()``, which causes ``SQLITE_CANTOPEN`` (code 14) for service
+        connections. Because ``isolation_level=None`` is used and no
+        transaction is ever left open, ``in_transaction`` stays False and
+        ``PRAGMA wal_checkpoint(TRUNCATE)`` is never blocked.
+        """
+        if getattr(self, "_wal_anchor_conn", None) is not None:
+            return
+        if os.fspath(self.database_path) == ":memory:":
+            return
+        attempts = max(1, int(SQLITE_CANTOPEN_MAX_ATTEMPTS))
+        retry_delays = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS
+        for attempt in range(attempts):
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(
+                    str(self.database_path),
+                    timeout=10,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                with contextlib.closing(conn.execute("PRAGMA journal_mode")) as cur:
+                    row = cur.fetchone()
+                journal_mode = (
+                    str(row[0]).strip().lower()
+                    if row and row[0] is not None
+                    else ""
+                )
+                if journal_mode != "wal":
+                    conn.close()
+                    return
+                with contextlib.closing(
+                    conn.execute("SELECT 1 FROM sqlite_master LIMIT 1")
+                ) as cur:
+                    cur.fetchone()
+                secure_sqlite_artifacts(self.database_path)
+                self._wal_anchor_conn = conn
+                self._wal_anchor_finalizer = weakref.finalize(
+                    self, _close_wal_anchor_conn, conn
+                )
+                return
+            except sqlite3.OperationalError as exc:
+                if conn is not None:
+                    _close_wal_anchor_conn(conn)
+                if attempt < attempts - 1 and _is_sqlite_cantopen_error(exc):
+                    delay = (
+                        retry_delays[attempt]
+                        if attempt < len(retry_delays)
+                        else (retry_delays[-1] if retry_delays else 0.01)
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except BaseException:
+                if conn is not None:
+                    _close_wal_anchor_conn(conn)
+                raise
+
+    def _close_wal_anchor(self) -> None:
+        """Close and detach the idle WAL anchor connection idempotently."""
+        finalizer = getattr(self, "_wal_anchor_finalizer", None)
+        self._wal_anchor_finalizer = None
+        if finalizer is not None and finalizer.alive:
+            finalizer.detach()
+        conn = getattr(self, "_wal_anchor_conn", None)
+        self._wal_anchor_conn = None
+        if conn is not None:
+            _close_wal_anchor_conn(conn)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
@@ -467,6 +656,119 @@ class LifecycleRuntimeMixin:
         except BaseException:
             conn.close()
             raise
+
+    @contextmanager
+    def _connect_readonly(
+        self,
+        *,
+        timeout_seconds: float = CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS,
+    ):
+        if isinstance(timeout_seconds, bool) or not isinstance(
+            timeout_seconds, (int, float)
+        ):
+            raise ValueError("timeout_seconds must be a finite number in (0, 1.0]")
+        timeout = float(timeout_seconds)
+        if (
+            not math.isfinite(timeout)
+            or timeout <= 0.0
+            or timeout > CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS
+        ):
+            raise ValueError("timeout_seconds must be a finite number in (0, 1.0]")
+        busy_timeout_ms = max(1, int(round(timeout * 1000)))
+        db_path = Path(os.path.abspath(os.fspath(self.database_path)))
+        database_uri = db_path.as_uri() + "?mode=ro"
+        # Read-only probes must never create directories/files, tighten permissions,
+        # or hold a 10s write-path busy_timeout on contention.
+        wal_path = Path(f"{db_path}-wal")
+        shm_path = Path(f"{db_path}-shm")
+        # Never open/close -shm here: on POSIX, closing any fd to the -shm
+        # inode drops all fcntl(F_SETLK) WAL locks held by other SQLite
+        # connections in this process, allowing another process to truncate or
+        # unlink -shm and trigger SIGBUS on active mmap() mappings.
+        for attempt in range(3):
+            try:
+                wal_meta = wal_path.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise sqlite3.OperationalError(
+                    "SQLite WAL sidecar is inaccessible"
+                ) from exc
+            if not stat.S_ISREG(wal_meta.st_mode):
+                raise sqlite3.OperationalError(
+                    "SQLite WAL sidecar must be a regular non-symlink file"
+                )
+            shm_missing_exc: FileNotFoundError | None = None
+            try:
+                shm_meta = shm_path.lstat()
+            except FileNotFoundError as exc:
+                shm_missing_exc = exc
+            except OSError as exc:
+                raise sqlite3.OperationalError(
+                    "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                ) from exc
+            else:
+                if not stat.S_ISREG(shm_meta.st_mode):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar must be a regular non-symlink file"
+                    )
+                if os.access(shm_path, os.R_OK):
+                    break
+                if os.path.lexists(shm_path):
+                    raise sqlite3.OperationalError(
+                        "SQLite WAL shared-memory sidecar is missing or inaccessible"
+                    )
+            # SQLite unlinks -shm immediately before -wal on a clean close;
+            # re-check briefly so a concurrent writer close does not false-fail.
+            if attempt < 2:
+                time.sleep(0.005)
+                continue
+            try:
+                wal_path.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise sqlite3.OperationalError(
+                    "SQLite WAL sidecar is inaccessible"
+                ) from exc
+            raise sqlite3.OperationalError(
+                "SQLite WAL shared-memory sidecar is missing or inaccessible"
+            ) from shm_missing_exc
+        conn = sqlite3.connect(
+            database_uri,
+            timeout=timeout,
+            uri=True,
+            isolation_level=None,
+        )
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
+            conn.execute("PRAGMA query_only=ON")
+            yield conn
+        finally:
+            conn.close()
+
+    def _run_with_sqlite_cantopen_retry(
+        self,
+        fn: Callable[[sqlite3.Connection], _T],
+        *,
+        readonly: bool = False,
+        with_db_lock: bool = True,
+        begin_immediate: bool = False,
+        timeout_seconds: float | None = None,
+        max_attempts: int = SQLITE_CANTOPEN_MAX_ATTEMPTS,
+        retry_delays: tuple[float, ...] = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS,
+    ) -> _T:
+        return _run_sqlite_cantopen_retry(
+            self,
+            fn,
+            readonly=readonly,
+            with_db_lock=with_db_lock,
+            begin_immediate=begin_immediate,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            retry_delays=retry_delays,
+        )
 
     def _notify_events_dispatcher(self) -> None:
         events_store = getattr(self, "events_store", None)

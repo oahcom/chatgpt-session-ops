@@ -204,7 +204,18 @@ class SnapshotSessionReadMixin:
                         content_offset=content_offset,
                         message_id=message_id,
                     )
-            hb = self.worker_heartbeat_snapshot()
+            try:
+                hb = self.worker_heartbeat_snapshot()
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Unable to read worker heartbeat snapshot before snapshot refresh",
+                    exc_info=True,
+                )
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "worker heartbeat check unavailable; snapshot refresh unavailable",
+                    retryable=True,
+                ) from exc
             if not hb.get("present") or hb.get("stale"):
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
@@ -276,7 +287,18 @@ class SnapshotSessionReadMixin:
                 now_mono = time.monotonic()
                 if now_mono - last_hb_check >= CHATGPT_SNAPSHOT_REFRESH_HEARTBEAT_CHECK_INTERVAL_SECONDS:
                     last_hb_check = now_mono
-                    hb_now = self.worker_heartbeat_snapshot()
+                    try:
+                        hb_now = self.worker_heartbeat_snapshot()
+                    except sqlite3.OperationalError as exc:
+                        logger.warning(
+                            "Unable to read worker heartbeat snapshot while waiting for snapshot refresh",
+                            exc_info=True,
+                        )
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "worker heartbeat check unavailable while waiting for snapshot refresh",
+                            retryable=True,
+                        ) from exc
                     if not hb_now.get("present") or hb_now.get("stale"):
                         raise SessionOpsError(
                             "DEPENDENCY_UNAVAILABLE",
@@ -289,13 +311,34 @@ class SnapshotSessionReadMixin:
                     round(poll_interval * 1.5, 3),
                 )
 
-        if owner["account"] not in self._active_accounts():
+        account = owner["account"]
+        if account not in self._active_accounts():
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
-        api = self._cli.ChatGPTAPI(account=owner["account"])
-        _tail, raw, status, upstream_error = api.live_tail_once(
-            conversation_id,
-            timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
-        )
+        api = self._cli.ChatGPTAPI(account=account)
+        with self._get_harvest_get_lock(account):
+            if self._get_harvest_cooldown_until(account) > time.time():
+                cached = cached_fallback()
+                if cached is not None: return cached
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "recorded session account is cooling down",
+                    retryable=True,
+                )
+            if self._get_harvest_pacing_until(account) > time.time():
+                cached = cached_fallback()
+                if cached is not None: return cached
+                raise SessionOpsError(
+                    "RESOURCE_EXHAUSTED",
+                    "recorded session account is pacing upstream reads",
+                    retryable=True,
+                )
+            try:
+                _tail, raw, status, upstream_error = api.live_tail_once(
+                    conversation_id,
+                    timeout=CHATGPT_READ_HTTP_TIMEOUT_SECONDS,
+                )
+            finally:
+                self._record_harvest_account_get(account)
         if status != 200:
             detail = f"upstream conversation read returned HTTP {status}"
             if status == 401:
@@ -307,7 +350,7 @@ class SnapshotSessionReadMixin:
             if status == 429:
                 cooldown_seconds = self._retry_after_seconds(api, upstream_error)
                 cooldown_persisted = self._cooldown_bound_account_after_429(
-                    owner["account"], cooldown_seconds=cooldown_seconds
+                    owner["account"], cooldown_seconds=cooldown_seconds, scope="harvest"
                 )
                 cached = cached_fallback()
                 if cached is not None: return cached

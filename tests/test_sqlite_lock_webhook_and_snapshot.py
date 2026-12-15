@@ -60,6 +60,25 @@ class _MinimalSnapshotHarness(SnapshotSessionsMixin):
         return conn
 
 
+    def _run_with_sqlite_cantopen_retry(
+        self,
+        op,
+        *,
+        with_db_lock: bool = False,
+        begin_immediate: bool = False,
+        retry_delays=None,
+    ):
+        def _invoke():
+            with self._connect() as conn:
+                if begin_immediate:
+                    conn.execute("BEGIN IMMEDIATE")
+                return op(conn)
+
+        if with_db_lock:
+            with self._db_lock:
+                return _invoke()
+        return _invoke()
+
 class SnapshotRefreshLockContentionTests(unittest.TestCase):
     def test_poll_due_snapshot_refresh_does_not_block_on_active_wal_writer(self) -> None:
         with tempfile.TemporaryDirectory() as td:
