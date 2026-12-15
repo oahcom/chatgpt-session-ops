@@ -37,6 +37,11 @@ class DatabaseSchemaMixin:
                     cooldown_until TEXT,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS chatgpt_account_harvest_pacing (
+                    account TEXT PRIMARY KEY,
+                    last_get_at REAL NOT NULL DEFAULT 0.0,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS chatgpt_conversation_snapshots (
                     conversation_id TEXT PRIMARY KEY,
                     tenant_id TEXT NOT NULL,
@@ -717,7 +722,7 @@ class DatabaseSchemaMixin:
                 "emergency account quarantine has an invalid schema; refusing startup",
             )
         now = time.time()
-        max_deadline = now + float(self._cli.COOLDOWN_429) + 5.0
+        max_deadline = now + max(float(self._cli.COOLDOWN_429), 3600.0) + 5.0
         deadlines = {}
         for account, item in raw["accounts"].items():
             if not isinstance(account, str) or not re.fullmatch(r"acct[1-9][0-9]*", account) or not isinstance(item, dict):
