@@ -20,7 +20,7 @@ try:
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
-from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient, SessionOpsError
 from src.session_ops.deployment_asgi import DeploymentASGI
 
 
@@ -567,20 +567,43 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         from contextlib import contextmanager
 
         worker = self._make_client(execution_mode="worker")
-        real_connect_readonly = worker._connect_readonly
+        real_connect = worker._connect
         connect_calls = 0
         closed_flags: list[bool] = []
+        observed_busy_timeouts: list[int] = []
+        lock_acquired_counts: list[int] = []
+
+        class _TrackingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.depth = 0
+
+            def __enter__(self):
+                self._inner.__enter__()
+                self.depth += 1
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                self.depth -= 1
+                return self._inner.__exit__(exc_type, exc_val, exc_tb)
+
+        tracking_lock = _TrackingLock(worker._db_lock)
+        worker._db_lock = tracking_lock
 
         class _FailFirstExecuteConn:
             def execute(self, *args, **kwargs):
                 raise sqlite3.OperationalError("unable to open database file")
 
         @contextmanager
-        def _flaky_connect_readonly(*args, **kwargs):
+        def _flaky_connect(*args, **kwargs):
             nonlocal connect_calls
             connect_calls += 1
             attempt = connect_calls
-            with real_connect_readonly(*args, **kwargs) as conn:
+            lock_acquired_counts.append(tracking_lock.depth)
+            with real_connect(*args, **kwargs) as conn:
+                observed_busy_timeouts.append(
+                    int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
+                )
                 try:
                     if attempt == 1:
                         yield _FailFirstExecuteConn()
@@ -590,12 +613,21 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
                     closed_flags.append(True)
 
         with (
+            mock.patch.object(worker, "_prune_terminal_reconciliations", return_value=0),
+            mock.patch.object(worker, "_cleanup_orphaned_reconciliations", return_value=0),
+            mock.patch.object(worker, "_reconciliation_metrics_snapshot", return_value={}),
+            mock.patch.object(worker, "_maybe_log_reconciliation_metrics"),
             mock.patch.object(
-                worker, "_connect_readonly", side_effect=_flaky_connect_readonly
+                worker, "_connect", side_effect=_flaky_connect
+            ),
+            mock.patch.object(
+                worker,
+                "_connect_readonly",
+                side_effect=AssertionError("_dispatch_due_reconciliations must not use _connect_readonly"),
             ),
             mock.patch.object(worker, "_get_harvest_executor", return_value=None),
             mock.patch(
-                "src.session_ops.direct_client_pkg.reconciliation_engine.time.sleep"
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
             ) as sleep_mock,
         ):
             submitted = worker._dispatch_due_reconciliations()
@@ -603,6 +635,8 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertEqual(submitted, 0)
         self.assertEqual(connect_calls, 2)
         self.assertEqual(len(closed_flags), 2)
+        self.assertEqual(lock_acquired_counts, [1, 1])
+        self.assertEqual(observed_busy_timeouts, [10000, 10000])
         sleep_mock.assert_called_once_with(0.01)
 
     def test_job_payload_with_diagnostics_degrades_on_exhausted_heartbeat_open_error(
@@ -743,6 +777,276 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertFalse(os.path.exists(shm_path))
         self.assertTrue(os.path.lexists(shm_path))
         sleep_mock.assert_not_called()
+
+    @staticmethod
+    def _make_cantopen_error(*, by_code: bool) -> sqlite3.OperationalError:
+        if by_code:
+            exc = sqlite3.OperationalError("synthetic cantopen code only")
+            exc.sqlite_errorcode = sqlite3.SQLITE_CANTOPEN
+            return exc
+        return sqlite3.OperationalError("unable to open database file")
+
+    def test_cleanup_orphaned_reconciliations_retries_begin_immediate_cantopen_and_exhausts(
+        self,
+    ):
+        from contextlib import contextmanager
+
+        worker = self._make_client(execution_mode="worker")
+        real_connect = worker._connect
+
+        for by_code in (True, False):
+            with self.subTest(mode="sqlite_errorcode" if by_code else "message"):
+                connect_calls = 0
+                closed_flags: list[bool] = []
+
+                class _FailBeginImmediateConn:
+                    def execute(self, sql, *args, **kwargs):
+                        if str(sql).strip().upper() == "BEGIN IMMEDIATE":
+                            raise self._make_cantopen_error(by_code=by_code)
+                        raise AssertionError(f"unexpected SQL: {sql}")
+
+                _FailBeginImmediateConn._make_cantopen_error = staticmethod(
+                    self._make_cantopen_error
+                )
+
+                @contextmanager
+                def _flaky_connect(*args, **kwargs):
+                    nonlocal connect_calls
+                    connect_calls += 1
+                    attempt = connect_calls
+                    with real_connect(*args, **kwargs) as conn:
+                        try:
+                            if attempt == 1:
+                                yield _FailBeginImmediateConn()
+                            else:
+                                yield conn
+                        finally:
+                            closed_flags.append(True)
+
+                with (
+                    mock.patch.object(worker, "_connect", side_effect=_flaky_connect),
+                    mock.patch(
+                        "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+                    ) as sleep_mock,
+                ):
+                    cleaned = worker._cleanup_orphaned_reconciliations()
+
+                self.assertEqual(cleaned, 0)
+                self.assertEqual(connect_calls, 2)
+                self.assertEqual(len(closed_flags), 2)
+                sleep_mock.assert_called_once_with(0.01)
+
+        # Exhausted retries must fail explicitly with bounded backoff (10ms, 20ms).
+        exhaust_calls = 0
+
+        class _AlwaysFailBeginImmediateConn:
+            def execute(self, sql, *args, **kwargs):
+                raise WorkerHeartbeatReadonlyTests._make_cantopen_error(by_code=True)
+
+        @contextmanager
+        def _always_fail_connect(*args, **kwargs):
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            yield _AlwaysFailBeginImmediateConn()
+
+        with (
+            mock.patch.object(worker, "_connect", side_effect=_always_fail_connect),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+            ) as sleep_mock,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                worker._cleanup_orphaned_reconciliations()
+
+        self.assertEqual(exhaust_calls, 3)
+        self.assertEqual(
+            [call.args[0] for call in sleep_mock.call_args_list],
+            [0.01, 0.02],
+        )
+
+        # Non-SQLITE_CANTOPEN OperationalError must fail immediately without retrying.
+        busy_calls = 0
+
+        class _BusyConn:
+            def execute(self, sql, *args, **kwargs):
+                exc = sqlite3.OperationalError("database is locked")
+                exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
+                raise exc
+
+        @contextmanager
+        def _busy_connect(*args, **kwargs):
+            nonlocal busy_calls
+            busy_calls += 1
+            yield _BusyConn()
+
+        with (
+            mock.patch.object(worker, "_connect", side_effect=_busy_connect),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+            ) as sleep_mock,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                worker._cleanup_orphaned_reconciliations()
+
+        self.assertEqual(busy_calls, 1)
+        sleep_mock.assert_not_called()
+
+    def test_process_snapshot_refresh_requests_retries_begin_immediate_cantopen_and_exhausts(
+        self,
+    ):
+        from contextlib import contextmanager
+
+        worker = self._make_client(execution_mode="worker")
+        real_connect = worker._connect
+
+        for by_code in (True, False):
+            with self.subTest(mode="sqlite_errorcode" if by_code else "message"):
+                connect_calls = 0
+                closed_flags: list[bool] = []
+
+                class _FailBeginImmediateConn:
+                    def execute(self, sql, *args, **kwargs):
+                        if str(sql).strip().upper() == "BEGIN IMMEDIATE":
+                            raise WorkerHeartbeatReadonlyTests._make_cantopen_error(
+                                by_code=by_code
+                            )
+                        raise AssertionError(f"unexpected SQL: {sql}")
+
+                @contextmanager
+                def _flaky_connect(*args, **kwargs):
+                    nonlocal connect_calls
+                    connect_calls += 1
+                    attempt = connect_calls
+                    with real_connect(*args, **kwargs) as conn:
+                        try:
+                            if attempt == 1:
+                                yield _FailBeginImmediateConn()
+                            else:
+                                yield conn
+                        finally:
+                            closed_flags.append(True)
+
+                with (
+                    mock.patch.object(worker, "_connect", side_effect=_flaky_connect),
+                    mock.patch(
+                        "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+                    ) as sleep_mock,
+                ):
+                    processed = worker._process_snapshot_refresh_requests()
+
+                self.assertEqual(processed, 0)
+                self.assertEqual(connect_calls, 2)
+                self.assertEqual(len(closed_flags), 2)
+                sleep_mock.assert_called_once_with(0.01)
+
+        # Exhausted retries must fail explicitly.
+        exhaust_calls = 0
+
+        class _AlwaysFailConn:
+            def execute(self, sql, *args, **kwargs):
+                raise WorkerHeartbeatReadonlyTests._make_cantopen_error(by_code=False)
+
+        @contextmanager
+        def _always_fail_connect(*args, **kwargs):
+            nonlocal exhaust_calls
+            exhaust_calls += 1
+            yield _AlwaysFailConn()
+
+        with (
+            mock.patch.object(worker, "_connect", side_effect=_always_fail_connect),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.lifecycle_runtime.time.sleep"
+            ) as sleep_mock,
+        ):
+            with self.assertRaises(sqlite3.OperationalError):
+                worker._process_snapshot_refresh_requests()
+
+        self.assertEqual(exhaust_calls, 3)
+        self.assertEqual(
+            [call.args[0] for call in sleep_mock.call_args_list],
+            [0.01, 0.02],
+        )
+
+    def test_snapshot_session_read_initial_heartbeat_operational_error_raises_retryable_dependency_unavailable(
+        self,
+    ):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        conv_id = "conv-hb-init-err"
+        worker._store_owner(conv_id, "t1", "p1", "acct1")
+
+        with (
+            mock.patch.object(
+                gateway,
+                "worker_heartbeat_snapshot",
+                side_effect=sqlite3.OperationalError("unable to open database file"),
+            ),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            with self.assertRaises(SessionOpsError) as ctx:
+                gateway.read_session(
+                    principal_id="p1",
+                    tenant_id="t1",
+                    conversation_id=conv_id,
+                )
+
+        self.assertEqual(ctx.exception.code, "DEPENDENCY_UNAVAILABLE")
+        self.assertTrue(ctx.exception.retryable)
+        self.assertTrue(
+            any("heartbeat" in msg.lower() for msg in logs.output),
+            f"Expected warning log about heartbeat failure, got: {logs.output}",
+        )
+
+    def test_snapshot_session_read_polling_heartbeat_operational_error_raises_retryable_dependency_unavailable(
+        self,
+    ):
+        worker = self._make_client(execution_mode="worker")
+        gateway = self._make_client(execution_mode="gateway")
+        conv_id = "conv-hb-poll-err"
+        worker._store_owner(conv_id, "t1", "p1", "acct1")
+
+        hb_calls = 0
+
+        def _hb_fail_on_poll(*args, **kwargs):
+            nonlocal hb_calls
+            hb_calls += 1
+            if hb_calls == 1:
+                return {
+                    "present": True,
+                    "pid": os.getpid(),
+                    "loop_seq": 1,
+                    "updated_at": "2026-12-15T12:00:00Z",
+                    "age_seconds": 0.1,
+                    "stale": False,
+                }
+            raise sqlite3.OperationalError("unable to open database file")
+
+        with (
+            mock.patch.object(
+                gateway, "worker_heartbeat_snapshot", side_effect=_hb_fail_on_poll
+            ),
+            mock.patch(
+                "src.session_ops.direct_client_pkg.snapshot_session_read."
+                "CHATGPT_SNAPSHOT_REFRESH_HEARTBEAT_CHECK_INTERVAL_SECONDS",
+                0.0,
+            ),
+            self.assertLogs(level="WARNING") as logs,
+        ):
+            with self.assertRaises(SessionOpsError) as ctx:
+                gateway.read_session(
+                    principal_id="p1",
+                    tenant_id="t1",
+                    conversation_id=conv_id,
+                    _refresh_timeout_seconds=5.0,
+                )
+
+        self.assertEqual(hb_calls, 2)
+        self.assertEqual(ctx.exception.code, "DEPENDENCY_UNAVAILABLE")
+        self.assertTrue(ctx.exception.retryable)
+        self.assertTrue(
+            any("heartbeat" in msg.lower() for msg in logs.output),
+            f"Expected warning log about polling heartbeat failure, got: {logs.output}",
+        )
 
 
 if __name__ == "__main__":

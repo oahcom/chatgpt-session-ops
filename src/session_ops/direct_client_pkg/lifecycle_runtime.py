@@ -3,11 +3,74 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from typing import Callable, TypeVar
 
 from .common import *  # noqa: F401,F403
 
 CHATGPT_READONLY_SQLITE_TIMEOUT_SECONDS = 0.5
 CHATGPT_READONLY_SQLITE_MAX_TIMEOUT_SECONDS = 1.0
+SQLITE_CANTOPEN_MAX_ATTEMPTS = 3
+SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS = (0.01, 0.02)
+
+_T = TypeVar("_T")
+
+
+def _is_sqlite_cantopen_error(exc: sqlite3.OperationalError) -> bool:
+    """Return True if *exc* represents SQLite SQLITE_CANTOPEN (code 14)."""
+    code = getattr(exc, "sqlite_errorcode", None)
+    cantopen_code = getattr(sqlite3, "SQLITE_CANTOPEN", None)
+    if code is not None and cantopen_code is not None:
+        return code == cantopen_code or (code & 0xFF) == cantopen_code
+    return "unable to open database file" in str(exc).lower()
+
+
+def _run_sqlite_cantopen_retry(
+    owner: Any,
+    fn: Callable[[sqlite3.Connection], _T],
+    *,
+    readonly: bool = False,
+    with_db_lock: bool = True,
+    begin_immediate: bool = False,
+    timeout_seconds: float | None = None,
+    max_attempts: int = SQLITE_CANTOPEN_MAX_ATTEMPTS,
+    retry_delays: tuple[float, ...] = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS,
+) -> _T:
+    """Execute *fn(conn)* with bounded retry on transient SQLITE_CANTOPEN.
+
+    Each retry rebuilds the SQLite connection so SQLite re-runs
+    ``unixShmMap()`` after a concurrent WAL clean-close unlinks ``-shm``/``-wal``.
+    """
+    attempts = max(1, int(max_attempts))
+    for attempt in range(attempts):
+        try:
+            if readonly:
+                conn_cm = (
+                    owner._connect_readonly(timeout_seconds=timeout_seconds)
+                    if timeout_seconds is not None
+                    else owner._connect_readonly()
+                )
+                with conn_cm as conn:
+                    return fn(conn)
+            if with_db_lock and hasattr(owner, "_db_lock"):
+                with owner._db_lock:
+                    with owner._connect() as conn:
+                        if begin_immediate:
+                            conn.execute("BEGIN IMMEDIATE")
+                        return fn(conn)
+            with owner._connect() as conn:
+                if begin_immediate:
+                    conn.execute("BEGIN IMMEDIATE")
+                return fn(conn)
+        except sqlite3.OperationalError as exc:
+            if attempt < attempts - 1 and _is_sqlite_cantopen_error(exc):
+                delay = (
+                    retry_delays[attempt]
+                    if attempt < len(retry_delays)
+                    else (retry_delays[-1] if retry_delays else 0.01)
+                )
+                time.sleep(delay)
+                continue
+            raise
 
 
 class LifecycleRuntimeMixin:
@@ -563,6 +626,28 @@ class LifecycleRuntimeMixin:
             yield conn
         finally:
             conn.close()
+
+    def _run_with_sqlite_cantopen_retry(
+        self,
+        fn: Callable[[sqlite3.Connection], _T],
+        *,
+        readonly: bool = False,
+        with_db_lock: bool = True,
+        begin_immediate: bool = False,
+        timeout_seconds: float | None = None,
+        max_attempts: int = SQLITE_CANTOPEN_MAX_ATTEMPTS,
+        retry_delays: tuple[float, ...] = SQLITE_CANTOPEN_RETRY_DELAYS_SECONDS,
+    ) -> _T:
+        return _run_sqlite_cantopen_retry(
+            self,
+            fn,
+            readonly=readonly,
+            with_db_lock=with_db_lock,
+            begin_immediate=begin_immediate,
+            timeout_seconds=timeout_seconds,
+            max_attempts=max_attempts,
+            retry_delays=retry_delays,
+        )
 
     def _notify_events_dispatcher(self) -> None:
         events_store = getattr(self, "events_store", None)

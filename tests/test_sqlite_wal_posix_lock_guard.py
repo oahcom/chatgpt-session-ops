@@ -474,6 +474,58 @@ print(json.dumps({"counts": counts, "errors": errors}))
 sys.exit(0 if not errors else 2)
 """
 
+_BEGIN_IMMEDIATE_WORKER_STRESS_SCRIPT = r"""
+import json
+import sys
+import time
+from pathlib import Path
+
+repo_root, db_path, accounts_dir, runtime_dir, ready_flag_path, stop_flag_path = sys.argv[1:7]
+sys.path.insert(0, repo_root)
+
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+
+ready_flag = Path(ready_flag_path)
+stop_flag = Path(stop_flag_path)
+worker = ChatGPTDirectClient(
+    Path(db_path),
+    repository_root=Path(repo_root),
+    accounts_dir=Path(accounts_dir),
+    runtime_dir=Path(runtime_dir),
+    execution_mode="worker",
+    enable_async_harvest=False,
+)
+counts = {"cleanup": 0, "refresh": 0, "dispatch": 0, "heartbeats": 0, "checkpoints": 0}
+errors = []
+hard_deadline = time.monotonic() + 25.0
+try:
+    worker._record_worker_heartbeat(force=True)
+    counts["heartbeats"] += 1
+    ready_flag.write_text("ready", encoding="utf-8")
+    while not stop_flag.exists() and time.monotonic() < hard_deadline:
+        try:
+            worker._cleanup_orphaned_reconciliations()
+            counts["cleanup"] += 1
+            worker._process_snapshot_refresh_requests()
+            counts["refresh"] += 1
+            worker._dispatch_due_reconciliations()
+            counts["dispatch"] += 1
+            if counts["cleanup"] % 4 == 0:
+                worker._record_worker_heartbeat(force=True)
+                counts["heartbeats"] += 1
+                with worker._connect() as conn:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                counts["checkpoints"] += 1
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
+        time.sleep(0.002)
+finally:
+    worker.stop()
+
+print(json.dumps({"counts": counts, "errors": errors}))
+sys.exit(0 if not errors else 2)
+"""
+
 
 class SQLiteWalMultiprocessConcurrencyTests(unittest.TestCase):
     def test_concurrent_gateway_reads_and_worker_wal_checkpoints_zero_sigbus(self):
@@ -668,6 +720,99 @@ class SQLiteWalMultiprocessConcurrencyTests(unittest.TestCase):
             finally:
                 gateway.stop()
                 worker.stop()
+
+    def test_concurrent_begin_immediate_and_readonly_wal_zero_sigbus_zero_cantopen(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            db_path = root / "so_mcp.sqlite3"
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            worker_runtime = root / "worker_runtime"
+            worker_runtime.mkdir(mode=0o700)
+            gateway_runtime = root / "gateway_runtime"
+            gateway_runtime.mkdir(mode=0o700)
+
+            duration_s = "2.5"
+            ready_flag = root / "worker.ready"
+            stop_flag = root / "worker.stop"
+            worker_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _BEGIN_IMMEDIATE_WORKER_STRESS_SCRIPT,
+                    str(REPO_ROOT),
+                    str(db_path),
+                    str(accounts_dir),
+                    str(worker_runtime),
+                    str(ready_flag),
+                    str(stop_flag),
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            ready_deadline = time.monotonic() + 15.0
+            while not ready_flag.exists() and time.monotonic() < ready_deadline:
+                if worker_proc.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(
+                ready_flag.exists(),
+                "Worker did not write initial heartbeat before startup deadline",
+            )
+            gateway_proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    _GATEWAY_STRESS_SCRIPT,
+                    str(REPO_ROOT),
+                    str(db_path),
+                    str(accounts_dir),
+                    str(gateway_runtime),
+                    duration_s,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+
+            try:
+                g_out, g_err = gateway_proc.communicate(timeout=30)
+            finally:
+                stop_flag.write_text("stop", encoding="utf-8")
+            w_out, w_err = worker_proc.communicate(timeout=30)
+
+            sigbus_rc = -getattr(signal, "SIGBUS", 7)
+            self.assertNotEqual(
+                gateway_proc.returncode,
+                sigbus_rc,
+                f"Gateway crashed with SIGBUS! stderr={g_err!r}",
+            )
+            self.assertNotEqual(
+                worker_proc.returncode,
+                sigbus_rc,
+                f"Worker crashed with SIGBUS! stderr={w_err!r}",
+            )
+            self.assertEqual(
+                worker_proc.returncode,
+                0,
+                f"Worker failed rc={worker_proc.returncode} out={w_out!r} err={w_err!r}",
+            )
+            self.assertEqual(
+                gateway_proc.returncode,
+                0,
+                f"Gateway failed rc={gateway_proc.returncode} out={g_out!r} err={g_err!r}",
+            )
+
+            w_data = json.loads(w_out.strip().splitlines()[-1])
+            g_data = json.loads(g_out.strip().splitlines()[-1])
+            self.assertEqual(w_data["errors"], [])
+            self.assertEqual(g_data["errors"], [])
+            self.assertGreaterEqual(w_data["counts"]["cleanup"], 10)
+            self.assertGreaterEqual(w_data["counts"]["refresh"], 10)
+            self.assertGreaterEqual(w_data["counts"]["dispatch"], 10)
+            self.assertGreaterEqual(g_data["counts"]["heartbeats"], 30)
 
 
 if __name__ == "__main__":
