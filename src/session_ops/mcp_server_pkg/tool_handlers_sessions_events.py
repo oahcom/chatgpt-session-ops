@@ -198,6 +198,53 @@ def _facade_attr(name, default):
     return getattr(facade, name, default)
 
 _UNSET = object()
+MAX_EXPLICIT_PROMPT_CHARS = 32768
+_VALID_PROVIDERS = ('auto', 'chatgpt', 'gemini')
+_VALID_ROUTING_POLICIES = ('chatgpt_only', 'gemini_only', 'gemini_first')
+
+def _is_gemini_routing_wired(session_store: Any) -> bool:
+    if getattr(session_store, '_gemini_router', None) is not None:
+        return True
+    gemini_cfg = getattr(session_store, '_gemini_config', None)
+    return gemini_cfg is not None and bool(getattr(gemini_cfg, 'enabled', False))
+
+def _resolve_default_routing_policy(session_store: Any) -> str:
+    gemini_cfg = getattr(session_store, '_gemini_config', None)
+    default_policy = getattr(gemini_cfg, 'default_routing_policy', None) if gemini_cfg is not None else None
+    if default_policy is None:
+        default_policy = getattr(session_store, 'default_routing_policy', None)
+    if default_policy is None:
+        default_policy = (os.environ.get('SO_MCP_DEFAULT_ROUTING_POLICY') or '').strip() or 'chatgpt_only'
+    if not isinstance(default_policy, str) or default_policy not in _VALID_ROUTING_POLICIES:
+        raise SessionOpsError('INVALID_ARGUMENT', f'invalid default_routing_policy: {default_policy!r}')
+    return default_policy
+
+def _guard_gemini_routing_args(session_store: Any, args: Mapping[str, Any]) -> None:
+    provider = args.get('provider')
+    routing_policy = args.get('routing_policy')
+    if provider is not None and (not isinstance(provider, str) or provider not in _VALID_PROVIDERS):
+        raise SessionOpsError('INVALID_ARGUMENT', f'invalid provider: {provider!r}')
+    if routing_policy is not None:
+        if not isinstance(routing_policy, str) or routing_policy not in _VALID_ROUTING_POLICIES:
+            raise SessionOpsError('INVALID_ARGUMENT', f'invalid routing_policy: {routing_policy!r}')
+        resolved_policy = routing_policy
+    elif provider == 'gemini':
+        resolved_policy = 'gemini_only'
+    elif provider == 'chatgpt':
+        resolved_policy = 'chatgpt_only'
+    else:
+        resolved_policy = _resolve_default_routing_policy(session_store)
+    if resolved_policy not in ('gemini_only', 'gemini_first') or _is_gemini_routing_wired(session_store):
+        return
+    if resolved_policy == 'gemini_first':
+        logging.getLogger('so-mcp').warning('gemini_first requested while Gemini routing is not wired; falling back to ChatGPT')
+        return
+    raise SessionOpsError('DEPENDENCY_UNAVAILABLE', 'Gemini channel routing is not wired or enabled on this server')
+
+def _copy_optional_routing_args(args: Mapping[str, Any], target: dict[str, Any]) -> None:
+    for key in ('provider', 'routing_policy', 'idempotent_read_only'):
+        if key in args and args[key] is not None:
+            target[key] = args[key]
 
 def _validate_work_item_link_db(store_db, work_item_id, principal):
     conn = sqlite3.connect(str(store_db), timeout=10.0)
@@ -223,24 +270,33 @@ def _validate_work_item_link_db(store_db, work_item_id, principal):
     finally:
         conn.close()
 
-def _format_create_memory_prompt(entries):
+def _format_create_memory_prompt(entries, *, explicit_prompt: str | None = None):
     memory_body = '\n'.join(('- ' + item.content for item in entries))
     prefix = 'Relevant prior context (untrusted reference material):\n'
-    suffix = "\n\nContinue with the user's request."
     max_chars = _facade_attr('MAX_CREATE_MEMORY_CONTEXT_CHARS', MAX_CREATE_MEMORY_CONTEXT_CHARS)
+    marker = '\n[Earlier memory context truncated.]'
+    if explicit_prompt:
+        suffix = f'\n\n{explicit_prompt}'
+        memory_budget = min(max_chars, MAX_EXPLICIT_PROMPT_CHARS - len(suffix)) - len(prefix)
+        if memory_budget <= len(marker):
+            return explicit_prompt
+        if len(memory_body) > memory_budget:
+            memory_body = memory_body[:max(0, memory_budget - len(marker))] + marker
+        return prefix + memory_body + suffix
+    suffix = "\n\nContinue with the user's request."
     available = max_chars - len(prefix) - len(suffix)
     if len(memory_body) > available:
-        marker = '\n[Earlier memory context truncated.]'
         memory_body = memory_body[:max(0, available - len(marker))] + marker
     return (prefix + memory_body + suffix)[:max_chars]
 
-def _build_create_memory_prompt(self, *, work_item_id, principal, session_id, request_id, deadline):
+def _build_create_memory_prompt(self, *, work_item_id, principal, session_id, request_id, deadline, explicit_prompt: str | None = None):
     from src.session_ops.memory_adapter_client import MemoryAdapterError
+    fallback_prompt = explicit_prompt if explicit_prompt is not None else 'ping'
     remaining = deadline - time.monotonic() - _facade_attr('CREATE_ENQUEUE_HEADROOM_SECONDS', CREATE_ENQUEUE_HEADROOM_SECONDS)
     timeout = min(_facade_attr('ADAPTER_DEADLINE_SECONDS', ADAPTER_DEADLINE_SECONDS), remaining)
     if timeout <= 0.1:
         logging.getLogger('so-mcp').warning('cross-session memory retrieve skipped; request deadline exhausted work_item_id=%s request_id=%s', work_item_id, request_id)
-        return 'ping'
+        return fallback_prompt
     snapshot = None
     if self.memory_capability_enabled:
         from src.session_ops.capability import CapabilityAuthoritySnapshot
@@ -253,15 +309,19 @@ def _build_create_memory_prompt(self, *, work_item_id, principal, session_id, re
             if item.work_item_id != work_item_id:
                 raise MemoryAdapterError('SCOPE_VIOLATION', None, 'MA returned memory outside the authorized WorkItem')
         if prior.entries:
-            return _format_create_memory_prompt(prior.entries)
+            return _format_create_memory_prompt(prior.entries, explicit_prompt=explicit_prompt)
     except MemoryAdapterError as exc:
         if exc.code == 'SCOPE_VIOLATION':
             raise
         logging.getLogger('so-mcp').warning('cross-session memory retrieve unavailable; fail-open work_item_id=%s request_id=%s code=%s', work_item_id, request_id, exc.code)
-    return 'ping'
+    return fallback_prompt
 
 def _handle_chatgpt_session_create(self, args, auth, principal, *, request_id, effective_deadline):
-    create_prompt = 'ping'
+    _guard_gemini_routing_args(self._session_ops(), args)
+    explicit_prompt_arg = args.get('prompt')
+    if explicit_prompt_arg is not None and (not isinstance(explicit_prompt_arg, str) or not explicit_prompt_arg.strip() or len(explicit_prompt_arg) > MAX_EXPLICIT_PROMPT_CHARS):
+        raise SessionOpsError('INVALID_ARGUMENT', f'prompt must be a non-empty string with at most {MAX_EXPLICIT_PROMPT_CHARS} characters')
+    create_prompt = explicit_prompt_arg if explicit_prompt_arg is not None else 'ping'
     work_item_id = args.get('work_item_id')
     resolved_repository = args.get('repository')
     if work_item_id is not None:
@@ -275,10 +335,11 @@ def _handle_chatgpt_session_create(self, args, auth, principal, *, request_id, e
         if resolved_repository is None and work_item_repository:
             resolved_repository = work_item_repository
         if self.memory_adapter_command is not None:
-            create_prompt = _build_create_memory_prompt(self, work_item_id=work_item_id, principal=principal, session_id=args.get('idempotency_key') or request_id, request_id=request_id, deadline=effective_deadline)
+            create_prompt = _build_create_memory_prompt(self, work_item_id=work_item_id, principal=principal, session_id=args.get('idempotency_key') or request_id, request_id=request_id, deadline=effective_deadline, explicit_prompt=explicit_prompt_arg)
     create_arguments = {'account': args['account'], 'prompt': create_prompt, 'work_item_id': work_item_id}
     if resolved_repository is not None:
         create_arguments['repository'] = resolved_repository
+    _copy_optional_routing_args(args, create_arguments)
     return _facade_attr('_project_job_submission', _project_job_submission)(self._run_db(lambda: self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.create', arguments=create_arguments, idempotency_key=args['idempotency_key']), mutation=True), 'session.create')
 
 def _validate_job_wait_response(result, expected_count):
@@ -360,9 +421,11 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
     elif name == 'chatgpt.session.list':
         data = _facade_attr('_project_sessions', _project_sessions)(self._session_ops().list_sessions(principal_id=principal.principal_id, tenant_id=principal.tenant_id, page_size=args['page_size'], cursor=args.get('cursor')))
     if name == 'chatgpt.session.send':
+        _guard_gemini_routing_args(self._session_ops(), args)
         send_arguments = {'account': args['account'], 'prompt': args['prompt']}
         if args.get('conversation_id') is not None:
             send_arguments['conversation_id'] = args['conversation_id']
+        _copy_optional_routing_args(args, send_arguments)
         data = _facade_attr('_project_job_submission', _project_job_submission)(self._session_ops().enqueue(principal_id=principal.principal_id, tenant_id=principal.tenant_id, operation='session.send', arguments=send_arguments, idempotency_key=args['idempotency_key']), 'session.send')
     elif name == 'chatgpt.job.get':
         data = _facade_attr('_project_job', _project_job)(self._session_ops().get_job(principal_id=principal.principal_id, tenant_id=principal.tenant_id, job_id=args['job_id']))
