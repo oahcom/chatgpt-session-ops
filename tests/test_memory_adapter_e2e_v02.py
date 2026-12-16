@@ -16,6 +16,7 @@ from unittest.mock import patch
 from src.session_ops.memory_adapter_client import (
     MemoryAdapterClient, MemoryAdapterError, MemoryProvenance, _compute_payload_digest,
 )
+from scripts import chatgpt_send as _chatgpt_send_cli
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.capability import CapabilityAuthoritySnapshot
 
@@ -193,6 +194,7 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         self.so_db, self.ma_db = root / 'so.sqlite3', root / 'ma.sqlite3'
         self.key_file = root / 'cap.key'
         self.key_file.write_bytes(CAPABILITY_KEY)
+        self.key_file.chmod(0o600)
         self.command = [
             str(BINARY), '--db', str(self.ma_db),
             '--capability-key-file', str(self.key_file),
@@ -239,9 +241,44 @@ class SessionHarvestMemoryE2E(unittest.TestCase):
         client._harvest_account_min_interval_seconds = 0.0
         client._harvest_initial_delay_seconds = 0.0
         client._jitter_fn = random.uniform
-        api = SimpleNamespace(live_tail_once=lambda *a, **k: (None, 'raw', 200, None))
-        client._cli = SimpleNamespace(ChatGPTAPI=lambda **k: api,
-            _scan_mapping=lambda raw: ([('assistant-1','assistant',self.content)], True))
+        raw = json.dumps({
+            "mapping": {
+                "user-1": {
+                    "id": "user-1",
+                    "parent": None,
+                    "children": ["assistant-1"],
+                    "message": {
+                        "id": "user-1",
+                        "author": {"role": "user"},
+                        "content": {"parts": ["e2e prompt"]},
+                    },
+                },
+                "assistant-1": {
+                    "id": "assistant-1",
+                    "parent": "user-1",
+                    "children": [],
+                    "message": {
+                        "id": "assistant-1",
+                        "author": {"role": "assistant"},
+                        "status": "finished_successfully",
+                        "end_turn": True,
+                        "recipient": "all",
+                        "content": {"parts": [self.content]},
+                        "create_time": 1.0,
+                    },
+                },
+            },
+            "current_node": "assistant-1",
+        })
+        api = SimpleNamespace(live_tail_once=lambda *a, **k: (None, raw, 200, None))
+        client._cli = SimpleNamespace(
+            ChatGPTAPI=lambda **k: api,
+            _scan_mapping=_chatgpt_send_cli._scan_mapping,
+            _split_parts=_chatgpt_send_cli._split_parts,
+            _assistant_text=_chatgpt_send_cli._assistant_text,
+            _as_ctime=_chatgpt_send_cli._as_ctime,
+            parse_utc_epoch=_chatgpt_send_cli.parse_utc_epoch,
+        )
         client.events_store = None
         client._notify_job_waiters = lambda: None
         return client

@@ -271,6 +271,160 @@ class HarvestMemoryMixin:
                     (state, memory_id, _now(), item["job_id"])).rowcount
         return changed
 
+    def _select_turn_messages(
+        self,
+        timed_msgs,
+        *,
+        is_session_create: bool,
+        count_matched: bool,
+        base_asst_count,
+        submitted_raw,
+        raw: str | None = None,
+    ):
+        if not timed_msgs:
+            return []
+        if is_session_create:
+            candidates = timed_msgs
+        else:
+            sub_ep = self._cli.parse_utc_epoch(submitted_raw) if submitted_raw else None
+            post = [
+                m for m in timed_msgs
+                if sub_ep is not None and (ep := self._cli.parse_utc_epoch(m[0])) is not None and ep >= sub_ep
+            ]
+            if post:
+                candidates = post
+            elif count_matched and base_asst_count is not None:
+                sliced = timed_msgs[max(0, int(base_asst_count)):]
+                fresh = (
+                    [m for m in sliced if (ep := self._cli.parse_utc_epoch(m[0])) is None or ep >= sub_ep - 5.0]
+                    if sub_ep is not None
+                    else sliced
+                )
+                candidates = fresh or timed_msgs[-1:]
+            else:
+                candidates = timed_msgs[-1:]
+        return self._scope_to_target_turn(candidates, raw, all_timed_msgs=timed_msgs)
+
+    def _scope_to_target_turn(self, candidates, raw: str | None, *, all_timed_msgs=None):
+        """Restrict candidate assistant blocks to the verified user turn of candidates[0]."""
+        if not candidates or not isinstance(raw, str) or not raw:
+            return []
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return []
+        mapping = data.get("mapping") if isinstance(data, dict) else None
+        if not isinstance(mapping, dict) or not mapping:
+            return []
+
+        def _nearest_user_ancestor(node_id: str) -> str | None:
+            cur = node_id
+            seen: set[str] = set()
+            while isinstance(cur, str) and cur not in seen:
+                seen.add(cur)
+                node = mapping.get(cur)
+                if not isinstance(node, dict):
+                    return None
+                parent = node.get("parent")
+                if not isinstance(parent, str):
+                    return None
+                pnode = mapping.get(parent)
+                if isinstance(pnode, dict):
+                    pmsg = pnode.get("message")
+                    pauthor = pmsg.get("author") if isinstance(pmsg, dict) else None
+                    if isinstance(pauthor, dict) and pauthor.get("role") == "user":
+                        return parent
+                cur = parent
+            return None
+
+        active_depth: dict[str, int] = {}
+        cur_active = data.get("current_node") if isinstance(data, dict) else None
+        while isinstance(cur_active, str) and cur_active not in active_depth:
+            anode = mapping.get(cur_active)
+            if not isinstance(anode, dict):
+                break
+            active_depth[cur_active] = len(active_depth)
+            cur_active = anode.get("parent")
+
+        visible: dict[str, tuple[float, str, bool, str]] = {}
+        extracted: list[tuple[float, str, str, str]] = []
+        for nid, node in mapping.items():
+            msg = node.get("message") if isinstance(node, dict) else None
+            if not isinstance(msg, dict):
+                continue
+            author = msg.get("author")
+            if not isinstance(author, dict) or author.get("role") != "assistant":
+                continue
+            if "status" in msg and msg.get("status") != "finished_successfully":
+                continue
+            recipient = msg.get("recipient")
+            if recipient is not None and recipient != "all":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, dict) or content.get("content_type") in ("thoughts", "reasoning_recap"):
+                continue
+            parts = content.get("parts")
+            if parts is None:
+                ctype = content.get("content_type")
+                parts = [content["text"]] if ctype in ("code", "text") and isinstance(content.get("text"), str) else []
+            elif not isinstance(parts, list):
+                continue
+            texts, structured, malformed = self._cli._split_parts(parts)
+            if malformed or structured:
+                continue
+            text = self._cli._assistant_text(texts)
+            uid = _nearest_user_ancestor(nid) if text else None
+            if not text or uid is None:
+                continue
+            _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
+            end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
+            visible[nid] = (ctime, text, end_turn_ok, uid)
+            extracted.append((ctime, text, nid, uid))
+        if not extracted:
+            return []
+        extracted.sort(key=lambda item: item[0])
+
+        full_msgs = all_timed_msgs if all_timed_msgs is not None else candidates
+        aligned: list[tuple[Any, bool, str | None, str | None]] = []
+        pos = 0
+        for m in full_msgs:
+            m_ep = self._cli.parse_utc_epoch(m[0])
+            m_txt = m[1]
+            found, matched_nid, matched_uid = False, None, None
+            for j in range(pos, len(extracted)):
+                e_ct, e_txt, e_nid, e_uid = extracted[j]
+                if e_txt == m_txt and (m_ep is None or abs(e_ct - m_ep) < 1e-6):
+                    matched_nid, matched_uid = e_nid, e_uid
+                    pos = j + 1
+                    found = True
+                    break
+            aligned.append((m, found, matched_nid, matched_uid))
+
+        anchor = candidates[0]
+        anchor_idx = next((i for i, (m, _, _, _) in enumerate(aligned) if m is anchor), None)
+        if anchor_idx is None:
+            anchor_idx = next((i for i, (m, _, _, _) in enumerate(aligned) if m == anchor), None)
+        if anchor_idx is None:
+            return []
+        _, anchor_found, _anchor_nid, target_uid = aligned[anchor_idx]
+        if not anchor_found or target_uid is None:
+            return []
+        nids = [nid for nid, (_, _, _, uid) in visible.items() if uid == target_uid]
+        in_active = [n for n in nids if n in active_depth]
+        terms = [n for n in (in_active or nids) if visible[n][2]]
+        term_nid = resolve_unique_terminal(mapping, target_uid, terms, in_active, active_depth)
+        if term_nid is None:
+            return []
+        lineage: set[str] = set()
+        cur = term_nid
+        while isinstance(cur, str) and cur != target_uid and cur not in lineage:
+            lineage.add(cur)
+            cnode = mapping.get(cur)
+            cur = cnode.get("parent") if isinstance(cnode, dict) else None
+        if cur != target_uid:
+            return []
+        return [m for m, ok, nid, _uid in aligned if ok and nid in lineage]
+
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
@@ -547,53 +701,62 @@ class HarvestMemoryMixin:
                         count_matched = False
                         time_matched = False
                 if complete and timed_msgs and (count_matched or time_matched):
-                    reply = timed_msgs[-1][1]
-                    snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
-                    result = {
-                        "conversation_id": conversation_id,
-                        "account": account,
-                        "response_chars": len(reply),
-                        "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
-                        "reply_state": "captured",
-                        "reply_source": "async_harvest",
-                        "receipt_durable": True,
-                    }
-                    with self._db_lock, self._connect() as conn:
-                        term_at = _now()
-                        cur = conn.execute(
-                            "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
-                            (json.dumps(result), term_at, attempts, job_id),
-                        )
-                        if cur.rowcount == 1 and not is_session_create:
-                            conn.execute(
-                                "UPDATE chatgpt_session_send_attempts SET state='FINALIZED',updated_at=? WHERE job_id=? AND state='SUBMITTED'",
-                                (term_at, job_id),
+                    turn_msgs = self._select_turn_messages(
+                        timed_msgs,
+                        is_session_create=is_session_create,
+                        count_matched=count_matched,
+                        base_asst_count=base_asst_count,
+                        submitted_raw=submitted_raw,
+                        raw=raw,
+                    )
+                    reply = "\n\n".join(m[1] for m in turn_msgs if m[1])
+                    if reply:
+                        snapshot_messages, snapshot_complete = self._normalize_raw_conversation(raw)
+                        result = {
+                            "conversation_id": conversation_id,
+                            "account": account,
+                            "response_chars": len(reply),
+                            "reply_sha256": hashlib.sha256(reply.encode("utf-8")).hexdigest(),
+                            "reply_state": "captured",
+                            "reply_source": "async_harvest",
+                            "receipt_durable": True,
+                        }
+                        with self._db_lock, self._connect() as conn:
+                            term_at = _now()
+                            cur = conn.execute(
+                                "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
+                                (json.dumps(result), term_at, attempts, job_id),
                             )
-                        if cur.rowcount == 1 and conversation_id:
-                            self._upsert_conversation_snapshot_in_conn(
-                                conn,
-                                conversation_id=conversation_id,
-                                tenant_id=row["tenant_id"],
-                                principal_id=row["principal_id"],
-                                account=account,
-                                messages=snapshot_messages,
-                                complete=snapshot_complete,
-                                source="harvest",
-                                source_job_id=job_id,
-                                captured_at=term_at,
+                            if cur.rowcount == 1 and not is_session_create:
+                                conn.execute(
+                                    "UPDATE chatgpt_session_send_attempts SET state='FINALIZED',updated_at=? WHERE job_id=? AND state='SUBMITTED'",
+                                    (term_at, job_id),
+                                )
+                            if cur.rowcount == 1 and conversation_id:
+                                self._upsert_conversation_snapshot_in_conn(
+                                    conn,
+                                    conversation_id=conversation_id,
+                                    tenant_id=row["tenant_id"],
+                                    principal_id=row["principal_id"],
+                                    account=account,
+                                    messages=snapshot_messages,
+                                    complete=snapshot_complete,
+                                    source="harvest",
+                                    source_job_id=job_id,
+                                    captured_at=term_at,
+                                )
+                        if cur.rowcount == 1:
+                            self._record_harvest_incomplete_200(
+                                account, rate_limit_gen
                             )
-                    if cur.rowcount == 1:
-                        self._record_harvest_incomplete_200(
-                            account, rate_limit_gen
-                        )
-                        self._notify_events_dispatcher()
-                        try:
-                            self._persist_harvest_memory(row, reply, captured_at=term_at)
-                        except Exception:
-                            logger.exception("chatgpt_harvest_memory_persist_error job_id=%s", job_id)
-                    self._notify_job_waiters()
-                    logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
-                    return
+                            self._notify_events_dispatcher()
+                            try:
+                                self._persist_harvest_memory(row, reply, captured_at=term_at)
+                            except Exception:
+                                logger.exception("chatgpt_harvest_memory_persist_error job_id=%s", job_id)
+                        self._notify_job_waiters()
+                        logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
+                        return
             if status == 200:
                 self._record_harvest_incomplete_200(
                     account, rate_limit_gen

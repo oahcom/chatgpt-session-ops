@@ -182,7 +182,18 @@ class TestChatGPTDirectClientEvents(unittest.TestCase):
 
         def fake_live_tail(*_a, **_k):
             state["poll"] += 1
-            return None, '{"messages": []}', 200, None
+            mapping = {
+                "u1": {"id": "u1", "parent": None, "children": ["a1"], "message": {"id": "u1", "author": {"role": "user"}, "content": {"parts": ["p1"]}}},
+                "a1": {"id": "a1", "parent": "u1", "children": ["u2"], "message": {"id": "a1", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["old 1"]}, "create_time": 1.0}},
+                "u2": {"id": "u2", "parent": "a1", "children": ["a2"], "message": {"id": "u2", "author": {"role": "user"}, "content": {"parts": ["p2"]}}},
+                "a2": {"id": "a2", "parent": "u2", "children": ["u3"] if state["poll"] > 1 else [], "message": {"id": "a2", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["old 2"]}, "create_time": 2.0}},
+            }
+            cur = "a2"
+            if state["poll"] > 1:
+                mapping["u3"] = {"id": "u3", "parent": "a2", "children": ["a3"], "message": {"id": "u3", "author": {"role": "user"}, "content": {"parts": ["p3"]}}}
+                mapping["a3"] = {"id": "a3", "parent": "u3", "children": [], "message": {"id": "a3", "author": {"role": "assistant"}, "status": "finished_successfully", "end_turn": True, "recipient": "all", "content": {"parts": ["new harvested reply"]}, "create_time": 3.0}}
+                cur = "a3"
+            return None, json.dumps({"mapping": mapping, "current_node": cur}), 200, None
 
         def fake_scan(_raw):
             if state["poll"] == 1:
