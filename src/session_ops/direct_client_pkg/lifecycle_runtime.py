@@ -297,6 +297,7 @@ class LifecycleRuntimeMixin:
             self._open_wal_anchor()
             self._cli = self._load_cli()
             self._load_emergency_quarantine()
+            self._init_gemini_routing()
             if self.execution_mode != "gateway":
                 if self.enable_async_harvest:
                     self._harvest_executor = ThreadPoolExecutor(
@@ -314,6 +315,7 @@ class LifecycleRuntimeMixin:
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             self._closed = True
+            self._stop_gemini_routing()
             self._shutdown_and_cleanup(
                 wait_timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
                 harvest_join_timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
@@ -478,6 +480,8 @@ class LifecycleRuntimeMixin:
         # Queued jobs remain status='queued' in SQLite and are recovered on
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
+        # Wake queued Gemini slot waiters immediately; in-flight HTTP calls still drain below.
+        self._stop_gemini_routing()
         self._shutdown_and_cleanup(
             wait_timeout=wait_timeout,
             harvest_join_timeout=_STOP_HARVEST_JOIN_TIMEOUT_SECONDS,
