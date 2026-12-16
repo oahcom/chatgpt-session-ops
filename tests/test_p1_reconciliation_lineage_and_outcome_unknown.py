@@ -111,7 +111,8 @@ class TestReconciliationLeaseContention(ClientTestCase):
         client._prune_terminal_reconciliations = client._cleanup_orphaned_reconciliations = lambda: 0
         client._reconciliation_metrics_snapshot = lambda: {}
         client._maybe_log_reconciliation_metrics = lambda _m: None
-        client._connect, client._get_harvest_executor = (lambda: conn), (lambda: executor)
+        client._connect = client._connect_readonly = lambda: conn
+        client._get_harvest_executor = lambda: executor
         return executor
 
     def test_dispatch_skips_account_until_contention_backoff_expires(self):

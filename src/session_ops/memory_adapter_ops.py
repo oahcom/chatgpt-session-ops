@@ -124,6 +124,28 @@ class MemoryAdapterClient:
 
         self.command = tuple(command)
         self.timeout_seconds = timeout_value
+        self.capability_enabled = self._validate_init_capability(
+            capability_key=capability_key,
+            capability_signer=capability_signer,
+            capability_enabled=capability_enabled,
+            capability_snapshot_provider=capability_snapshot_provider,
+            capability_ttl_seconds=capability_ttl_seconds,
+        )
+        self.contract_version = contract_version
+        self.capability_key = capability_key
+        self.capability_signer = capability_signer
+        self.capability_snapshot_provider = capability_snapshot_provider
+        self.capability_ttl_seconds = capability_ttl_seconds
+
+    @staticmethod
+    def _validate_init_capability(
+        *,
+        capability_key: bytes | None,
+        capability_signer: Any,
+        capability_enabled: bool | None,
+        capability_snapshot_provider: Any,
+        capability_ttl_seconds: int,
+    ) -> bool:
         if capability_key is not None and capability_signer is not None:
             raise ValueError("configure capability_key or capability_signer, not both")
         if capability_key is not None and (
@@ -136,18 +158,14 @@ class MemoryAdapterClient:
             raise ValueError("capability_snapshot_provider must be callable")
         if capability_enabled is not None and not isinstance(capability_enabled, bool):
             raise ValueError("capability_enabled must be a boolean")
-        self.capability_enabled = bool(
+        resolved_enabled = bool(
             capability_key is not None or capability_signer is not None or capability_enabled
         )
-        if self.capability_enabled and capability_key is None and capability_signer is None:
+        if resolved_enabled and capability_key is None and capability_signer is None:
             raise ValueError("capability mode requires a signing key or signer")
         if type(capability_ttl_seconds) is not int or not 1 <= capability_ttl_seconds <= 900:
             raise ValueError("capability_ttl_seconds must be between 1 and 900")
-        self.contract_version = contract_version
-        self.capability_key = capability_key
-        self.capability_signer = capability_signer
-        self.capability_snapshot_provider = capability_snapshot_provider
-        self.capability_ttl_seconds = capability_ttl_seconds
+        return resolved_enabled
 
     def _issue_request_capability(
         self,
@@ -317,6 +335,29 @@ class MemoryAdapterClient:
                 "memory adapter could not be started: %s" % exc,
             )
 
+        return self._parse_invoke_output(
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+            overflow=overflow,
+            io_error=io_error,
+            request_id=request_id,
+            contract_version=contract_version,
+        )
+
+    def _parse_invoke_output(
+        self,
+        *,
+        returncode: int,
+        stdout: bytes,
+        stderr: bytes,
+        timed_out: bool,
+        overflow: bool,
+        io_error: bool,
+        request_id: str,
+        contract_version: str,
+    ) -> dict[str, object]:
         if timed_out:
             raise MemoryAdapterError(
                 "ADAPTER_TIMEOUT", request_id,
@@ -464,52 +505,17 @@ class MemoryAdapterClient:
                 "provenance requires source_type, source_id, and a UTC RFC3339 captured_at",
             )
 
-        metadata_value = {} if metadata is None else metadata
-        if not isinstance(metadata_value, dict) or len(metadata_value) > MAX_METADATA_PROPERTIES:
-            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
-        if any(not isinstance(key, str) for key in metadata_value):
-            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
-        if RESERVED_METADATA_KEY in metadata_value:
-            raise MemoryAdapterError(
-                "INVALID_PROVENANCE", None,
-                "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
-            )
+        metadata_value = self._validate_store_metadata_and_idempotency(
+            metadata=metadata,
+            idempotency_key=idempotency_key,
+            payload_digest=payload_digest,
+            content=content,
+            provenance=provenance,
+            session_id=session_id,
+            work_item_id=work_item_id,
+        )
         if request_id is None:
             request_id = idempotency_key or str(uuid.uuid4())
-
-        if (idempotency_key is None) != (payload_digest is None):
-            raise MemoryAdapterError(
-                "INVALID_REQUEST", None,
-                "idempotency_key and payload_digest must be supplied together",
-            )
-
-        if idempotency_key is not None:
-            if not _valid_nonempty_text(idempotency_key, MAX_REQUEST_ID_BYTES):
-                raise MemoryAdapterError(
-                    "INVALID_REQUEST", None,
-                    "idempotency_key must be a non-empty string within the 128-byte limit",
-                )
-            if (
-                not isinstance(payload_digest, str)
-                or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
-            ):
-                raise MemoryAdapterError(
-                    "INVALID_REQUEST", None,
-                    "payload_digest must be a 64-character lowercase SHA-256 hex string",
-                )
-
-            calculated_digest = _compute_payload_digest(
-                content=content,
-                metadata=metadata_value,
-                provenance=provenance,
-                session_id=session_id,
-                work_item_id=work_item_id,
-            )
-            if payload_digest != calculated_digest:
-                raise MemoryAdapterError(
-                    "INVALID_REQUEST", None,
-                    "payload_digest does not match the canonical store payload",
-                )
 
         payload = {
             "work_item_id": work_item_id,
@@ -545,6 +551,63 @@ class MemoryAdapterClient:
             session_id=session_id,
         )
 
+    @staticmethod
+    def _validate_store_metadata_and_idempotency(
+        *,
+        metadata: dict[str, Any] | None,
+        idempotency_key: str | None,
+        payload_digest: str | None,
+        content: str,
+        provenance: MemoryProvenance,
+        session_id: str,
+        work_item_id: str,
+    ) -> dict[str, Any]:
+        metadata_value = {} if metadata is None else metadata
+        if not isinstance(metadata_value, dict) or len(metadata_value) > MAX_METADATA_PROPERTIES:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata must be an object with at most 128 properties")
+        if any(not isinstance(key, str) for key in metadata_value):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "metadata property names must be strings")
+        if RESERVED_METADATA_KEY in metadata_value:
+            raise MemoryAdapterError(
+                "INVALID_PROVENANCE", None,
+                "metadata key %s is reserved by the contract" % RESERVED_METADATA_KEY,
+            )
+
+        if (idempotency_key is None) != (payload_digest is None):
+            raise MemoryAdapterError(
+                "INVALID_REQUEST", None,
+                "idempotency_key and payload_digest must be supplied together",
+            )
+
+        if idempotency_key is not None:
+            if not _valid_nonempty_text(idempotency_key, MAX_REQUEST_ID_BYTES):
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "idempotency_key must be a non-empty string within the 128-byte limit",
+                )
+            if (
+                not isinstance(payload_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", payload_digest) is None
+            ):
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "payload_digest must be a 64-character lowercase SHA-256 hex string",
+                )
+
+            calculated_digest = _compute_payload_digest(
+                content=content,
+                metadata=metadata_value,
+                provenance=provenance,
+                session_id=session_id,
+                work_item_id=work_item_id,
+            )
+            if payload_digest != calculated_digest:
+                raise MemoryAdapterError(
+                    "INVALID_REQUEST", None,
+                    "payload_digest does not match the canonical store payload",
+                )
+        return metadata_value
+
     def retrieve(
         self,
         *,
@@ -565,6 +628,73 @@ class MemoryAdapterClient:
             raise MemoryAdapterError("INVALID_ID", None, "work_item_id must be wi_ followed by a UUIDv4")
         if session_id is not None and not _valid_nonempty_text(session_id, MAX_REQUEST_BYTES):
             raise MemoryAdapterError("INVALID_ID", None, "session_id must be a non-empty string when supplied")
+        capability_snapshot, effective_session_id = self._resolve_retrieve_scope(
+            work_item_id=work_item_id,
+            session_id=session_id,
+            capability_snapshot=capability_snapshot,
+            current_spawn_depth=current_spawn_depth,
+        )
+        if not isinstance(query, str):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
+        try:
+            query_bytes = _utf8_size_bounded(query, MAX_QUERY_BYTES)
+        except ValueError as exc:
+            raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
+        if query_bytes > MAX_QUERY_BYTES:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query exceeds the 8192-byte UTF-8 limit")
+        if not query or _is_blank_text(query):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RESULTS:
+            raise MemoryAdapterError("INVALID_REQUEST", None, "limit must be between 1 and 50")
+        if not _is_finite_unit_interval(threshold):
+            raise MemoryAdapterError("INVALID_REQUEST", None, "threshold must be a finite number between 0 and 1")
+        request_id = str(uuid.uuid4())
+        payload = {
+            "work_item_id": work_item_id,
+            "query": query,
+            "limit": limit,
+            "threshold": threshold,
+        }
+        if effective_session_id is not None:
+            payload["session_id"] = effective_session_id
+        if cross_session:
+            payload["cross_session"] = True
+        result = self._invoke(
+            "retrieve", payload, request_id,
+            capability_snapshot=capability_snapshot,
+            current_spawn_depth=current_spawn_depth,
+            capability_session_id=effective_session_id,
+        )
+        raw_entries = result.get("entries")
+        if not isinstance(raw_entries, list):
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR",
+                request_id,
+                "memory adapter retrieve response has no entries list",
+            )
+        if len(raw_entries) > limit:
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned more entries than requested")
+
+        entries = [
+            self._parse_retrieve_entry(
+                raw,
+                request_id=request_id,
+                work_item_id=work_item_id,
+                effective_session_id=effective_session_id,
+                cross_session=cross_session,
+            )
+            for raw in raw_entries
+        ]
+        return RetrieveResult(entries=tuple(entries))
+
+    def _resolve_retrieve_scope(
+        self,
+        *,
+        work_item_id: str,
+        session_id: str | None,
+        capability_snapshot: Any,
+        current_spawn_depth: int,
+    ) -> tuple[Any, str | None]:
         if (
             self.capability_enabled
             and capability_snapshot is None
@@ -616,138 +746,123 @@ class MemoryAdapterClient:
             effective_session_id, MAX_REQUEST_BYTES
         ):
             raise MemoryAdapterError("INVALID_ID", None, "capability session_id must be a non-empty string")
-        if not isinstance(query, str):
-            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
-        try:
-            query_bytes = _utf8_size_bounded(query, MAX_QUERY_BYTES)
-        except ValueError as exc:
-            raise MemoryAdapterError("INVALID_REQUEST", None, str(exc))
-        if query_bytes > MAX_QUERY_BYTES:
-            raise MemoryAdapterError("INVALID_REQUEST", None, "query exceeds the 8192-byte UTF-8 limit")
-        if not query or _is_blank_text(query):
-            raise MemoryAdapterError("INVALID_REQUEST", None, "query must be a non-empty string")
-        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_RESULTS:
-            raise MemoryAdapterError("INVALID_REQUEST", None, "limit must be between 1 and 50")
-        if not _is_finite_unit_interval(threshold):
-            raise MemoryAdapterError("INVALID_REQUEST", None, "threshold must be a finite number between 0 and 1")
-        request_id = str(uuid.uuid4())
-        payload = {
-            "work_item_id": work_item_id,
-            "query": query,
-            "limit": limit,
-            "threshold": threshold,
-        }
-        if effective_session_id is not None:
-            payload["session_id"] = effective_session_id
-        if cross_session:
-            payload["cross_session"] = True
-        result = self._invoke(
-            "retrieve", payload, request_id,
-            capability_snapshot=capability_snapshot,
-            current_spawn_depth=current_spawn_depth,
-            capability_session_id=effective_session_id,
-        )
-        raw_entries = result.get("entries")
-        if not isinstance(raw_entries, list):
+        return capability_snapshot, effective_session_id
+
+    @staticmethod
+    def _validate_retrieve_entry_scope(
+        raw: Any,
+        *,
+        request_id: str,
+        work_item_id: str,
+        effective_session_id: str | None,
+        cross_session: bool,
+    ) -> tuple[str, str]:
+        if not isinstance(raw, dict):
             raise MemoryAdapterError(
                 "SERIALIZATION_ERROR",
                 request_id,
-                "memory adapter retrieve response has no entries list",
+                "memory adapter returned a non-object entry",
             )
-        if len(raw_entries) > limit:
-            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned more entries than requested")
+        entry_work_item_id = raw.get("work_item_id")
+        if not isinstance(entry_work_item_id, str) or entry_work_item_id != work_item_id:
+            raise MemoryAdapterError(
+                "SCOPE_VIOLATION",
+                request_id,
+                "memory adapter returned an entry outside the requested "
+                "work item scope",
+            )
+        entry_session_id = raw.get("session_id")
+        if (
+            not _valid_nonempty_text(entry_session_id, MAX_REQUEST_BYTES)
+            or entry_session_id.strip() != entry_session_id
+        ):
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR",
+                request_id,
+                "memory adapter returned an entry with a missing or invalid "
+                "session_id",
+            )
+        if (
+            effective_session_id is not None
+            and entry_session_id != effective_session_id
+            and not cross_session
+        ):
+            raise MemoryAdapterError(
+                "SCOPE_VIOLATION",
+                request_id,
+                "memory adapter returned an entry outside the requested "
+                "session scope",
+            )
+        return entry_work_item_id, entry_session_id
 
-        entries: list[RetrievedMemory] = []
-        for raw in raw_entries:
-            if not isinstance(raw, dict):
-                raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR",
-                    request_id,
-                    "memory adapter returned a non-object entry",
-                )
-            entry_work_item_id = raw.get("work_item_id")
-            if not isinstance(entry_work_item_id, str) or entry_work_item_id != work_item_id:
-                raise MemoryAdapterError(
-                    "SCOPE_VIOLATION",
-                    request_id,
-                    "memory adapter returned an entry outside the requested "
-                    "work item scope",
-                )
-            entry_session_id = raw.get("session_id")
-            if (
-                not _valid_nonempty_text(entry_session_id, MAX_REQUEST_BYTES)
-                or entry_session_id.strip() != entry_session_id
-            ):
-                raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR",
-                    request_id,
-                    "memory adapter returned an entry with a missing or invalid "
-                    "session_id",
-                )
-            if (
-                effective_session_id is not None
-                and entry_session_id != effective_session_id
-                and not cross_session
-            ):
-                raise MemoryAdapterError(
-                    "SCOPE_VIOLATION",
-                    request_id,
-                    "memory adapter returned an entry outside the requested "
-                    "session scope",
-                )
-            memory_id = raw.get("memory_id")
-            if not _valid_nonempty_text(memory_id, MAX_REQUEST_ID_BYTES):
-                raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR", request_id,
-                    "entry is malformed: invalid memory_id",
-                )
-            raw_content = raw.get("content")
-            try:
-                raw_content_bytes = (
-                    _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES)
-                    if isinstance(raw_content, str)
-                    else MAX_CONTENT_BYTES + 1
-                )
-            except ValueError:
-                raw_content_bytes = MAX_CONTENT_BYTES + 1
-            if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or _is_blank_text(raw_content):
-                raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR",
-                    request_id,
-                    "memory adapter returned content exceeding the 8192-byte UTF-8 limit",
-                )
-            provenance = raw.get("provenance")
-            if not isinstance(provenance, dict):
-                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance")
-            try:
-                _encode_json_bounded(provenance, MAX_STDOUT_BYTES)
-            except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
-                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance: %s" % exc)
-            created_at = raw.get("created_at")
-            if not _valid_nonempty_text(created_at, MAX_REQUEST_ID_BYTES) or not _valid_utc_timestamp(created_at):
-                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid created_at")
-            score = raw.get("score")
-            if not _is_finite_unit_interval(score):
-                raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "entry is malformed: invalid score")
-            try:
-                entries.append(
-                    RetrievedMemory(
-                        memory_id=memory_id,
-                        work_item_id=entry_work_item_id,
-                        session_id=entry_session_id,
-                        content=raw_content,
-                        provenance=provenance,
-                        created_at=created_at,
-                        score=float(score),
-                    )
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise MemoryAdapterError(
-                    "SERIALIZATION_ERROR",
-                    request_id,
-                    "memory adapter entry is malformed: %s" % exc,
-                )
-        return RetrieveResult(entries=tuple(entries))
+    @classmethod
+    def _parse_retrieve_entry(
+        cls,
+        raw: Any,
+        *,
+        request_id: str,
+        work_item_id: str,
+        effective_session_id: str | None,
+        cross_session: bool,
+    ) -> RetrievedMemory:
+        entry_work_item_id, entry_session_id = cls._validate_retrieve_entry_scope(
+            raw,
+            request_id=request_id,
+            work_item_id=work_item_id,
+            effective_session_id=effective_session_id,
+            cross_session=cross_session,
+        )
+        memory_id = raw.get("memory_id")
+        if not _valid_nonempty_text(memory_id, MAX_REQUEST_ID_BYTES):
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR", request_id,
+                "entry is malformed: invalid memory_id",
+            )
+        raw_content = raw.get("content")
+        try:
+            raw_content_bytes = (
+                _utf8_size_bounded(raw_content, MAX_CONTENT_BYTES)
+                if isinstance(raw_content, str)
+                else MAX_CONTENT_BYTES + 1
+            )
+        except ValueError:
+            raw_content_bytes = MAX_CONTENT_BYTES + 1
+        if raw_content_bytes > MAX_CONTENT_BYTES or not raw_content or _is_blank_text(raw_content):
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR",
+                request_id,
+                "memory adapter returned content exceeding the 8192-byte UTF-8 limit",
+            )
+        provenance = raw.get("provenance")
+        if not isinstance(provenance, dict):
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance")
+        try:
+            _encode_json_bounded(provenance, MAX_STDOUT_BYTES)
+        except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid provenance: %s" % exc)
+        created_at = raw.get("created_at")
+        if not _valid_nonempty_text(created_at, MAX_REQUEST_ID_BYTES) or not _valid_utc_timestamp(created_at):
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "memory adapter returned invalid created_at")
+        score = raw.get("score")
+        if not _is_finite_unit_interval(score):
+            raise MemoryAdapterError("SERIALIZATION_ERROR", request_id, "entry is malformed: invalid score")
+        try:
+            return RetrievedMemory(
+                memory_id=memory_id,
+                work_item_id=entry_work_item_id,
+                session_id=entry_session_id,
+                content=raw_content,
+                provenance=provenance,
+                created_at=created_at,
+                score=float(score),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise MemoryAdapterError(
+                "SERIALIZATION_ERROR",
+                request_id,
+                "memory adapter entry is malformed: %s" % exc,
+            )
+
     def get_store_status(
         self,
         *,
