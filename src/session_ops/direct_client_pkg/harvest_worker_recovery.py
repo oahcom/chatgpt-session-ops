@@ -344,8 +344,8 @@ class HarvestWorkerRecoveryMixin:
         *,
         stale_after_seconds: float = CHATGPT_WORKER_HEARTBEAT_STALE_SECONDS,
     ) -> dict[str, Any]:
-        with self._connect_readonly() as conn:
-            row = conn.execute(
+        row = self._run_with_sqlite_cantopen_retry(
+            lambda conn: conn.execute(
                 """
                 SELECT worker_role, pid, loop_seq, updated_at
                 FROM chatgpt_worker_heartbeat
@@ -353,7 +353,10 @@ class HarvestWorkerRecoveryMixin:
                 ORDER BY updated_at DESC
                 LIMIT 1
                 """
-            ).fetchone()
+            ).fetchone(),
+            readonly=True,
+            with_db_lock=False,
+        )
 
         if row is None:
             return {
