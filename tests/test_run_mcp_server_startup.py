@@ -1280,6 +1280,19 @@ class TestMain(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "SO_MCP_PORT must be an integer")
         create.assert_not_called()
 
+    def test_startup_failure_with_pinned_timed_out_resources_exits_immediately(self):
+        boom = RuntimeError("init_failed_with_stuck_worker")
+        with (
+            mock.patch("scripts.run_mcp_server.load_config", return_value={"role": "all"}),
+            mock.patch("scripts.run_mcp_server.create_application", side_effect=boom),
+            mock.patch("scripts.run_mcp_server._has_pinned_timed_out_resources", return_value=True),
+            mock.patch("scripts.run_mcp_server.logging.shutdown"),
+            mock.patch("scripts.run_mcp_server.os._exit") as os_exit,
+        ):
+            with self.assertRaises(RuntimeError):
+                main()
+        os_exit.assert_called_once_with(1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -487,9 +487,11 @@ class JobQueriesWaitMixin:
         age_seconds = max(0, int((ref_end - created_dt).total_seconds())) if created_dt is not None else elapsed_seconds
         return elapsed_seconds, age_seconds
 
-    def _resolve_active_job_cooldown(self, account: str | None, *, worker_heartbeat_stale: bool) -> float | None:
+    def _resolve_active_job_cooldown(
+        self, account: str | None, *, worker_heartbeat_stale: bool | None
+    ) -> float | None:
         account_cooldown_remaining = self._read_account_cooldown_remaining_seconds(
-            account, worker_stale=bool(worker_heartbeat_stale)
+            account, worker_stale=worker_heartbeat_stale
         )
         if (
             self.execution_mode != "gateway"
@@ -499,19 +501,23 @@ class JobQueriesWaitMixin:
             mem_until = self._get_harvest_cooldown_until(account)
             if mem_until > time.time():
                 account_cooldown_remaining = round(mem_until - time.time(), 1)
+        if worker_heartbeat_stale is None and (
+            account_cooldown_remaining is None or account_cooldown_remaining <= 0.0
+        ):
+            return None
         return account_cooldown_remaining
 
     def _resolve_stall_status(
         self,
         *,
         status: str,
-        worker_heartbeat_stale: bool,
+        worker_heartbeat_stale: bool | None,
         account_cooldown_remaining: float | None,
         elapsed_seconds: int | None,
         age_seconds: int | None,
     ) -> tuple[bool, str | None]:
         queued_threshold, running_threshold = self._stall_thresholds()
-        if worker_heartbeat_stale:
+        if worker_heartbeat_stale is True:
             return True, "worker_heartbeat_stale"
         if account_cooldown_remaining is not None and account_cooldown_remaining > 0.0:
             return True, "account_cooldown"
@@ -564,11 +570,11 @@ class JobQueriesWaitMixin:
                 else:
                     worker_heartbeat_stale = False
             account_cooldown_remaining = self._resolve_active_job_cooldown(
-                account, worker_heartbeat_stale=bool(worker_heartbeat_stale)
+                account, worker_heartbeat_stale=worker_heartbeat_stale
             )
             stall_warning, stall_reason = self._resolve_stall_status(
                 status=status,
-                worker_heartbeat_stale=bool(worker_heartbeat_stale),
+                worker_heartbeat_stale=worker_heartbeat_stale,
                 account_cooldown_remaining=account_cooldown_remaining,
                 elapsed_seconds=elapsed_seconds,
                 age_seconds=age_seconds,
