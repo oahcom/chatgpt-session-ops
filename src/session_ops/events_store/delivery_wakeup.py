@@ -25,7 +25,7 @@ from src.session_ops.authority import (
     UnconfirmedSession,
     validate_conversation_id,
 )
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -627,108 +627,138 @@ class _EventsDeliveryWakeupMixin:
                 (error_code, int(self.clock()), row["event_id"], row["subscription_id"]),
             )
 
+    @staticmethod
+    def _is_sqlite_busy_error(exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    def _run_with_sqlite_busy_retry(
+        self,
+        operation: Callable[[], Any],
+        *,
+        max_attempts: int = 3,
+        base_backoff_seconds: float = 0.05,
+    ) -> Any:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return operation()
+            except sqlite3.OperationalError as exc:
+                if not self._is_sqlite_busy_error(exc) or attempt >= max_attempts:
+                    raise
+                time.sleep(base_backoff_seconds * attempt)
+        raise RuntimeError("unreachable")
+
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
             raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
         now = int(self.clock())
-        claimed: list[dict[str, Any]] = []
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
-                       last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='sending' AND lease_until<=?""",
-                (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
-            )
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status='failed', last_status=599,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='pending' AND attempts>=?""",
-                (MAX_DELIVERY_ATTEMPTS,),
-            )
-            db.execute(
-                """UPDATE event_deliveries SET status='failed', last_status=410,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='pending' AND EXISTS (
-                       SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id
-                         AND (s.active=0 OR s.generation!=event_deliveries.generation
-                              OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
-                (now,),
-            )
-            # Expired webhook leases may be retried. Session deliveries are
-            # recovered only while their durable intent is still "prepared".
-            # A possibly submitted session send is deliberately never replayed.
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
-                       last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='sending' AND lease_until<=?
-                     AND NOT EXISTS (
-                         SELECT 1 FROM session_wakeup_inflight i
-                         WHERE i.event_id=event_deliveries.event_id
-                           AND i.subscription_id=event_deliveries.subscription_id
-                           AND i.state IN ('sending','accepted','uncertain')
-                     )""",
-                (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
-            )
-            rows = db.execute(
-                """WITH candidates AS (
-                     SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
-                            s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
-                            s.target_kind, s.target_account, s.target_role,
-                            e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
-                            e.rowid AS outbox_rowid,
-                            ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
-                            (SELECT COUNT(*) FROM event_deliveries inflight
-                             WHERE inflight.subscription_id=d.subscription_id
-                               AND inflight.status='sending') AS in_flight
-                     FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
-                     JOIN event_outbox e ON e.event_id=d.event_id
-                     WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
-                       AND d.generation=s.generation AND d.attempts<?
-                       AND (s.expires_at IS NULL OR s.expires_at>?)
-                       AND NOT EXISTS (
-                           SELECT 1 FROM session_wakeup_inflight i
-                           WHERE i.event_id=d.event_id
-                             AND i.subscription_id=d.subscription_id
-                             AND i.state IN ('sending','accepted','uncertain')
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM event_deliveries earlier
-                           JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
-                           WHERE earlier.subscription_id=d.subscription_id
-                             AND earlier.status IN ('pending','sending')
-                             AND earlier_event.rowid<e.rowid
-                             AND COALESCE(json_extract(earlier_event.data_json,'$.job_id'),
-                                          json_extract(earlier_event.data_json,'$.work_item_id'),
-                                          earlier.event_id)
-                                 = COALESCE(json_extract(e.data_json,'$.job_id'),
-                                            json_extract(e.data_json,'$.work_item_id'),d.event_id)
-                       )
-                   )
-                   SELECT * FROM candidates WHERE subscriber_rank <= 2-in_flight
-                   ORDER BY outbox_rowid, subscription_id LIMIT ?""",
-                (now, MAX_DELIVERY_ATTEMPTS, now, limit),
-            ).fetchall()
-            for row in rows:
-                token = uuid.uuid4().hex
-                attempts = int(row["attempts"]) + 1
-                cur = db.execute(
-                    """UPDATE event_deliveries SET status='sending', attempts=?, lease_until=?, lease_token=?
-                       WHERE event_id=? AND subscription_id=? AND generation=? AND status='pending'""",
-                    (attempts, now + DELIVERY_LEASE_SECONDS, token, row["event_id"], row["subscription_id"], row["generation"]),
+        claim_lock = getattr(self, "_claim_lock", None) or nullcontext()
+
+        def _claim_batch() -> list[dict[str, Any]]:
+            batch: list[dict[str, Any]] = []
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
+                           last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='sending' AND lease_until<=?""",
+                    (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
                 )
-                if cur.rowcount == 1:
-                    item = dict(row)
-                    item["attempts"] = attempts
-                    item["lease_token"] = token
-                    claimed.append(item)
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status='failed', last_status=599,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='pending' AND attempts>=?""",
+                    (MAX_DELIVERY_ATTEMPTS,),
+                )
+                db.execute(
+                    """UPDATE event_deliveries SET status='failed', last_status=410,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='pending' AND EXISTS (
+                           SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id
+                             AND (s.active=0 OR s.generation!=event_deliveries.generation
+                                  OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
+                    (now,),
+                )
+                # Expired webhook leases may be retried. Session deliveries are
+                # recovered only while their durable intent is still "prepared".
+                # A possibly submitted session send is deliberately never replayed.
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
+                           last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='sending' AND lease_until<=?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM session_wakeup_inflight i
+                             WHERE i.event_id=event_deliveries.event_id
+                               AND i.subscription_id=event_deliveries.subscription_id
+                               AND i.state IN ('sending','accepted','uncertain')
+                         )""",
+                    (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
+                )
+                rows = db.execute(
+                    """WITH candidates AS (
+                         SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
+                                s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
+                                s.target_kind, s.target_account, s.target_role,
+                                e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
+                                e.rowid AS outbox_rowid,
+                                ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
+                                (SELECT COUNT(*) FROM event_deliveries inflight
+                                 WHERE inflight.subscription_id=d.subscription_id
+                                   AND inflight.status='sending') AS in_flight
+                         FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
+                         JOIN event_outbox e ON e.event_id=d.event_id
+                         WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
+                           AND d.generation=s.generation AND d.attempts<?
+                           AND (s.expires_at IS NULL OR s.expires_at>?)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM session_wakeup_inflight i
+                               WHERE i.event_id=d.event_id
+                                 AND i.subscription_id=d.subscription_id
+                                 AND i.state IN ('sending','accepted','uncertain')
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM event_deliveries earlier
+                               JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
+                               WHERE earlier.subscription_id=d.subscription_id
+                                 AND earlier.status IN ('pending','sending')
+                                 AND earlier_event.rowid<e.rowid
+                                 AND COALESCE(json_extract(earlier_event.data_json,'$.job_id'),
+                                              json_extract(earlier_event.data_json,'$.work_item_id'),
+                                              earlier.event_id)
+                                     = COALESCE(json_extract(e.data_json,'$.job_id'),
+                                                json_extract(e.data_json,'$.work_item_id'),d.event_id)
+                           )
+                       )
+                       SELECT * FROM candidates WHERE subscriber_rank <= 2-in_flight
+                       ORDER BY outbox_rowid, subscription_id LIMIT ?""",
+                    (now, MAX_DELIVERY_ATTEMPTS, now, limit),
+                ).fetchall()
+                for row in rows:
+                    token = uuid.uuid4().hex
+                    attempts = int(row["attempts"]) + 1
+                    cur = db.execute(
+                        """UPDATE event_deliveries SET status='sending', attempts=?, lease_until=?, lease_token=?
+                           WHERE event_id=? AND subscription_id=? AND generation=? AND status='pending'""",
+                        (attempts, now + DELIVERY_LEASE_SECONDS, token, row["event_id"], row["subscription_id"], row["generation"]),
+                    )
+                    if cur.rowcount == 1:
+                        item = dict(row)
+                        item["attempts"] = attempts
+                        item["lease_token"] = token
+                        batch.append(item)
+            return batch
+
+        with claim_lock:
+            claimed = self._run_with_sqlite_busy_retry(_claim_batch)
 
         delivered = 0
         for row in claimed:
@@ -820,27 +850,30 @@ class _EventsDeliveryWakeupMixin:
             )
             failure_time = int(self.clock())
             next_attempt = failure_time + min(3600, 2 ** attempts) if state == "pending" else 0
-            with self._db() as db:
-                updated = db.execute(
-                    """UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?,
-                              lease_until=NULL, lease_token=NULL
-                       WHERE event_id=? AND subscription_id=? AND generation=?
-                         AND status='sending' AND lease_token=?""",
-                    (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
-                )
-                if status == 410 and updated.rowcount == 1:
-                    invalidated = db.execute(
-                        """UPDATE event_subscriptions SET active=0, generation=generation+1
-                           WHERE id=? AND active=1 AND generation=?""",
-                        (row["subscription_id"], row["generation"]),
+            def _finalize_delivery() -> None:
+                with self._db() as db:
+                    updated = db.execute(
+                        """UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?,
+                                  lease_until=NULL, lease_token=NULL
+                           WHERE event_id=? AND subscription_id=? AND generation=?
+                             AND status='sending' AND lease_token=?""",
+                        (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
                     )
-                    if invalidated.rowcount == 1:
-                        db.execute(
-                            """UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410,
-                                      lease_until=NULL, lease_token=NULL
-                               WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')""",
+                    if status == 410 and updated.rowcount == 1:
+                        invalidated = db.execute(
+                            """UPDATE event_subscriptions SET active=0, generation=generation+1
+                               WHERE id=? AND active=1 AND generation=?""",
                             (row["subscription_id"], row["generation"]),
                         )
+                        if invalidated.rowcount == 1:
+                            db.execute(
+                                """UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410,
+                                          lease_until=NULL, lease_token=NULL
+                                   WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')""",
+                                (row["subscription_id"], row["generation"]),
+                            )
+
+            self._run_with_sqlite_busy_retry(_finalize_delivery)
             if state == "delivered":
                 delivered += 1
         return delivered
