@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *  # noqa: F401,F403
+from .lifecycle_runtime import _run_sqlite_cantopen_retry
 
 
 RECONCILIATION_LEASE_CONTENTION_MAX_ATTEMPTS = 32
@@ -78,10 +79,9 @@ class ReconciliationEngineMixin:
 
     def _cleanup_orphaned_reconciliations(self) -> int:
         now_ts = _now()
-        updated_count = 0
 
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        def _cleanup(conn: sqlite3.Connection) -> int:
+            updated_count = 0
             rows = conn.execute(
                 """
                 SELECT
@@ -202,8 +202,14 @@ class ReconciliationEngineMixin:
                     updated_count += 1
 
             conn.commit()
+            return updated_count
 
-        return updated_count
+        runner = getattr(self, "_run_with_sqlite_cantopen_retry", None)
+        if runner is not None:
+            return runner(_cleanup, with_db_lock=True, begin_immediate=True)
+        return _run_sqlite_cantopen_retry(
+            self, _cleanup, with_db_lock=True, begin_immediate=True
+        )
 
     def _maybe_log_reconciliation_metrics(self, metrics: dict) -> bool:
         lock = getattr(self, "_reconcile_metrics_log_lock", None)
@@ -438,8 +444,9 @@ class ReconciliationEngineMixin:
         metrics = self._reconciliation_metrics_snapshot()
         self._maybe_log_reconciliation_metrics(metrics)
         now_ts = _now()
-        with self._db_lock, self._connect() as conn:
-            accounts = conn.execute(
+
+        def _fetch_due_accounts(conn: sqlite3.Connection):
+            return conn.execute(
                 "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
                 "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
@@ -448,6 +455,14 @@ class ReconciliationEngineMixin:
                 "ORDER BY r.account_id LIMIT 64",
                 (now_ts, now_ts),
             ).fetchall()
+
+        runner = getattr(self, "_run_with_sqlite_cantopen_retry", None)
+        if runner is not None:
+            accounts = runner(_fetch_due_accounts, readonly=False, with_db_lock=True)
+        else:
+            accounts = _run_sqlite_cantopen_retry(
+                self, _fetch_due_accounts, readonly=False, with_db_lock=True
+            )
         executor = self._get_harvest_executor()
         if executor is None:
             return 0
@@ -786,7 +801,7 @@ class ReconciliationEngineMixin:
             if status == 429:
                 retry_after = getattr(api, "last_failure_retry_after", None) if api is not None else None
                 self._cooldown_bound_account_after_429(
-                    row["account_id"], cooldown_seconds=retry_after
+                    row["account_id"], cooldown_seconds=retry_after, scope="harvest"
                 )
             self._finalize_or_reschedule_reconciliation(
                 lease, row, job,
