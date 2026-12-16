@@ -493,6 +493,18 @@ def run_worker(
     )
 
 
+def _has_pinned_timed_out_resources() -> bool:
+    try:
+        from src.session_ops.direct_client_pkg.lifecycle_runtime import (
+            _PINNED_TIMED_OUT_RESOURCES,
+            _PINNED_TIMED_OUT_RESOURCES_LOCK,
+        )
+    except Exception:
+        return False
+    with _PINNED_TIMED_OUT_RESOURCES_LOCK:
+        return bool(_PINNED_TIMED_OUT_RESOURCES)
+
+
 def main() -> None:
     import argparse
 
@@ -521,7 +533,7 @@ def main() -> None:
 
         if role == "worker":
             worker_timed_out = run_worker(config)
-            if worker_timed_out:
+            if worker_timed_out or _has_pinned_timed_out_resources():
                 logger.warning(
                     "Worker shutdown timed out; exiting immediately so "
                     "the OS releases the process lock and in-flight work "
@@ -536,6 +548,15 @@ def main() -> None:
         app = create_application(config)
     except Exception:
         logger.exception("Session Ops MCP startup failed")
+        if _has_pinned_timed_out_resources():
+            logger.warning(
+                "Startup failed with timed-out background threads still running; "
+                "exiting immediately to avoid blocking atexit"
+            )
+            logging.shutdown()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
         raise
 
     logger.info(
@@ -566,7 +587,7 @@ def main() -> None:
             "timeout_keep_alive", DEFAULT_UVICORN_KEEP_ALIVE_SEC
         ),
     )
-    if getattr(app, "shutdown_timed_out", False):
+    if getattr(app, "shutdown_timed_out", False) or _has_pinned_timed_out_resources():
         logger.warning(
             "Exiting immediately after bounded shutdown timeout; "
             "in-flight jobs will be reconciled on next startup"
