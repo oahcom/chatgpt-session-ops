@@ -44,11 +44,39 @@ class OperationRunnerMixin:
             ]
             return fallback, bool(complete)
 
-        completed: list[tuple[float, str]] = []
-        for node in mapping.values():
-            if not isinstance(node, dict):
-                continue
-            msg = node.get("message")
+        def _nearest_user_ancestor(node_id: str) -> str | None:
+            cur = node_id
+            seen: set[str] = set()
+            while isinstance(cur, str) and cur not in seen:
+                seen.add(cur)
+                node = mapping.get(cur)
+                if not isinstance(node, dict):
+                    return None
+                parent = node.get("parent")
+                if not isinstance(parent, str):
+                    return None
+                pnode = mapping.get(parent)
+                if isinstance(pnode, dict):
+                    pmsg = pnode.get("message")
+                    pauthor = pmsg.get("author") if isinstance(pmsg, dict) else None
+                    if isinstance(pauthor, dict) and pauthor.get("role") == "user":
+                        return parent
+                cur = parent
+            return None
+
+        active_depth: dict[str, int] = {}
+        cur_active = data.get("current_node") if isinstance(data, dict) else None
+        while isinstance(cur_active, str) and cur_active not in active_depth:
+            anode = mapping.get(cur_active)
+            if not isinstance(anode, dict):
+                break
+            active_depth[cur_active] = len(active_depth)
+            cur_active = anode.get("parent")
+
+        visible: dict[str, tuple[float, str, bool]] = {}
+        by_user: dict[str, list[str]] = {}
+        for nid, node in mapping.items():
+            msg = node.get("message") if isinstance(node, dict) else None
             if not isinstance(msg, dict):
                 continue
             author = msg.get("author")
@@ -56,33 +84,47 @@ class OperationRunnerMixin:
                 continue
             if "status" in msg and msg.get("status") != "finished_successfully":
                 continue
-            if "end_turn" in msg and msg.get("end_turn") is not True:
-                continue
             recipient = msg.get("recipient")
             if recipient is not None and recipient != "all":
                 continue
             content = msg.get("content")
-            if not isinstance(content, dict):
-                continue
-            ctype = content.get("content_type")
-            if ctype in ("thoughts", "reasoning_recap"):
+            if not isinstance(content, dict) or content.get("content_type") in ("thoughts", "reasoning_recap"):
                 continue
             parts = content.get("parts")
             if parts is None:
-                if ctype in ("code", "text") and isinstance(content.get("text"), str):
-                    parts = [content["text"]]
-                else:
-                    parts = []
+                ctype = content.get("content_type")
+                parts = [content["text"]] if ctype in ("code", "text") and isinstance(content.get("text"), str) else []
             elif not isinstance(parts, list):
                 continue
             texts, structured, malformed = self._cli._split_parts(parts)
             if malformed or structured:
                 continue
             text = self._cli._assistant_text(texts)
-            if not text:
+            uid = _nearest_user_ancestor(nid) if text else None
+            if not text or uid is None:
                 continue
             _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
-            completed.append((ctime, text))
+            end_turn_ok = ("end_turn" not in msg) or (msg.get("end_turn") is True)
+            visible[nid] = (ctime, text, end_turn_ok)
+            by_user.setdefault(uid, []).append(nid)
+        completed: list[tuple[float, str]] = []
+        for uid, nids in by_user.items():
+            in_active = [n for n in nids if n in active_depth]
+            terms = [n for n in (in_active or nids) if visible[n][2]]
+            term_nid = resolve_unique_terminal(mapping, uid, terms, in_active, active_depth)
+            if term_nid is None:
+                continue
+            chain: list[tuple[float, str]] = []
+            cur, seen = term_nid, set()
+            while isinstance(cur, str) and cur != uid and cur not in seen:
+                seen.add(cur)
+                if cur in visible:
+                    chain.append((visible[cur][0], visible[cur][1]))
+                cnode = mapping.get(cur)
+                cur = cnode.get("parent") if isinstance(cnode, dict) else None
+            if cur == uid:
+                chain.reverse()
+                completed.extend(chain)
         completed.sort(key=lambda item: item[0])
         return completed, bool(complete)
 
