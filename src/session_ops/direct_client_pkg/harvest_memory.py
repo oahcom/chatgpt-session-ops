@@ -797,8 +797,9 @@ class HarvestMemoryMixin:
             )
         except SessionOpsError as exc:
             logger.warning(
-                "chatgpt_job_failed job_id=%s op=session.create code=%s retryable=%s",
+                "chatgpt_job_failed job_id=%s op=session.create account=%s code=%s retryable=%s",
                 job_id,
+                account or "-",
                 exc.code,
                 exc.retryable,
             )

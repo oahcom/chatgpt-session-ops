@@ -25,7 +25,7 @@ from src.session_ops.authority import (
     UnconfirmedSession,
     validate_conversation_id,
 )
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -258,6 +258,41 @@ class _EventsDeliveryWakeupMixin:
             uuid.NAMESPACE_URL,
             "session-wakeup:%s:%s" % (event_id, subscription_id),
         ))
+        payload = self._build_session_wakeup_payload(
+            row, event_data, event_id=event_id, work_item_id=work_item_id,
+            chain_depth=chain_depth, wakeup_id=wakeup_id, wakeup=wakeup,
+        )
+        try:
+            payload = wakeup.validate_wakeup_state(payload)
+        except (ValueError, TypeError):
+            self._finish_session_delivery(row, status="dead", last_status=422, error_code="INVALID_WAKEUP_SCHEMA")
+            return False
+        now = int(self.clock())
+        hop_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "so-wakeup-hop:" + wakeup_id))
+        if not self._claim_session_wakeup_hop(
+            row, payload, event_id=event_id, subscription_id=subscription_id,
+            work_item_id=work_item_id, wakeup_id=wakeup_id, hop_id=hop_id, now=now, wakeup=wakeup,
+        ):
+            return False
+        try:
+            receipt = wakeup.send_session_wakeup(
+                payload, work_item_id=work_item_id, account=row["target_account"],
+                target_role=row["target_role"],
+                artifact_dir=Path(self.database).parent / "session-wakeup" / wakeup_id,
+                research_gate=self._load_research_gate(work_item_id),
+            )
+        except wakeup.TransportFailure as exc:
+            return self._handle_wakeup_transport_failure(
+                row, exc, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id, wakeup=wakeup,
+            )
+        return self._record_wakeup_delivery_success(
+            row, receipt, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id, now=now, wakeup=wakeup,
+        )
+
+    def _build_session_wakeup_payload(
+        self, row: Mapping[str, Any], event_data: Mapping[str, Any], *,
+        event_id: str, work_item_id: str, chain_depth: int, wakeup_id: str, wakeup: Any,
+    ) -> dict[str, Any]:
         created_at = datetime.fromtimestamp(
             row["created_at"], timezone.utc
         ).isoformat().replace("+00:00", "Z")
@@ -291,7 +326,7 @@ class _EventsDeliveryWakeupMixin:
         github_context = nested_event_object("github")
         memory_context = nested_event_object("memory")
         routing_context = nested_event_object("routing")
-        payload = {
+        return {
             "schema_version": wakeup.SCHEMA_VERSION,
             "wakeup_id": wakeup_id,
             "event_id": event_id,
@@ -310,16 +345,69 @@ class _EventsDeliveryWakeupMixin:
             },
             "decision": nested_event_object("decision"),
         }
-        try:
-            payload = wakeup.validate_wakeup_state(payload)
-        except (ValueError, TypeError):
-            self._finish_session_delivery(
-                row, status="dead", last_status=422, error_code="INVALID_WAKEUP_SCHEMA"
-            )
-            return False
 
-        now = int(self.clock())
-        hop_id = str(uuid.uuid5(uuid.NAMESPACE_URL, "so-wakeup-hop:" + wakeup_id))
+    def _is_prior_hop_reconciled(self, db: sqlite3.Connection, prior: Mapping[str, Any], now: int) -> bool:
+        required_truthy = ("terminal_reason", "terminal_evidence_json", "objective_digest")
+        required_non_null = ("terminal_disposition", "receipt_json", "receipt_expires_at", "expected_work_item_version")
+        exact_values = (
+            ("session_create_state", "RECONCILED"), ("session_send_state", "RECONCILED"),
+            ("so_lease_state", "NO_STALE_WRITER"), ("scheduler_lease_state", "NO_STALE_WRITER"),
+            ("work_item_version_verified", 1), ("work_item_eligible", 1),
+            ("fresh_authority_available", 1), ("eligibility_hold", 0),
+            ("reconciliation_state", "RECONCILED"),
+        )
+        if any(prior[k] is None for k in required_non_null) or any(not prior[k] for k in required_truthy):
+            return False
+        if any(prior[k] != expected for k, expected in exact_values):
+            return False
+        if not (prior["receipt_expires_at"] > prior["created_at"] and prior["receipt_expires_at"] > now):
+            return False
+        if (
+            prior["execution_state"] not in ("COMPLETED", "SAFE_TERMINATED", "NOT_STARTED")
+            or prior["publication_state"] not in ("RECONCILED", "NOT_APPLICABLE")
+            or prior["ci_state"] not in ("RECONCILED", "NOT_APPLICABLE")
+            or prior["github_reconciliation_state"] not in ("RECONCILED", "NOT_APPLICABLE")
+        ):
+            return False
+        if prior["candidate_sha"] is not None and not all(prior[k] for k in (
+            "candidate_tree_sha", "changed_path_digest", "evidence_bundle_id",
+            "evidence_bundle_digest", "verification_receipt_id", "verification_receipt_digest",
+        )):
+            return False
+        return self._prior_hop_research_gate_valid(prior, now, conn=db)
+
+    def _is_wakeup_quota_blocked(self, db: sqlite3.Connection, work_item_id: str, hop_id: str) -> bool:
+        total_hops = db.execute("SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=?", (work_item_id,)).fetchone()[0]
+        if total_hops > self.max_hops_per_work_item:
+            return True
+        nonprogress = {"FAILED_EXECUTION", "EVIDENCE_REJECTED", "MANUAL_REVIEW_REQUIRED", "PUBLICATION_RECONCILIATION_BLOCKED"}
+        recent = db.execute(
+            "SELECT terminal_disposition FROM so_wakeup_hops WHERE work_item_id=? AND terminal_disposition IS NOT NULL ORDER BY created_at DESC, hop_id DESC LIMIT ?",
+            (work_item_id, self.max_consecutive_non_progress_hops),
+        ).fetchall()
+        if len(recent) == self.max_consecutive_non_progress_hops and all(item["terminal_disposition"] in nonprogress for item in recent):
+            return True
+        other_inflight = db.execute(
+            """SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=? AND hop_id<>?
+               AND dispatch_state IN ('ACCEPTED','DISPATCHING','SENT','SENT_WITH_LINK_ERROR','OUTCOME_UNKNOWN','FAILED_FINAL')
+               AND terminal_disposition IS NULL""",
+            (work_item_id, hop_id),
+        ).fetchone()[0]
+        return other_inflight >= self.max_inflight_hops_per_work_item
+
+    @staticmethod
+    def _defer_wakeup_hop(
+        db: sqlite3.Connection, row: Mapping[str, Any], *, created_new_hop: bool, hop_id: str, event_id: str, subscription_id: str, now: int,
+    ) -> None:
+        if created_new_hop:
+            db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
+        db.execute("UPDATE event_deliveries SET status='pending', attempts=MAX(0,attempts-1), last_status=461, next_attempt_at=?, lease_until=NULL, lease_token=NULL WHERE event_id=? AND subscription_id=? AND generation=? AND lease_token=?", (now + 3600, event_id, subscription_id, row["generation"], row["lease_token"]))
+        db.commit()
+
+    def _claim_session_wakeup_hop(
+        self, row: Mapping[str, Any], payload: Mapping[str, Any], *,
+        event_id: str, subscription_id: str, work_item_id: str, wakeup_id: str, hop_id: str, now: int, wakeup: Any,
+    ) -> bool:
         delivery_id = event_id + ":" + subscription_id
         execution = payload.get("execution") or {}
         source_job_id = execution.get("job_id") if isinstance(execution, Mapping) else None
@@ -364,44 +452,9 @@ class _EventsDeliveryWakeupMixin:
                 "SELECT * FROM so_wakeup_hops WHERE work_item_id=? AND hop_id<>? ORDER BY created_at DESC, hop_id DESC LIMIT 1",
                 (work_item_id, hop_id),
             ).fetchone()
-            if prior is not None:
-                prior_reconciled = (
-                    prior["terminal_disposition"] is not None
-                    and prior["terminal_reason"]
-                    and prior["terminal_evidence_json"]
-                    and prior["session_create_state"] == "RECONCILED"
-                    and prior["session_send_state"] == "RECONCILED"
-                    and prior["receipt_json"] is not None
-                    and prior["receipt_expires_at"] is not None
-                    and prior["receipt_expires_at"] > prior["created_at"]
-                    and prior["receipt_expires_at"] > now
-                    and prior["execution_state"] in ("COMPLETED", "SAFE_TERMINATED", "NOT_STARTED")
-                    and prior["so_lease_state"] == "NO_STALE_WRITER"
-                    and prior["scheduler_lease_state"] == "NO_STALE_WRITER"
-                    and prior["publication_state"] in ("RECONCILED", "BLOCKED", "NOT_APPLICABLE")
-                    and prior["ci_state"] in ("RECONCILED", "NOT_APPLICABLE")
-                    and prior["github_reconciliation_state"] in ("RECONCILED", "NOT_APPLICABLE")
-                    and prior["work_item_version_verified"] == 1
-                    and prior["work_item_eligible"] == 1
-                    and prior["expected_work_item_version"] is not None
-                    and prior["objective_digest"]
-                    and prior["fresh_authority_available"] == 1
-                    and prior["eligibility_hold"] == 0
-                    and prior["publication_state"] != "BLOCKED"
-                    and prior["reconciliation_state"] == "RECONCILED"
-                    and (prior["candidate_sha"] is None or all(prior[k] for k in (
-                        "candidate_tree_sha", "changed_path_digest", "evidence_bundle_id",
-                        "evidence_bundle_digest", "verification_receipt_id", "verification_receipt_digest",
-                    )))
-                )
-                if prior_reconciled:
-                    prior_reconciled = self._prior_hop_research_gate_valid(prior, now, conn=db)
-                if not prior_reconciled:
-                    if created_new_hop:
-                        db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
-                    db.execute("UPDATE event_deliveries SET status='pending', attempts=MAX(0,attempts-1), last_status=461, next_attempt_at=?, lease_until=NULL, lease_token=NULL WHERE event_id=? AND subscription_id=? AND generation=? AND lease_token=?", (now + 3600, event_id, subscription_id, row["generation"], row["lease_token"]))
-                    db.commit()
-                    return False
+            if prior is not None and not self._is_prior_hop_reconciled(db, prior, now):
+                self._defer_wakeup_hop(db, row, created_new_hop=created_new_hop, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id, now=now)
+                return False
             if hop["dispatch_state"] in ("OUTCOME_UNKNOWN", "SENT", "SENT_WITH_LINK_ERROR", "FAILED_FINAL"):
                 return False
             if hop["dispatch_state"] == "DISPATCHING":
@@ -411,34 +464,8 @@ class _EventsDeliveryWakeupMixin:
             if int(hop["attempt_count"]) >= wakeup.MAX_ATTEMPTS:
                 db.execute("UPDATE so_wakeup_hops SET dispatch_state='FAILED_FINAL', updated_at=? WHERE hop_id=?", (now, hop_id))
                 return False
-            total_hops = db.execute("SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=?", (work_item_id,)).fetchone()[0]
-            if total_hops > self.max_hops_per_work_item:
-                quota_blocked = True
-            else:
-                quota_blocked = False
-            nonprogress = {"FAILED_EXECUTION", "EVIDENCE_REJECTED", "MANUAL_REVIEW_REQUIRED", "PUBLICATION_RECONCILIATION_BLOCKED"}
-            recent = db.execute(
-                "SELECT terminal_disposition FROM so_wakeup_hops WHERE work_item_id=? AND terminal_disposition IS NOT NULL ORDER BY created_at DESC, hop_id DESC LIMIT ?",
-                (work_item_id, self.max_consecutive_non_progress_hops),
-            ).fetchall()
-            if len(recent) == self.max_consecutive_non_progress_hops and all(item["terminal_disposition"] in nonprogress for item in recent):
-                quota_blocked = True
-            other_inflight = db.execute(
-                """SELECT count(*) FROM so_wakeup_hops WHERE work_item_id=? AND hop_id<>?
-                   AND dispatch_state IN ('ACCEPTED','DISPATCHING','SENT','SENT_WITH_LINK_ERROR','OUTCOME_UNKNOWN','FAILED_FINAL')
-                   AND terminal_disposition IS NULL""",
-                (work_item_id, hop_id),
-            ).fetchone()[0]
-            if other_inflight >= self.max_inflight_hops_per_work_item:
-                quota_blocked = True
-            if quota_blocked:
-                if created_new_hop:
-                    db.execute("DELETE FROM so_wakeup_hops WHERE hop_id=?", (hop_id,))
-                db.execute("UPDATE event_deliveries SET status='pending', attempts=MAX(0,attempts-1), last_status=461, next_attempt_at=?, lease_until=NULL, lease_token=NULL WHERE event_id=? AND subscription_id=? AND generation=? AND lease_token=?", (now + 3600, event_id, subscription_id, row["generation"], row["lease_token"]))
-                db.commit()
-                return False
-            if hop["dispatch_state"] == "CONFIRMED_NOT_SENT" and int(hop["attempt_count"]) >= wakeup.MAX_ATTEMPTS:
-                db.execute("UPDATE so_wakeup_hops SET dispatch_state='FAILED_FINAL', updated_at=? WHERE hop_id=?", (now, hop_id))
+            if self._is_wakeup_quota_blocked(db, work_item_id, hop_id):
+                self._defer_wakeup_hop(db, row, created_new_hop=created_new_hop, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id, now=now)
                 return False
             db.execute(
                 "UPDATE so_wakeup_hops SET dispatch_state='DISPATCHING', attempt_count=attempt_count+1, updated_at=? WHERE hop_id=?",
@@ -450,116 +477,104 @@ class _EventsDeliveryWakeupMixin:
                 (now, event_id, subscription_id),
             )
             db.commit()
+        return True
 
-        try:
-            research_gate = self._load_research_gate(work_item_id)
-            receipt = wakeup.send_session_wakeup(
-                payload,
-                work_item_id=work_item_id,
-                account=row["target_account"],
-                target_role=row["target_role"],
-                artifact_dir=Path(self.database).parent / "session-wakeup" / wakeup_id,
-                research_gate=research_gate,
+    @staticmethod
+    def _classify_wakeup_transport_failure(exc: Any, wakeup: Any) -> tuple[str, int]:
+        code = exc.code
+        if code in (wakeup.FAIL_AUTH_INVALID, wakeup.FAIL_ARCHIVE_MISSING):
+            return ("dead" if not exc.retryable else "pending"), 401
+        if code == wakeup.FAIL_CONTENT_TOO_LARGE:
+            return "dead", 413
+        if (code == wakeup.FAIL_NOT_SENT and exc.retryable) or (
+            exc.delivery_status == "CONFIRMED_NOT_SENT" and exc.retryable
+        ):
+            # A retry is permitted only after positive non-delivery evidence.
+            return "pending", 599
+        if code in (
+            wakeup.FAIL_TIMEOUT, wakeup.FAIL_IN_FLIGHT,
+            wakeup.FAIL_TRUNCATED, wakeup.FAIL_OUTCOME_UNKNOWN,
+        ):
+            return "uncertain", 599
+        if code == wakeup.FAIL_SENT_LINK_ERROR:
+            # The remote message exists; missing local correlation/reply
+            # evidence must never create another session.
+            return "dead", 502
+        if not exc.retryable:
+            return "dead", 422
+        # Unknown failure classes are ambiguous by default. Do not
+        # convert them into permission for a second --new POST.
+        return "uncertain", 599
+
+    def _record_wakeup_rate_limit_failure(
+        self, row: Mapping[str, Any], *, code: str, failure_time: int, hop_id: str, event_id: str, subscription_id: str,
+    ) -> None:
+        # Explicit rate-limit rejection proves no POST acceptance.
+        exhausted = int(row["attempts"]) >= MAX_DELIVERY_ATTEMPTS
+        with self._db() as db:
+            db.execute(
+                "UPDATE so_wakeup_hops SET dispatch_state=?, updated_at=? WHERE hop_id=?",
+                ("FAILED_FINAL" if exhausted else "CONFIRMED_NOT_SENT", failure_time, hop_id),
             )
-        except wakeup.TransportFailure as exc:
-            code = exc.code
-            failure_time = int(self.clock())
-            if code == wakeup.FAIL_RATE_LIMIT:
-                # Explicit rate-limit rejection proves no POST acceptance.
-                rate_limit_exhausted = int(row["attempts"]) >= MAX_DELIVERY_ATTEMPTS
-                with self._db() as db:
-                    db.execute(
-                        "UPDATE so_wakeup_hops SET dispatch_state=?, updated_at=? WHERE hop_id=?",
-                        ("FAILED_FINAL" if rate_limit_exhausted else "CONFIRMED_NOT_SENT", failure_time, hop_id),
-                    )
-                    db.execute(
-                        """UPDATE session_wakeup_inflight
-                           SET state='prepared', last_error=?, updated_at=?
-                           WHERE event_id=? AND subscription_id=?""",
-                        (code, failure_time, event_id, subscription_id),
-                    )
-                    db.execute(
-                        """UPDATE event_deliveries
-                           SET status=?, last_status=429, next_attempt_at=?,
-                               lease_until=NULL, lease_token=NULL
-                           WHERE event_id=? AND subscription_id=? AND generation=?
-                             AND status='sending' AND lease_token=?""",
-                        ("failed" if rate_limit_exhausted else "pending",
-                         0 if rate_limit_exhausted else failure_time + 3600,
-                         event_id, subscription_id, row["generation"], row["lease_token"]),
-                    )
-                return False
-
-            if code in (wakeup.FAIL_AUTH_INVALID, wakeup.FAIL_ARCHIVE_MISSING):
-                state = "dead" if not exc.retryable else "pending"
-                status_code = 401
-            elif code == wakeup.FAIL_CONTENT_TOO_LARGE:
-                state, status_code = "dead", 413
-            elif (code == wakeup.FAIL_NOT_SENT and exc.retryable) or (
-                exc.delivery_status == "CONFIRMED_NOT_SENT" and exc.retryable
-            ):
-                # A retry is permitted only after positive non-delivery evidence.
-                state, status_code = "pending", 599
-            elif code in (
-                wakeup.FAIL_TIMEOUT, wakeup.FAIL_IN_FLIGHT,
-                wakeup.FAIL_TRUNCATED, wakeup.FAIL_OUTCOME_UNKNOWN,
-            ):
-                state, status_code = "uncertain", 599
-            elif code == wakeup.FAIL_SENT_LINK_ERROR:
-                # The remote message exists; missing local correlation/reply
-                # evidence must never create another session.
-                state, status_code = "dead", 502
-            elif not exc.retryable:
-                state, status_code = "dead", 422
-            else:
-                # Unknown failure classes are ambiguous by default. Do not
-                # convert them into permission for a second --new POST.
-                state, status_code = "uncertain", 599
-
-            attempts = int(row["attempts"])
-            exhausted = attempts >= MAX_DELIVERY_ATTEMPTS
-            hop_state = (
-                "OUTCOME_UNKNOWN" if state == "uncertain" else
-                "SENT_WITH_LINK_ERROR" if exc.delivery_status == "SENT_WITH_LINK_ERROR" or code == wakeup.FAIL_SENT_LINK_ERROR else
-                "FAILED_FINAL" if exhausted and state == "pending" else
-                "CONFIRMED_NOT_SENT" if state == "pending" else "FAILED_FINAL"
+            db.execute(
+                "UPDATE session_wakeup_inflight SET state='prepared', last_error=?, updated_at=? WHERE event_id=? AND subscription_id=?",
+                (code, failure_time, event_id, subscription_id),
             )
-            with self._db() as db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute(
-                    "UPDATE so_wakeup_hops SET dispatch_state=?, session_id=COALESCE(?, session_id), updated_at=? WHERE hop_id=?",
-                    (hop_state, getattr(exc, "session_id", None), failure_time, hop_id),
-                )
-                db.execute(
-                    """UPDATE session_wakeup_inflight SET state=?, last_error=?, updated_at=?
-                       WHERE event_id=? AND subscription_id=?""",
-                    (state if state in ("dead", "uncertain") else "prepared",
-                     code, failure_time, event_id, subscription_id),
-                )
-                delivery_state = (
-                    "dead" if state == "dead" else
-                    "failed" if state == "uncertain" else
-                    "failed" if exhausted and state == "pending" else
-                    "pending"
-                )
-                db.execute(
-                    """UPDATE event_deliveries
-                       SET status=?, last_status=?, next_attempt_at=?,
-                           lease_until=?, lease_token=?
-                       WHERE event_id=? AND subscription_id=? AND generation=?
-                         AND status='sending' AND lease_token=?""",
-                    (
-                        delivery_state, status_code,
-                        failure_time + wakeup.RETRY_BACKOFF_SECONDS[
-                            min(max(attempts - 1, 0), len(wakeup.RETRY_BACKOFF_SECONDS) - 1)
-                        ] if delivery_state == "pending" else 0,
-                        row["lease_until"] if delivery_state == "sending" else None,
-                        row["lease_token"] if delivery_state == "sending" else None,
-                        event_id, subscription_id, row["generation"], row["lease_token"],
-                    ),
-                )
+            db.execute(
+                "UPDATE event_deliveries SET status=?, last_status=429, next_attempt_at=?, lease_until=NULL, lease_token=NULL "
+                "WHERE event_id=? AND subscription_id=? AND generation=? AND status='sending' AND lease_token=?",
+                ("failed" if exhausted else "pending", 0 if exhausted else failure_time + 3600,
+                 event_id, subscription_id, row["generation"], row["lease_token"]),
+            )
+
+    def _handle_wakeup_transport_failure(
+        self, row: Mapping[str, Any], exc: Any, *, hop_id: str, event_id: str, subscription_id: str, wakeup: Any,
+    ) -> bool:
+        code = exc.code
+        failure_time = int(self.clock())
+        if code == wakeup.FAIL_RATE_LIMIT:
+            self._record_wakeup_rate_limit_failure(row, code=code, failure_time=failure_time, hop_id=hop_id, event_id=event_id, subscription_id=subscription_id)
             return False
+        state, status_code = self._classify_wakeup_transport_failure(exc, wakeup)
+        attempts = int(row["attempts"])
+        exhausted = attempts >= MAX_DELIVERY_ATTEMPTS
+        hop_state = (
+            "OUTCOME_UNKNOWN" if state == "uncertain" else
+            "SENT_WITH_LINK_ERROR" if exc.delivery_status == "SENT_WITH_LINK_ERROR" or code == wakeup.FAIL_SENT_LINK_ERROR else
+            "FAILED_FINAL" if exhausted and state == "pending" else
+            "CONFIRMED_NOT_SENT" if state == "pending" else "FAILED_FINAL"
+        )
+        delivery_state = (
+            "dead" if state == "dead" else
+            "failed" if state == "uncertain" or (exhausted and state == "pending") else
+            "pending"
+        )
+        backoff = wakeup.RETRY_BACKOFF_SECONDS[min(max(attempts - 1, 0), len(wakeup.RETRY_BACKOFF_SECONDS) - 1)]
+        with self._db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "UPDATE so_wakeup_hops SET dispatch_state=?, session_id=COALESCE(?, session_id), updated_at=? WHERE hop_id=?",
+                (hop_state, getattr(exc, "session_id", None), failure_time, hop_id),
+            )
+            db.execute(
+                "UPDATE session_wakeup_inflight SET state=?, last_error=?, updated_at=? WHERE event_id=? AND subscription_id=?",
+                (state if state in ("dead", "uncertain") else "prepared", code, failure_time, event_id, subscription_id),
+            )
+            db.execute(
+                "UPDATE event_deliveries SET status=?, last_status=?, next_attempt_at=?, lease_until=?, lease_token=? "
+                "WHERE event_id=? AND subscription_id=? AND generation=? AND status='sending' AND lease_token=?",
+                (
+                    delivery_state, status_code, failure_time + backoff if delivery_state == "pending" else 0,
+                    row["lease_until"] if delivery_state == "sending" else None,
+                    row["lease_token"] if delivery_state == "sending" else None,
+                    event_id, subscription_id, row["generation"], row["lease_token"],
+                ),
+            )
+        return False
 
+    def _record_wakeup_delivery_success(
+        self, row: Mapping[str, Any], receipt: Any, *, hop_id: str, event_id: str, subscription_id: str, now: int, wakeup: Any,
+    ) -> bool:
         accepted_at = int(self.clock())
         receipt_json = _canonical_json(dict(receipt))
         receipt_expires_at = accepted_at + wakeup.DEFAULT_WAKEUP_RECEIPT_TTL_SECONDS
@@ -612,100 +627,130 @@ class _EventsDeliveryWakeupMixin:
                 (error_code, int(self.clock()), row["event_id"], row["subscription_id"]),
             )
 
+    @staticmethod
+    def _is_sqlite_busy_error(exc: BaseException) -> bool:
+        if not isinstance(exc, sqlite3.OperationalError):
+            return False
+        msg = str(exc).lower()
+        return "locked" in msg or "busy" in msg
+
+    def _run_with_sqlite_busy_retry(
+        self,
+        operation: Callable[[], Any],
+        *,
+        max_attempts: int = 3,
+        base_backoff_seconds: float = 0.05,
+    ) -> Any:
+        for attempt in range(1, max_attempts + 1):
+            try:
+                return operation()
+            except sqlite3.OperationalError as exc:
+                if not self._is_sqlite_busy_error(exc) or attempt >= max_attempts:
+                    raise
+                time.sleep(base_backoff_seconds * attempt)
+        raise RuntimeError("unreachable")
+
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
             raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
         now = int(self.clock())
-        claimed: list[dict[str, Any]] = []
-        with self._db() as db:
-            db.execute("BEGIN IMMEDIATE")
-            # Expired webhook leases may be retried. Session deliveries are
-            # recovered only while their durable intent is still "prepared".
-            # A possibly submitted session send is deliberately never replayed.
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
-                       last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='sending' AND lease_until<=?
-                     AND NOT EXISTS (
-                         SELECT 1 FROM session_wakeup_inflight i
-                         WHERE i.event_id=event_deliveries.event_id
-                           AND i.subscription_id=event_deliveries.subscription_id
-                           AND i.state IN ('sending','accepted','uncertain')
-                     )""",
-                (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
-            )
-            db.execute(
-                """UPDATE event_deliveries
-                   SET status='failed', last_status=599,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='pending' AND attempts>=?""",
-                (MAX_DELIVERY_ATTEMPTS,),
-            )
-            db.execute(
-                """UPDATE event_deliveries SET status='failed', last_status=410,
-                       next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                   WHERE status='pending' AND EXISTS (
-                       SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id
-                         AND (s.active=0 OR s.generation!=event_deliveries.generation
-                              OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
-                (now,),
-            )
-            rows = db.execute(
-                """WITH candidates AS (
-                     SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
-                            s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
-                            s.target_kind, s.target_account, s.target_role,
-                            e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
-                            e.rowid AS outbox_rowid,
-                            ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
-                            (SELECT COUNT(*) FROM event_deliveries inflight
-                             WHERE inflight.subscription_id=d.subscription_id
-                               AND inflight.status='sending') AS in_flight
-                     FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
-                     JOIN event_outbox e ON e.event_id=d.event_id
-                     WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
-                       AND d.generation=s.generation AND d.attempts<?
-                       AND (s.expires_at IS NULL OR s.expires_at>?)
-                       AND NOT EXISTS (
-                           SELECT 1 FROM session_wakeup_inflight i
-                           WHERE i.event_id=d.event_id
-                             AND i.subscription_id=d.subscription_id
-                             AND i.state IN ('sending','accepted','uncertain')
-                       )
-                       AND NOT EXISTS (
-                           SELECT 1 FROM event_deliveries earlier
-                           JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
-                           WHERE earlier.subscription_id=d.subscription_id
-                             AND earlier.status IN ('pending','sending')
-                             AND earlier_event.rowid<e.rowid
-                             AND COALESCE(json_extract(earlier_event.data_json,'$.job_id'),
-                                          json_extract(earlier_event.data_json,'$.work_item_id'),
-                                          earlier.event_id)
-                                 = COALESCE(json_extract(e.data_json,'$.job_id'),
-                                            json_extract(e.data_json,'$.work_item_id'),d.event_id)
-                       )
-                   )
-                   SELECT * FROM candidates WHERE subscriber_rank <= 2-in_flight
-                   ORDER BY outbox_rowid, subscription_id LIMIT ?""",
-                (now, MAX_DELIVERY_ATTEMPTS, now, limit),
-            ).fetchall()
-            for row in rows:
-                token = uuid.uuid4().hex
-                attempts = int(row["attempts"]) + 1
-                cur = db.execute(
-                    """UPDATE event_deliveries SET status='sending', attempts=?, lease_until=?, lease_token=?
-                       WHERE event_id=? AND subscription_id=? AND generation=? AND status='pending'""",
-                    (attempts, now + DELIVERY_LEASE_SECONDS, token, row["event_id"], row["subscription_id"], row["generation"]),
+        claim_lock = getattr(self, "_claim_lock", None) or nullcontext()
+
+        def _claim_batch() -> list[dict[str, Any]]:
+            batch: list[dict[str, Any]] = []
+            with self._db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                # Expired webhook leases may be retried. Session deliveries are
+                # recovered only while their durable intent is still "prepared".
+                # A possibly submitted session send is deliberately never replayed.
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
+                           last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='sending' AND lease_until<=?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM session_wakeup_inflight i
+                             WHERE i.event_id=event_deliveries.event_id
+                               AND i.subscription_id=event_deliveries.subscription_id
+                               AND i.state IN ('sending','accepted','uncertain')
+                         )""",
+                    (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
                 )
-                if cur.rowcount == 1:
-                    item = dict(row)
-                    item["attempts"] = attempts
-                    item["lease_token"] = token
-                    claimed.append(item)
+                db.execute(
+                    """UPDATE event_deliveries
+                       SET status='failed', last_status=599,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='pending' AND attempts>=?""",
+                    (MAX_DELIVERY_ATTEMPTS,),
+                )
+                db.execute(
+                    """UPDATE event_deliveries SET status='failed', last_status=410,
+                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
+                       WHERE status='pending' AND EXISTS (
+                           SELECT 1 FROM event_subscriptions s WHERE s.id=event_deliveries.subscription_id
+                             AND (s.active=0 OR s.generation!=event_deliveries.generation
+                                  OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
+                    (now,),
+                )
+                rows = db.execute(
+                    """WITH candidates AS (
+                         SELECT d.event_id, d.subscription_id, d.attempts, d.generation,
+                                s.callback_url, s.secret_enc, s.secret_prev_enc, s.secret_prev_until,
+                                s.target_kind, s.target_account, s.target_role,
+                                e.name, e.data_json, e.created_at, e.tenant_id, e.principal_id,
+                                e.rowid AS outbox_rowid,
+                                ROW_NUMBER() OVER (PARTITION BY d.subscription_id ORDER BY e.rowid) AS subscriber_rank,
+                                (SELECT COUNT(*) FROM event_deliveries inflight
+                                 WHERE inflight.subscription_id=d.subscription_id
+                                   AND inflight.status='sending') AS in_flight
+                         FROM event_deliveries d JOIN event_subscriptions s ON s.id=d.subscription_id
+                         JOIN event_outbox e ON e.event_id=d.event_id
+                         WHERE d.status='pending' AND d.next_attempt_at<=? AND s.active=1
+                           AND d.generation=s.generation AND d.attempts<?
+                           AND (s.expires_at IS NULL OR s.expires_at>?)
+                           AND NOT EXISTS (
+                               SELECT 1 FROM session_wakeup_inflight i
+                               WHERE i.event_id=d.event_id
+                                 AND i.subscription_id=d.subscription_id
+                                 AND i.state IN ('sending','accepted','uncertain')
+                           )
+                           AND NOT EXISTS (
+                               SELECT 1 FROM event_deliveries earlier
+                               JOIN event_outbox earlier_event ON earlier_event.event_id=earlier.event_id
+                               WHERE earlier.subscription_id=d.subscription_id
+                                 AND earlier.status IN ('pending','sending')
+                                 AND earlier_event.rowid<e.rowid
+                                 AND COALESCE(json_extract(earlier_event.data_json,'$.job_id'),
+                                              json_extract(earlier_event.data_json,'$.work_item_id'),
+                                              earlier.event_id)
+                                     = COALESCE(json_extract(e.data_json,'$.job_id'),
+                                                json_extract(e.data_json,'$.work_item_id'),d.event_id)
+                           )
+                       )
+                       SELECT * FROM candidates WHERE subscriber_rank <= 2-in_flight
+                       ORDER BY outbox_rowid, subscription_id LIMIT ?""",
+                    (now, MAX_DELIVERY_ATTEMPTS, now, limit),
+                ).fetchall()
+                for row in rows:
+                    token = uuid.uuid4().hex
+                    attempts = int(row["attempts"]) + 1
+                    cur = db.execute(
+                        """UPDATE event_deliveries SET status='sending', attempts=?, lease_until=?, lease_token=?
+                           WHERE event_id=? AND subscription_id=? AND generation=? AND status='pending'""",
+                        (attempts, now + DELIVERY_LEASE_SECONDS, token, row["event_id"], row["subscription_id"], row["generation"]),
+                    )
+                    if cur.rowcount == 1:
+                        item = dict(row)
+                        item["attempts"] = attempts
+                        item["lease_token"] = token
+                        batch.append(item)
+            return batch
+
+        with claim_lock:
+            claimed = self._run_with_sqlite_busy_retry(_claim_batch)
 
         delivered = 0
         for row in claimed:
@@ -797,27 +842,30 @@ class _EventsDeliveryWakeupMixin:
             )
             failure_time = int(self.clock())
             next_attempt = failure_time + min(3600, 2 ** attempts) if state == "pending" else 0
-            with self._db() as db:
-                updated = db.execute(
-                    """UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?,
-                              lease_until=NULL, lease_token=NULL
-                       WHERE event_id=? AND subscription_id=? AND generation=?
-                         AND status='sending' AND lease_token=?""",
-                    (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
-                )
-                if status == 410 and updated.rowcount == 1:
-                    invalidated = db.execute(
-                        """UPDATE event_subscriptions SET active=0, generation=generation+1
-                           WHERE id=? AND active=1 AND generation=?""",
-                        (row["subscription_id"], row["generation"]),
+            def _finalize_delivery() -> None:
+                with self._db() as db:
+                    updated = db.execute(
+                        """UPDATE event_deliveries SET status=?, next_attempt_at=?, last_status=?,
+                                  lease_until=NULL, lease_token=NULL
+                           WHERE event_id=? AND subscription_id=? AND generation=?
+                             AND status='sending' AND lease_token=?""",
+                        (state, next_attempt, status, row["event_id"], row["subscription_id"], row["generation"], row["lease_token"]),
                     )
-                    if invalidated.rowcount == 1:
-                        db.execute(
-                            """UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410,
-                                      lease_until=NULL, lease_token=NULL
-                               WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')""",
+                    if status == 410 and updated.rowcount == 1:
+                        invalidated = db.execute(
+                            """UPDATE event_subscriptions SET active=0, generation=generation+1
+                               WHERE id=? AND active=1 AND generation=?""",
                             (row["subscription_id"], row["generation"]),
                         )
+                        if invalidated.rowcount == 1:
+                            db.execute(
+                                """UPDATE event_deliveries SET status='failed', next_attempt_at=0, last_status=410,
+                                          lease_until=NULL, lease_token=NULL
+                                   WHERE subscription_id=? AND generation=? AND status IN ('pending','sending')""",
+                                (row["subscription_id"], row["generation"]),
+                            )
+
+            self._run_with_sqlite_busy_retry(_finalize_delivery)
             if state == "delivered":
                 delivered += 1
         return delivered
