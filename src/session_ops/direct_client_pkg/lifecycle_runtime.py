@@ -449,9 +449,9 @@ class LifecycleRuntimeMixin:
                     self._shutdown_timed_out = True
                     logger.warning("chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d", bounded_timeout, alive_harvest_workers)
         finally:
-            if clear_heartbeat and getattr(self, "execution_mode", "all") != "gateway":
-                self._clear_worker_heartbeat()
             preserve_resources = bool(getattr(self, "_shutdown_timed_out", False) or self._has_live_runtime_threads())
+            if clear_heartbeat and not preserve_resources and getattr(self, "execution_mode", "all") != "gateway":
+                self._clear_worker_heartbeat()
             finalizer = getattr(self, "_wal_anchor_finalizer", None)
             self._wal_anchor_finalizer = None
             if finalizer is not None and finalizer.alive:
