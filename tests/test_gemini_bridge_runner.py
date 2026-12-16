@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,11 +20,11 @@ from src.session_ops.direct_client_pkg.gemini_bridge_runner import (
 )
 
 
-def node(url, priority):
+def node(url, priority, max_concurrency=2):
     parsed = urlsplit(url)
     return GeminiNodeConfig(
         url=url, host=parsed.hostname, port=parsed.port,
-        priority=priority, max_concurrency=2,
+        priority=priority, max_concurrency=max_concurrency,
     )
 
 
@@ -42,10 +43,11 @@ def config(nodes, **overrides):
 
 
 class Server:
-    def __init__(self, behavior=None, token=None):
+    def __init__(self, behavior=None, health_mem=2048):
         self.posts = 0
         self.before = None
         self.authorization = []
+        self.health_mem = health_mem
         self.behavior = behavior or (lambda h, data: (200, {
             "ok": True, "reply": "hello", "conv": "chat-1",
             "url": "http://chat/1"}))
@@ -66,7 +68,7 @@ class Server:
             def do_GET(self):
                 self.send_json(200, {
                     "ok": True, "extensionConnected": True,
-                    "memAvailableMB": 2048,
+                    "memAvailableMB": outer.health_mem,
                 })
 
             def do_POST(self):
@@ -100,8 +102,8 @@ class Server:
 def servers():
     items = []
 
-    def create(behavior=None):
-        s = Server(behavior)
+    def create(behavior=None, health_mem=2048):
+        s = Server(behavior, health_mem)
         items.append(s)
         return s
 
@@ -185,26 +187,165 @@ def test_post_submit_errors_never_failover(servers, behavior):
 
 def test_bearer_token_sent_and_redacted(servers):
     token = "super-secret-xyz"
-    s = servers(lambda h, d: (500, {"error": token}))
+    s = servers()
     r = dispatch([node(s.url, 100)], bridge_token=token)
     try:
-        with pytest.raises(GeminiBridgeError) as exc:
-            r.send("hello")
+        result = r.send("hello")
+        assert result.reply == "hello"
         assert s.authorization == [f"Bearer {token}"]
+        with pytest.raises(GeminiBridgeError) as exc:
+            r.send("hello", on_before_send=lambda _: (
+                (_ for _ in ()).throw(RuntimeError(
+                    f"auth failed with {token}"))))
+        assert exc.value.pre_submit is True
         assert token not in str(exc.value)
+        assert token not in exc.value.message
+        assert s.posts == 1
+    finally:
+        r.close()
+
+
+def test_health_low_mem_fails_over(servers):
+    a = servers(health_mem=100)
+    b = servers(health_mem=2048)
+    r = dispatch([node(a.url, 100), node(b.url, 20)])
+    try:
+        result = r.send("hello")
+        assert result.node_url == b.url
+        assert a.posts == 0
+        assert b.posts == 1
+    finally:
+        r.close()
+
+
+def test_local_saturation_does_not_trip_cooldown(servers):
+    entered, release = threading.Event(), threading.Event()
+
+    def hold(h, data):
+        entered.set()
+        assert release.wait(3)
+        return 200, {"ok": True, "reply": "held"}
+
+    a = servers(hold)
+    b = servers()
+    r = dispatch(
+        [node(a.url, 100, 1), node(b.url, 20)],
+        cb_failure_threshold=1, queue_wait_timeout_sec=0.15,
+    )
+    results = []
+    t = threading.Thread(target=lambda: results.append(r.send("hold")))
+    try:
+        t.start()
+        assert entered.wait(2)
+        second = r.send("queued")
+        assert second.node_url == b.url
+        release.set()
+        t.join(2)
+        assert not t.is_alive()
+        third = r.send("third")
+        assert third.node_url == a.url
+        assert a.posts == 2
+        assert b.posts == 1
+    finally:
+        release.set()
+        t.join(2)
+        r.close()
+
+
+def test_cb_cooldown_skips_failed_node(servers):
+    a = servers(lambda h, d: (503, {"pre_submit": True}))
+    b = servers()
+    r = dispatch(
+        [node(a.url, 100), node(b.url, 20)],
+        cb_failure_threshold=1, cb_cooldown_sec=30.0,
+    )
+    try:
+        assert r.send("first").node_url == b.url
+        assert a.posts == 1
+        assert r.send("second").node_url == b.url
+        assert a.posts == 1
+        assert b.posts == 2
     finally:
         r.close()
 
 
 def test_real_subprocess_sigterm_clean_exit():
     code = """
+import json
 import signal
-from src.session_ops.direct_client_pkg.gemini_config import load_gemini_config_from_env
-from src.session_ops.direct_client_pkg.gemini_bridge_runner import GeminiChannelRouter
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from src.session_ops.direct_client_pkg.gemini_config import (
+    GeminiNodeConfig, GeminiRuntimeConfig,
+)
+from src.session_ops.direct_client_pkg.gemini_bridge_runner import (
+    GeminiChannelRouter, GeminiBridgeError,
+)
 
-router = GeminiChannelRouter(load_gemini_config_from_env({}))
+entered, release = threading.Event(), threading.Event()
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        body = json.dumps({"ok": True, "extensionConnected": True,
+                           "memAvailableMB": 2048}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_POST(self):
+        entered.set()
+        assert release.wait(5)
+        body = json.dumps({"ok": True, "reply": "hello"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+server.daemon_threads = True
+st = threading.Thread(target=server.serve_forever, daemon=True)
+st.start()
+url = "http://127.0.0.1:" + str(server.server_port)
+node = GeminiNodeConfig(url=url, host="127.0.0.1",
+                        port=server.server_port, priority=100,
+                        max_concurrency=1)
+cfg = GeminiRuntimeConfig(
+    enabled=True, nodes=(node,), max_workers=2, max_queue_size=8,
+    connect_timeout_sec=1.0, first_byte_timeout_sec=1.0,
+    total_timeout_sec=5.0, queue_wait_timeout_sec=30.0,
+    fallback_wait_sec=1.0, health_interval_sec=30.0,
+    health_timeout_sec=1.0, cb_failure_threshold=2,
+    cb_cooldown_sec=30.0, local_min_free_mb=512,
+    max_reply_bytes=1024, default_routing_policy="gemini_first",
+    forbidden_port=8791,
+)
+router = GeminiChannelRouter(cfg)
+queued = []
+def send_queued():
+    try:
+        router.send("queued")
+    except GeminiBridgeError as exc:
+        queued.append(exc)
+
+first = threading.Thread(target=lambda: router.send("hold"))
+first.start()
+assert entered.wait(3)
+second = threading.Thread(target=send_queued)
+second.start()
+# Allow the second sender to enter the real semaphore wait.
+import time
+time.sleep(0.25)
 def stop(signum, frame):
     router.close()
+    release.set()
+    second.join(2)
+    first.join(2)
+    server.shutdown()
+    server.server_close()
+    assert queued and queued[0].code == "ROUTER_CLOSED"
+    assert queued[0].pre_submit is True
+    assert not second.is_alive()
     raise SystemExit(0)
 signal.signal(signal.SIGTERM, stop)
 print("READY", flush=True)

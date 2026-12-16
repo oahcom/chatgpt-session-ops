@@ -49,12 +49,11 @@ class GeminiChannelRouter:
             validate_loopback_bridge_url(node.url, forbidden_port=config.forbidden_port)
         self._nodes = tuple(n for _, n in sorted(
             enumerate(config.nodes), key=lambda x: (-x[1].priority, x[0])))
-        self._semaphores = {
-            n.url: threading.BoundedSemaphore(n.max_concurrency) for n in self._nodes
-        }
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._active: dict[str, int] = {n.url: 0 for n in self._nodes}
         self._opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}), _NoRedirectHandler())
-        self._lock = threading.Lock()
         self._failures: dict[str, int] = {}
         self._cooldown_until: dict[str, float] = {}
         self._health_cache: dict[str, tuple[float, bool]] = {}
@@ -90,6 +89,26 @@ class GeminiChannelRouter:
             self._failures.pop(url, None)
             self._cooldown_until.pop(url, None)
 
+    def _acquire_slot(self, node: GeminiNodeConfig) -> bool:
+        deadline = time.monotonic() + self.config.queue_wait_timeout_sec
+        with self._cond:
+            while True:
+                if self._stop_event.is_set():
+                    raise GeminiBridgeError(
+                        "ROUTER_CLOSED", "Gemini router is closed", pre_submit=True)
+                if self._active[node.url] < node.max_concurrency:
+                    self._active[node.url] += 1
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(remaining)
+
+    def _release_slot(self, node: GeminiNodeConfig) -> None:
+        with self._cond:
+            self._active[node.url] -= 1
+            self._cond.notify_all()
+
     def is_node_healthy(self, node: GeminiNodeConfig, *, force: bool = False) -> bool:
         now = time.monotonic()
         with self._lock:
@@ -107,6 +126,11 @@ class GeminiChannelRouter:
                 mem = data.get("memAvailableMB", data.get("free_mb"))
                 if isinstance(mem, (int, float)) and mem < self.config.local_min_free_mb:
                     healthy = False
+        except urllib.error.HTTPError as exc:
+            try:
+                pass
+            finally:
+                exc.close()
         except Exception:
             pass
         with self._lock:
@@ -116,8 +140,14 @@ class GeminiChannelRouter:
     def get_state(self, node_url: str, conv: str) -> dict[str, Any]:
         validate_loopback_bridge_url(node_url, forbidden_port=self.config.forbidden_port)
         url = node_url.rstrip("/") + "/state?" + urllib.parse.urlencode({"conv": conv})
-        raw, _ = self._request(url, "GET", timeout=self.config.total_timeout_sec,
-                               limit=self.config.max_reply_bytes)
+        try:
+            raw, _ = self._request(url, "GET", timeout=self.config.total_timeout_sec,
+                                   limit=self.config.max_reply_bytes)
+        except urllib.error.HTTPError as exc:
+            try:
+                raise
+            finally:
+                exc.close()
         data = json.loads(raw)
         if not isinstance(data, dict):
             raise ValueError("invalid bridge state response")
@@ -125,21 +155,31 @@ class GeminiChannelRouter:
 
     def close(self) -> None:
         self._stop_event.set()
+        with self._cond:
+            self._cond.notify_all()
 
     def _classify_http_error(self, exc: urllib.error.HTTPError,
                              node: GeminiNodeConfig) -> str:
         try:
-            data = json.loads(exc.read(8192))
-        except (ValueError, UnicodeDecodeError):
-            data = None
-        if (exc.code in (429, 502, 503, 504) and isinstance(data, dict)
-                and data.get("pre_submit") is True):
+            try:
+                data = json.loads(exc.read(8192))
+            except Exception:
+                self._record_failure(node.url)
+                raise GeminiBridgeError(
+                    "OUTCOME_UNKNOWN", self._redact(f"HTTP {exc.code}"),
+                    pre_submit=False, http_status=exc.code,
+                    node_url=node.url) from None
+            if (exc.code in (429, 502, 503, 504) and isinstance(data, dict)
+                    and data.get("pre_submit") is True):
+                self._record_failure(node.url)
+                return self._redact(f"HTTP {exc.code}")
             self._record_failure(node.url)
-            return self._redact(f"HTTP {exc.code}")
-        self._record_failure(node.url)
-        raise GeminiBridgeError("OUTCOME_UNKNOWN", self._redact(f"HTTP {exc.code}"),
-                                pre_submit=False, http_status=exc.code,
-                                node_url=node.url) from None
+            raise GeminiBridgeError(
+                "OUTCOME_UNKNOWN", self._redact(f"HTTP {exc.code}"),
+                pre_submit=False, http_status=exc.code,
+                node_url=node.url) from None
+        finally:
+            exc.close()
 
     def _parse_send_response(self, raw: bytes, status: int,
                              node: GeminiNodeConfig, started: float) -> GeminiDispatchResult:
@@ -208,9 +248,7 @@ class GeminiChannelRouter:
                 cooling = time.monotonic() < self._cooldown_until.get(node.url, 0)
             if cooling or not self.is_node_healthy(node):
                 continue
-            sem = self._semaphores[node.url]
-            if not sem.acquire(timeout=self.config.queue_wait_timeout_sec):
-                self._record_failure(node.url)
+            if not self._acquire_slot(node):
                 last_err_msg = "node concurrency limit reached"
                 continue
             try:
@@ -220,7 +258,7 @@ class GeminiChannelRouter:
                     continue
                 return result
             finally:
-                sem.release()
+                self._release_slot(node)
         raise GeminiBridgeError("NO_HEALTHY_NODES",
             last_err_msg or "no healthy Gemini bridge nodes available",
             pre_submit=True, retryable=True)
