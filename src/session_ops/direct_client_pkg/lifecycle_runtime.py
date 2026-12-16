@@ -17,6 +17,9 @@ _STOP_HARVEST_JOIN_TIMEOUT_SECONDS = 5.0
 
 _T = TypeVar("_T")
 
+_PINNED_TIMED_OUT_RESOURCES_LOCK = threading.Lock()
+_PINNED_TIMED_OUT_RESOURCES: list[tuple[sqlite3.Connection | None, tuple[Any, ...]]] = []
+
 
 def _is_sqlite_cantopen_error(exc: sqlite3.OperationalError) -> bool:
     """Return True if *exc* represents SQLite SQLITE_CANTOPEN (code 14)."""
@@ -37,6 +40,70 @@ def _close_wal_anchor_conn(conn: sqlite3.Connection | None) -> None:
         pass
 
 
+def _unpin_timed_out_resources(wal_anchor_conn: sqlite3.Connection | None = None, lock_files: Any = ()) -> None:
+    """Remove explicitly closed resources from _PINNED_TIMED_OUT_RESOURCES."""
+    target_ids = {id(f) for f in (lock_files or ())}
+    if wal_anchor_conn is None and not target_ids:
+        return
+    with _PINNED_TIMED_OUT_RESOURCES_LOCK:
+        _PINNED_TIMED_OUT_RESOURCES[:] = [
+            (next_conn, next_locks)
+            for conn, locks in _PINNED_TIMED_OUT_RESOURCES
+            for next_conn in (None if (wal_anchor_conn is not None and conn is wal_anchor_conn) else conn,)
+            for next_locks in (tuple(f for f in locks if id(f) not in target_ids) if target_ids else locks,)
+            if next_conn is not None or next_locks
+        ]
+
+
+def _shutdown_executor_bounded(executor: Any, deadline: float) -> int:
+    """Cancel queued futures and join executor threads until deadline; return alive count."""
+    if executor is None:
+        return 0
+    executor.shutdown(wait=False, cancel_futures=True)
+    threads = list(getattr(executor, "_threads", ()))
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if thread.is_alive():
+            thread.join(timeout=remaining)
+    return sum(1 for t in threads if t.is_alive())
+
+
+def _cleanup_runtime_resources(
+    *, wal_anchor_conn: sqlite3.Connection | None = None, lock_files: Any = (),
+    owner_lock: threading.Lock | None = None, preserve_wal_and_locks: bool = False,
+    suppress_lock_errors: bool = True,
+) -> None:
+    """Single cleanup exit shared by __init__ failure, stop(), and weakref.finalize."""
+    normalized_locks = tuple(lock_files or ())
+    try:
+        if preserve_wal_and_locks:
+            if wal_anchor_conn is not None or normalized_locks:
+                with _PINNED_TIMED_OUT_RESOURCES_LOCK:
+                    if not any(c is wal_anchor_conn and lf == normalized_locks for c, lf in _PINNED_TIMED_OUT_RESOURCES):
+                        _PINNED_TIMED_OUT_RESOURCES.append((wal_anchor_conn, normalized_locks))
+            return
+        try:
+            if wal_anchor_conn is not None:
+                _unpin_timed_out_resources(wal_anchor_conn=wal_anchor_conn)
+                _close_wal_anchor_conn(wal_anchor_conn)
+        finally:
+            if normalized_locks:
+                _unpin_timed_out_resources(lock_files=normalized_locks)
+                release_fn = _facade_attr("_release_process_lock_files", _release_process_lock_files)
+                if suppress_lock_errors:
+                    release_fn(normalized_locks)
+                else:
+                    release_fn(normalized_locks, suppress_errors=False)
+    finally:
+        if owner_lock is not None:
+            try:
+                owner_lock.release()
+            except RuntimeError:
+                pass
+
+
 def _run_sqlite_cantopen_retry(
     owner: Any,
     fn: Callable[[sqlite3.Connection], _T],
@@ -52,6 +119,14 @@ def _run_sqlite_cantopen_retry(
 
     Each retry rebuilds the SQLite connection so SQLite re-runs
     ``unixShmMap()`` after a concurrent WAL clean-close unlinks ``-shm``/``-wal``.
+
+    Retained after #680 (WAL anchor) because a single process's anchor only
+    pins ``-shm``/``-wal`` during steady state; transient ``SQLITE_CANTOPEN``
+    (code 14) remains reachable during: (1) process startup before
+    ``_open_wal_anchor()`` completes, (2) rolling worker/gateway restarts when
+    the peer closes its anchor and triggers ``walClose()``, and (3) windows
+    where an external tool or post-anchor shutdown unlinks/recreates ``-shm``
+    or races with ``secure_sqlite_artifacts()`` permission tightening.
     """
     attempts = max(1, int(max_attempts))
     for attempt in range(attempts):
@@ -229,9 +304,9 @@ class LifecycleRuntimeMixin:
                 self._process_lock_files = self._acquire_process_lock()
                 self._process_cli_owner_finalizer = weakref.finalize(
                     self,
-                    _finalize_process_cli_owner,
-                    self._process_lock_files,
-                    _PROCESS_CLI_OWNER_LOCK,
+                    _cleanup_runtime_resources,
+                    lock_files=self._process_lock_files,
+                    owner_lock=_PROCESS_CLI_OWNER_LOCK,
                 )
                 self._executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="chatgpt-session")
             self._prepare_runtime()
@@ -256,40 +331,12 @@ class LifecycleRuntimeMixin:
             _ACTIVE_DIRECT_CLIENTS.add(self)
         except BaseException:
             self._closed = True
-            harvest_wakeup = getattr(self, "_harvest_wakeup", None)
-            if harvest_wakeup is not None:
-                harvest_wakeup.set()
-            harvest_thread = getattr(self, "_harvest_thread", None)
-            try:
-                executor = getattr(self, "_executor", None)
-                if executor is not None:
-                    executor.shutdown(wait=True, cancel_futures=True)
-                harvest_executor = getattr(self, "_harvest_executor", None)
-                if harvest_executor is not None:
-                    harvest_executor.shutdown(wait=True, cancel_futures=True)
-                if harvest_thread is not None and harvest_thread.is_alive():
-                    harvest_thread.join(timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS)
-            finally:
-                harvest_still_alive = bool(
-                    harvest_thread is not None and harvest_thread.is_alive()
-                )
-                try:
-                    if not harvest_still_alive:
-                        try:
-                            self._close_wal_anchor()
-                        finally:
-                            self._release_process_lock()
-                    else:
-                        logger.warning(
-                            "chatgpt_direct_client_init_harvest_stop_timed_out timeout=%.2f",
-                            _INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
-                        )
-                        finalizer = getattr(self, "_wal_anchor_finalizer", None)
-                        self._wal_anchor_finalizer = None
-                        if finalizer is not None and finalizer.alive:
-                            finalizer.detach()
-                finally:
-                    self._release_process_cli_owner()
+            self._shutdown_and_cleanup(
+                wait_timeout=None,
+                harvest_join_timeout=_INIT_HARVEST_JOIN_TIMEOUT_SECONDS,
+                clear_heartbeat=False,
+                harvest_timeout_event="chatgpt_direct_client_init_harvest_stop_timed_out",
+            )
             raise
 
     @classmethod
@@ -344,6 +391,87 @@ class LifecycleRuntimeMixin:
         """Return True if a bounded stop() returned with workers still running."""
         return self._shutdown_timed_out
 
+    def _has_live_runtime_threads(self) -> bool:
+        """Return True if harvest thread or any executor thread is still alive."""
+        harvest_thread = getattr(self, "_harvest_thread", None)
+        if harvest_thread is not None and harvest_thread.is_alive():
+            return True
+        return any(
+            thread.is_alive()
+            for attr in ("_executor", "_harvest_executor")
+            for thread in tuple(getattr(getattr(self, attr, None), "_threads", ()))
+        )
+
+    def _shutdown_and_cleanup(
+        self, *, wait_timeout: float | None = None,
+        harvest_join_timeout: float = _STOP_HARVEST_JOIN_TIMEOUT_SECONDS,
+        clear_heartbeat: bool = False,
+        harvest_timeout_event: str = "chatgpt_direct_client_harvest_stop_timed_out",
+    ) -> None:
+        """Unified shutdown and resource cleanup path for stop() and __init__ failure."""
+        harvest_wakeup = getattr(self, "_harvest_wakeup", None)
+        if harvest_wakeup is not None:
+            harvest_wakeup.set()
+        if getattr(self, "_job_waiters", None) is not None:
+            self._notify_job_waiters()
+        try:
+            executor = getattr(self, "_executor", None)
+            harvest_thread = getattr(self, "_harvest_thread", None)
+            lifecycle_lock = getattr(self, "_lifecycle_lock", None)
+            with lifecycle_lock if lifecycle_lock is not None else nullcontext():
+                harvest_executor = getattr(self, "_harvest_executor", None)
+
+            if wait_timeout is None:
+                if harvest_thread is not None and harvest_thread.is_alive():
+                    harvest_thread.join(timeout=harvest_join_timeout)
+                    if harvest_thread.is_alive():
+                        self._shutdown_timed_out = True
+                        logger.warning("%s timeout=%.2f", harvest_timeout_event, harvest_join_timeout)
+                timed_out = bool(getattr(self, "_shutdown_timed_out", False))
+                if harvest_executor is not None:
+                    harvest_executor.shutdown(wait=not timed_out, cancel_futures=True)
+                if executor is not None:
+                    executor.shutdown(wait=not timed_out, cancel_futures=True)
+            else:
+                bounded_timeout = max(0.0, float(wait_timeout))
+                deadline = time.monotonic() + bounded_timeout
+                alive_workers = _shutdown_executor_bounded(executor, deadline)
+                if alive_workers:
+                    self._shutdown_timed_out = True
+                    logger.warning("chatgpt_direct_client_stop_timed_out timeout=%.2f alive_workers=%d", bounded_timeout, alive_workers)
+                if harvest_thread is not None and harvest_thread.is_alive():
+                    harvest_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+                    if harvest_thread.is_alive():
+                        self._shutdown_timed_out = True
+                        logger.warning("%s timeout=%.2f", harvest_timeout_event, bounded_timeout)
+                alive_harvest_workers = _shutdown_executor_bounded(harvest_executor, deadline)
+                if alive_harvest_workers:
+                    self._shutdown_timed_out = True
+                    logger.warning("chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d", bounded_timeout, alive_harvest_workers)
+        finally:
+            if clear_heartbeat and getattr(self, "execution_mode", "all") != "gateway":
+                self._clear_worker_heartbeat()
+            preserve_resources = bool(getattr(self, "_shutdown_timed_out", False) or self._has_live_runtime_threads())
+            finalizer = getattr(self, "_wal_anchor_finalizer", None)
+            self._wal_anchor_finalizer = None
+            if finalizer is not None and finalizer.alive:
+                finalizer.detach()
+            anchor_conn = getattr(self, "_wal_anchor_conn", None)
+            lock_files = getattr(self, "_process_lock_files", ())
+            if not preserve_resources:
+                self._wal_anchor_conn = None
+                self._process_lock_files = ()
+            try:
+                _cleanup_runtime_resources(
+                    wal_anchor_conn=anchor_conn, lock_files=lock_files,
+                    preserve_wal_and_locks=preserve_resources, suppress_lock_errors=False,
+                )
+            finally:
+                try:
+                    self._release_process_cli_owner()
+                finally:
+                    _ACTIVE_DIRECT_CLIENTS.discard(self)
+
     def stop(self, wait_timeout: float | None = None) -> None:
         """Drain active work and cancel queued futures for restart recovery.
 
@@ -360,92 +488,12 @@ class LifecycleRuntimeMixin:
         # Queued jobs remain status='queued' in SQLite and are recovered on
         # the next process start. Only the single active remote operation is
         # allowed to finish before the service exits.
-        self._harvest_wakeup.set()
-        self._notify_job_waiters()
-        try:
-            if wait_timeout is None:
-                if self._executor is not None:
-                    self._executor.shutdown(wait=True, cancel_futures=True)
-                harvest_timeout = _STOP_HARVEST_JOIN_TIMEOUT_SECONDS
-            else:
-                bounded_timeout = max(0.0, float(wait_timeout))
-                deadline = time.monotonic() + bounded_timeout
-                if self._executor is not None:
-                    self._executor.shutdown(wait=False, cancel_futures=True)
-                    threads = list(getattr(self._executor, "_threads", ()))
-                else:
-                    threads = []
-                for thread in threads:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    if thread.is_alive():
-                        thread.join(timeout=remaining)
-                alive_workers = [t for t in threads if t.is_alive()]
-                if alive_workers:
-                    self._shutdown_timed_out = True
-                    logger.warning(
-                        "chatgpt_direct_client_stop_timed_out timeout=%.2f alive_workers=%d",
-                        bounded_timeout,
-                        len(alive_workers),
-                    )
-                harvest_timeout = max(0.0, deadline - time.monotonic())
-            if self._harvest_thread is not None and self._harvest_thread.is_alive():
-                self._harvest_thread.join(timeout=harvest_timeout)
-                if self._harvest_thread.is_alive():
-                    self._shutdown_timed_out = True
-                    logger.warning(
-                        "chatgpt_direct_client_harvest_stop_timed_out timeout=%.2f",
-                        bounded_timeout if wait_timeout is not None else harvest_timeout,
-                    )
-            with self._lifecycle_lock:
-                harvest_executor = self._harvest_executor
-            if harvest_executor is not None:
-                if wait_timeout is None:
-                    harvest_executor.shutdown(wait=True, cancel_futures=True)
-                else:
-                    harvest_executor.shutdown(wait=False, cancel_futures=True)
-                    harvest_threads = list(getattr(harvest_executor, "_threads", ()))
-                    for thread in harvest_threads:
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        if thread.is_alive():
-                            thread.join(timeout=remaining)
-                    alive_harvest_workers = [
-                        t for t in harvest_threads if t.is_alive()
-                    ]
-                    if alive_harvest_workers:
-                        self._shutdown_timed_out = True
-                        logger.warning(
-                            "chatgpt_direct_client_harvest_executor_stop_timed_out timeout=%.2f alive_workers=%d",
-                            bounded_timeout,
-                            len(alive_harvest_workers),
-                        )
-        finally:
-            if getattr(self, "execution_mode", "all") != "gateway":
-                self._clear_worker_heartbeat()
-            try:
-                # A timed-out worker may still have live threads using the
-                # database. Keep its WAL anchor and process lock until process
-                # exit so closing the anchor fd cannot drop POSIX
-                # fcntl(F_SETLK) WAL locks held by live threads and a
-                # replacement Worker cannot start concurrently.
-                if not getattr(self, "_shutdown_timed_out", False):
-                    try:
-                        self._close_wal_anchor()
-                    finally:
-                        self._release_process_lock()
-                else:
-                    finalizer = getattr(self, "_wal_anchor_finalizer", None)
-                    self._wal_anchor_finalizer = None
-                    if finalizer is not None and finalizer.alive:
-                        finalizer.detach()
-            finally:
-                try:
-                    self._release_process_cli_owner()
-                finally:
-                    _ACTIVE_DIRECT_CLIENTS.discard(self)
+        self._shutdown_and_cleanup(
+            wait_timeout=wait_timeout,
+            harvest_join_timeout=_STOP_HARVEST_JOIN_TIMEOUT_SECONDS,
+            clear_heartbeat=True,
+            harvest_timeout_event="chatgpt_direct_client_harvest_stop_timed_out",
+        )
 
     def _open_wal_anchor(self) -> None:
         """Keep one idle autocommit connection open on WAL databases.
@@ -490,7 +538,7 @@ class LifecycleRuntimeMixin:
                 secure_sqlite_artifacts(self.database_path)
                 self._wal_anchor_conn = conn
                 self._wal_anchor_finalizer = weakref.finalize(
-                    self, _close_wal_anchor_conn, conn
+                    self, _cleanup_runtime_resources, wal_anchor_conn=conn
                 )
                 return
             except sqlite3.OperationalError as exc:
@@ -519,7 +567,7 @@ class LifecycleRuntimeMixin:
         conn = getattr(self, "_wal_anchor_conn", None)
         self._wal_anchor_conn = None
         if conn is not None:
-            _close_wal_anchor_conn(conn)
+            _cleanup_runtime_resources(wal_anchor_conn=conn)
 
     def _release_process_cli_owner(self) -> None:
         if not getattr(self, "_process_cli_owner_acquired", False):
@@ -640,7 +688,8 @@ class LifecycleRuntimeMixin:
     def _release_process_lock(self) -> None:
         lock_files = self._process_lock_files
         self._process_lock_files = ()
-        _facade_attr("_release_process_lock_files", _release_process_lock_files)(lock_files, suppress_errors=False)
+        if lock_files:
+            _cleanup_runtime_resources(lock_files=lock_files, suppress_lock_errors=False)
 
     def _connect(self):
         prepare_private_sqlite_path(self.database_path)

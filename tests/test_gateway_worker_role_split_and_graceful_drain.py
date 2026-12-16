@@ -751,6 +751,7 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
             worker.stop(wait_timeout=0.01)
             release_lock.assert_not_called()
 
+        worker._close_wal_anchor()
         worker._release_process_lock()
 
     def test_gateway_does_not_migrate_legacy_v0_session_create_receipts(self):
