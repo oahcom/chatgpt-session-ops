@@ -4,38 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from .common import *  # noqa: F401,F403
+from .harvest_reply_extract import extract_completed_assistant_replies_with_times
 
 
 class OperationRunnerMixin:
-    @staticmethod
-    def _resolve_active_mapping_nodes(
-        data: dict[str, Any], mapping: dict[str, Any]
-    ) -> tuple[list[Any], bool]:
-        """Return (nodes_in_order, is_chain) for the active conversation path.
-
-        When top-level ``current_node`` resolves in ``mapping``, walk parent
-        pointers back to the root (cycle-safe) and return root->tip order with
-        ``is_chain=True``. Otherwise return ``list(mapping.values())`` with
-        ``is_chain=False``.
-        """
-        current_node = data.get("current_node")
-        if isinstance(current_node, str) and current_node in mapping:
-            chain: list[Any] = []
-            visited: set[str] = set()
-            node_id: Any = current_node
-            while (
-                isinstance(node_id, str)
-                and node_id in mapping
-                and node_id not in visited
-            ):
-                visited.add(node_id)
-                node = mapping[node_id]
-                chain.append(node)
-                node_id = node.get("parent") if isinstance(node, dict) else None
-            chain.reverse()
-            return chain, True
-        return list(mapping.values()), False
-
     def _extract_completed_assistant_replies(
         self, raw: str, *, require_complete: bool = True
     ) -> tuple[list[str], bool]:
@@ -48,164 +20,10 @@ class OperationRunnerMixin:
         self, raw: str, *, require_complete: bool = True
     ) -> tuple[list[tuple[float, str]], bool]:
         """Return completed, user-facing assistant replies from a conversation snapshot.
-
-        Streaming snapshots from ChatGPT expose an assistant node with
-        status='in_progress' and end_turn=False/None as soon as the first few
-        tokens arrive, and intermediate tool calls use end_turn=False with
-        non-'all' recipients (e.g. 'python', 'api_tool.call_tool'). Only
-        finished, end-of-turn, user-visible assistant messages should count
-        toward harvest completion and base_asst_count.
-
-        Completeness for harvest is scoped to the target reply/active turn so
-        historical turns containing structured parts (e.g. badges/boxes/images)
-        or unusable timestamps do not permanently poison Turn 2+ harvesting,
-        while still strictly rejecting malformed or incomplete target replies.
         """
-        try:
-            data = json.loads(raw) if isinstance(raw, str) else None
-        except Exception:
-            data = None
-        mapping = data.get("mapping") if isinstance(data, dict) else None
-        if not isinstance(mapping, dict) or not mapping:
-            # Preserve mock/unit-test compatibility when _scan_mapping is patched
-            # with synthetic non-mapping or empty-mapping raw payloads.
-            rows, complete = self._cli._scan_mapping(raw)
-            if require_complete and not complete:
-                return [], False
-            fallback = [
-                (0.0, txt) for _mid, role, txt in rows
-                if role == "assistant" and isinstance(txt, str)
-            ]
-            return fallback, bool(complete)
-
-        active_nodes, is_chain = self._resolve_active_mapping_nodes(data, mapping)
-        last_user_idx: int | None = None
-        latest_user_ctime: float | None = None
-        for idx, node in enumerate(active_nodes):
-            if not isinstance(node, dict):
-                continue
-            msg = node.get("message")
-            if not isinstance(msg, dict):
-                continue
-            author = msg.get("author")
-            if not isinstance(author, dict) or author.get("role") != "user":
-                continue
-            if is_chain:
-                last_user_idx = idx
-            else:
-                raw_ct = msg.get("create_time")
-                ok_ct, ct = self._cli._as_ctime(raw_ct)
-                if raw_ct is not None and ok_ct:
-                    if latest_user_ctime is None or ct >= latest_user_ctime:
-                        latest_user_ctime = ct
-                        last_user_idx = idx
-                elif last_user_idx is None:
-                    last_user_idx = idx
-
-        completed_entries: list[tuple[float, int, str]] = []
-        target_issues: list[tuple[float | None, int]] = []
-        for idx, node in enumerate(active_nodes):
-            if not isinstance(node, dict):
-                if last_user_idx is None or idx > last_user_idx:
-                    target_issues.append((None, idx))
-                continue
-            msg = node.get("message")
-            if msg is None:
-                continue
-            if not isinstance(msg, dict):
-                if last_user_idx is None or idx > last_user_idx:
-                    target_issues.append((None, idx))
-                continue
-            raw_ct = msg.get("create_time")
-            ok_ct, ctime = self._cli._as_ctime(raw_ct)
-            if is_chain:
-                in_target_turn = last_user_idx is None or idx > last_user_idx
-            elif latest_user_ctime is not None and raw_ct is not None and ok_ct:
-                in_target_turn = ctime >= latest_user_ctime
-            else:
-                in_target_turn = last_user_idx is None or idx > last_user_idx
-
-            author = msg.get("author")
-            if not isinstance(author, dict):
-                if in_target_turn:
-                    target_issues.append(
-                        (ctime if (raw_ct is not None and ok_ct) else None, idx)
-                    )
-                continue
-            if author.get("role") != "assistant":
-                continue
-            status = msg.get("status")
-            if "status" in msg and status != "finished_successfully":
-                continue
-            recipient = msg.get("recipient")
-            if recipient is not None and recipient != "all":
-                continue
-            if "end_turn" in msg:
-                end_turn = msg.get("end_turn")
-                if status == "finished_successfully":
-                    if end_turn not in (True, None):
-                        continue
-                elif end_turn is not True:
-                    continue
-            content = msg.get("content")
-            if not isinstance(content, dict):
-                if in_target_turn:
-                    target_issues.append(
-                        (ctime if (raw_ct is not None and ok_ct) else None, idx)
-                    )
-                continue
-            ctype = content.get("content_type")
-            if ctype in ("thoughts", "reasoning_recap"):
-                continue
-            parts = content.get("parts")
-            if parts is None:
-                if ctype in ("code", "text") and isinstance(content.get("text"), str):
-                    parts = [content["text"]]
-                else:
-                    parts = []
-            elif not isinstance(parts, list):
-                if in_target_turn:
-                    target_issues.append(
-                        (ctime if (raw_ct is not None and ok_ct) else None, idx)
-                    )
-                continue
-            texts, structured, malformed = self._cli._split_parts(parts)
-            if malformed or structured or not ok_ct:
-                if in_target_turn:
-                    target_issues.append(
-                        (ctime if (raw_ct is not None and ok_ct) else None, idx)
-                    )
-                continue
-            text = self._cli._assistant_text(texts)
-            if not text:
-                continue
-            completed_entries.append((ctime, idx, text))
-
-        if not is_chain:
-            completed_entries.sort(key=lambda item: (item[0], item[1]))
-
-        target_complete = True
-        if not completed_entries:
-            if target_issues:
-                target_complete = False
-        else:
-            latest_ctime, latest_idx, _ = completed_entries[-1]
-            for issue_ctime, issue_idx in target_issues:
-                if is_chain:
-                    if issue_idx >= latest_idx:
-                        target_complete = False
-                        break
-                elif issue_ctime is not None:
-                    if (issue_ctime, issue_idx) >= (latest_ctime, latest_idx):
-                        target_complete = False
-                        break
-                elif issue_idx >= latest_idx:
-                    target_complete = False
-                    break
-
-        if require_complete and not target_complete:
-            return [], False
-        return [(ct, txt) for ct, _idx, txt in completed_entries], target_complete
+        return extract_completed_assistant_replies_with_times(
+            self._cli, raw, require_complete=require_complete
+        )
 
     def _set_session_send_attempt_state(self, job_id, state):
         """Durably checkpoint generic session.send dispatch and outcome."""

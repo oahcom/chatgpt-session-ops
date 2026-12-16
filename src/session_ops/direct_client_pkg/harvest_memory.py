@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *  # noqa: F401,F403
+from .harvest_reply_extract import summarize_harvest_200_diag
 
 
 class HarvestMemoryMixin:
@@ -719,50 +720,7 @@ class HarvestMemoryMixin:
         self, raw: str | None
     ) -> tuple[str, str, str, int]:
         """Extract non-sensitive metadata from an HTTP 200 harvest snapshot."""
-        raw_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else 0
-        if not isinstance(raw, str) or not raw:
-            return "missing", "missing", "missing", raw_bytes
-        try:
-            data = json.loads(raw)
-        except Exception:
-            return "invalid_json", "missing", "missing", raw_bytes
-        if not isinstance(data, dict):
-            return "invalid_shape", "missing", "missing", raw_bytes
-        mapping = data.get("mapping")
-        if not isinstance(mapping, dict) or not mapping:
-            return "no_mapping", "missing", "missing", raw_bytes
-
-        active_nodes, is_chain = self._resolve_active_mapping_nodes(data, mapping)
-        latest_msg: dict[str, Any] | None = None
-        latest_key: tuple[float, int] | None = None
-        for idx, node in enumerate(active_nodes):
-            if not isinstance(node, dict):
-                continue
-            msg = node.get("message")
-            if not isinstance(msg, dict):
-                continue
-            author = msg.get("author")
-            if not isinstance(author, dict) or author.get("role") != "assistant":
-                continue
-            if is_chain:
-                latest_msg = msg
-            else:
-                ok_ct, ctime = self._cli._as_ctime(msg.get("create_time"))
-                key = (ctime if ok_ct else -1.0, idx)
-                if latest_key is None or key >= latest_key:
-                    latest_key = key
-                    latest_msg = msg
-        if latest_msg is None:
-            return "no_assistant", "missing", "missing", raw_bytes
-        latest_status = str(latest_msg.get("status")) if "status" in latest_msg else "missing"
-        latest_end_turn = str(latest_msg.get("end_turn")) if "end_turn" in latest_msg else "missing"
-        content = latest_msg.get("content")
-        latest_ctype = (
-            str(content.get("content_type"))
-            if isinstance(content, dict) and "content_type" in content
-            else "missing"
-        )
-        return latest_status, latest_end_turn, latest_ctype, raw_bytes
+        return summarize_harvest_200_diag(self._cli, raw)
 
     def _harvest_session_create_one(
         self, row: Any, attempts: int, elapsed_seconds: float
