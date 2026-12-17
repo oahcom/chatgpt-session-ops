@@ -54,6 +54,7 @@ class JobQueriesWaitMixin:
             )
         """
         identity = (tenant_id, principal_id, cutoff_text)
+        queued_threshold, running_threshold = self._stall_thresholds()
 
         def project(row):
             created = datetime.fromisoformat(
@@ -61,7 +62,6 @@ class JobQueriesWaitMixin:
             )
             age = max(0, int((generated - created).total_seconds()))
             status = row["status"]
-            queued_threshold, running_threshold = self._stall_thresholds()
             stale = (
                 (status == "queued" and age > queued_threshold)
                 or (status == "running" and age > running_threshold)
@@ -106,25 +106,39 @@ class JobQueriesWaitMixin:
                 (*identity, max_conversations),
             ).fetchall()
             conversations = []
-            for group in conversation_rows:
-                rows = conn.execute(
+            jobs_by_conversation: dict[str, list[Any]] = {}
+            if conversation_rows:
+                conv_ids = [group["conversation_id"] for group in conversation_rows]
+                placeholders = ",".join("?" for _ in conv_ids)
+                ranked_rows = conn.execute(
                     """
-                    SELECT job_id, operation, status, created_at,
+                    SELECT conversation_id, job_id, operation, status, created_at,
                            started_at, completed_at, outcome_unknown
-                    FROM chatgpt_jobs
-                    WHERE """ + where + """
-                      AND conversation_id = ?
-                    ORDER BY CASE
-                                 WHEN status IN ('queued','running')
-                                      OR outcome_unknown = 1 THEN 0
-                                 ELSE 1
-                             END ASC,
-                             created_at DESC, job_id DESC
-                    LIMIT ?
+                    FROM (
+                        SELECT conversation_id, job_id, operation, status, created_at,
+                               started_at, completed_at, outcome_unknown,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY conversation_id
+                                   ORDER BY CASE
+                                                WHEN status IN ('queued','running')
+                                                     OR outcome_unknown = 1 THEN 0
+                                                ELSE 1
+                                            END ASC,
+                                            created_at DESC, job_id DESC
+                               ) AS rn
+                        FROM chatgpt_jobs
+                        WHERE """ + where + f"""
+                          AND conversation_id IN ({placeholders})
+                    )
+                    WHERE rn <= ?
+                    ORDER BY conversation_id, rn ASC
                     """,
-                    (*identity, group["conversation_id"],
-                     max_jobs_per_conversation),
+                    (*identity, *conv_ids, max_jobs_per_conversation),
                 ).fetchall()
+                for row in ranked_rows:
+                    jobs_by_conversation.setdefault(row["conversation_id"], []).append(row)
+            for group in conversation_rows:
+                rows = jobs_by_conversation.get(group["conversation_id"], ())
                 conversations.append({
                     "conversation_id": group["conversation_id"],
                     "last_job_at": group["last_job_at"],
