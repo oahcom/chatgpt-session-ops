@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, sqlite3, subprocess, sys, time, urllib.request, uuid
+import argparse, hashlib, json, os, re, sqlite3, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
@@ -38,8 +38,16 @@ def _systemctl_show(unit: str) -> tuple[int, str]:
     return int(lines[0]), lines[1]
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "redirect rejected", headers, fp)
+
+
 def _fetch_readyz(readyz_url: str, *, timeout_sec: float = 5.0) -> dict[str, Any]:
-    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(readyz_url, timeout=timeout_sec) as resp:
+    if urllib.parse.urlsplit(readyz_url).scheme not in ("http", "https"):
+        raise ValueError("readyz_url must use http or https")
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    with opener.open(readyz_url, timeout=timeout_sec) as resp:
         parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
     if not isinstance(parsed, dict):
         raise RuntimeError("readyz returned non-object JSON")
