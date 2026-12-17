@@ -50,6 +50,46 @@ def _send_prompt_impl(
         # 匿名态 POST 恒 403（Turnstile），必须走浏览器通道
         return send_anon(api, conv_id, prompt_file, text)
 
+    tail, thinking, model = _sp_prepare_send(api, conv_id, new_chat, thinking)
+    st, resp, send_truncated, early_return = _sp_deliver_with_retry(
+        api, conv_id, text, tail, model, thinking, pfile,
+        _before_post_callback, _allow_403_retry, _user_message_id,
+        _on_submitted_callback, _return_after_submitted,
+    )
+    if early_return is not None:
+        return early_return
+    post_outcome = _sp_validate_and_harvest(api, st, resp, conv_id)
+    if len(post_outcome) == 3:
+        return post_outcome
+    first_cid, all_cids, real_conv, mismatch, reply, reply_complete, completeness_note = post_outcome
+    quarantined = _sp_maybe_quarantine_mismatch(
+        api, conv_id, real_conv, mismatch, reply, resp, st, pfile, send_truncated
+    )
+    if quarantined is not None:
+        return quarantined
+    return _sp_finalize_reply(
+        api, pfile, st, send_truncated, first_cid, all_cids, conv_id, real_conv,
+        mismatch, reply, reply_complete, completeness_note,
+        _landing_store, _landing_work_item_id, _landing_attempt_id,
+    )
+
+
+def _sp_parse_tail_from_raw(api, raw):
+    tail_parser = getattr(api, "tail_from_mapping", None)
+    if not callable(tail_parser):
+        tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
+    return tail_parser(raw) if callable(tail_parser) else None
+
+
+def _sp_fetch_live_tail(api, conv_id):
+    if callable(getattr(api, "live_tail_once", None)):
+        tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
+    else:
+        tail, raw = api.live_tail(conv_id, tries=2)
+    return tail if (tail or not raw) else _sp_parse_tail_from_raw(api, raw)
+
+
+def _sp_prepare_send(api, conv_id, new_chat, thinking):
     if new_chat:
         tail = None  # 新会话无 parent
     else:
@@ -62,31 +102,12 @@ def _send_prompt_impl(
             raw = prefetched_raw
             tail = getattr(api, "_prefetched_tail", None)
             if not tail:
-                tail_parser = getattr(api, "tail_from_mapping", None)
-                if not callable(tail_parser):
-                    tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
-                if callable(tail_parser):
-                    tail = tail_parser(raw)
+                tail = _sp_parse_tail_from_raw(api, raw)
         elif skip_pre_post_tail:
             raw = ""
             tail = getattr(api, "_prefetched_tail", None)
         else:
-            if callable(getattr(api, "live_tail_once", None)):
-                tail, raw, _tail_status, _tail_body = api.live_tail_once(conv_id)
-                if not tail and raw:
-                    tail_parser = getattr(api, "tail_from_mapping", None)
-                    if not callable(tail_parser):
-                        tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
-                    if callable(tail_parser):
-                        tail = tail_parser(raw)
-            else:
-                tail, raw = api.live_tail(conv_id, tries=2)
-                if not tail and raw:
-                    tail_parser = getattr(api, "tail_from_mapping", None)
-                    if not callable(tail_parser):
-                        tail_parser = getattr(ChatGPTAPI, "tail_from_mapping", None)
-                    if callable(tail_parser):
-                        tail = tail_parser(raw)
+            tail = _sp_fetch_live_tail(api, conv_id)
 
         if not tail:
             tail = api.cached_tail(conv_id)
@@ -120,127 +141,89 @@ def _send_prompt_impl(
                 model_slug=model,
             )
 
-    st, resp = 0, ""
+    return tail, thinking, model
+
+
+def _sp_requirements_missing(req_token, proof):
+    return (
+        not isinstance(req_token, str) or not req_token.strip()
+        or not isinstance(proof, str) or not proof.strip()
+    )
+
+
+def _sp_preflight_failure(api, req_token, proof, status_override=None):
+    failure = getattr(api, "last_requirements_failure", None) or {}
+    failure_status = status_override if status_override is not None else failure.get("status", getattr(api, "last_status", 0))
+    if not isinstance(failure_status, int) or isinstance(failure_status, bool):
+        failure_status = 0
+    has_requirements_token = isinstance(req_token, str) and bool(req_token.strip())
+    has_pow_proof = isinstance(proof, str) and bool(proof.strip())
+    if has_requirements_token and not has_pow_proof:
+        failure_status = 502
+    elif failure_status == 200 or (failure.get("kind") == "missing_token" and not has_requirements_token):
+        failure_status = 0
+    api.last_send_certainty = "NOT_SUBMITTED"
+    api.last_failure_stage = "requirements"
+    api.last_failure_submitted = False
+    api.last_failure_status = failure_status
+    print("FAIL: no requirements token/proof (status=%s; POST not submitted; durable preflight failure)" % failure_status, flush=True)
+    return failure_status, None, None
+
+
+def _sp_acquire_requirements(api, conv_id, attempt):
+    req_token, proof = api.requirements()
+    if not _sp_requirements_missing(req_token, proof):
+        return "ok", (req_token, proof)
+
+    if api.account == "nologin":
+        api.last_send_certainty = "NOT_SUBMITTED"
+        api.last_failure_stage = "requirements"
+        api.last_failure_submitted = False
+        api.last_failure_status = 401
+        print("FAIL: nologin 无法获取 requirements（服务端要求登录）", flush=True)
+        return "return", (401, None, None)
+
+    kind = api.classify_failure(getattr(api, "last_status", 0), getattr(api, "last_body", ""))
+    print("requirements 失败，定性=%s" % kind, flush=True)
+
+    if kind == "auth":
+        return "return", _sp_preflight_failure(api, req_token, proof, 401)
+    if kind == "proxy":
+        api.repair_proxy()
+        time.sleep(3)
+        req_token, proof = api.requirements()
+        if _sp_requirements_missing(req_token, proof):
+            return "return", _sp_preflight_failure(api, req_token, proof)
+        return "ok", (req_token, proof)
+    if kind == "ratelimit":
+        try:
+            retry_after = float(api._retry_after(60, getattr(api, "last_body", "")))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            retry_after = None
+        api.last_failure_retry_after = retry_after if (retry_after and math.isfinite(retry_after) and retry_after > 0) else None
+        if not conv_id:
+            print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
+        return "return", _sp_preflight_failure(api, req_token, proof, 429)
+    if kind == "other" and getattr(api, "last_status", 0) == 500 and attempt == 1:
+        time.sleep(api._retry_after(5, getattr(api, "last_body", "")))
+        return "retry", None
+    return "return", _sp_preflight_failure(api, req_token, proof)
+
+
+def _sp_deliver_with_retry(
+    api, conv_id, text, tail, model, thinking, pfile,
+    _before_post_callback, _allow_403_retry, _user_message_id,
+    _on_submitted_callback, _return_after_submitted,
+):
+    st, resp, send_truncated = 0, "", False
     api.last_send_stage = "requirements"
     for attempt in (1, 2):
-        req_token, proof = api.requirements()
-        if (
-            not isinstance(req_token, str) or not req_token.strip()
-            or not isinstance(proof, str) or not proof.strip()
-        ):
-            if api.account == "nologin":
-                # Anonymous sessions cannot obtain requirements; let account
-                # rotation move to an authenticated identity. No POST occurred.
-                api.last_send_certainty = "NOT_SUBMITTED"
-                api.last_failure_stage = "requirements"
-                api.last_failure_submitted = False
-                api.last_failure_status = 401
-                print("FAIL: nologin 无法获取 requirements（服务端要求登录）", flush=True)
-                return 401, None, None
-
-            # Requirements is a pre-POST gate. Never block the durable worker
-            # on upstream Retry-After; 401/403/429 and dependency failures must
-            # return immediately to the caller with their authoritative status.
-            kind = api.classify_failure(
-                getattr(api, "last_status", 0),
-                getattr(api, "last_body", ""),
-            )
-            print("requirements 失败，定性=%s" % kind, flush=True)
-            def return_preflight_failure(status_override=None):
-                failure = getattr(api, "last_requirements_failure", None) or {}
-                failure_status = (
-                    status_override
-                    if status_override is not None
-                    else failure.get("status", getattr(api, "last_status", 0))
-                )
-                if not isinstance(failure_status, int) or isinstance(failure_status, bool):
-                    failure_status = 0
-                has_requirements_token = (
-                    isinstance(req_token, str) and bool(req_token.strip())
-                )
-                has_pow_proof = isinstance(proof, str) and bool(proof.strip())
-                if has_requirements_token and not has_pow_proof:
-                    # A token without its PoW proof is an incomplete preflight,
-                    # not the missing-token sentinel case.
-                    failure_status = 502
-                elif failure_status == 200 or (
-                    failure.get("kind") == "missing_token"
-                    and not has_requirements_token
-                ):
-                    # Preserve the main-branch sentinel for an HTTP 200
-                    # preflight that did not contain the required token.
-                    # requirements() keeps the structured missing_token
-                    # diagnostic (synthetic 502) separately; the send return
-                    # value remains 0 and cannot authorize a conversation POST.
-                    failure_status = 0
-                api.last_send_certainty = "NOT_SUBMITTED"
-                api.last_failure_stage = "requirements"
-                api.last_failure_submitted = False
-                api.last_failure_status = failure_status
-                print(
-                    "FAIL: no requirements token/proof (status=%s; POST not submitted; durable preflight failure)"
-                    % failure_status,
-                    flush=True,
-                )
-                return failure_status, None, None
-
-            if kind == "auth":
-                # A 401 is definitive for this account; do not retry the same
-                # invalid identity before account rotation.
-                return return_preflight_failure(401)
-            if kind == "proxy":
-                # Proxy repair is a local recovery action, not upstream
-                # Retry-After. Retry requirements once after repair.
-                api.repair_proxy()
-                time.sleep(3)
-                req_token, proof = api.requirements()
-                if (
-                    not isinstance(req_token, str) or not req_token.strip()
-                    or not isinstance(proof, str) or not proof.strip()
-                ):
-                    return return_preflight_failure()
-            elif kind == "ratelimit":
-                # Capture the bounded upstream delay while the original
-                # requirements response headers/body are still attached to
-                # this API object. Both create rotation and pinned-session
-                # cooldown persistence consume this same value downstream.
-                try:
-                    retry_after = float(
-                        api._retry_after(60, getattr(api, "last_body", ""))
-                    )
-                except (AttributeError, TypeError, ValueError, OverflowError):
-                    retry_after = None
-                api.last_failure_retry_after = (
-                    retry_after
-                    if retry_after and math.isfinite(retry_after) and retry_after > 0
-                    else None
-                )
-                if not conv_id:
-                    # New-session create has no existing conversation
-                    # binding; rotate immediately instead of waiting.
-                    print("requirements 429：新会话尚未 POST，立即交给账号轮转", flush=True)
-                # Existing conversations stay pinned. The durable worker
-                # persists this exact parsed value and never rotates or
-                # issues an immediate second preflight.
-                return return_preflight_failure(429)
-            elif (
-                kind == "other"
-                and getattr(api, "last_status", 0) == 500
-                and attempt == 1
-            ):
-                # HTTP 500 retains the established one-shot requirements
-                # retry. Keep this narrow: other dependency failures remain
-                # durable terminal preflight outcomes, and the second result
-                # (including a terminal 401) is authoritative.
-                time.sleep(
-                    api._retry_after(5, getattr(api, "last_body", ""))
-                )
-                continue
-            else:
-                # Requirements failures are durable, known pre-POST outcomes.
-                # The worker owns retry scheduling; do not block it on an
-                # upstream delay or repeat a failed requirements request.
-                return return_preflight_failure()
+        action, payload = _sp_acquire_requirements(api, conv_id, attempt)
+        if action == "return":
+            return st, resp, send_truncated, payload
+        if action == "retry":
+            continue
+        req_token, proof = payload
 
         t0 = time.time()
         # A16：思考模式单条实测可达 19 分钟，7 分钟会误杀；分档超时按是否思考给
@@ -272,56 +255,11 @@ def _send_prompt_impl(
         if _return_after_submitted:
             send_kwargs["return_after_submitted"] = True
         st, resp = api.send(conv_id, text, tail, req_token, proof, **send_kwargs)
-        send_certainty = getattr(api, "last_send_certainty", None)
-        if send_certainty is None:
-            send_certainty = (
-                "NOT_SUBMITTED"
-                if st in (400, 401, 403, 404, 413, 422)
-                else "UNKNOWN"
-            )
-        if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
-            raise RemoteSendOutcomeUnknown(
-                "ChatGPT conversation POST did not return an authoritative response "
-                "(status=%s); do not retry or rotate accounts" % st,
-                status=st,
-            )
-        if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
-            pending_drain = getattr(api, "_pending_sse_drain", None)
-            if pending_drain is not None:
-                api._pending_sse_drain = None
-                import types
-                return st, None, types.SimpleNamespace(
-                    id=None,
-                    sse_deferred=True,
-                    sse_drain=pending_drain,
-                    send_truncated=False,
-                )
-            peek_conv = _extract_conversation_id_from_sse(resp)
-            sse_reply, sse_complete, _sse_detail = ChatGPTAPI.extract_reply_sse_checked(resp)
-            if peek_conv and sse_complete and isinstance(sse_reply, str) and sse_reply.strip():
-                import types
-                return st, None, types.SimpleNamespace(
-                    id=peek_conv,
-                    sse_done=True,
-                    reply_text=sse_reply,
-                    assistant_message_id=_extract_assistant_message_id_from_sse(resp),
-                    send_truncated=False,
-                )
-            return st, None, peek_conv
-        # 截断/超时被 _partial_result 折成 200 交回既有解析链路（不丢字节），但
-        # `SEND ... -> 200` 是唯一送达凭证——截断响应绝不能打它，否则一次超时
-        # 在日志、退出码、会话登记三个门禁上同时是绿的（DEF-ops-01）。
-        send_truncated = bool(getattr(api, "last_truncated", False))
-        if send_truncated:
-            print("SEND_TRUNCATED pfile=%s st=%s bytes=%s"
-                  % (pfile, st, getattr(api, "last_partial_bytes", 0)), flush=True)
-        else:
-            print("SEND %s -> %s respLen=%d in %.0fs"
-                  % (pfile, st, len(resp), time.time() - t0), flush=True)
-        if send_truncated or "TIMEOUT_" in (resp or "") or getattr(api, "last_partial_path", None):
-            print("SEND_TIMEOUT_MARK pfile=%s budget=%ss st=%s partial_path=%s"
-                  % (pfile, send_timeout, st,
-                     getattr(api, "last_partial_path", None) or "-"), flush=True)
+        send_truncated, early_return = _sp_handle_post_response(
+            api, pfile, st, resp, t0, send_timeout, _return_after_submitted
+        )
+        if early_return is not None:
+            return st, resp, send_truncated, early_return
         if (
             _allow_403_retry
             and st == 403
@@ -335,7 +273,43 @@ def _send_prompt_impl(
             time.sleep(3)
             continue
         break
+    return st, resp, send_truncated, None
 
+
+def _sp_handle_post_response(
+    api, pfile, st, resp, t0, send_timeout, _return_after_submitted
+):
+    send_certainty = getattr(api, "last_send_certainty", None)
+    if send_certainty is None:
+        send_certainty = "NOT_SUBMITTED" if st in (400, 401, 403, 404, 413, 422) else "UNKNOWN"
+    if st != 200 and send_certainty in ("UNKNOWN", "SUBMITTED"):
+        raise RemoteSendOutcomeUnknown(
+            "ChatGPT conversation POST did not return an authoritative response "
+            "(status=%s); do not retry or rotate accounts" % st,
+            status=st,
+        )
+    if _return_after_submitted and st == 200 and send_certainty == "SUBMITTED":
+        import types
+        pending_drain = getattr(api, "_pending_sse_drain", None)
+        if pending_drain is not None:
+            api._pending_sse_drain = None
+            return False, (st, None, types.SimpleNamespace(id=None, sse_deferred=True, sse_drain=pending_drain, send_truncated=False))
+        peek_conv = _extract_conversation_id_from_sse(resp)
+        sse_reply, sse_complete, _sse_detail = ChatGPTAPI.extract_reply_sse_checked(resp)
+        if peek_conv and sse_complete and isinstance(sse_reply, str) and sse_reply.strip():
+            return False, (st, None, types.SimpleNamespace(id=peek_conv, sse_done=True, reply_text=sse_reply, assistant_message_id=_extract_assistant_message_id_from_sse(resp), send_truncated=False))
+        return False, (st, None, peek_conv)
+    send_truncated = bool(getattr(api, "last_truncated", False))
+    if send_truncated:
+        print("SEND_TRUNCATED pfile=%s st=%s bytes=%s" % (pfile, st, getattr(api, "last_partial_bytes", 0)), flush=True)
+    else:
+        print("SEND %s -> %s respLen=%d in %.0fs" % (pfile, st, len(resp), time.time() - t0), flush=True)
+    if send_truncated or "TIMEOUT_" in (resp or "") or getattr(api, "last_partial_path", None):
+        print("SEND_TIMEOUT_MARK pfile=%s budget=%ss st=%s partial_path=%s" % (pfile, send_timeout, st, getattr(api, "last_partial_path", None) or "-"), flush=True)
+    return send_truncated, None
+
+
+def _sp_validate_and_harvest(api, st, resp, conv_id):
     if st == 413:
         print(
             "HTTP 413 Payload Too Large —— 本次发送终止；不轮换账号，不自动重试。"
@@ -376,11 +350,6 @@ def _send_prompt_impl(
                         candidate_ids=all_cids))
     # A11 硬要求：解析不出唯一且合规的 id 就判失败，禁止「WARN 一下接着走」或换身份重投。
     # 旧版在 id 不合规时回落到传入的 conv_id 继续落盘，等于把「没认回会话」粉饰成成功。
-    if not parsed:
-        print("FAIL: 200 但解析不出 conversation_id（无法证明落点会话）；按 A11 判失败，不重投",
-              flush=True)
-        return (1, None, ConvRef(conv_id, mismatch=True,
-                                 reason="conversation_id_unresolved: 响应里没有可用的 id"))
     if not _ID_RE.match(parsed):
         print("FAIL: 解析出的 conversation_id 不合规（%r）；按 A11 判失败，不重投、不落盘"
               % (parsed,), flush=True)
@@ -406,6 +375,24 @@ def _send_prompt_impl(
     # 注意：不阻断归档（第二十六轮口径「解析失败不能阻断已获得内容的归档」），
     # 但归档件必须自带可机器识别的不完整标记。
     reply_complete = bool(sse_complete and map_complete and reply)
+    reply, reply_complete, completeness_note = _sp_reconcile_via_get(
+        api, real_conv, reply, reply_complete, mismatch
+    )
+    return first_cid, all_cids, real_conv, mismatch, reply, reply_complete, completeness_note
+
+
+def _sp_verify_digest(digest, full, gcomplete):
+    if not digest:
+        print("WARN: GET 全文无法对账（mapping 畸形）——按尽力而为处理，继续归档", flush=True)
+        return False
+    print("GET 全文核对：message=%s parts=%s chars=%d sha256=%s" % ((digest["message_id"] or "?")[:12], digest["parts"], digest["chars"], digest["sha256"][:12]), flush=True)
+    digest_ok = bool(gcomplete and digest["chars"] == len(full) and digest["sha256"] == hashlib.sha256(full.encode("utf-8")).hexdigest())
+    if not digest_ok:
+        print("WARN: GET 全文对账未通过（gcomplete=%s parts_chars=%d joined_chars=%d）——本次回复按不完整处理" % (gcomplete, digest["chars"], len(full)), flush=True)
+    return digest_ok
+
+
+def _sp_reconcile_via_get(api, real_conv, reply, reply_complete, mismatch):
     completeness_note = ""
     if (
         not (
@@ -435,28 +422,7 @@ def _send_prompt_impl(
             except Exception as e:
                 print("WARN: 全文对账器异常（%s: %s）——跳过对账，继续归档"
                       % (type(e).__name__, e), flush=True)
-            digest_ok = False
-            if digest:
-                print("GET 全文核对：message=%s parts=%s chars=%d sha256=%s"
-                      % ((digest["message_id"] or "?")[:12], digest["parts"],
-                         digest["chars"], digest["sha256"][:12]), flush=True)
-                # F-24：digest 必须真正参与完整性判定——旧版只 print 一句
-                # 「parts 合计 ≠ 拼接」，判定结果没接进任何放行条件。
-                # 这里要求三个条件同时成立才算对账通过：
-                #   ① GET mapping 自身完整（gcomplete）
-                #   ② parts 合计 == 拼接长度（无缺 part）
-                #   ③ 摘要的 sha256 与「按 parts 拼接出来的 full」逐字节一致
-                #      （不是拿 digest 自己的 chars 和自己比，那是同源自证）
-                digest_ok = bool(gcomplete and digest["chars"] == len(full) and
-                                 digest["sha256"] == hashlib.sha256(
-                                     full.encode("utf-8")).hexdigest())
-                if not digest_ok:
-                    print("WARN: GET 全文对账未通过（gcomplete=%s parts_chars=%d "
-                          "joined_chars=%d）——本次回复按不完整处理"
-                          % (gcomplete, digest["chars"], len(full)), flush=True)
-            else:
-                print("WARN: GET 全文无法对账（mapping 畸形）——按尽力而为处理，继续归档",
-                      flush=True)
+            digest_ok = _sp_verify_digest(digest, full, gcomplete)
         if len(full) > len(reply or ""):
             print("补全文：SSE %d 字符 → GET %d 字符" % (len(reply or ""), len(full)), flush=True)
             reply = full
@@ -475,7 +441,12 @@ def _send_prompt_impl(
             "以下内容为尽力而为收割，可能不完整，不得当作定稿。\n"
         )
         print("FAIL: 回复完整性未证明——归档件将明确标注，不冒充完整回复", flush=True)
+    return reply, reply_complete, completeness_note
 
+
+def _sp_maybe_quarantine_mismatch(
+    api, conv_id, real_conv, mismatch, reply, resp, st, pfile, send_truncated
+):
     if mismatch:
         # A10/F-13：落点不一致 = 会话身份与回复归属分裂。
         # 旧版只 WARN 一句，随后把落在 B 的回复归档在 A 名下、还返回 A + 200
@@ -505,7 +476,14 @@ def _send_prompt_impl(
                         reason="landing_mismatch: 投递目标与服务器实际落点不一致",
                         evidence_complete=evidence_complete,
                         send_truncated=send_truncated))
+    return None
 
+
+def _sp_finalize_reply(
+    api, pfile, st, send_truncated, first_cid, all_cids, conv_id, real_conv,
+    mismatch, reply, reply_complete, completeness_note,
+    _landing_store, _landing_work_item_id, _landing_attempt_id,
+):
     # F-23：不完整的回复照归档（保住唯一副本），但归档文本自带醒目声明——
     # 下游看到这个标记就知道「这不是定稿」，不会把它当完整回复继续操作。
     archived = (completeness_note + reply) if completeness_note else reply
