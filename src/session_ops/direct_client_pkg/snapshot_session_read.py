@@ -158,6 +158,11 @@ class SnapshotSessionReadMixin:
                 "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
             )
         owner = self._owner(conversation_id, tenant_id, principal_id)
+        if owner["account"] == "gemini":
+            return self._read_gemini_session(
+                conversation_id=conversation_id, tenant_id=tenant_id, principal_id=principal_id,
+                after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id,
+            )
         def cached_fallback():
             with self._connect() as conn:
                 cached = self._read_fresh_snapshot_messages(

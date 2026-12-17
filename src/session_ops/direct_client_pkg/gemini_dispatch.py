@@ -15,7 +15,7 @@ class GeminiDispatchMixin:
         cfg = load_gemini_config_from_env(chatgpt_workers=getattr(self, "max_workers", 1))
         self._gemini_config = cfg
         self._gemini_bridge_router = GeminiChannelRouter(cfg) if cfg.enabled else None
-        self._gemini_router = None
+        self._gemini_router = self._gemini_bridge_router
 
     def _stop_gemini_routing(self):
         router = getattr(self, "_gemini_bridge_router", None)
@@ -204,44 +204,195 @@ class GeminiDispatchMixin:
             node_url=node_url, pre_submit=0,
         )
 
-    def _maybe_dispatch_gemini(self, row):
+    @property
+    def supports_gemini_routing(self) -> bool:
+        return getattr(self, "_gemini_router", None) is not None
+
+    def _gemini_resolve_target_channel(self, operation, args, *, tenant_id, principal_id) -> str:
+        if operation == "session.send":
+            with self._connect() as c:
+                r = c.execute("SELECT account FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?",
+                              (args["conversation_id"], tenant_id, principal_id)).fetchone()
+            return "gemini" if r and r["account"] == "gemini" else "chatgpt"
+        if operation == "session.create":
+            c = getattr(self, "_gemini_config", None)
+            return resolve_routing_policy(
+                provider=args.get("provider"), routing_policy=args.get("routing_policy"),
+                default_routing_policy=c.default_routing_policy if c and c.enabled else "chatgpt_only",
+            )[1]
+        return "chatgpt"
+
+    def _gemini_allow_enqueue_without_chatgpt_account(
+        self, operation, args, *, tenant_id, principal_id, requested_account
+    ) -> bool:
+        if operation == "session.create":
+            return (requested_account in ("auto", "gemini") and self.supports_gemini_routing
+                    and self._gemini_resolve_target_channel(
+                        operation, args, tenant_id=tenant_id, principal_id=principal_id
+                    ) in ("gemini", "gemini_first"))
+        if operation == "session.send":
+            owner = self._owner(args["conversation_id"], tenant_id, principal_id)
+            if owner["account"] != "gemini":
+                return False
+            if requested_account not in ("auto", "gemini"):
+                raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
+            if not self.supports_gemini_routing:
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini routing is disabled")
+            return True
+        return False
+
+    def _gemini_lookup_send_conv(self, row, args, policy):
+        cid = row["conversation_id"] or args.get("conversation_id")
+        if not cid:
+            if policy == "gemini_only":
+                raise SessionOpsError("INVALID_ARGUMENT", "conversation_id is required")
+            return None, None, False
+        tenant, principal = row["tenant_id"], row["principal_id"]
+        with self._connect() as c:
+            p = (cid, tenant, principal)
+            receipt = c.execute(
+                "SELECT bridge_chat_id FROM channel_dispatch_receipts WHERE conversation_id=? AND tenant_id=? AND principal_id=? AND resolved_provider='gemini' AND bridge_chat_id IS NOT NULL ORDER BY created_at DESC, attempt_seq DESC LIMIT 1", p
+            ).fetchone()
+            own = c.execute(
+                "SELECT account FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?", p
+            ).fetchone()
+        if receipt:
+            return cid, receipt["bridge_chat_id"], True
+        if (own and own["account"] == "gemini") or (isinstance(cid, str) and cid.startswith("gemini:")):
+            raise SessionOpsError("NOT_FOUND", "Gemini conversation missing bridge handle")
+        if policy == "gemini_only":
+            raise SessionOpsError("INVALID_ARGUMENT", "conversation is not a Gemini session")
+        return None, None, False
+
+    def _gemini_resolve_dispatch_target(self, row):
         cfg = getattr(self, "_gemini_config", None)
-        if cfg is None or row["operation"] != "session.create":
+        op = row["operation"]
+        if cfg is None or op not in ("session.create", "session.send"):
             return None
         args = self._gemini_parse_args(row)
-        if not cfg.enabled and not args.get("provider") and not args.get("routing_policy"):
-            return None
-
-        policy, _target_channel = resolve_routing_policy(
-            provider=args.get("provider"),
-            routing_policy=args.get("routing_policy"),
-            default_routing_policy=cfg.default_routing_policy,
+        policy, _ = resolve_routing_policy(
+            provider=args.get("provider"), routing_policy=args.get("routing_policy"),
+            default_routing_policy=("chatgpt_only" if (op == "session.send" or not cfg.enabled) else cfg.default_routing_policy),
         )
         raw_provider = args.get("provider")
         requested = raw_provider if raw_provider in ("chatgpt", "gemini", "auto") else "auto"
+        if op == "session.send":
+            cid, bridge_id, strict = self._gemini_lookup_send_conv(row, args, policy)
+            if not strict:
+                return None
+            if args.get("provider") == "chatgpt" or args.get("routing_policy") == "chatgpt_only":
+                raise SessionOpsError("CONFLICT", "cannot route Gemini session to ChatGPT")
+            if not cfg.enabled:
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini routing is disabled")
+            return requested, policy, "gemini_only", cid, bridge_id, True
+        if not cfg.enabled and not args.get("provider") and not args.get("routing_policy"):
+            return None
         if policy == "chatgpt_only":
             return None
+        return requested, policy, policy, None, None, False
 
-        router = getattr(self, "_gemini_bridge_router", None)
+    def _maybe_dispatch_gemini(self, row):
+        target = self._gemini_resolve_dispatch_target(row)
+        if target is None:
+            return None
+        requested, policy, effective_policy, cid, bridge_id, strict = target
+        cfg = getattr(self, "_gemini_config", None)
+        if not getattr(cfg, "enabled", False):
+            if strict or effective_policy == "gemini_only":
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini routing is disabled")
+            return None
+        router = getattr(self, "_gemini_router", None) or getattr(self, "_gemini_bridge_router", None)
         if router is None:
-            if policy == "gemini_first":
-                return None
-            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini routing is disabled")
-
+            if strict or effective_policy == "gemini_only":
+                raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini routing is disabled")
+            return None
+        op = row["operation"]
+        args = self._gemini_parse_args(row)
         prompt, conversation_id = self._gemini_resolve_prompt_and_conv(row, args)
         receipt, sequence = [None], [None]
 
         def before_send(node_url):
-            self._gemini_before_send(
-                row, requested, policy, receipt, sequence, node_url
-            )
+            self._gemini_before_send(row, requested, effective_policy, receipt, sequence, node_url)
 
         try:
-            res = router.send(prompt, new_chat=True, conv=None, on_before_send=before_send)
+            res = router.send(
+                prompt, new_chat=op == "session.create",
+                conv=bridge_id, on_before_send=before_send,
+            )
         except GeminiBridgeError as exc:
             return self._gemini_handle_bridge_error(
-                exc, row, requested, policy, receipt, sequence
+                exc, row, requested, effective_policy, receipt, sequence
             )
-        return self._gemini_finalize_success(
-            res, row, prompt, conversation_id, receipt
+        return self._gemini_finalize_success(res, row, prompt, cid if strict else None, receipt)
+
+    def _read_gemini_session(
+        self, *, conversation_id, tenant_id, principal_id,
+        after_message_id=None, limit=20, content_offset=0, message_id=None,
+    ):
+        import hashlib, json
+        from pathlib import Path
+
+        with self._connect() as c:
+            rows = c.execute(
+                "SELECT receipt_id,archive_path,archive_size,archive_sha256,created_at "
+                "FROM channel_dispatch_receipts WHERE conversation_id=? AND tenant_id=? AND principal_id=? "
+                "AND resolved_provider='gemini' AND state='FINALIZED' ORDER BY created_at ASC,attempt_seq ASC",
+                (conversation_id, tenant_id, principal_id),
+            ).fetchall()
+        msgs = []
+        for r in rows:
+            try:
+                raw = Path(r["archive_path"]).read_bytes()
+                if len(raw) != int(r["archive_size"]) or hashlib.sha256(raw).hexdigest() != r["archive_sha256"]:
+                    raise ValueError("archive integrity failure")
+                a = json.loads(raw)
+                rid, created = r["receipt_id"], r["created_at"]
+                msgs.extend((
+                    {"message_id": f"{rid}:u", "role": "user", "content": a["prompt"], "created_at": created},
+                    {"message_id": f"{rid}:a", "role": "assistant", "content": a["reply"], "created_at": created},
+                ))
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                raise SessionOpsError("INTERNAL_ERROR", "corrupted or missing Gemini archive") from exc
+        return self._paginate_normalized_messages(
+            conversation_id=conversation_id, raw_messages=msgs, complete=True,
+            after_message_id=after_message_id, limit=limit,
+            content_offset=content_offset, message_id=message_id,
         )
+
+    @staticmethod
+    def _gemini_fail_closed_running_jobs(conn) -> None:
+        conn.execute(
+            "UPDATE channel_dispatch_receipts "
+            "SET state='OUTCOME_UNKNOWN', updated_at=? "
+            "WHERE state IN ('POST_STARTED','SUBMITTED') "
+            "AND EXISTS ("
+            "SELECT 1 FROM chatgpt_jobs j "
+            "WHERE j.job_id=channel_dispatch_receipts.job_id "
+            "AND j.status='running'"
+            ")",
+            (datetime.now(timezone.utc).isoformat(),),
+        )
+        conn.execute(
+            "UPDATE chatgpt_jobs "
+            "SET status='failed', completed_at=?, outcome_unknown=1, error_json=? "
+            "WHERE status='running' "
+            "AND EXISTS ("
+            "SELECT 1 FROM channel_dispatch_receipts r "
+            "WHERE r.job_id=chatgpt_jobs.job_id "
+            "AND r.state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN')"
+            ")",
+            (
+                datetime.now(timezone.utc).isoformat(),
+                json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}),
+            ),
+        )
+
+    @staticmethod
+    def _gemini_is_recovery_blocked(conn, job_id: str) -> bool:
+        return conn.execute(
+            "SELECT 1 FROM channel_dispatch_receipts "
+            "WHERE job_id=? "
+            "AND state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN') "
+            "LIMIT 1",
+            (job_id,),
+        ).fetchone() is not None
