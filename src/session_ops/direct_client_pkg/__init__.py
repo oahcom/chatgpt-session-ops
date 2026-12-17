@@ -16,6 +16,7 @@ from .reconciliation_engine import ReconciliationEngineMixin
 from .harvest_worker_recovery import HarvestWorkerRecoveryMixin
 from .harvest_memory import HarvestMemoryMixin
 from .operation_runner import OperationRunnerMixin
+from .gemini_dispatch import GeminiDispatchMixin
 from .job_queries_wait import JobQueriesWaitMixin
 from .snapshot_sessions import SnapshotSessionsMixin
 
@@ -24,6 +25,7 @@ class ChatGPTDirectClient(
     SnapshotSessionsMixin,
     JobQueriesWaitMixin,
     OperationRunnerMixin,
+    GeminiDispatchMixin,
     HarvestMemoryMixin,
     HarvestWorkerRecoveryMixin,
     ReconciliationEngineMixin,
