@@ -100,9 +100,9 @@ class SnapshotSessionsMixin(
         if self.execution_mode == "gateway" or self._closed:
             return 0
         now_ts = _now()
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            due_rows = conn.execute(
+
+        def _select_due_rows(conn: sqlite3.Connection):
+            rows = conn.execute(
                 """SELECT * FROM chatgpt_snapshot_refresh_requests
                    WHERE status='pending'
                       OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?))
@@ -111,6 +111,13 @@ class SnapshotSessionsMixin(
                 (now_ts,),
             ).fetchall()
             conn.commit()
+            return rows
+
+        due_rows = self._run_with_sqlite_cantopen_retry(
+            _select_due_rows,
+            with_db_lock=True,
+            begin_immediate=True,
+        )
 
         processed = 0
         for row in due_rows:
@@ -131,27 +138,34 @@ class SnapshotSessionsMixin(
                 time.time() + CHATGPT_SNAPSHOT_REFRESH_LEASE_SECONDS
             )
             claim_ts = _now()
+
+            def _claim_refresh_row(conn: sqlite3.Connection):
+                cur = conn.execute(
+                    """UPDATE chatgpt_snapshot_refresh_requests
+                       SET status='running', claim_token=?, lease_expires_at=?, updated_at=?
+                       WHERE conversation_id=?
+                         AND (status='pending'
+                              OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))""",
+                    (claim_token, lease_until, claim_ts, conv_id, claim_ts),
+                )
+                row_claimed = (
+                    conn.execute(
+                        "SELECT * FROM chatgpt_snapshot_refresh_requests "
+                        "WHERE conversation_id=? AND claim_token=?",
+                        (conv_id, claim_token),
+                    ).fetchone()
+                    if cur.rowcount == 1
+                    else None
+                )
+                conn.commit()
+                return row_claimed
+
             try:
-                with self._db_lock, self._connect() as conn:
-                    conn.execute("BEGIN IMMEDIATE")
-                    cur = conn.execute(
-                        """UPDATE chatgpt_snapshot_refresh_requests
-                           SET status='running', claim_token=?, lease_expires_at=?, updated_at=?
-                           WHERE conversation_id=?
-                             AND (status='pending'
-                                  OR (status='running' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)))""",
-                        (claim_token, lease_until, claim_ts, conv_id, claim_ts),
-                    )
-                    claimed_row = (
-                        conn.execute(
-                            "SELECT * FROM chatgpt_snapshot_refresh_requests "
-                            "WHERE conversation_id=? AND claim_token=?",
-                            (conv_id, claim_token),
-                        ).fetchone()
-                        if cur.rowcount == 1
-                        else None
-                    )
-                    conn.commit()
+                claimed_row = self._run_with_sqlite_cantopen_retry(
+                    _claim_refresh_row,
+                    with_db_lock=True,
+                    begin_immediate=True,
+                )
             except BaseException:
                 with self._harvest_in_flight_lock:
                     self._snapshot_refresh_in_flight_conversations.discard(conv_id)

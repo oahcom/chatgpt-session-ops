@@ -200,45 +200,19 @@ class MCPToolService(SessionMemoryMixin):
             raise ValueError('SecureWorkItemStore is required')
         self.store = store
         self.events_store = events_store
-        from src.session_ops.memory_adapter_client import load_capability_key_file, parse_capability_key_hex, resolve_memory_capability_enabled
-        memory_capability_enabled = resolve_memory_capability_enabled(memory_capability_enabled, key=memory_capability_key, signer=memory_capability_signer)
-        if not memory_capability_enabled:
-            self.memory_capability_enabled = False
-            self.memory_capability_key = None
-            self.memory_capability_signer = None
-        else:
-            if memory_capability_enabled and memory_capability_key is None and (memory_capability_signer is None):
-                raw_key = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY') or '').strip()
-                if raw_key:
-                    memory_capability_key = parse_capability_key_hex(raw_key)
-                else:
-                    key_file = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY_FILE') or '').strip()
-                    if key_file:
-                        memory_capability_key = load_capability_key_file(key_file)
-            if memory_capability_signer is not None and (not callable(memory_capability_signer)):
-                raise ValueError('memory_capability_signer must be callable')
-            if memory_capability_enabled and memory_capability_key is None and (memory_capability_signer is None):
-                raise ValueError('capability mode requires SO_MCP_MEMORY_CAPABILITY_KEY or a signer')
-            if memory_capability_key is not None and (not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32):
-                raise ValueError('memory capability signing key must contain at least 32 bytes')
-            self.memory_capability_enabled = True
-            self.memory_capability_key = memory_capability_key
-            self.memory_capability_signer = memory_capability_signer
-        if memory_adapter is None:
-            self.memory_adapter_command = None
-        else:
-            if isinstance(memory_adapter, (str, bytes)):
-                raise ValueError('memory_adapter must be a command sequence')
-            command = tuple(memory_adapter)
-            if not command or not all((isinstance(part, str) and part for part in command)):
-                raise ValueError('memory_adapter command is invalid')
-            self.memory_adapter_command = command
-        if work_item_submit_enabled is None:
-            self.work_item_submit_enabled = _read_bool_env('SO_MCP_WORK_ITEM_SUBMIT_ENABLED', default=False)
-        elif isinstance(work_item_submit_enabled, bool):
-            self.work_item_submit_enabled = work_item_submit_enabled
-        else:
-            raise ValueError('work_item_submit_enabled must be a boolean')
+        (
+            self.memory_capability_enabled,
+            self.memory_capability_key,
+            self.memory_capability_signer,
+        ) = self._resolve_memory_capability(
+            memory_capability_enabled,
+            memory_capability_key,
+            memory_capability_signer,
+        )
+        self.memory_adapter_command = self._normalize_memory_adapter(memory_adapter)
+        self.work_item_submit_enabled = self._resolve_work_item_submit_enabled(
+            work_item_submit_enabled
+        )
         self.session_ops = session_ops
         if self.session_ops is not None:
             self._validate_session_ops(self.session_ops)
@@ -246,6 +220,63 @@ class MCPToolService(SessionMemoryMixin):
             self.session_ops.memory_capability_key = self.memory_capability_key
             self.session_ops.memory_capability_signer = self.memory_capability_signer
             self.session_ops.memory_capability_enabled = self.memory_capability_enabled
+
+    @staticmethod
+    def _resolve_memory_capability(
+        memory_capability_enabled: bool | None,
+        memory_capability_key: bytes | None,
+        memory_capability_signer: Any,
+    ) -> Tuple[bool, bytes | None, Any]:
+        from src.session_ops.memory_adapter_client import (
+            load_capability_key_file,
+            parse_capability_key_hex,
+            resolve_memory_capability_enabled,
+        )
+        enabled = resolve_memory_capability_enabled(
+            memory_capability_enabled,
+            key=memory_capability_key,
+            signer=memory_capability_signer,
+        )
+        if not enabled:
+            return False, None, None
+        if memory_capability_key is None and memory_capability_signer is None:
+            raw_key = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY') or '').strip()
+            if raw_key:
+                memory_capability_key = parse_capability_key_hex(raw_key)
+            else:
+                key_file = (os.environ.get('SO_MCP_MEMORY_CAPABILITY_KEY_FILE') or '').strip()
+                if key_file:
+                    memory_capability_key = load_capability_key_file(key_file)
+        if memory_capability_signer is not None and not callable(memory_capability_signer):
+            raise ValueError('memory_capability_signer must be callable')
+        if memory_capability_key is None and memory_capability_signer is None:
+            raise ValueError('capability mode requires SO_MCP_MEMORY_CAPABILITY_KEY or a signer')
+        if memory_capability_key is not None and (
+            not isinstance(memory_capability_key, bytes) or len(memory_capability_key) < 32
+        ):
+            raise ValueError('memory capability signing key must contain at least 32 bytes')
+        return True, memory_capability_key, memory_capability_signer
+
+    @staticmethod
+    def _normalize_memory_adapter(
+        memory_adapter: Optional[Sequence[str]],
+    ) -> Optional[Tuple[str, ...]]:
+        if memory_adapter is None:
+            return None
+        if isinstance(memory_adapter, (str, bytes)):
+            raise ValueError('memory_adapter must be a command sequence')
+        command = tuple(memory_adapter)
+        if not command or not all((isinstance(part, str) and part for part in command)):
+            raise ValueError('memory_adapter command is invalid')
+        return command
+
+    @staticmethod
+    def _resolve_work_item_submit_enabled(work_item_submit_enabled: Optional[bool]) -> bool:
+        if work_item_submit_enabled is None:
+            return _read_bool_env('SO_MCP_WORK_ITEM_SUBMIT_ENABLED', default=False)
+        if isinstance(work_item_submit_enabled, bool):
+            return work_item_submit_enabled
+        raise ValueError('work_item_submit_enabled must be a boolean')
 
     def list_tool_names(self) -> Tuple[str, ...]:
         """Return only tools whose optional backing dependencies are configured."""
@@ -290,6 +321,41 @@ class MCPToolService(SessionMemoryMixin):
         if self.session_ops is not None:
             return self.session_ops
         raise SessionOpsError('DEPENDENCY_UNAVAILABLE', 'local ChatGPT session client was not configured at startup')
+
+    def _check_tool_available(self, name: str) -> None:
+        if name not in TOOL_SCHEMAS:
+            raise ValueError("unknown tool")
+        if name == "work_item.submit" and not self.work_item_submit_enabled:
+            raise SessionOpsError("NOT_FOUND", "tool is not available")
+        if name in ("chatgpt.events.list", "chatgpt.events.ack") and self.events_store is None:
+            raise SessionOpsError("NOT_FOUND", "tool is not available")
+
+    @staticmethod
+    def _normalize_dispatch_arguments(
+        name: str,
+        arguments: Mapping[str, Any],
+        principal: Any,
+        request_id: str,
+        request_session_id: Optional[str],
+    ) -> Any:
+        if name not in ("chatgpt.session.create", "chatgpt.session.send"):
+            return arguments
+        normalized_arguments: Any = {} if arguments is None else arguments
+        if not isinstance(normalized_arguments, Mapping):
+            return normalized_arguments
+        normalized_arguments = dict(normalized_arguments)
+        if normalized_arguments.get("idempotency_key"):
+            return normalized_arguments
+        if not request_session_id:
+            raise SessionOpsError(
+                "INVALID_ARGUMENT",
+                "stateless HTTP requires an explicit UUIDv4 idempotency_key",
+            )
+        normalized_arguments["idempotency_key"] = _request_scoped_idempotency_key(
+            name, principal, request_id, request_session_id
+        )
+        return normalized_arguments
+
     def dispatch(
         self,
         name: str,
@@ -309,13 +375,7 @@ class MCPToolService(SessionMemoryMixin):
         )
 
         try:
-            if name not in TOOL_SCHEMAS:
-                raise ValueError("unknown tool")
-
-            if name == "work_item.submit" and not self.work_item_submit_enabled:
-                raise SessionOpsError("NOT_FOUND", "tool is not available")
-            if name in ("chatgpt.events.list", "chatgpt.events.ack") and self.events_store is None:
-                raise SessionOpsError("NOT_FOUND", "tool is not available")
+            self._check_tool_available(name)
 
             if not isinstance(auth, AuthContext):
                 raise AuthenticationError(
@@ -324,23 +384,9 @@ class MCPToolService(SessionMemoryMixin):
 
             auth.require(*required_scopes_for_tool(name))
             principal = auth.principal
-            normalized_arguments = arguments
-            if name in ("chatgpt.session.create", "chatgpt.session.send"):
-                if arguments is None:
-                    normalized_arguments = {}
-                if isinstance(normalized_arguments, Mapping):
-                    normalized_arguments = dict(normalized_arguments)
-                    if not normalized_arguments.get("idempotency_key"):
-                        if not request_session_id:
-                            raise SessionOpsError(
-                                "INVALID_ARGUMENT",
-                                "stateless HTTP requires an explicit UUIDv4 idempotency_key",
-                            )
-                        normalized_arguments["idempotency_key"] = (
-                            _request_scoped_idempotency_key(
-                                name, principal, request_id, request_session_id
-                            )
-                        )
+            normalized_arguments = self._normalize_dispatch_arguments(
+                name, arguments, principal, request_id, request_session_id
+            )
             args = _validate_arguments(name, normalized_arguments)
 
             if name == "work_item.pr.bind" and self.events_store is None:

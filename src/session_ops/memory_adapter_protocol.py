@@ -90,21 +90,24 @@ _RUST_UNICODE_WHITESPACE = (
     "\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029"
     "\u202f\u205f\u3000"
 )
+def _utf8_char_size(char: str) -> int:
+    codepoint = ord(char)
+    if codepoint <= 0x7F:
+        return 1
+    if codepoint <= 0x7FF:
+        return 2
+    if 0xD800 <= codepoint <= 0xDFFF:
+        raise ValueError("string contains an invalid Unicode surrogate")
+    if codepoint <= 0xFFFF:
+        return 3
+    return 4
+
+
 def _utf8_size_bounded(value: str, limit: int) -> int:
     """Count UTF-8 bytes without allocating an encoded copy of an oversized string."""
     size = 0
     for char in value:
-        codepoint = ord(char)
-        if codepoint <= 0x7F:
-            size += 1
-        elif codepoint <= 0x7FF:
-            size += 2
-        elif 0xD800 <= codepoint <= 0xDFFF:
-            raise ValueError("string contains an invalid Unicode surrogate")
-        elif codepoint <= 0xFFFF:
-            size += 3
-        else:
-            size += 4
+        size += _utf8_char_size(char)
         if size > limit:
             return size
     return size
@@ -119,54 +122,74 @@ def _valid_nonempty_text(value: Any, limit: int) -> bool:
 def _is_blank_text(value: str) -> bool:
     """Match Rust char::is_whitespace/str::trim, excluding Python's extra C0 set."""
     return not value.strip(_RUST_UNICODE_WHITESPACE)
+def _charge_json_budget(budget: list[int], amount: int, limit: int) -> None:
+    budget[0] += amount
+    if budget[0] > limit:
+        raise ValueError("JSON value exceeds the %d-byte limit" % limit)
+
+
+def _json_scalar_size(item: Any, limit: int) -> int | None:
+    if item is None or item is True:
+        return 4
+    if item is False:
+        return 5
+    if isinstance(item, str):
+        return _utf8_size_bounded(item, limit) + 2
+    if isinstance(item, int):
+        if item.bit_length() > limit * 4:
+            raise ValueError("integer exceeds JSON byte budget")
+        return len(str(item))
+    if isinstance(item, float):
+        if not math.isfinite(item):
+            raise ValueError("non-finite numbers are not valid JSON")
+        return len(repr(item))
+    return None
+
+
+def _validate_json_dict(
+    item: dict[Any, Any], depth: int, budget: list[int], limit: int
+) -> None:
+    _charge_json_budget(budget, 2, limit)
+    for index, (key, child) in enumerate(item.items()):
+        if not isinstance(key, str):
+            raise TypeError("JSON object keys must be strings")
+        if index:
+            _charge_json_budget(budget, 1, limit)
+        _charge_json_budget(budget, _utf8_size_bounded(key, limit) + 3, limit)
+        _validate_json_item(child, depth + 1, budget, limit)
+
+
+def _validate_json_sequence(
+    item: list[Any] | tuple[Any, ...], depth: int, budget: list[int], limit: int
+) -> None:
+    _charge_json_budget(budget, 2, limit)
+    for index, child in enumerate(item):
+        if index:
+            _charge_json_budget(budget, 1, limit)
+        _validate_json_item(child, depth + 1, budget, limit)
+
+
+def _validate_json_item(
+    item: Any, depth: int, budget: list[int], limit: int
+) -> None:
+    if depth > MAX_JSON_DEPTH:
+        raise ValueError("JSON nesting exceeds %d levels" % MAX_JSON_DEPTH)
+    scalar_size = _json_scalar_size(item, limit)
+    if scalar_size is not None:
+        _charge_json_budget(budget, scalar_size, limit)
+        return
+    if isinstance(item, dict):
+        _validate_json_dict(item, depth, budget, limit)
+        return
+    if isinstance(item, (list, tuple)):
+        _validate_json_sequence(item, depth, budget, limit)
+        return
+    raise TypeError("value of type %s is not JSON serializable" % type(item).__name__)
+
+
 def _encode_json_bounded(value: Any, limit: int, *, newline: bool = False) -> bytearray:
     """Encode JSON incrementally; reject oversized/deep values before building a frame."""
-    budget = 0
-
-    def charge(amount: int) -> None:
-        nonlocal budget
-        budget += amount
-        if budget > limit:
-            raise ValueError("JSON value exceeds the %d-byte limit" % limit)
-
-    def validate(item: Any, depth: int) -> None:
-        if depth > MAX_JSON_DEPTH:
-            raise ValueError("JSON nesting exceeds %d levels" % MAX_JSON_DEPTH)
-        if item is None:
-            charge(4)
-        elif item is True:
-            charge(4)
-        elif item is False:
-            charge(5)
-        elif isinstance(item, str):
-            charge(_utf8_size_bounded(item, limit) + 2)
-        elif isinstance(item, int):
-            if item.bit_length() > limit * 4:
-                raise ValueError("integer exceeds JSON byte budget")
-            charge(len(str(item)))
-        elif isinstance(item, float):
-            if not math.isfinite(item):
-                raise ValueError("non-finite numbers are not valid JSON")
-            charge(len(repr(item)))
-        elif isinstance(item, dict):
-            charge(2)
-            for index, (key, child) in enumerate(item.items()):
-                if not isinstance(key, str):
-                    raise TypeError("JSON object keys must be strings")
-                if index:
-                    charge(1)
-                charge(_utf8_size_bounded(key, limit) + 3)
-                validate(child, depth + 1)
-        elif isinstance(item, (list, tuple)):
-            charge(2)
-            for index, child in enumerate(item):
-                if index:
-                    charge(1)
-                validate(child, depth + 1)
-        else:
-            raise TypeError("value of type %s is not JSON serializable" % type(item).__name__)
-
-    validate(value, 1)
+    _validate_json_item(value, 1, [0], limit)
     encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     output = bytearray()
     total = 0

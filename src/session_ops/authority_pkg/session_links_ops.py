@@ -5,7 +5,166 @@ from __future__ import annotations
 from .models_authz import *
 
 
+def _validate_link_session_inputs(
+    session_id: str, work_item_id: str, attempt_id: str, evidence: Any,
+    asgn_id: Optional[str], asgn_gen: Optional[int],
+) -> bool:
+    validate_conversation_id(session_id)
+    validate_work_item_id(work_item_id)
+    if not isinstance(attempt_id, str) or not attempt_id.startswith("att_"):
+        raise QuarantineNotCleared("attempt_id must use the att_ prefix")
+    try:
+        parsed = uuid.UUID(attempt_id[4:])
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise QuarantineNotCleared("attempt_id must contain a UUIDv4") from exc
+    if parsed.version != 4 or str(parsed) != attempt_id[4:] or len(attempt_id) != 40:
+        raise QuarantineNotCleared("attempt_id must be att_ followed by a canonical lowercase UUIDv4")
+    if evidence is not None:
+        raise QuarantineNotCleared("caller-supplied landing evidence is not accepted")
+    is_v2 = asgn_id is not None or asgn_gen is not None
+    if is_v2:
+        if asgn_id is None or asgn_gen is None:
+            raise QuarantineNotCleared("Assignment-bound linking requires both Assignment fields")
+        validate_assignment_id(asgn_id)
+        validate_assignment_generation(asgn_gen)
+    return is_v2
+
+
+def _select_pending_landing_event(
+    conn: Any, session_id: str, work_item_id: str, attempt_id: str,
+    bind_sql: str, bind_params: Tuple[Any, ...],
+) -> str:
+    item = conn.execute("SELECT status FROM work_items WHERE work_item_id = ?", (work_item_id,)).fetchone()
+    if item is None:
+        raise NotAuthorized()
+    if item["status"] in TERMINAL_STATUSES:
+        raise InvalidTransition("terminal WorkItem cannot receive a Session link")
+    landing = conn.execute(
+        f"SELECT event_id FROM authority_landing_events "
+        f"WHERE session_id = ? AND work_item_id = ? AND attempt_id = ? "
+        f"AND match = 'confirmed' AND evidence_complete = 1 "
+        f"AND consumed_at IS NULL AND rejected_at IS NULL AND link_id IS NULL "
+        f"{bind_sql} ORDER BY created_at DESC, event_id DESC LIMIT 1",
+        (session_id, work_item_id, attempt_id, *bind_params),
+    ).fetchone()
+    if landing is None:
+        raise QuarantineNotCleared(
+            "a confirmed, complete, unused landing record for this "
+            "WorkItem attempt and authorization binding is required"
+        )
+    if conn.execute("SELECT 1 FROM session_retirements WHERE session_id = ?", (session_id,)).fetchone() is not None:
+        raise SessionRetired("session has been retired")
+    return landing["event_id"]
+
+
+def _bind_v2_assignment(
+    conn: Any, principal: Principal, is_v2: bool, link_id: str, session_id: str,
+    work_item_id: str, asgn_id: Optional[str], asgn_gen: Optional[int],
+) -> None:
+    if not is_v2:
+        return
+    bound = conn.execute(
+        "UPDATE session_assignments SET session_id = ?, link_id = ? "
+        "WHERE assignment_id = ? AND work_item_id = ? AND tenant_id = ? "
+        "AND assignee_principal_id = ? AND generation = ? "
+        "AND status = 'active' AND session_id IS NULL AND link_id IS NULL",
+        (session_id, link_id, asgn_id, work_item_id,
+         principal.tenant_id, principal.principal_id, asgn_gen),
+    ).rowcount
+    if bound != 1:
+        raise QuarantineNotCleared("Assignment could not be bound exactly once")
+
+
 class SessionLinksOpsMixin:
+    def _reject_landing_event_after_rollback(
+        self, event_id: str, reason: str, session_id: str, work_item_id: str,
+        attempt_id: str, bind_sql: str, bind_params: Tuple[Any, ...],
+    ) -> None:
+        rc = self._connect()
+        try:
+            rc.execute("BEGIN IMMEDIATE")
+            changed = rc.execute(
+                f"UPDATE authority_landing_events SET rejected_at = ?, rejection_reason = ? "
+                f"WHERE event_id = ? AND session_id = ? AND work_item_id = ? AND attempt_id = ? "
+                f"AND match = 'confirmed' AND evidence_complete = 1 "
+                f"AND consumed_at IS NULL AND rejected_at IS NULL {bind_sql}",
+                (_utc_now(), reason, event_id, session_id, work_item_id, attempt_id, *bind_params),
+            ).rowcount
+            if changed != 1:
+                raise AuthorityError(
+                    "could not persist landing rejection: "
+                    "the exact pending event was not updated"
+                )
+            rc.execute("COMMIT")
+        except BaseException:
+            if rc.in_transaction:
+                rc.execute("ROLLBACK")
+            raise
+        finally:
+            rc.close()
+
+    def _authorize_link_target(
+        self, conn: Any, principal: Principal, work_item_id: str,
+        is_v2: bool, asgn_id: Optional[str], asgn_gen: Optional[int],
+    ) -> None:
+        if not is_v2:
+            self._require_owner(conn, principal, work_item_id)
+            return
+        row = conn.execute(
+            "SELECT assignment_id, session_id, link_id FROM session_assignments "
+            "WHERE assignment_id = ? AND work_item_id = ? AND tenant_id = ? "
+            "AND assignee_principal_id = ? AND generation = ? AND status = 'active'",
+            (asgn_id, work_item_id, principal.tenant_id, principal.principal_id, asgn_gen),
+        ).fetchone()
+        if row is None:
+            raise NotAuthorized()
+        if row["session_id"] is not None or row["link_id"] is not None:
+            raise QuarantineNotCleared("Assignment has already been bound to a Session link")
+
+    def _require_worker_or_reviewer_assignment(
+        self, conn: Any, principal: Principal, work_item_id: str
+    ) -> None:
+        row = conn.execute(
+            "SELECT 1 FROM session_assignments WHERE work_item_id = ? AND tenant_id = ? "
+            "AND assignee_principal_id = ? AND role IN ('worker', 'reviewer') AND status = 'active' LIMIT 1",
+            (work_item_id, principal.tenant_id, principal.principal_id),
+        ).fetchone()
+        if row is None:
+            raise NotAuthorized()
+
+    def _can_view_active_link(
+        self, conn: Any, principal: Principal, session_id: str, work_item_id: str,
+        link_id: str, explicit: bool, asgn_id: Optional[str], asgn_gen: Optional[int],
+    ) -> bool:
+        try:
+            self._require_owner(conn, principal, work_item_id)
+            is_owner, is_coordinator = True, False
+        except NotAuthorized:
+            is_owner, is_coordinator = False, self._has_active_coordinator_assignment(conn, principal, work_item_id)
+        if explicit:
+            sql = (
+                "SELECT 1 FROM session_assignments "
+                "WHERE assignment_id = ? AND generation = ? "
+                "AND work_item_id = ? AND session_id = ? AND link_id = ? AND tenant_id = ? "
+            )
+            params: List[Any] = [asgn_id, asgn_gen, work_item_id, session_id, link_id, principal.tenant_id]
+            if not (is_owner or is_coordinator):
+                sql += "AND assignee_principal_id = ? "
+                params.append(principal.principal_id)
+            sql += "AND status = 'active' LIMIT 1"
+            return conn.execute(sql, params).fetchone() is not None
+        if is_owner:
+            return True
+        if is_coordinator:
+            row = conn.execute(
+                "SELECT 1 FROM session_assignments WHERE work_item_id = ? "
+                "AND session_id = ? AND link_id = ? AND status = 'active' LIMIT 1",
+                (work_item_id, session_id, link_id),
+            ).fetchone()
+            return row is not None
+        row = self._active_assignment_for_session(conn, principal, session_id, link_id, work_item_id)
+        return row is not None and row["role"] in ("worker", "reviewer")
+
     def link_session(
         self,
         principal: Principal,
@@ -20,39 +179,7 @@ class SessionLinksOpsMixin:
         assignment_generation: Optional[int] = None,
     ) -> SessionLink:
         """Consume an exact legacy or Assignment-bound landing receipt."""
-        validate_conversation_id(session_id)
-        validate_work_item_id(work_item_id)
-
-        if not isinstance(attempt_id, str) or not attempt_id.startswith("att_"):
-            raise QuarantineNotCleared("attempt_id must use the att_ prefix")
-        try:
-            parsed_attempt = uuid.UUID(attempt_id[4:])
-        except (ValueError, TypeError, AttributeError) as exc:
-            raise QuarantineNotCleared(
-                "attempt_id must contain a UUIDv4"
-            ) from exc
-        if (
-            parsed_attempt.version != 4
-            or str(parsed_attempt) != attempt_id[4:]
-            or len(attempt_id) != 40
-        ):
-            raise QuarantineNotCleared(
-                "attempt_id must be att_ followed by a canonical lowercase UUIDv4"
-            )
-
-        if evidence is not None:
-            raise QuarantineNotCleared(
-                "caller-supplied landing evidence is not accepted"
-            )
-
-        is_v2 = assignment_id is not None or assignment_generation is not None
-        if is_v2:
-            if assignment_id is None or assignment_generation is None:
-                raise QuarantineNotCleared(
-                    "Assignment-bound linking requires both Assignment fields"
-                )
-            validate_assignment_id(assignment_id)
-            validate_assignment_generation(assignment_generation)
+        is_v2 = _validate_link_session_inputs(session_id, work_item_id, attempt_id, evidence, assignment_id, assignment_generation)
 
         operation_id = (
             idempotency_key if idempotency_key is not None else request_id
@@ -96,49 +223,6 @@ class SessionLinksOpsMixin:
             else ()
         )
 
-        def reject_after_rollback(event_id: str, reason: str) -> None:
-            """Persist rejection only against the exact receipt variant."""
-            rejected_at = _utc_now()
-            reject_conn = self._connect()
-            try:
-                reject_conn.execute("BEGIN IMMEDIATE")
-                changed = reject_conn.execute(
-                    f"""
-                    UPDATE authority_landing_events
-                    SET rejected_at = ?, rejection_reason = ?
-                    WHERE event_id = ?
-                      AND session_id = ?
-                      AND work_item_id = ?
-                      AND attempt_id = ?
-                      AND match = 'confirmed'
-                      AND evidence_complete = 1
-                      AND consumed_at IS NULL
-                      AND rejected_at IS NULL
-                      {binding_predicate}
-                    """,
-                    (
-                        rejected_at,
-                        reason,
-                        event_id,
-                        session_id,
-                        work_item_id,
-                        attempt_id,
-                        *binding_parameters,
-                    ),
-                ).rowcount
-                if changed != 1:
-                    raise AuthorityError(
-                        "could not persist landing rejection: "
-                        "the exact pending event was not updated"
-                    )
-                reject_conn.execute("COMMIT")
-            except BaseException:
-                if reject_conn.in_transaction:
-                    reject_conn.execute("ROLLBACK")
-                raise
-            finally:
-                reject_conn.close()
-
         def has_active_link() -> bool:
             check_conn = self._connect()
             try:
@@ -162,40 +246,7 @@ class SessionLinksOpsMixin:
 
         try:
             conn.execute("BEGIN IMMEDIATE")
-
-            if is_v2:
-                assignment = conn.execute(
-                    """
-                    SELECT assignment_id, session_id, link_id
-                    FROM session_assignments
-                    WHERE assignment_id = ?
-                      AND work_item_id = ?
-                      AND tenant_id = ?
-                      AND assignee_principal_id = ?
-                      AND generation = ?
-                      AND status = 'active'
-                    """,
-                    (
-                        assignment_id,
-                        work_item_id,
-                        principal.tenant_id,
-                        principal.principal_id,
-                        assignment_generation,
-                    ),
-                ).fetchone()
-                if assignment is None:
-                    raise NotAuthorized()
-                if (
-                    assignment["session_id"] is not None
-                    or assignment["link_id"] is not None
-                ):
-                    raise QuarantineNotCleared(
-                        "Assignment has already been bound to a Session link"
-                    )
-            else:
-                # Preserve the exact v0.1 Owner authorization path.
-                self._require_owner(conn, principal, work_item_id)
-
+            self._authorize_link_target(conn, principal, work_item_id, is_v2, assignment_id, assignment_generation)
             replay = self._operation_begin(
                 conn,
                 principal,
@@ -207,55 +258,7 @@ class SessionLinksOpsMixin:
                 conn.execute("COMMIT")
                 return SessionLink(**replay)
 
-            item = conn.execute(
-                "SELECT status FROM work_items WHERE work_item_id = ?",
-                (work_item_id,),
-            ).fetchone()
-            if item is None:
-                raise NotAuthorized()
-            if item["status"] in TERMINAL_STATUSES:
-                raise InvalidTransition(
-                    "terminal WorkItem cannot receive a Session link"
-                )
-
-            landing = conn.execute(
-                f"""
-                SELECT event_id
-                FROM authority_landing_events
-                WHERE session_id = ?
-                  AND work_item_id = ?
-                  AND attempt_id = ?
-                  AND match = 'confirmed'
-                  AND evidence_complete = 1
-                  AND consumed_at IS NULL
-                  AND rejected_at IS NULL
-                  AND link_id IS NULL
-                  {binding_predicate}
-                ORDER BY created_at DESC, event_id DESC
-                LIMIT 1
-                """,
-                (
-                    session_id,
-                    work_item_id,
-                    attempt_id,
-                    *binding_parameters,
-                ),
-            ).fetchone()
-
-            if landing is None:
-                raise QuarantineNotCleared(
-                    "a confirmed, complete, unused landing record for this "
-                    "WorkItem attempt and authorization binding is required"
-                )
-
-            selected_event_id = landing["event_id"]
-
-            retired = conn.execute(
-                "SELECT 1 FROM session_retirements WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-            if retired is not None:
-                raise SessionRetired("session has been retired")
+            selected_event_id = _select_pending_landing_event(conn, session_id, work_item_id, attempt_id, binding_predicate, binding_parameters)
 
             active = conn.execute(
                 """
@@ -311,34 +314,7 @@ class SessionLinksOpsMixin:
                     "landing evidence was consumed or changed concurrently"
                 )
 
-            if is_v2:
-                bound = conn.execute(
-                    """
-                    UPDATE session_assignments
-                    SET session_id = ?, link_id = ?
-                    WHERE assignment_id = ?
-                      AND work_item_id = ?
-                      AND tenant_id = ?
-                      AND assignee_principal_id = ?
-                      AND generation = ?
-                      AND status = 'active'
-                      AND session_id IS NULL
-                      AND link_id IS NULL
-                    """,
-                    (
-                        session_id,
-                        link_id,
-                        assignment_id,
-                        work_item_id,
-                        principal.tenant_id,
-                        principal.principal_id,
-                        assignment_generation,
-                    ),
-                ).rowcount
-                if bound != 1:
-                    raise QuarantineNotCleared(
-                        "Assignment could not be bound exactly once"
-                    )
+            _bind_v2_assignment(conn, principal, is_v2, link_id, session_id, work_item_id, assignment_id, assignment_generation)
 
             self._audit(
                 conn,
@@ -370,10 +346,7 @@ class SessionLinksOpsMixin:
             if selected_event_id is None:
                 raise
 
-            reject_after_rollback(
-                selected_event_id,
-                "session_already_linked",
-            )
+            self._reject_landing_event_after_rollback(selected_event_id, "session_already_linked", session_id, work_item_id, attempt_id, binding_predicate, binding_parameters)
             raise
 
         except sqlite3.IntegrityError as exc:
@@ -386,10 +359,7 @@ class SessionLinksOpsMixin:
             # duplicate active link. Confirm the exact session conflict
             # after rollback; otherwise preserve the original DB exception.
             if selected_event_id is not None and has_active_link():
-                reject_after_rollback(
-                    selected_event_id,
-                    "session_already_linked",
-                )
+                self._reject_landing_event_after_rollback(selected_event_id, "session_already_linked", session_id, work_item_id, attempt_id, binding_predicate, binding_parameters)
                 raise SessionAlreadyLinked(
                     "session already has an active WorkItem link"
                 ) from exc
@@ -555,26 +525,9 @@ class SessionLinksOpsMixin:
             else:
                 # A Worker or Reviewer must have at least one active
                 # Assignment on this WorkItem. Generic grants do not qualify.
-                own_assignment = conn.execute(
-                    """
-                    SELECT 1
-                    FROM session_assignments
-                    WHERE work_item_id = ?
-                      AND tenant_id = ?
-                      AND assignee_principal_id = ?
-                      AND role IN ('worker', 'reviewer')
-                      AND status = 'active'
-                    LIMIT 1
-                    """,
-                    (
-                        work_item_id,
-                        principal.tenant_id,
-                        principal.principal_id,
-                    ),
-                ).fetchone()
-
-                if own_assignment is None:
-                    raise NotAuthorized()
+                self._require_worker_or_reviewer_assignment(
+                    conn, principal, work_item_id
+                )
 
                 visibility_join = """
                     JOIN session_assignments AS a
@@ -725,121 +678,9 @@ class SessionLinksOpsMixin:
                 conn.execute("COMMIT")
                 return None
 
-            work_item_id = row["work_item_id"]
-            link_id = row["link_id"]
-
-            try:
-                self._require_owner(conn, principal, work_item_id)
-                is_owner = True
-            except NotAuthorized:
-                is_owner = False
-
-            is_coordinator = (
-                not is_owner
-                and self._has_active_coordinator_assignment(
-                    conn, principal, work_item_id
-                )
-            )
-
-            if explicit_assignment:
-                # The tenant is always constrained. The assignee may inspect
-                # their own Assignment; Owner and active Coordinator may
-                # inspect an Assignment on this WorkItem as well.
-                if is_owner or is_coordinator:
-                    assignment = conn.execute(
-                        """
-                        SELECT 1
-                        FROM session_assignments
-                        WHERE assignment_id = ?
-                          AND generation = ?
-                          AND work_item_id = ?
-                          AND session_id = ?
-                          AND link_id = ?
-                          AND tenant_id = ?
-                          AND status = 'active'
-                        LIMIT 1
-                        """,
-                        (
-                            assignment_id,
-                            assignment_generation,
-                            work_item_id,
-                            session_id,
-                            link_id,
-                            principal.tenant_id,
-                        ),
-                    ).fetchone()
-                else:
-                    assignment = conn.execute(
-                        """
-                        SELECT 1
-                        FROM session_assignments
-                        WHERE assignment_id = ?
-                          AND generation = ?
-                          AND work_item_id = ?
-                          AND session_id = ?
-                          AND link_id = ?
-                          AND tenant_id = ?
-                          AND assignee_principal_id = ?
-                          AND status = 'active'
-                        LIMIT 1
-                        """,
-                        (
-                            assignment_id,
-                            assignment_generation,
-                            work_item_id,
-                            session_id,
-                            link_id,
-                            principal.tenant_id,
-                            principal.principal_id,
-                        ),
-                    ).fetchone()
-
-                if assignment is None:
-                    conn.execute("COMMIT")
-                    return None
-
-            elif is_owner:
-                # Owner can see assigned and unassigned_legacy links.
-                pass
-
-            elif is_coordinator:
-                # Coordinator visibility requires an active Assignment bound
-                # to this exact WorkItem, Session, and link.
-                assignment = conn.execute(
-                    """
-                    SELECT 1
-                    FROM session_assignments
-                    WHERE work_item_id = ?
-                      AND session_id = ?
-                      AND link_id = ?
-                      AND status = 'active'
-                    LIMIT 1
-                    """,
-                    (work_item_id, session_id, link_id),
-                ).fetchone()
-
-                if assignment is None:
-                    conn.execute("COMMIT")
-                    return None
-
-            else:
-                # Worker/Reviewer visibility is restricted to their own
-                # active Assignment. Generic WorkItem grants do not qualify.
-                assignment = self._active_assignment_for_session(
-                    conn,
-                    principal,
-                    session_id,
-                    link_id,
-                    work_item_id,
-                )
-
-                if assignment is None:
-                    conn.execute("COMMIT")
-                    return None
-
-                if assignment["role"] not in ("worker", "reviewer"):
-                    conn.execute("COMMIT")
-                    return None
+            if not self._can_view_active_link(conn, principal, session_id, row["work_item_id"], row["link_id"], explicit_assignment, assignment_id, assignment_generation):
+                conn.execute("COMMIT")
+                return None
 
             result = _row_to_session_link(row)
             conn.execute("COMMIT")

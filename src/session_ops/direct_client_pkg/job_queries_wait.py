@@ -54,6 +54,7 @@ class JobQueriesWaitMixin:
             )
         """
         identity = (tenant_id, principal_id, cutoff_text)
+        queued_threshold, running_threshold = self._stall_thresholds()
 
         def project(row):
             created = datetime.fromisoformat(
@@ -61,7 +62,6 @@ class JobQueriesWaitMixin:
             )
             age = max(0, int((generated - created).total_seconds()))
             status = row["status"]
-            queued_threshold, running_threshold = self._stall_thresholds()
             stale = (
                 (status == "queued" and age > queued_threshold)
                 or (status == "running" and age > running_threshold)
@@ -106,25 +106,39 @@ class JobQueriesWaitMixin:
                 (*identity, max_conversations),
             ).fetchall()
             conversations = []
-            for group in conversation_rows:
-                rows = conn.execute(
+            jobs_by_conversation: dict[str, list[Any]] = {}
+            if conversation_rows:
+                conv_ids = [group["conversation_id"] for group in conversation_rows]
+                placeholders = ",".join("?" for _ in conv_ids)
+                ranked_rows = conn.execute(
                     """
-                    SELECT job_id, operation, status, created_at,
+                    SELECT conversation_id, job_id, operation, status, created_at,
                            started_at, completed_at, outcome_unknown
-                    FROM chatgpt_jobs
-                    WHERE """ + where + """
-                      AND conversation_id = ?
-                    ORDER BY CASE
-                                 WHEN status IN ('queued','running')
-                                      OR outcome_unknown = 1 THEN 0
-                                 ELSE 1
-                             END ASC,
-                             created_at DESC, job_id DESC
-                    LIMIT ?
+                    FROM (
+                        SELECT conversation_id, job_id, operation, status, created_at,
+                               started_at, completed_at, outcome_unknown,
+                               ROW_NUMBER() OVER (
+                                   PARTITION BY conversation_id
+                                   ORDER BY CASE
+                                                WHEN status IN ('queued','running')
+                                                     OR outcome_unknown = 1 THEN 0
+                                                ELSE 1
+                                            END ASC,
+                                            created_at DESC, job_id DESC
+                               ) AS rn
+                        FROM chatgpt_jobs
+                        WHERE """ + where + f"""
+                          AND conversation_id IN ({placeholders})
+                    )
+                    WHERE rn <= ?
+                    ORDER BY conversation_id, rn ASC
                     """,
-                    (*identity, group["conversation_id"],
-                     max_jobs_per_conversation),
+                    (*identity, *conv_ids, max_jobs_per_conversation),
                 ).fetchall()
+                for row in ranked_rows:
+                    jobs_by_conversation.setdefault(row["conversation_id"], []).append(row)
+            for group in conversation_rows:
+                rows = jobs_by_conversation.get(group["conversation_id"], ())
                 conversations.append({
                     "conversation_id": group["conversation_id"],
                     "last_job_at": group["last_job_at"],
@@ -487,9 +501,11 @@ class JobQueriesWaitMixin:
         age_seconds = max(0, int((ref_end - created_dt).total_seconds())) if created_dt is not None else elapsed_seconds
         return elapsed_seconds, age_seconds
 
-    def _resolve_active_job_cooldown(self, account: str | None, *, worker_heartbeat_stale: bool) -> float | None:
+    def _resolve_active_job_cooldown(
+        self, account: str | None, *, worker_heartbeat_stale: bool | None
+    ) -> float | None:
         account_cooldown_remaining = self._read_account_cooldown_remaining_seconds(
-            account, worker_stale=bool(worker_heartbeat_stale)
+            account, worker_stale=worker_heartbeat_stale
         )
         if (
             self.execution_mode != "gateway"
@@ -499,19 +515,23 @@ class JobQueriesWaitMixin:
             mem_until = self._get_harvest_cooldown_until(account)
             if mem_until > time.time():
                 account_cooldown_remaining = round(mem_until - time.time(), 1)
+        if worker_heartbeat_stale is None and (
+            account_cooldown_remaining is None or account_cooldown_remaining <= 0.0
+        ):
+            return None
         return account_cooldown_remaining
 
     def _resolve_stall_status(
         self,
         *,
         status: str,
-        worker_heartbeat_stale: bool,
+        worker_heartbeat_stale: bool | None,
         account_cooldown_remaining: float | None,
         elapsed_seconds: int | None,
         age_seconds: int | None,
     ) -> tuple[bool, str | None]:
         queued_threshold, running_threshold = self._stall_thresholds()
-        if worker_heartbeat_stale:
+        if worker_heartbeat_stale is True:
             return True, "worker_heartbeat_stale"
         if account_cooldown_remaining is not None and account_cooldown_remaining > 0.0:
             return True, "account_cooldown"
@@ -545,13 +565,24 @@ class JobQueriesWaitMixin:
         stall_reason: str | None = None
 
         if status in ("queued", "running"):
-            hb = self.worker_heartbeat_snapshot()
-            if self.execution_mode == "gateway":
-                worker_heartbeat_stale = bool(not hb.get("present") or hb.get("stale"))
-            elif hb.get("present"):
-                worker_heartbeat_stale = bool(hb.get("stale"))
-            else:
-                worker_heartbeat_stale = False
+            try:
+                hb = self.worker_heartbeat_snapshot()
+            except sqlite3.OperationalError:
+                logger.warning(
+                    "Unable to read worker heartbeat snapshot for job diagnostics; "
+                    "degrading heartbeat diagnostics",
+                    exc_info=True,
+                )
+                hb = None
+            if hb is not None:
+                if self.execution_mode == "gateway":
+                    worker_heartbeat_stale = bool(
+                        not hb.get("present") or hb.get("stale")
+                    )
+                elif hb.get("present"):
+                    worker_heartbeat_stale = bool(hb.get("stale"))
+                else:
+                    worker_heartbeat_stale = False
             account_cooldown_remaining = self._resolve_active_job_cooldown(
                 account, worker_heartbeat_stale=worker_heartbeat_stale
             )

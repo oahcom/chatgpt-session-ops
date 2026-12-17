@@ -82,6 +82,110 @@ class SessionRetirementService:
     ) -> None:
         self.store._require_owner(conn, principal, work_item_id)
 
+    def _validate_retire_session_args(
+        self,
+        session_id: str,
+        successor_session_id: str,
+        expected_link_id: str,
+        state_pack_id: str,
+        rotation_id: str,
+    ) -> Dict[str, str]:
+        if not isinstance(session_id, str) or not session_id:
+            raise AuthorityError("session_id is required")
+        if not isinstance(successor_session_id, str) or not successor_session_id:
+            raise AuthorityError("successor_session_id is required")
+        if session_id == successor_session_id:
+            raise AuthorityError("source and successor sessions must differ")
+        if not isinstance(expected_link_id, str) or not expected_link_id:
+            raise AuthorityError("expected_link_id is required")
+        if not isinstance(state_pack_id, str) or not state_pack_id:
+            raise AuthorityError("state_pack_id is required")
+        self._require_uuid4(rotation_id, "rotation_id")
+        return {
+            "session_id": session_id,
+            "expected_link_id": expected_link_id,
+            "successor_session_id": successor_session_id,
+            "state_pack_id": state_pack_id,
+            "rotation_id": rotation_id,
+        }
+
+    def _insert_retirement_and_unlink(
+        self,
+        conn: sqlite3.Connection,
+        principal: Principal,
+        *,
+        session_id: str,
+        work_item_id: str,
+        expected_link_id: str,
+        successor_session_id: str,
+        state_pack_id: str,
+        rotation_id: str,
+        idempotency_key: Optional[str],
+    ) -> Dict[str, Any]:
+        now = _utc_now()
+        conn.execute(
+            """
+            INSERT INTO session_retirements (
+                session_id,
+                work_item_id,
+                retired_at,
+                reason,
+                successor_session_id,
+                state_pack_id,
+                rotation_id
+            )
+            VALUES (?, ?, ?, 'session_rotation', ?, ?, ?)
+            """,
+            (
+                session_id,
+                work_item_id,
+                now,
+                successor_session_id,
+                state_pack_id,
+                rotation_id,
+            ),
+        )
+        changed = conn.execute(
+            """
+            UPDATE session_links
+            SET unlinked_at = ?
+            WHERE session_id = ?
+              AND link_id = ?
+              AND work_item_id = ?
+              AND unlinked_at IS NULL
+            """,
+            (now, session_id, expected_link_id, work_item_id),
+        ).rowcount
+        if changed != 1:
+            raise AuthorityError("source active link changed during retirement")
+
+        self.store._audit(
+            conn,
+            principal,
+            "session.rotate_retire",
+            work_item_id=work_item_id,
+            session_id=session_id,
+            link_id=expected_link_id,
+            request_id=rotation_id,
+        )
+        result = {
+            "session_id": session_id,
+            "work_item_id": work_item_id,
+            "successor_session_id": successor_session_id,
+            "state_pack_id": state_pack_id,
+            "rotation_id": rotation_id,
+            "retired_at": now,
+            "status": "retired",
+        }
+        self.store._operation_complete(
+            conn,
+            principal,
+            "session.rotate_retire",
+            idempotency_key,
+            result,
+        )
+        return result
+
     def retire_session(
         self,
         principal: Principal,
@@ -94,25 +198,13 @@ class SessionRetirementService:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Atomically retire a source session after its successor is linked."""
-        if not isinstance(session_id, str) or not session_id:
-            raise AuthorityError("session_id is required")
-        if not isinstance(successor_session_id, str) or not successor_session_id:
-            raise AuthorityError("successor_session_id is required")
-        if session_id == successor_session_id:
-            raise AuthorityError("source and successor sessions must differ")
-        if not isinstance(expected_link_id, str) or not expected_link_id:
-            raise AuthorityError("expected_link_id is required")
-        if not isinstance(state_pack_id, str) or not state_pack_id:
-            raise AuthorityError("state_pack_id is required")
-        self._require_uuid4(rotation_id, "rotation_id")
-
-        arguments = {
-            "session_id": session_id,
-            "expected_link_id": expected_link_id,
-            "successor_session_id": successor_session_id,
-            "state_pack_id": state_pack_id,
-            "rotation_id": rotation_id,
-        }
+        arguments = self._validate_retire_session_args(
+            session_id,
+            successor_session_id,
+            expected_link_id,
+            state_pack_id,
+            rotation_id,
+        )
 
         conn = self._connect()
         try:
@@ -177,69 +269,16 @@ class SessionRetirementService:
                     "successor must have an active link to the same WorkItem"
                 )
 
-            now = _utc_now()
-            conn.execute(
-                """
-                INSERT INTO session_retirements (
-                    session_id,
-                    work_item_id,
-                    retired_at,
-                    reason,
-                    successor_session_id,
-                    state_pack_id,
-                    rotation_id
-                )
-                VALUES (?, ?, ?, 'session_rotation', ?, ?, ?)
-                """,
-                (
-                    session_id,
-                    work_item_id,
-                    now,
-                    successor_session_id,
-                    state_pack_id,
-                    rotation_id,
-                ),
-            )
-
-            changed = conn.execute(
-                """
-                UPDATE session_links
-                SET unlinked_at = ?
-                WHERE session_id = ?
-                  AND link_id = ?
-                  AND work_item_id = ?
-                  AND unlinked_at IS NULL
-                """,
-                (now, session_id, expected_link_id, work_item_id),
-            ).rowcount
-            if changed != 1:
-                raise AuthorityError("source active link changed during retirement")
-
-            self.store._audit(
+            result = self._insert_retirement_and_unlink(
                 conn,
                 principal,
-                "session.rotate_retire",
-                work_item_id=work_item_id,
                 session_id=session_id,
-                link_id=expected_link_id,
-                request_id=rotation_id,
-            )
-
-            result = {
-                "session_id": session_id,
-                "work_item_id": work_item_id,
-                "successor_session_id": successor_session_id,
-                "state_pack_id": state_pack_id,
-                "rotation_id": rotation_id,
-                "retired_at": now,
-                "status": "retired",
-            }
-            self.store._operation_complete(
-                conn,
-                principal,
-                "session.rotate_retire",
-                idempotency_key,
-                result,
+                work_item_id=work_item_id,
+                expected_link_id=expected_link_id,
+                successor_session_id=successor_session_id,
+                state_pack_id=state_pack_id,
+                rotation_id=rotation_id,
+                idempotency_key=idempotency_key,
             )
             conn.execute("COMMIT")
             return result
@@ -455,16 +494,13 @@ class SessionRetirementService:
         finally:
             conn.close()
 
-    def advance_session_rotation(
+    def _validate_advance_rotation_args(
         self,
-        principal: Principal,
         rotation_id: str,
-        *,
         status: str,
-        successor_session_id: Optional[str] = None,
-        error_code: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        """Advance a rotation along its monotonic state machine."""
+        successor_session_id: Optional[str],
+        error_code: Optional[str],
+    ) -> None:
         self._require_uuid4(rotation_id, "rotation_id")
         if status not in _TRANSITIONS:
             raise AuthorityError("invalid session rotation status")
@@ -476,6 +512,99 @@ class SessionRetirementService:
             not isinstance(error_code, str) or not error_code
         ):
             raise AuthorityError("error_code must be non-empty text")
+
+    @staticmethod
+    def _resolve_rotation_successor(
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        status: str,
+        successor_session_id: Optional[str],
+    ) -> Optional[str]:
+        if status not in ("LINKED", "LINKED_RETIRE_PENDING", "COMPLETED"):
+            return successor_session_id
+        successor = successor_session_id or row["successor_session_id"]
+        if not successor:
+            raise AuthorityError(
+                "successor_session_id is required for this transition"
+            )
+        successor_link = conn.execute(
+            """
+            SELECT 1
+            FROM session_links
+            WHERE session_id = ?
+              AND work_item_id = ?
+              AND unlinked_at IS NULL
+            """,
+            (successor, row["work_item_id"]),
+        ).fetchone()
+        if successor_link is None:
+            raise AuthorityError(
+                "successor must be actively linked to the rotation WorkItem"
+            )
+        return successor
+
+    def _apply_rotation_update(
+        self,
+        conn: sqlite3.Connection,
+        rotation_id: str,
+        current: str,
+        status: str,
+        successor_session_id: Optional[str],
+        error_code: Optional[str],
+    ) -> Dict[str, Any]:
+        now = _utc_now()
+        try:
+            changed = conn.execute(
+                """
+                UPDATE session_rotation_runs
+                SET status = ?,
+                    successor_session_id = COALESCE(?, successor_session_id),
+                    error_code = ?,
+                    updated_at = ?
+                WHERE rotation_id = ? AND status = ?
+                """,
+                (
+                    status,
+                    successor_session_id,
+                    error_code,
+                    now,
+                    rotation_id,
+                    current,
+                ),
+            ).rowcount
+        except sqlite3.IntegrityError as exc:
+            raise AuthorityError(
+                "session rotation update violated a database constraint"
+            ) from exc
+
+        if changed != 1:
+            latest = conn.execute(
+                "SELECT status FROM session_rotation_runs WHERE rotation_id = ?",
+                (rotation_id,),
+            ).fetchone()
+            if latest is not None and latest["status"] in _TERMINAL_STATUSES:
+                raise RotationTerminal("terminal session rotation cannot be changed")
+            raise RotationInProgress("session rotation changed concurrently")
+
+        updated = conn.execute(
+            "SELECT * FROM session_rotation_runs WHERE rotation_id = ?",
+            (rotation_id,),
+        ).fetchone()
+        return self._row_dict(updated)
+
+    def advance_session_rotation(
+        self,
+        principal: Principal,
+        rotation_id: str,
+        *,
+        status: str,
+        successor_session_id: Optional[str] = None,
+        error_code: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Advance a rotation along its monotonic state machine."""
+        self._validate_advance_rotation_args(
+            rotation_id, status, successor_session_id, error_code
+        )
 
         conn = self._connect()
         try:
@@ -502,67 +631,17 @@ class SessionRetirementService:
                     % (current, status)
                 )
 
-            if status in ("LINKED", "LINKED_RETIRE_PENDING", "COMPLETED"):
-                successor = successor_session_id or row["successor_session_id"]
-                if not successor:
-                    raise AuthorityError(
-                        "successor_session_id is required for this transition"
-                    )
-                successor_link = conn.execute(
-                    """
-                    SELECT 1
-                    FROM session_links
-                    WHERE session_id = ?
-                      AND work_item_id = ?
-                      AND unlinked_at IS NULL
-                    """,
-                    (successor, row["work_item_id"]),
-                ).fetchone()
-                if successor_link is None:
-                    raise AuthorityError(
-                        "successor must be actively linked to the rotation WorkItem"
-                    )
-                successor_session_id = successor
-
-            now = _utc_now()
-            try:
-                changed = conn.execute(
-                    """
-                    UPDATE session_rotation_runs
-                    SET status = ?,
-                        successor_session_id = COALESCE(?, successor_session_id),
-                        error_code = ?,
-                        updated_at = ?
-                    WHERE rotation_id = ? AND status = ?
-                    """,
-                    (
-                        status,
-                        successor_session_id,
-                        error_code,
-                        now,
-                        rotation_id,
-                        current,
-                    ),
-                ).rowcount
-            except sqlite3.IntegrityError as exc:
-                raise AuthorityError(
-                    "session rotation update violated a database constraint"
-                ) from exc
-
-            if changed != 1:
-                latest = conn.execute(
-                    "SELECT status FROM session_rotation_runs WHERE rotation_id = ?",
-                    (rotation_id,),
-                ).fetchone()
-                if latest is not None and latest["status"] in _TERMINAL_STATUSES:
-                    raise RotationTerminal("terminal session rotation cannot be changed")
-                raise RotationInProgress("session rotation changed concurrently")
-
-            updated = conn.execute(
-                "SELECT * FROM session_rotation_runs WHERE rotation_id = ?",
-                (rotation_id,),
-            ).fetchone()
-            result = self._row_dict(updated)
+            successor_session_id = self._resolve_rotation_successor(
+                conn, row, status, successor_session_id
+            )
+            result = self._apply_rotation_update(
+                conn,
+                rotation_id,
+                current,
+                status,
+                successor_session_id,
+                error_code,
+            )
             conn.execute("COMMIT")
             return result
         except BaseException:
