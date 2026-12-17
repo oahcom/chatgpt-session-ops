@@ -598,6 +598,9 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
 
         worker = threading.Thread(target=connect, name="real-openssl-deadline-test")
         try:
+            # Keep the per-socket timeout at 5.0s so kernel poll(0.3s) cannot
+            # race ahead of the 0.3s threading.Timer watchdog on CPython 3.12
+            # and cancel_deadline() before _expire_deadline() runs.
             with patch(
                 "src.session_ops.mcp_auth.socket.socket",
                 return_value=client_socket,
@@ -605,6 +608,10 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
                 ssl.SSLSocket,
                 "do_handshake",
                 observed_handshake,
+            ), patch.object(
+                connection,
+                "_apply_deadline_timeout",
+                lambda wrapped: wrapped.settimeout(5.0),
             ):
                 worker.start()
                 self.assertTrue(
