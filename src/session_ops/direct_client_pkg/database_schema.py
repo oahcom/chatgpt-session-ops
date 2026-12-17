@@ -529,6 +529,7 @@ class DatabaseSchemaMixin:
                 conn.execute("INSERT INTO chatgpt_session_create_receipts(attempt_id,job_id,tenant_id,principal_id,requested_account,state,created_at) VALUES(?,?,?,?,?,'PREPARED',?)",
                              (aid, missing["job_id"], missing["tenant_id"], missing["principal_id"], missing["requested_account"], missing["created_at"]))
                 conn.execute("UPDATE chatgpt_jobs SET active_attempt_id=? WHERE job_id=?", (aid, missing["job_id"]))
+            self._gemini_fail_closed_running_jobs(conn)
             # A create that has not crossed the durable POST marker is safe to
             # replay. Once POST_STARTED exists, restart recovery must never POST.
             conn.execute(
