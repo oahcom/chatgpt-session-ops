@@ -120,6 +120,7 @@ src/session_ops/direct_client_pkg/gemini_bridge_runner.py
 src/session_ops/direct_client_pkg/gemini_dispatch.py
 src/session_ops/direct_client_pkg/harvest_memory.py
 src/session_ops/direct_client_pkg/harvest_pacing_executor.py
+src/session_ops/direct_client_pkg/harvest_reply_extract.py
 src/session_ops/direct_client_pkg/harvest_worker_recovery.py
 src/session_ops/direct_client_pkg/job_execution.py
 src/session_ops/direct_client_pkg/job_queries_wait.py
