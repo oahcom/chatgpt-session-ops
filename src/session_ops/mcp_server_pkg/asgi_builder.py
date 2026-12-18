@@ -126,17 +126,24 @@ from src.session_ops.mcp_server_pkg.executors import (
     _CHATGPT_READ_INFLIGHT_LOCK,
     _CHATGPT_READ_SLOTS,
     _CHATGPT_READ_WORKERS,
+    _CHATGPT_JOB_WAIT_EXECUTOR,
+    _CHATGPT_JOB_WAIT_SLOTS,
+    _CHATGPT_JOB_WAIT_WORKERS,
     _DB_EXECUTOR,
     _DB_SLOTS,
     _DeadlineExceeded,
+    _FAST_TOOL_EXECUTOR,
     _IndeterminateOperation,
     _ProtocolError,
     _ResourceExhausted,
     _bounded_chatgpt_read_workers,
+    _bounded_chatgpt_job_wait_workers,
     _chatgpt_read_key,
     _chatgpt_read_log_hashes,
     _run_chatgpt_read,
+    _run_chatgpt_job_wait,
     _submit_chatgpt_read,
+    _submit_chatgpt_job_wait,
     logger,
 )
 
@@ -350,26 +357,36 @@ async def _dispatch_tool_call(service: MCPToolService, params: Any, auth: AuthCo
     deadline = time.monotonic() + timeout
     dispatch = lambda: service.dispatch(params.name, args, auth, request_id=req_id, request_session_id=sid, request_deadline=deadline)
     is_read = params.name == 'chatgpt.session.read'
+    is_job_wait = params.name == 'chatgpt.job.wait'
     read_key: Any = None
     try:
         if is_read:
             read_key = _facade_attr('_chatgpt_read_key', _chatgpt_read_key)(params.name, auth, args, req_id)
             return await _facade_attr('_run_chatgpt_read', _run_chatgpt_read)(dispatch, timeout=max(0.0, deadline - time.monotonic()), key=read_key)
-        return await asyncio.wait_for(loop.run_in_executor(None, dispatch), timeout=max(0.0, deadline - time.monotonic()))
+        if is_job_wait:
+            return await _facade_attr('_run_chatgpt_job_wait', _run_chatgpt_job_wait)(dispatch, timeout=max(0.0, deadline - time.monotonic()))
+        fast_tool_executor = _facade_attr('_FAST_TOOL_EXECUTOR', _FAST_TOOL_EXECUTOR)
+        return await asyncio.wait_for(loop.run_in_executor(fast_tool_executor, dispatch), timeout=max(0.0, deadline - time.monotonic()))
     except asyncio.CancelledError:
         if is_read:
             ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
             _facade_attr('logger', logger).warning('chatgpt_read_waiter_cancelled tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, rh, ih, rsh)
+        elif is_job_wait:
+            _facade_attr('logger', logger).warning('chatgpt_job_wait_waiter_cancelled tool=%s worker_remains_tracked=true', params.name)
         raise
     except _facade_attr('_ResourceExhausted', _ResourceExhausted) as exc:
         if is_read:
             _ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
             _facade_attr('logger', logger).warning('chatgpt_read_admission_rejected tool=%s request_hash=%s resource_hash=%s reason=%s', params.name, rh, rsh, str(exc))
+        elif is_job_wait:
+            _facade_attr('logger', logger).warning('chatgpt_job_wait_admission_rejected tool=%s reason=%s', params.name, str(exc))
         return _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', req_id, _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
     except asyncio.TimeoutError:
         if is_read:
             ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
             _facade_attr('logger', logger).warning('chatgpt_read_waiter_timeout tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, rh, ih, rsh)
+        elif is_job_wait:
+            _facade_attr('logger', logger).warning('chatgpt_job_wait_waiter_timeout tool=%s worker_remains_tracked=true', params.name)
         return _facade_attr('_error', _error)('TIMEOUT', req_id)
 
 
