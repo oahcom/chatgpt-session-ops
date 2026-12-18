@@ -279,21 +279,139 @@ def _mcp_session_id(request: Any) -> Optional[str]:
             return bytes(header_value).decode('utf-8', 'replace')
     return None
 
+def _validate_string_arg(value: Any, rule: Mapping[str, Any]) -> None:
+    if not isinstance(value, str):
+        raise ValueError('string argument required')
+    if len(value) < rule.get('minLength', 0):
+        raise ValueError('string argument too short')
+    if len(value) > rule.get('maxLength', 2 ** 31):
+        raise ValueError('string argument too long')
+    if 'enum' in rule and value not in rule['enum']:
+        raise ValueError('string argument is not an allowed value')
+    if 'pattern' in rule and re.fullmatch(rule['pattern'], value) is None:
+        raise ValueError('string argument has invalid format')
+
+def _validate_integer_arg(value: Any, rule: Mapping[str, Any]) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError('integer argument required')
+    if value < rule.get('minimum', value):
+        raise ValueError('integer argument below minimum')
+    if value > rule.get('maximum', value):
+        raise ValueError('integer argument above maximum')
+
+def _validate_number_arg(value: Any, rule: Mapping[str, Any]) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError('number argument required')
+    if not math.isfinite(value):
+        raise ValueError('number argument must be finite')
+    if value < rule.get('minimum', value):
+        raise ValueError('number argument below minimum')
+    if value > rule.get('maximum', value):
+        raise ValueError('number argument above maximum')
+
+def _validate_boolean_arg(value: Any, _rule: Mapping[str, Any]) -> None:
+    if not isinstance(value, bool):
+        raise ValueError('boolean argument required')
+
+def _validate_array_arg(value: Any, rule: Mapping[str, Any]) -> None:
+    if not isinstance(value, list):
+        raise ValueError('array argument required')
+    if len(value) < rule.get('minItems', 0):
+        raise ValueError('array argument has too few items')
+    if len(value) > rule.get('maxItems', 2 ** 31):
+        raise ValueError('array argument has too many items')
+    for item in value:
+        if not isinstance(item, str):
+            raise ValueError('array item must be a string')
+    if rule.get('uniqueItems') and len(value) != len(set(value)):
+        raise ValueError('array argument contains duplicate items')
+    pattern = rule.get('items', {}).get('pattern')
+    if pattern is None:
+        return
+    for item in value:
+        if re.fullmatch(pattern, item) is None:
+            raise ValueError('array item has invalid format')
+
+_ARG_TYPE_VALIDATORS: Dict[str, Any] = {
+    'string': _validate_string_arg,
+    'integer': _validate_integer_arg,
+    'number': _validate_number_arg,
+    'boolean': _validate_boolean_arg,
+    'array': _validate_array_arg,
+}
+
+def _post_validate_session_list(supplied: Dict[str, Any]) -> None:
+    if 'include_unlinked' not in supplied:
+        supplied['include_unlinked'] = False
+
+def _post_validate_session_context(supplied: Dict[str, Any]) -> None:
+    if 'limit' not in supplied:
+        supplied['limit'] = _facade_attr('MAX_CONTEXT_ENTRIES', MAX_CONTEXT_ENTRIES)
+    if not supplied['query'].strip():
+        raise ValueError('query must not be blank')
+
+def _post_validate_activity_list(supplied: Dict[str, Any]) -> None:
+    supplied.setdefault('recent_window_days', 7)
+    supplied.setdefault('work_items_limit', 20)
+    supplied.setdefault('conversations_limit', 20)
+    supplied.setdefault('jobs_per_conversation', 3)
+    supplied.setdefault('include_terminal_work_items', False)
+
+def _post_validate_chatgpt_session_read(supplied: Dict[str, Any]) -> None:
+    if 'limit' not in supplied:
+        supplied['limit'] = 20
+    supplied.setdefault('content_offset', 0)
+    if supplied['content_offset'] > 0 and supplied['limit'] != 1:
+        raise ValueError('content_offset > 0 requires limit=1')
+    if supplied['content_offset'] > 0 and (not supplied.get('message_id')):
+        raise ValueError('content_offset > 0 requires message_id')
+
+def _post_validate_chatgpt_job_wait(supplied: Dict[str, Any]) -> None:
+    supplied.setdefault('timeout_seconds', 180)
+    supplied.setdefault('wait_mode', 'all')
+    supplied.setdefault('include_reply', True)
+
+def _post_validate_work_item_create(supplied: Dict[str, Any]) -> None:
+    supplied.setdefault('kind', 'development')
+    issue_fields = ('repository_full_name', 'issue_number', 'issue_url')
+    present = [field in supplied for field in issue_fields]
+    if any(present) and (not all(present)):
+        raise ValueError('issue reference fields must be supplied together')
+    if supplied['kind'] == 'development' and (not all(present)):
+        raise ValueError('development WorkItems require a complete GitHub issue reference')
+
+def _post_validate_work_item_update(supplied: Dict[str, Any]) -> None:
+    if not any((field in supplied for field in ('status', 'title', 'summary'))):
+        raise ValueError('at least one of status, title, or summary is required')
+
+def _post_validate_work_item_spec_create(supplied: Dict[str, Any]) -> None:
+    supplied.setdefault('dependency_work_item_ids', [])
+    supplied.setdefault('schema_version', 1)
+
+_TOOL_POST_VALIDATORS: Dict[str, Any] = {
+    'session.list': _post_validate_session_list,
+    'session.context': _post_validate_session_context,
+    'work_item.activity.list': _post_validate_activity_list,
+    'chatgpt.session.read': _post_validate_chatgpt_session_read,
+    'chatgpt.job.wait': _post_validate_chatgpt_job_wait,
+    'work_item.create': _post_validate_work_item_create,
+    'work_item.update': _post_validate_work_item_update,
+    'work_item.spec.create': _post_validate_work_item_spec_create,
+}
+
 def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
-    if name not in _facade_attr('TOOL_SCHEMAS', TOOL_SCHEMAS):
+    tool_schemas = _facade_attr('TOOL_SCHEMAS', TOOL_SCHEMAS)
+    if name not in tool_schemas:
         raise ValueError('unknown tool')
     if arguments is None:
         arguments = {}
     if not isinstance(arguments, Mapping):
         raise ValueError('arguments must be an object')
-    schema = _facade_attr('TOOL_SCHEMAS', TOOL_SCHEMAS)[name]
+    schema = tool_schemas[name]
     properties = schema['properties']
     supplied = dict(arguments)
-    if name == 'chatgpt.job.wait':
-        has_single = 'job_id' in supplied
-        has_multiple = 'job_ids' in supplied
-        if has_single == has_multiple:
-            raise ValueError('exactly one of job_id or job_ids must be provided')
+    if name == 'chatgpt.job.wait' and ('job_id' in supplied) == ('job_ids' in supplied):
+        raise ValueError('exactly one of job_id or job_ids must be provided')
     if any((key not in properties for key in supplied)):
         raise ValueError('unknown argument')
     for key in schema.get('required', ()):
@@ -301,92 +419,14 @@ def _validate_arguments(name: str, arguments: Any) -> Dict[str, Any]:
             raise ValueError('required argument missing')
     for key, value in supplied.items():
         rule = properties[key]
-        expected = rule.get('type')
-        if expected == 'string':
-            if not isinstance(value, str):
-                raise ValueError('string argument required')
-            if len(value) < rule.get('minLength', 0):
-                raise ValueError('string argument too short')
-            if len(value) > rule.get('maxLength', 2 ** 31):
-                raise ValueError('string argument too long')
-            if 'enum' in rule and value not in rule['enum']:
-                raise ValueError('string argument is not an allowed value')
-            if 'pattern' in rule:
-                if re.fullmatch(rule['pattern'], value) is None:
-                    raise ValueError('string argument has invalid format')
-        elif expected == 'integer':
-            if isinstance(value, bool) or not isinstance(value, int):
-                raise ValueError('integer argument required')
-            if value < rule.get('minimum', value):
-                raise ValueError('integer argument below minimum')
-            if value > rule.get('maximum', value):
-                raise ValueError('integer argument above maximum')
-        elif expected == 'number':
-            if isinstance(value, bool) or not isinstance(value, (int, float)):
-                raise ValueError('number argument required')
-            if not math.isfinite(value):
-                raise ValueError('number argument must be finite')
-            if value < rule.get('minimum', value):
-                raise ValueError('number argument below minimum')
-            if value > rule.get('maximum', value):
-                raise ValueError('number argument above maximum')
-        elif expected == 'boolean':
-            if not isinstance(value, bool):
-                raise ValueError('boolean argument required')
-        elif expected == 'array':
-            if not isinstance(value, list):
-                raise ValueError('array argument required')
-            if len(value) < rule.get('minItems', 0):
-                raise ValueError('array argument has too few items')
-            if len(value) > rule.get('maxItems', 2 ** 31):
-                raise ValueError('array argument has too many items')
-            if rule.get('uniqueItems') and len(value) != len(set(value)):
-                raise ValueError('array argument contains duplicate items')
-            item_rule = rule.get('items', {})
-            for item in value:
-                if not isinstance(item, str):
-                    raise ValueError('array item must be a string')
-                if 'pattern' in item_rule and re.fullmatch(item_rule['pattern'], item) is None:
-                    raise ValueError('array item has invalid format')
+        validator = _ARG_TYPE_VALIDATORS.get(rule.get('type'))
+        if validator is not None:
+            validator(value, rule)
     if 'page_size' in properties and 'page_size' not in supplied:
         supplied['page_size'] = _facade_attr('DEFAULT_PAGE_SIZE', DEFAULT_PAGE_SIZE)
-    if name == 'session.list' and 'include_unlinked' not in supplied:
-        supplied['include_unlinked'] = False
-    if name == 'session.context' and 'limit' not in supplied:
-        supplied['limit'] = _facade_attr('MAX_CONTEXT_ENTRIES', MAX_CONTEXT_ENTRIES)
-    if name == 'work_item.activity.list':
-        supplied.setdefault('recent_window_days', 7)
-        supplied.setdefault('work_items_limit', 20)
-        supplied.setdefault('conversations_limit', 20)
-        supplied.setdefault('jobs_per_conversation', 3)
-        supplied.setdefault('include_terminal_work_items', False)
     if 'account' in properties and 'account' not in supplied:
         supplied['account'] = 'auto'
-    if name == 'chatgpt.session.read' and 'limit' not in supplied:
-        supplied['limit'] = 20
-    if name == 'chatgpt.session.read':
-        supplied.setdefault('content_offset', 0)
-        if supplied['content_offset'] > 0 and supplied['limit'] != 1:
-            raise ValueError('content_offset > 0 requires limit=1')
-        if supplied['content_offset'] > 0 and (not supplied.get('message_id')):
-            raise ValueError('content_offset > 0 requires message_id')
-    if name == 'chatgpt.job.wait':
-        supplied.setdefault('timeout_seconds', 180)
-        supplied.setdefault('wait_mode', 'all')
-        supplied.setdefault('include_reply', True)
-    if name == 'session.context' and (not supplied['query'].strip()):
-        raise ValueError('query must not be blank')
-    if name == 'work_item.create':
-        supplied.setdefault('kind', 'development')
-        issue_fields = ('repository_full_name', 'issue_number', 'issue_url')
-        present = [field in supplied for field in issue_fields]
-        if any(present) and (not all(present)):
-            raise ValueError('issue reference fields must be supplied together')
-        if supplied['kind'] == 'development' and (not all(present)):
-            raise ValueError('development WorkItems require a complete GitHub issue reference')
-    if name == 'work_item.update' and (not any((field in supplied for field in ('status', 'title', 'summary')))):
-        raise ValueError('at least one of status, title, or summary is required')
-    if name == 'work_item.spec.create':
-        supplied.setdefault('dependency_work_item_ids', [])
-        supplied.setdefault('schema_version', 1)
+    post_validator = _TOOL_POST_VALIDATORS.get(name)
+    if post_validator is not None:
+        post_validator(supplied)
     return supplied

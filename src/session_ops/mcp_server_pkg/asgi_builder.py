@@ -231,71 +231,14 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
         return types.ListToolsResult(tools=tools)
 
     async def on_call_tool(ctx: Any, params: Any) -> Any:
-        request_id = str(ctx.request_id if ctx.request_id is not None else uuid.uuid4())
-        request = getattr(ctx, 'request', None)
-        auth = None
-        if request is not None:
-            state = request.scope.get('state', {})
-            if isinstance(state, dict):
-                auth = state.get('session_ops_auth')
-        if not isinstance(auth, AuthContext):
-            envelope = _facade_attr('_error', _error)('UNAUTHENTICATED', request_id)
-        else:
-            arguments = params.arguments if params.arguments is not None else {}
-            loop = asyncio.get_running_loop()
-            request_session_id = _facade_attr('_mcp_session_id', _mcp_session_id)(request)
-            if params.name == 'chatgpt.session.read':
-                outer_timeout = _facade_attr('CHATGPT_READ_REQUEST_DEADLINE_SECONDS', CHATGPT_READ_REQUEST_DEADLINE_SECONDS)
-            elif params.name == 'chatgpt.job.wait':
-                outer_timeout = _facade_attr('CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS', CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS)
-            else:
-                outer_timeout = _facade_attr('REQUEST_DEADLINE_SECONDS', REQUEST_DEADLINE_SECONDS)
-            request_deadline = time.monotonic() + outer_timeout
-            dispatch = lambda: service.dispatch(params.name, arguments, auth, request_id=request_id, request_session_id=request_session_id, request_deadline=request_deadline)
-            try:
-                if params.name == 'chatgpt.session.read':
-                    read_key = _facade_attr('_chatgpt_read_key', _chatgpt_read_key)(params.name, auth, arguments, request_id)
-                    envelope = await _facade_attr('_run_chatgpt_read', _run_chatgpt_read)(dispatch, timeout=max(0.0, request_deadline - time.monotonic()), key=read_key)
-                elif params.name == 'chatgpt.job.wait':
-                    future = loop.run_in_executor(None, dispatch)
-                    envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
-                else:
-                    future = loop.run_in_executor(None, dispatch)
-                    envelope = await asyncio.wait_for(future, timeout=max(0.0, request_deadline - time.monotonic()))
-            except asyncio.CancelledError:
-                if params.name == 'chatgpt.session.read':
-                    identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
-                    _facade_attr('logger', logger).warning('chatgpt_read_waiter_cancelled tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, request_hash, identity_hash, resource_hash)
-                raise
-            except _facade_attr('_ResourceExhausted', _ResourceExhausted) as exc:
-                if params.name == 'chatgpt.session.read':
-                    _identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
-                    _facade_attr('logger', logger).warning('chatgpt_read_admission_rejected tool=%s request_hash=%s resource_hash=%s reason=%s', params.name, request_hash, resource_hash, str(exc))
-                envelope = _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', request_id, _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
-            except asyncio.TimeoutError:
-                if params.name == 'chatgpt.session.read':
-                    identity_hash, request_hash, resource_hash = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, request_id, read_key)
-                    _facade_attr('logger', logger).warning('chatgpt_read_waiter_timeout tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, request_hash, identity_hash, resource_hash)
-                envelope = _facade_attr('_error', _error)('TIMEOUT', request_id)
-        if envelope['ok']:
-            text_content = json.dumps(envelope, ensure_ascii=False, separators=(',', ':'))
-        else:
-            err = envelope['error']
-            msg = err['message']
-            detail = err.get('details', {}).get('detail') if isinstance(err.get('details'), dict) else None
-            text_content = f'{msg}: {detail}' if isinstance(detail, str) and detail and detail not in msg else msg
-        return types.CallToolResult(content=[types.TextContent(type='text', text=text_content)], structured_content=envelope, is_error=not envelope['ok'])
+        return await _handle_call_tool(service, types, ctx, params)
     server = Server(_facade_attr('MCP_SERVER_NAME', MCP_SERVER_NAME), version=_facade_attr('MCP_SERVER_VERSION', MCP_SERVER_VERSION), instructions=_facade_attr('build_mcp_server_instructions', build_mcp_server_instructions)(available_tools=service.list_tool_names()), on_list_tools=on_list_tools, on_call_tool=on_call_tool)
     if events_store is not None:
-        from src.session_ops.mcp_events import CallbackEndpointError, build_event_request_models
+        from src.session_ops.mcp_events import build_event_request_models
         EventsListParams, EventsSubscribeParams, EventsUnsubscribeParams = build_event_request_models()
 
         def _event_auth(ctx: Any) -> Any:
-            request = getattr(ctx, 'request', None)
-            if request is None:
-                return None
-            state = request.scope.get('state', {})
-            return state.get('session_ops_auth') if isinstance(state, dict) else None
+            return _extract_request_auth(ctx)
 
         def _require_event_auth(ctx: Any, required_scope: str) -> AuthContext:
             from mcp.shared.exceptions import MCPError
@@ -314,26 +257,7 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
             return {'events': events_store.event_catalog()}
 
         async def on_events_subscribe(ctx: Any, params: Any) -> Any:
-            auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
-
-            def create_subscription() -> Any:
-                payload = params.model_dump(by_alias=True, exclude_unset=True)
-                arguments = payload.get('arguments') or {}
-                job_id = arguments.get('job_id')
-                if job_id is not None:
-                    service.store.require_owner(auth.principal, job_id)
-                return events_store.subscribe(auth, payload)
-            try:
-                return await asyncio.to_thread(create_subscription)
-            except CallbackEndpointError as exc:
-                from mcp.shared.exceptions import MCPError
-                raise MCPError(code=-32015, message='Callback endpoint verification failed', data={'reason': exc.reason}) from exc
-            except (NotAuthorized, InvalidIdentifier) as exc:
-                from mcp.shared.exceptions import MCPError
-                raise MCPError(code=-32602, message='Invalid event subscription', data={'reason': 'job_not_owned'}) from exc
-            except ValueError as exc:
-                from mcp.shared.exceptions import MCPError
-                raise MCPError(code=-32602, message='Invalid event subscription', data={'reason': 'invalid_subscription'}) from exc
+            return await _handle_events_subscribe(service, events_store, _require_event_auth(ctx, EVENTS_WRITE_SCOPE), params)
 
         async def on_events_unsubscribe(ctx: Any, params: Any) -> Any:
             auth = _require_event_auth(ctx, EVENTS_WRITE_SCOPE)
@@ -341,14 +265,6 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
         server.add_request_handler('events/list', EventsListParams, on_events_list)
         server.add_request_handler('events/subscribe', EventsSubscribeParams, on_events_subscribe)
         server.add_request_handler('events/unsubscribe', EventsUnsubscribeParams, on_events_unsubscribe)
-
-        async def advertise_events_capability(ctx: Any, call_next: Any) -> Any:
-            result = await call_next(ctx)
-            if ctx.method in ('initialize', 'server/discover') and isinstance(result, dict):
-                capabilities = result.get('capabilities')
-                if isinstance(capabilities, dict):
-                    result['capabilities'] = {**capabilities, 'events': {}}
-            return result
         server.middleware.append(advertise_events_capability)
     allowed_hosts = [resource.netloc, resource.netloc + ':*', '127.0.0.1:*', 'localhost:*', '[::1]:*']
     allowed_origins = [resource_origin, 'http://127.0.0.1:*', 'http://localhost:*', 'http://[::1]:*']
@@ -392,79 +308,166 @@ def build_mcp_server(service: MCPToolService, token_provider: JWTVerifier, *, ev
             await send({'type': 'http.response.body', 'body': body})
 
         async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-            path = scope.get('path', '')
-            endpoint_prefix = endpoint_path.rstrip('/')
-            is_endpoint_path = path == endpoint_path or path.startswith(endpoint_prefix + '/')
-            if scope.get('type') != 'http' or not is_endpoint_path:
-                await self.inner(scope, receive, send)
-                return
-            if stateless_http and str(scope.get('method', '')).upper() in {'GET', 'DELETE'} and (path == endpoint_path):
-                await self._respond(send, 405, b'', ((b'allow', b'POST'),))
-                return
-            headers = {}
-            for key, value in scope.get('headers', ()):
-                headers[key.decode('latin-1').lower()] = value.decode('latin-1')
-            raw_method = str(scope.get('method', ''))
-            method = raw_method.upper() if re.fullmatch('[A-Za-z]{1,16}', raw_method) else 'OTHER'
-            safe_path = endpoint_path if path == endpoint_path else endpoint_path + '/<subpath>'
-            has_session_header = bool(headers.get('mcp-session-id'))
-            authorization = headers.get('authorization')
-            challenge = 'Bearer realm="session-ops", resource_metadata="' + resource_metadata_url + '", scope="' + challenge_scope + '"'
-            if authorization is None:
-                _auth_log_event('warning', 'missing_authorization', method, safe_path, has_session_header)
-                await self._respond(send, 401, b'', ((b'www-authenticate', challenge.encode('latin-1')),))
-                return
-            parts = authorization.split(None, 1)
-            if len(parts) != 2 or parts[0].lower() != 'bearer' or (not parts[1].strip()) or any((ch.isspace() for ch in parts[1].strip())):
-                _auth_log_event('warning', 'malformed_authorization', method, safe_path, has_session_header)
-                invalid_challenge = challenge + ', error="invalid_token"'
-                await self._respond(send, 401, b'', ((b'www-authenticate', invalid_challenge.encode('latin-1')),))
-                return
-            token = parts[1].strip()
-            loop = asyncio.get_running_loop()
-            if not _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).acquire(blocking=False):
-                _auth_log_event('error', 'slots_exhausted', method, safe_path, has_session_header)
-                envelope = _facade_attr('_error', _error)('DEPENDENCY_UNAVAILABLE', str(uuid.uuid4()))
-                await self._respond(send, 503, _facade_attr('_json_bytes', _json_bytes)(envelope))
-                return
-            try:
-                verify_job = _facade_attr('_AUTH_EXECUTOR', _AUTH_EXECUTOR).submit(token_provider.verify, token)
-                verify_job.add_done_callback(lambda _job: _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).release())
-                verify_future = asyncio.wrap_future(verify_job, loop=loop)
-            except Exception:
-                _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).release()
-                _auth_log_event('error', 'internal', method, safe_path, has_session_header)
-                envelope = _facade_attr('_error', _error)('INTERNAL', str(uuid.uuid4()))
-                await self._respond(send, 500, _facade_attr('_json_bytes', _json_bytes)(envelope))
-                return
-            try:
-                auth = await asyncio.wait_for(verify_future, timeout=_facade_attr('AUTH_VERIFY_DEADLINE_SECONDS', AUTH_VERIFY_DEADLINE_SECONDS))
-            except asyncio.TimeoutError:
-                _auth_log_event('error', 'verify_timeout', method, safe_path, has_session_header)
-                envelope = _facade_attr('_error', _error)('DEPENDENCY_UNAVAILABLE', str(uuid.uuid4()))
-                await self._respond(send, 503, _facade_attr('_json_bytes', _json_bytes)(envelope))
-                return
-            except AuthenticationError as exc:
-                if getattr(exc, 'category', '') == 'dependency_unavailable':
-                    _auth_log_event('error', 'dependency_unavailable', method, safe_path, has_session_header)
-                    envelope = _facade_attr('_error', _error)('DEPENDENCY_UNAVAILABLE', str(uuid.uuid4()))
-                    await self._respond(send, 503, _facade_attr('_json_bytes', _json_bytes)(envelope))
-                    return
-                _auth_log_event('warning', getattr(exc, 'category', 'invalid_token'), method, safe_path, has_session_header)
-                invalid_challenge = challenge + ', error="invalid_token"'
-                await self._respond(send, 401, b'', ((b'www-authenticate', invalid_challenge.encode('latin-1')),))
-                return
-            except Exception:
-                _auth_log_event('error', 'internal', method, safe_path, has_session_header)
-                envelope = _facade_attr('_error', _error)('INTERNAL', str(uuid.uuid4()))
-                await self._respond(send, 500, _facade_attr('_json_bytes', _json_bytes)(envelope))
-                return
-            if not isinstance(auth, AuthContext):
-                _auth_log_event('warning', 'invalid_auth_context', method, safe_path, has_session_header)
-                invalid_challenge = challenge + ', error="invalid_token"'
-                await self._respond(send, 401, b'', ((b'www-authenticate', invalid_challenge.encode('latin-1')),))
-                return
-            state = scope.setdefault('state', {})
-            state['session_ops_auth'] = auth
-            await self.inner(scope, receive, send)
+            await _bearer_auth_call(self.inner, self._respond, _auth_log_event, token_provider, endpoint_path, resource_metadata_url, challenge_scope, bool(stateless_http), scope, receive, send)
     return _BearerAuthASGIMiddleware(app)
+
+
+def _extract_request_auth(ctx: Any) -> Any:
+    request = getattr(ctx, 'request', None)
+    if request is None:
+        return None
+    state = request.scope.get('state', {})
+    return state.get('session_ops_auth') if isinstance(state, dict) else None
+
+
+async def _handle_call_tool(service: MCPToolService, types: Any, ctx: Any, params: Any) -> Any:
+    req_id = str(ctx.request_id if ctx.request_id is not None else uuid.uuid4())
+    auth = _extract_request_auth(ctx)
+    if not isinstance(auth, AuthContext):
+        env = _facade_attr('_error', _error)('UNAUTHENTICATED', req_id)
+    else:
+        env = await _dispatch_tool_call(service, params, auth, getattr(ctx, 'request', None), req_id)
+    if env['ok']:
+        text = json.dumps(env, ensure_ascii=False, separators=(',', ':'))
+    else:
+        err = env['error']
+        msg = err['message']
+        detail = err.get('details', {}).get('detail') if isinstance(err.get('details'), dict) else None
+        text = f'{msg}: {detail}' if isinstance(detail, str) and detail and detail not in msg else msg
+    return types.CallToolResult(content=[types.TextContent(type='text', text=text)], structured_content=env, is_error=not env['ok'])
+
+
+async def _dispatch_tool_call(service: MCPToolService, params: Any, auth: AuthContext, request: Any, req_id: str) -> Any:
+    args = params.arguments if params.arguments is not None else {}
+    loop = asyncio.get_running_loop()
+    sid = _facade_attr('_mcp_session_id', _mcp_session_id)(request)
+    if params.name == 'chatgpt.session.read':
+        timeout = _facade_attr('CHATGPT_READ_REQUEST_DEADLINE_SECONDS', CHATGPT_READ_REQUEST_DEADLINE_SECONDS)
+    elif params.name == 'chatgpt.job.wait':
+        timeout = _facade_attr('CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS', CHATGPT_JOB_WAIT_REQUEST_DEADLINE_SECONDS)
+    else:
+        timeout = _facade_attr('REQUEST_DEADLINE_SECONDS', REQUEST_DEADLINE_SECONDS)
+    deadline = time.monotonic() + timeout
+    dispatch = lambda: service.dispatch(params.name, args, auth, request_id=req_id, request_session_id=sid, request_deadline=deadline)
+    is_read = params.name == 'chatgpt.session.read'
+    read_key: Any = None
+    try:
+        if is_read:
+            read_key = _facade_attr('_chatgpt_read_key', _chatgpt_read_key)(params.name, auth, args, req_id)
+            return await _facade_attr('_run_chatgpt_read', _run_chatgpt_read)(dispatch, timeout=max(0.0, deadline - time.monotonic()), key=read_key)
+        return await asyncio.wait_for(loop.run_in_executor(None, dispatch), timeout=max(0.0, deadline - time.monotonic()))
+    except asyncio.CancelledError:
+        if is_read:
+            ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
+            _facade_attr('logger', logger).warning('chatgpt_read_waiter_cancelled tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, rh, ih, rsh)
+        raise
+    except _facade_attr('_ResourceExhausted', _ResourceExhausted) as exc:
+        if is_read:
+            _ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
+            _facade_attr('logger', logger).warning('chatgpt_read_admission_rejected tool=%s request_hash=%s resource_hash=%s reason=%s', params.name, rh, rsh, str(exc))
+        return _facade_attr('_error', _error)('RESOURCE_EXHAUSTED', req_id, _facade_attr('_detail', _detail)(_facade_attr('_redact', _redact)(str(exc))))
+    except asyncio.TimeoutError:
+        if is_read:
+            ih, rh, rsh = _facade_attr('_chatgpt_read_log_hashes', _chatgpt_read_log_hashes)(auth, req_id, read_key)
+            _facade_attr('logger', logger).warning('chatgpt_read_waiter_timeout tool=%s request_hash=%s principal_hash=%s resource_hash=%s worker_remains_tracked=true', params.name, rh, ih, rsh)
+        return _facade_attr('_error', _error)('TIMEOUT', req_id)
+
+
+async def _handle_events_subscribe(service: MCPToolService, events_store: Any, auth: AuthContext, params: Any) -> Any:
+    from src.session_ops.mcp_events import CallbackEndpointError
+    from mcp.shared.exceptions import MCPError
+
+    def create_subscription() -> Any:
+        payload = params.model_dump(by_alias=True, exclude_unset=True)
+        job_id = (payload.get('arguments') or {}).get('job_id')
+        if job_id is not None:
+            service.store.require_owner(auth.principal, job_id)
+        return events_store.subscribe(auth, payload)
+    try:
+        return await asyncio.to_thread(create_subscription)
+    except CallbackEndpointError as exc:
+        raise MCPError(code=-32015, message='Callback endpoint verification failed', data={'reason': exc.reason}) from exc
+    except (NotAuthorized, InvalidIdentifier) as exc:
+        raise MCPError(code=-32602, message='Invalid event subscription', data={'reason': 'job_not_owned'}) from exc
+    except ValueError as exc:
+        raise MCPError(code=-32602, message='Invalid event subscription', data={'reason': 'invalid_subscription'}) from exc
+
+
+async def advertise_events_capability(ctx: Any, call_next: Any) -> Any:
+    result = await call_next(ctx)
+    if ctx.method in ('initialize', 'server/discover') and isinstance(result, dict):
+        capabilities = result.get('capabilities')
+        if isinstance(capabilities, dict):
+            result['capabilities'] = {**capabilities, 'events': {}}
+    return result
+
+
+async def _respond_auth_err(respond: Any, log_ev: Any, send: Any, status: int, code: str, reason: str, meta: Tuple[str, str, bool]) -> None:
+    log_ev('error', reason, *meta)
+    await respond(send, status, _facade_attr('_json_bytes', _json_bytes)(_facade_attr('_error', _error)(code, str(uuid.uuid4()))))
+
+
+async def _respond_auth_401(respond: Any, log_ev: Any, send: Any, challenge: str, reason: str, meta: Tuple[str, str, bool], invalid: bool = True) -> None:
+    log_ev('warning', reason, *meta)
+    val = challenge + ', error="invalid_token"' if invalid else challenge
+    await respond(send, 401, b'', ((b'www-authenticate', val.encode('latin-1')),))
+
+
+async def _verify_bearer_token(respond: Any, log_ev: Any, provider: JWTVerifier, token: str, send: Any, challenge: str, meta: Tuple[str, str, bool]) -> Optional[AuthContext]:
+    if not _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).acquire(blocking=False):
+        await _respond_auth_err(respond, log_ev, send, 503, 'DEPENDENCY_UNAVAILABLE', 'slots_exhausted', meta)
+        return None
+    try:
+        job = _facade_attr('_AUTH_EXECUTOR', _AUTH_EXECUTOR).submit(provider.verify, token)
+        job.add_done_callback(lambda _j: _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).release())
+        fut = asyncio.wrap_future(job, loop=asyncio.get_running_loop())
+    except Exception:
+        _facade_attr('_AUTH_VERIFY_SLOTS', _AUTH_VERIFY_SLOTS).release()
+        await _respond_auth_err(respond, log_ev, send, 500, 'INTERNAL', 'internal', meta)
+        return None
+    try:
+        auth = await asyncio.wait_for(fut, timeout=_facade_attr('AUTH_VERIFY_DEADLINE_SECONDS', AUTH_VERIFY_DEADLINE_SECONDS))
+    except asyncio.TimeoutError:
+        await _respond_auth_err(respond, log_ev, send, 503, 'DEPENDENCY_UNAVAILABLE', 'verify_timeout', meta)
+        return None
+    except AuthenticationError as exc:
+        if getattr(exc, 'category', '') == 'dependency_unavailable':
+            await _respond_auth_err(respond, log_ev, send, 503, 'DEPENDENCY_UNAVAILABLE', 'dependency_unavailable', meta)
+            return None
+        await _respond_auth_401(respond, log_ev, send, challenge, getattr(exc, 'category', 'invalid_token'), meta)
+        return None
+    except Exception:
+        await _respond_auth_err(respond, log_ev, send, 500, 'INTERNAL', 'internal', meta)
+        return None
+    if not isinstance(auth, AuthContext):
+        await _respond_auth_401(respond, log_ev, send, challenge, 'invalid_auth_context', meta)
+        return None
+    return auth
+
+
+async def _bearer_auth_call(inner: Any, respond: Any, log_ev: Any, provider: JWTVerifier, ep: str, meta_url: str, scope_str: str, stateless: bool, scope: Any, receive: Any, send: Any) -> None:
+    path = scope.get('path', '')
+    if scope.get('type') != 'http' or not (path == ep or path.startswith(ep.rstrip('/') + '/')):
+        await inner(scope, receive, send)
+        return
+    raw_m = str(scope.get('method', ''))
+    if stateless and raw_m.upper() in {'GET', 'DELETE'} and path == ep:
+        await respond(send, 405, b'', ((b'allow', b'POST'),))
+        return
+    headers = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in scope.get('headers', ())}
+    meta = (raw_m.upper() if re.fullmatch('[A-Za-z]{1,16}', raw_m) else 'OTHER', ep if path == ep else ep + '/<subpath>', bool(headers.get('mcp-session-id')))
+    authz = headers.get('authorization')
+    challenge = f'Bearer realm="session-ops", resource_metadata="{meta_url}", scope="{scope_str}"'
+    if authz is None:
+        await _respond_auth_401(respond, log_ev, send, challenge, 'missing_authorization', meta, False)
+        return
+    parts = authz.split(None, 1)
+    token = parts[1].strip() if len(parts) == 2 else ''
+    if len(parts) != 2 or parts[0].lower() != 'bearer' or not token or any(ch.isspace() for ch in token):
+        await _respond_auth_401(respond, log_ev, send, challenge, 'malformed_authorization', meta)
+        return
+    auth = await _verify_bearer_token(respond, log_ev, provider, token, send, challenge, meta)
+    if auth is None:
+        return
+    scope.setdefault('state', {})['session_ops_auth'] = auth
+    await inner(scope, receive, send)

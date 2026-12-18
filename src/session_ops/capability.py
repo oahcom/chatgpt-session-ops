@@ -389,43 +389,21 @@ def verify_capability(
         )
 
 
-def issue_capability(
-    snapshot: CapabilityAuthoritySnapshot,
-    key: bytes,
-    *,
-    ttl_seconds: int = DEFAULT_TTL_SECONDS,
-    allow_cross_session_retrieve: bool = False,
-    now: int | None = None,
-) -> dict[str, Any]:
-    """Issue a capability from an internally verified authority snapshot.
-
-    The caller cannot provide subject, role, operations, work item scope,
-    or session scope independently.
-    """
-
-    _validate_key(key)
-
-    if not isinstance(allow_cross_session_retrieve, bool):
-        raise CapabilityError(
-            "CAPABILITY_INVALID",
-            "allow_cross_session_retrieve must be a boolean",
-        )
-
+def _validate_issue_snapshot(snapshot: Any) -> None:
     if not isinstance(snapshot, CapabilityAuthoritySnapshot):
         raise CapabilityError(
             "CAPABILITY_SCOPE_DENIED",
             "authority snapshot is required",
         )
 
+    required_strings = (
+        snapshot.principal_id,
+        snapshot.tenant_id,
+        snapshot.work_item_id,
+        snapshot.session_id,
+    )
     if (
-        not isinstance(snapshot.principal_id, str)
-        or not snapshot.principal_id.strip()
-        or not isinstance(snapshot.tenant_id, str)
-        or not snapshot.tenant_id.strip()
-        or not isinstance(snapshot.work_item_id, str)
-        or not snapshot.work_item_id.strip()
-        or not isinstance(snapshot.session_id, str)
-        or not snapshot.session_id.strip()
+        any(not isinstance(value, str) or not value.strip() for value in required_strings)
         or not isinstance(snapshot.session_link_active, bool)
         or not isinstance(snapshot.pre_link_session_create, bool)
     ):
@@ -452,23 +430,17 @@ def issue_capability(
             "pre-link session-create authorization is read-only",
         )
 
-    if (
-        type(ttl_seconds) is not int
-        or ttl_seconds < MIN_TTL_SECONDS
-        or ttl_seconds > MAX_TTL_SECONDS
-    ):
-        raise CapabilityError(
-            "CAPABILITY_INVALID",
-            "capability TTL is outside the permitted range",
-        )
 
-    if snapshot.scope == "write":
+def _resolve_issue_role_and_operations(
+    scope: Any, allow_cross_session_retrieve: bool
+) -> tuple[str, list[str]]:
+    if scope == "write":
         role = "Worker"
         operations = [
             "memory.store",
             "memory.retrieve",
         ]
-    elif snapshot.scope == "read":
+    elif scope == "read":
         role = "Reviewer"
         operations = [
             "memory.retrieve",
@@ -481,6 +453,46 @@ def issue_capability(
 
     if allow_cross_session_retrieve:
         operations.append("memory.retrieve_cross_session")
+    return role, operations
+
+
+def issue_capability(
+    snapshot: CapabilityAuthoritySnapshot,
+    key: bytes,
+    *,
+    ttl_seconds: int = DEFAULT_TTL_SECONDS,
+    allow_cross_session_retrieve: bool = False,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """Issue a capability from an internally verified authority snapshot.
+
+    The caller cannot provide subject, role, operations, work item scope,
+    or session scope independently.
+    """
+
+    _validate_key(key)
+
+    if not isinstance(allow_cross_session_retrieve, bool):
+        raise CapabilityError(
+            "CAPABILITY_INVALID",
+            "allow_cross_session_retrieve must be a boolean",
+        )
+
+    _validate_issue_snapshot(snapshot)
+
+    if (
+        type(ttl_seconds) is not int
+        or ttl_seconds < MIN_TTL_SECONDS
+        or ttl_seconds > MAX_TTL_SECONDS
+    ):
+        raise CapabilityError(
+            "CAPABILITY_INVALID",
+            "capability TTL is outside the permitted range",
+        )
+
+    role, operations = _resolve_issue_role_and_operations(
+        snapshot.scope, allow_cross_session_retrieve
+    )
 
     issued_at = int(time.time()) if now is None else now
 

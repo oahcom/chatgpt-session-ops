@@ -158,6 +158,11 @@ class SnapshotSessionReadMixin:
                 "INVALID_ARGUMENT", "message_id must contain 1..256 characters"
             )
         owner = self._owner(conversation_id, tenant_id, principal_id)
+        if owner["account"] == "gemini":
+            return self._read_gemini_session(
+                conversation_id=conversation_id, tenant_id=tenant_id, principal_id=principal_id,
+                after_message_id=after_message_id, limit=limit, content_offset=content_offset, message_id=message_id,
+            )
         def cached_fallback():
             with self._connect() as conn:
                 cached = self._read_fresh_snapshot_messages(
@@ -204,7 +209,18 @@ class SnapshotSessionReadMixin:
                         content_offset=content_offset,
                         message_id=message_id,
                     )
-            hb = self.worker_heartbeat_snapshot()
+            try:
+                hb = self.worker_heartbeat_snapshot()
+            except sqlite3.OperationalError as exc:
+                logger.warning(
+                    "Unable to read worker heartbeat snapshot before snapshot refresh",
+                    exc_info=True,
+                )
+                raise SessionOpsError(
+                    "DEPENDENCY_UNAVAILABLE",
+                    "worker heartbeat check unavailable; snapshot refresh unavailable",
+                    retryable=True,
+                ) from exc
             if not hb.get("present") or hb.get("stale"):
                 raise SessionOpsError(
                     "DEPENDENCY_UNAVAILABLE",
@@ -276,7 +292,18 @@ class SnapshotSessionReadMixin:
                 now_mono = time.monotonic()
                 if now_mono - last_hb_check >= CHATGPT_SNAPSHOT_REFRESH_HEARTBEAT_CHECK_INTERVAL_SECONDS:
                     last_hb_check = now_mono
-                    hb_now = self.worker_heartbeat_snapshot()
+                    try:
+                        hb_now = self.worker_heartbeat_snapshot()
+                    except sqlite3.OperationalError as exc:
+                        logger.warning(
+                            "Unable to read worker heartbeat snapshot while waiting for snapshot refresh",
+                            exc_info=True,
+                        )
+                        raise SessionOpsError(
+                            "DEPENDENCY_UNAVAILABLE",
+                            "worker heartbeat check unavailable while waiting for snapshot refresh",
+                            retryable=True,
+                        ) from exc
                     if not hb_now.get("present") or hb_now.get("stale"):
                         raise SessionOpsError(
                             "DEPENDENCY_UNAVAILABLE",
@@ -328,7 +355,7 @@ class SnapshotSessionReadMixin:
             if status == 429:
                 cooldown_seconds = self._retry_after_seconds(api, upstream_error)
                 cooldown_persisted = self._cooldown_bound_account_after_429(
-                    owner["account"], cooldown_seconds=cooldown_seconds
+                    owner["account"], cooldown_seconds=cooldown_seconds, scope="harvest"
                 )
                 cached = cached_fallback()
                 if cached is not None: return cached

@@ -1684,13 +1684,10 @@ def test_read_session_429_persists_retry_after_for_pinned_account(tmp_path):
     assert caught.value.code == "RESOURCE_EXHAUSTED"
     assert caught.value.retryable is True
     rotation = client._cli.load_rotation()
-    assert client._cli.is_unavailable(rotation, "acct1") is True
-    assert rotation["unavailable"]["acct1"]["reason"] == "HTTP 429 限速冷却"
-    entry = rotation["unavailable"]["acct1"]
-    assert entry["ttl"] == 73
-    assert entry["epoch"] + entry["ttl"] >= time.time() + 70
-    assert "acct1" not in client._active_accounts()
-    assert "acct2" in client._active_accounts()
+    assert client._cli.is_unavailable(rotation, "acct1") is False
+    assert client._get_harvest_cooldown_until("acct1") >= time.time() + 70
+    assert client._get_submit_cooldown_until("acct1") <= time.time()
+    assert "acct1" in client._active_accounts()
 
 
 def test_read_session_429_cooldown_persistence_failure_quarantines_pinned_account(tmp_path):
@@ -1707,7 +1704,7 @@ def test_read_session_429_cooldown_persistence_failure_quarantines_pinned_accoun
             return None, None, 429, "rate limited"
 
     with patch.object(client._cli, "ChatGPTAPI", lambda account: FakeAPI()), patch.object(
-        client._cli, "mutate_rotation", side_effect=OSError("rotation persistence unavailable")
+        client, "_persist_account_cooldown", return_value=False
     ):
         with pytest.raises(SessionOpsError) as caught:
             client.read_session(
@@ -2131,9 +2128,9 @@ def test_definitive_send_429_is_rate_limited_and_cools_down_bound_account(tmp_pa
             assert result["status"] == "failed"
             assert result["outcome_unknown"] is False
             assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
-            cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
-            assert cooldown["reason"] == "HTTP 429 限速冷却"
-            assert cooldown["ttl"] == client._cli.COOLDOWN_429
+            assert client._get_submit_cooldown_until("acct1") > time.time()
+            assert client._get_harvest_cooldown_until("acct1") <= time.time()
+            assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
 
             replay = client.enqueue(
                 principal_id="principal-a", tenant_id="tenant-a",
@@ -2263,9 +2260,9 @@ def test_existing_session_requirements_429_is_known_pre_post_and_cools_bound_acc
         assert result["error"]["code"] == "RESOURCE_EXHAUSTED"
         assert api.requirements_calls == 1
         assert api.send_calls == 0
-        cooldown = client._cli.load_rotation()["unavailable"]["acct1"]
-        assert cooldown["reason"] == "HTTP 429 限速冷却"
-        assert cooldown["ttl"] == client._cli.COOLDOWN_429
+        assert client._get_submit_cooldown_until("acct1") > time.time()
+        assert client._get_harvest_cooldown_until("acct1") <= time.time()
+        assert client._cli.is_unavailable(client._cli.load_rotation(), "acct1") is False
     finally:
         client.stop()
 
@@ -2360,7 +2357,7 @@ def test_definitive_429_remains_known_when_cooldown_persistence_fails(tmp_path):
     try:
         with patch.object(client._cli, "ChatGPTAPI", return_value=api), patch.object(
             client._cli, "send_prompt", side_effect=fake_send
-        ), patch.object(client._cli, "mutate_rotation", side_effect=OSError("disk unavailable")):
+        ), patch.object(client, "_record_submit_rate_limit", return_value=False):
             first = client.enqueue(
                 principal_id="principal-a", tenant_id="tenant-a",
                 operation="session.send",
@@ -3859,7 +3856,8 @@ def test_mcp_session_create_post_429_e2e(tmp_path, monkeypatch):
         assert cs == [("req", A1), ("post", A1)]
         q = lambda cn, j: ([tuple(r) for r in cn.execute("SELECT account,state,http_status FROM chatgpt_session_create_receipts WHERE job_id=? ORDER BY created_at", (j,))], tuple(cn.execute("SELECT status,phase,outcome_unknown,error_json FROM chatgpt_jobs WHERE job_id=?", (j,)).fetchone()))
         with c._connect() as cn: r1, w1 = q(cn, j1); rot = cli.load_rotation()
-        assert (r1, w1[0], w1[2], json.loads(w1[3]), rot["unavailable"][A1]["ttl"], rot["cursor"]) == ([(A1, OU, None)], "failed", 1, {"code": OU, "retryable": False}, 80, 1)
+        assert (r1, w1[0], w1[2], json.loads(w1[3]), rot["cursor"]) == ([(A1, OU, None)], "failed", 1, {"code": OU, "retryable": False}, 1)
+        assert A1 not in rot["unavailable"] and 70.0 <= c._get_submit_cooldown_until(A1) - time.time() <= 85.0 and c._get_harvest_cooldown_until(A1) <= 0
         # Job 2 (independent) skips cooled acct1 and succeeds on acct2 (no deadlock).
         cs.clear(); c._execute_job(j2)
         assert cs == [("req", A2), ("post", A2)]
