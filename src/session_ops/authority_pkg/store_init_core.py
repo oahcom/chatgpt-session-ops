@@ -5,6 +5,19 @@ from __future__ import annotations
 from .models_authz import *
 
 
+_LANDING_MIGRATION_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("work_item_id", "TEXT"),
+    ("attempt_id", "TEXT"),
+    ("rejected_at", "TEXT"),
+    ("rejection_reason", "TEXT"),
+    ("link_id", "TEXT"),
+    ("tenant_id", "TEXT"),
+    ("principal_id", "TEXT"),
+    ("assignment_id", "TEXT"),
+    ("assignment_generation", "INTEGER"),
+)
+
+
 class StoreInitCoreMixin:
     def __init__(
         self,
@@ -106,68 +119,7 @@ class StoreInitCoreMixin:
 
                 before = _landing_migration_snapshot()
 
-                landing_columns = {
-                    row["name"]
-                    for row in conn.execute(
-                        "PRAGMA table_info(authority_landing_events)"
-                    ).fetchall()
-                }
-
-                # Preserve the existing PRAGMA -> ALTER -> CREATE INDEX
-                # migration convention. All changes are inside BEGIN IMMEDIATE.
-                if "work_item_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN work_item_id TEXT"
-                    )
-
-                if "attempt_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN attempt_id TEXT"
-                    )
-
-                if "rejected_at" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN rejected_at TEXT"
-                    )
-
-                if "rejection_reason" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN rejection_reason TEXT"
-                    )
-
-                if "link_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN link_id TEXT"
-                    )
-
-                if "tenant_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN tenant_id TEXT"
-                    )
-
-                if "principal_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN principal_id TEXT"
-                    )
-
-                if "assignment_id" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN assignment_id TEXT"
-                    )
-
-                if "assignment_generation" not in landing_columns:
-                    conn.execute(
-                        "ALTER TABLE authority_landing_events "
-                        "ADD COLUMN assignment_generation INTEGER"
-                    )
+                self._ensure_landing_columns(conn)
 
                 # Backfill the resulting link for historical consumed events
                 # only when the old session/work-item/timestamp relationship
@@ -354,67 +306,12 @@ class StoreInitCoreMixin:
                     "consumed_at, rejected_at, created_at, event_id)"
                 )
 
-                after = _landing_migration_snapshot()
-
-                # Total event count must never change.
-                if after["total"] != before["total"]:
-                    raise AuthorityError(
-                        "landing evidence migration changed total event count"
-                    )
-
-                # The only permitted distribution change is:
-                # pending confirmed -> pending ambiguous.
-                expected_distributions = dict(before["distributions"])
-
-                if legacy_pending_count:
-                    confirmed_key = ("confirmed", 0)
-                    ambiguous_key = ("ambiguous", 0)
-
-                    expected_distributions[confirmed_key] = (
-                        expected_distributions.get(confirmed_key, 0)
-                        - legacy_pending_count
-                    )
-                    expected_distributions[ambiguous_key] = (
-                        expected_distributions.get(ambiguous_key, 0)
-                        + legacy_pending_count
-                    )
-
-                    if expected_distributions.get(confirmed_key) == 0:
-                        expected_distributions.pop(confirmed_key)
-
-                if after["distributions"] != expected_distributions:
-                    raise AuthorityError(
-                        "landing evidence migration changed unexpected match/consumption distribution"
-                    )
-
-                # Historical consumed-event <-> session-link relationships
-                # must remain unchanged. In particular, consumed_at and
-                # historical linked_at values must not be rewritten.
-                if (
-                    after["events_with_link"] != before["events_with_link"]
-                    or after["links_with_event"] != before["links_with_event"]
-                ):
-                    raise AuthorityError(
-                        "landing evidence migration changed historical session-link correspondence"
-                    )
-
-                # Verify the legacy downgrade did not accidentally populate
-                # identity or rejection metadata.
-                invalid_legacy_rows = conn.execute(
-                    "SELECT COUNT(*) FROM authority_landing_events "
-                    "WHERE match = 'ambiguous' "
-                    "AND evidence_complete = 0 "
-                    "AND work_item_id IS NULL "
-                    "AND attempt_id IS NULL "
-                    "AND consumed_at IS NULL "
-                    "AND rejected_at IS NULL "
-                    "AND rejection_reason IS NULL"
-                ).fetchone()[0]
-
-                if invalid_legacy_rows < legacy_pending_count:
-                    raise AuthorityError(
-                        "landing evidence migration failed legacy-row verification"
-                    )
+                self._verify_landing_migration_invariants(
+                    conn,
+                    before,
+                    _landing_migration_snapshot(),
+                    legacy_pending_count,
+                )
 
                 conn.execute("COMMIT")
 
@@ -422,42 +319,113 @@ class StoreInitCoreMixin:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK")
                 raise
-            conn.execute("BEGIN IMMEDIATE")
-            stale_links = conn.execute(
-                "SELECT s.link_id, s.session_id, s.work_item_id "
-                "FROM session_links AS s "
-                "JOIN work_items AS w ON w.work_item_id = s.work_item_id "
-                "WHERE w.status IN ('completed', 'cancelled') "
-                "AND s.unlinked_at IS NULL "
-                "ORDER BY s.work_item_id, s.linked_at, s.link_id"
-            ).fetchall()
-            for link in stale_links:
-                changed_at = _utc_now()
-                changed = conn.execute(
-                    "UPDATE session_links SET unlinked_at = ? "
-                    "WHERE link_id = ? AND unlinked_at IS NULL",
-                    (changed_at, link["link_id"]),
-                ).rowcount
-                if changed != 1:
-                    raise AuthorityError(
-                        "active link changed during terminal-link reconciliation"
-                    )
-                self._audit(
-                    conn,
-                    Principal("system", "system:terminal-link-reconciler"),
-                    "session.auto_unlink_terminal",
-                    work_item_id=link["work_item_id"],
-                    session_id=link["session_id"],
-                    link_id=link["link_id"],
-                    request_id="terminal-link-backfill",
-                )
-            conn.execute("COMMIT")
+            self._reconcile_terminal_links(conn)
         except BaseException:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _ensure_landing_columns(conn: sqlite3.Connection) -> None:
+        landing_columns = {
+            row["name"]
+            for row in conn.execute(
+                "PRAGMA table_info(authority_landing_events)"
+            ).fetchall()
+        }
+        # Preserve the existing PRAGMA -> ALTER -> CREATE INDEX
+        # migration convention. All changes are inside BEGIN IMMEDIATE.
+        for column_name, column_type in _LANDING_MIGRATION_COLUMNS:
+            if column_name not in landing_columns:
+                conn.execute(
+                    f"ALTER TABLE authority_landing_events "
+                    f"ADD COLUMN {column_name} {column_type}"
+                )
+
+    @staticmethod
+    def _verify_landing_migration_invariants(
+        conn: sqlite3.Connection,
+        before: Dict[str, Any],
+        after: Dict[str, Any],
+        legacy_pending_count: int,
+    ) -> None:
+        if after["total"] != before["total"]:
+            raise AuthorityError(
+                "landing evidence migration changed total event count"
+            )
+        expected_distributions = dict(before["distributions"])
+        if legacy_pending_count:
+            confirmed_key = ("confirmed", 0)
+            ambiguous_key = ("ambiguous", 0)
+            expected_distributions[confirmed_key] = (
+                expected_distributions.get(confirmed_key, 0)
+                - legacy_pending_count
+            )
+            expected_distributions[ambiguous_key] = (
+                expected_distributions.get(ambiguous_key, 0)
+                + legacy_pending_count
+            )
+            if expected_distributions.get(confirmed_key) == 0:
+                expected_distributions.pop(confirmed_key)
+        if after["distributions"] != expected_distributions:
+            raise AuthorityError(
+                "landing evidence migration changed unexpected match/consumption distribution"
+            )
+        if (
+            after["events_with_link"] != before["events_with_link"]
+            or after["links_with_event"] != before["links_with_event"]
+        ):
+            raise AuthorityError(
+                "landing evidence migration changed historical session-link correspondence"
+            )
+        invalid_legacy_rows = conn.execute(
+            "SELECT COUNT(*) FROM authority_landing_events "
+            "WHERE match = 'ambiguous' "
+            "AND evidence_complete = 0 "
+            "AND work_item_id IS NULL "
+            "AND attempt_id IS NULL "
+            "AND consumed_at IS NULL "
+            "AND rejected_at IS NULL "
+            "AND rejection_reason IS NULL"
+        ).fetchone()[0]
+        if invalid_legacy_rows < legacy_pending_count:
+            raise AuthorityError(
+                "landing evidence migration failed legacy-row verification"
+            )
+
+    def _reconcile_terminal_links(self, conn: sqlite3.Connection) -> None:
+        conn.execute("BEGIN IMMEDIATE")
+        stale_links = conn.execute(
+            "SELECT s.link_id, s.session_id, s.work_item_id "
+            "FROM session_links AS s "
+            "JOIN work_items AS w ON w.work_item_id = s.work_item_id "
+            "WHERE w.status IN ('completed', 'cancelled') "
+            "AND s.unlinked_at IS NULL "
+            "ORDER BY s.work_item_id, s.linked_at, s.link_id"
+        ).fetchall()
+        for link in stale_links:
+            changed_at = _utc_now()
+            changed = conn.execute(
+                "UPDATE session_links SET unlinked_at = ? "
+                "WHERE link_id = ? AND unlinked_at IS NULL",
+                (changed_at, link["link_id"]),
+            ).rowcount
+            if changed != 1:
+                raise AuthorityError(
+                    "active link changed during terminal-link reconciliation"
+                )
+            self._audit(
+                conn,
+                Principal("system", "system:terminal-link-reconciler"),
+                "session.auto_unlink_terminal",
+                work_item_id=link["work_item_id"],
+                session_id=link["session_id"],
+                link_id=link["link_id"],
+                request_id="terminal-link-backfill",
+            )
+        conn.execute("COMMIT")
 
 
     def _connect(self) -> sqlite3.Connection:

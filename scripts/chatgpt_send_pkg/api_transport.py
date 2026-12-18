@@ -50,16 +50,11 @@ class _DeferredSSEDrain:
 # Executed in the compatibility facade's shared globals.
 
 class ChatGPTAPITransportMixin:
-    def req(
-        self, method, url, body=None, extra_headers=None, timeout=120,
-        total_timeout=None, on_response_headers=None, return_after_headers=False,
-        connect_timeout=None, read_timeout=None, defer_sse_drain=False,
-    ):
+    def _build_request(self, method, url, body, extra_headers):
         if self.is_anon:
             if not self.cookie:
                 self.ensure_device_cookie()
             url = url.replace("/backend-api/", "/backend-anon/")
-        self.last_truncated = False
         raw = json.dumps(body).encode("utf-8") if body is not None else None
         rq = urllib.request.Request(url, data=raw, method=method)
         rq.add_header("User-Agent", UA)
@@ -79,6 +74,15 @@ class ChatGPTAPITransportMixin:
             rq.add_header("Content-Type", "application/json")
         for k, v in (extra_headers or {}).items():
             rq.add_header(k, v)
+        return rq, url
+
+    def req(
+        self, method, url, body=None, extra_headers=None, timeout=120,
+        total_timeout=None, on_response_headers=None, return_after_headers=False,
+        connect_timeout=None, read_timeout=None, defer_sse_drain=False,
+    ):
+        rq, url = self._build_request(method, url, body, extra_headers)
+        self.last_truncated = False
         t0 = time.time()
         total_deadline = (
             time.monotonic() + max(0.0, float(total_timeout))
@@ -100,65 +104,10 @@ class ChatGPTAPITransportMixin:
         try:
             raw_resp = self._opener.open(rq, timeout=(connect_timeout if connect_timeout is not None else timeout))
             resp = raw_resp.__enter__() if hasattr(raw_resp, "__enter__") else raw_resp
-            keep_open = False
-            try:
-                if read_timeout is not None:
-                    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-                    if sock is not None:
-                        sock.settimeout(float(read_timeout))
-                # Persist acceptance evidence at the HTTP response-header
-                # boundary, before any potentially long SSE body read.
-                self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
-                self.quota = self._quota_from_headers(self.last_headers)
-                self.last_status = resp.status
-                if callable(on_response_headers):
-                    on_response_headers(resp.status, self.last_headers)
-                if return_after_headers and method == "POST" and 200 <= resp.status < 300:
-                    url_clean = url.split("?", 1)[0].rstrip("/")
-                    if url_clean.endswith("/backend-api/conversation") or url_clean.endswith("/backend-anon/conversation"):
-                        peek_deadline = time.monotonic() + 20.0
-                        if total_deadline is not None:
-                            peek_deadline = min(peek_deadline, total_deadline)
-                        if defer_sse_drain:
-                            self._pending_sse_drain = _DeferredSSEDrain(
-                                self,
-                                resp,
-                                sink,
-                                resp.headers.get("Content-Encoding"),
-                                peek_deadline,
-                                raw_ctx=raw_resp,
-                            )
-                            keep_open = True
-                            self.last_body = ""
-                            return resp.status, ""
-                        try:
-                            self._read_stream_until_ack(resp, sink, deadline=peek_deadline, until_done=True)
-                        except Exception:
-                            pass
-                        if sink:
-                            try:
-                                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
-                                text = data.decode("utf-8", "replace")
-                                self.last_body = text
-                                return resp.status, text
-                            except Exception:
-                                pass
-                    self.last_body = ""
-                    return resp.status, ""
-                if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
-                    self.last_fast_submit_acked = self._read_stream_until_ack(resp, sink, deadline=total_deadline)
-                else:
-                    self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
-                data = self._decompress(b"".join(sink), resp.headers.get("Content-Encoding"))
-                text = data.decode("utf-8", "replace")
-                self.last_body = text
-                return resp.status, text
-            finally:
-                if not keep_open:
-                    if hasattr(raw_resp, "__exit__"):
-                        raw_resp.__exit__(None, None, None)
-                    elif hasattr(resp, "close"):
-                        resp.close()
+            return self._read_open_response(
+                raw_resp, resp, method, url, sink, total_deadline,
+                on_response_headers, return_after_headers, read_timeout, defer_sse_drain,
+            )
         except urllib.error.HTTPError as e:
             # HTTPError owns the response stream. Snapshot headers, read only
             # the bounded diagnostic body when allowed, and always close it;
@@ -206,6 +155,106 @@ class ChatGPTAPITransportMixin:
             self.last_status = 0
             return 0, "EXC " + str(e)
     @staticmethod
+    def _set_socket_timeout(resp, timeout_value):
+        sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+        if sock is not None:
+            sock.settimeout(float(timeout_value))
+    @staticmethod
+    def _close_response(raw_resp, resp):
+        if hasattr(raw_resp, "__exit__"):
+            raw_resp.__exit__(None, None, None)
+        elif hasattr(resp, "close"):
+            resp.close()
+    @staticmethod
+    def _is_conversation_post(url):
+        url_clean = url.split("?", 1)[0].rstrip("/")
+        return url_clean.endswith("/backend-api/conversation") or url_clean.endswith("/backend-anon/conversation")
+    def _decode_sink(self, sink, content_encoding):
+        data = self._decompress(b"".join(sink), content_encoding)
+        text = data.decode("utf-8", "replace")
+        self.last_body = text
+        return text
+    def _handle_return_after_headers(self, raw_resp, resp, url, sink, total_deadline, defer_sse_drain):
+        if not self._is_conversation_post(url):
+            self.last_body = ""
+            return resp.status, "", False
+        peek_deadline = time.monotonic() + 20.0
+        if total_deadline is not None:
+            peek_deadline = min(peek_deadline, total_deadline)
+        if defer_sse_drain:
+            self._pending_sse_drain = _DeferredSSEDrain(
+                self,
+                resp,
+                sink,
+                resp.headers.get("Content-Encoding"),
+                peek_deadline,
+                raw_ctx=raw_resp,
+            )
+            self.last_body = ""
+            return resp.status, "", True
+        try:
+            self._read_stream_until_ack(resp, sink, deadline=peek_deadline, until_done=True)
+        except Exception:
+            pass
+        if sink:
+            try:
+                return resp.status, self._decode_sink(sink, resp.headers.get("Content-Encoding")), False
+            except Exception:
+                pass
+        self.last_body = ""
+        return resp.status, "", False
+    def _read_open_response(
+        self, raw_resp, resp, method, url, sink, total_deadline,
+        on_response_headers, return_after_headers, read_timeout, defer_sse_drain,
+    ):
+        keep_open = False
+        try:
+            if read_timeout is not None:
+                self._set_socket_timeout(resp, read_timeout)
+            # Persist acceptance evidence at the HTTP response-header
+            # boundary, before any potentially long SSE body read.
+            self.last_headers = {k.lower(): v for k, v in resp.headers.items()}
+            self.quota = self._quota_from_headers(self.last_headers)
+            self.last_status = resp.status
+            if callable(on_response_headers):
+                on_response_headers(resp.status, self.last_headers)
+            if return_after_headers and method == "POST" and 200 <= resp.status < 300:
+                status, text, keep_open = self._handle_return_after_headers(
+                    raw_resp, resp, url, sink, total_deadline, defer_sse_drain
+                )
+                return status, text
+            if getattr(self, "fast_submit", False) and method == "POST" and "/backend-api/conversation" in url and 200 <= resp.status < 300:
+                self.last_fast_submit_acked = self._read_stream_until_ack(resp, sink, deadline=total_deadline)
+            else:
+                self._read_stream(resp, sink, deadline=total_deadline)   # 读到 EOF，勿提前 close
+            text = self._decode_sink(sink, resp.headers.get("Content-Encoding"))
+            return resp.status, text
+        finally:
+            if not keep_open:
+                self._close_response(raw_resp, resp)
+    @staticmethod
+    def _apply_stream_deadline(resp, deadline):
+        if deadline is None:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("total response deadline exceeded")
+        ChatGPTAPITransportMixin._set_socket_timeout(resp, remaining)
+    @staticmethod
+    def _decompress_stream_chunk(decompressor, enc, chunk, sink):
+        if decompressor is None:
+            return chunk, None
+        try:
+            return decompressor.decompress(chunk), decompressor
+        except zlib.error:
+            if enc != "deflate":
+                return chunk, None
+        try:
+            raw_decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+            return raw_decompressor.decompress(b"".join(sink)), raw_decompressor
+        except zlib.error:
+            return chunk, None
+    @staticmethod
     def _read_stream_until_ack(resp, sink, deadline=None, until_done=False):
         """Read SSE chunks until a valid conversation_id frame (or [DONE] when until_done=True) is confirmed."""
         buf = b""
@@ -217,36 +266,16 @@ class ChatGPTAPITransportMixin:
         elif enc == "deflate":
             decompressor = zlib.decompressobj()
         while True:
-            if deadline is not None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise socket.timeout("total response deadline exceeded")
-                fp = getattr(resp, "fp", None)
-                raw = getattr(fp, "raw", None)
-                sock = getattr(raw, "_sock", None)
-                if sock is not None:
-                    sock.settimeout(remaining)
+            ChatGPTAPITransportMixin._apply_stream_deadline(resp, deadline)
             reader = getattr(resp, "read1", None)
             chunk = (reader or resp.read)(8192)
             if not chunk:
                 return False
             sink.append(chunk)
-            if decompressor is not None:
-                try:
-                    buf += decompressor.decompress(chunk)
-                except zlib.error:
-                    if enc == "deflate":
-                        try:
-                            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
-                            buf += decompressor.decompress(b"".join(sink))
-                        except zlib.error:
-                            decompressor = None
-                            buf += chunk
-                    else:
-                        decompressor = None
-                        buf += chunk
-            else:
-                buf += chunk
+            decoded, decompressor = ChatGPTAPITransportMixin._decompress_stream_chunk(
+                decompressor, enc, chunk, sink
+            )
+            buf += decoded
             if until_done:
                 if re.search(rb"(?:^|\r?\n)data:\s*\[DONE\][ \t]*(?:\r?\n|$)", buf):
                     return True
@@ -441,77 +470,78 @@ class ChatGPTAPITransportMixin:
                 remaining = deadline_monotonic - time.monotonic()
                 if remaining <= 0:
                     return conversations, 0, "conversation list probe deadline exceeded"
-            req_timeout = (
-                min(timeout, remaining)
-                if remaining is not None and timeout is not None
-                else (remaining if remaining is not None else timeout)
-            )
-            req_total_timeout = (
-                min(total_timeout, remaining)
-                if remaining is not None and total_timeout is not None
-                else (remaining if remaining is not None else total_timeout)
-            )
-            req_connect_timeout = (
-                min(connect_timeout, remaining)
-                if remaining is not None and connect_timeout is not None
-                else connect_timeout
-            )
-            req_read_timeout = (
-                min(read_timeout, remaining)
-                if remaining is not None and read_timeout is not None
-                else read_timeout
-            )
             query = urlencode({"offset": page * page_size, "limit": page_size, "sort": "updated"})
-            if lease_guard is not None and not lease_guard():
+            if self._lease_expired(lease_guard):
                 return conversations, 0, "stale reconciliation fencing token"
             status, body = self.req(
                 "GET", API_BASE + "/backend-api/conversations?" + query,
-                timeout=req_timeout, total_timeout=req_total_timeout,
-                connect_timeout=req_connect_timeout, read_timeout=req_read_timeout,
+                timeout=self._clamp_timeout(timeout, remaining, fallback_to_remaining=True),
+                total_timeout=self._clamp_timeout(total_timeout, remaining, fallback_to_remaining=True),
+                connect_timeout=self._clamp_timeout(connect_timeout, remaining),
+                read_timeout=self._clamp_timeout(read_timeout, remaining),
             )
-            if lease_guard is not None and not lease_guard():
+            if self._lease_expired(lease_guard):
                 return conversations, 0, "stale reconciliation fencing token"
             if status != 200:
                 return conversations, status, body
-            try:
-                payload = json.loads(body)
-            except json.JSONDecodeError:
-                return conversations, status, "invalid JSON in conversation list"
-            if isinstance(payload, list):
-                items = payload
-            elif isinstance(payload, dict):
-                items = payload.get("items", payload.get("conversations", []))
-            else:
-                return conversations, status, "unrecognized conversation list response"
-            if not isinstance(items, list):
-                return conversations, status, "unrecognized conversation list response"
-            fresh = 0
-            page_max_epoch = None
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                cid = item.get("id") or item.get("conversation_id")
-                if not cid or cid in seen:
-                    continue
-                seen.add(cid)
-                upd_raw = item.get("update_time") or item.get("updated_at") or item.get("create_time")
-                if min_ep is not None:
-                    # Only trust update_time/updated_at for early-stop (never create_time),
-                    # and stop only when the page's MAX timestamp is older than min_ep
-                    # so pinned/out-of-order old items never truncate page 1.
-                    sort_raw = item.get("update_time") or item.get("updated_at")
-                    upd_ep = parse_utc_epoch(sort_raw)
-                    if upd_ep is not None and (page_max_epoch is None or upd_ep > page_max_epoch):
-                        page_max_epoch = upd_ep
-                conversations.append({
-                    "account": self.account,
-                    "id": cid,
-                    "title": item.get("title") or "",
-                    "updated": upd_raw,
-                })
-                fresh += 1
+            items, err = self._parse_conversation_list_page(body)
+            if err is not None:
+                return conversations, status, err
+            fresh, page_max_epoch = self._collect_conversation_page(items, seen, conversations, min_ep)
             if not items or fresh == 0 or len(items) < page_size:
                 return conversations, status, ""
             if min_ep is not None and page_max_epoch is not None and page_max_epoch < min_ep:
                 return conversations, status, ""
         return conversations, 200, "page limit reached; result may be incomplete"
+    @staticmethod
+    def _clamp_timeout(value, remaining, fallback_to_remaining=False):
+        if remaining is None:
+            return value
+        if value is None:
+            return remaining if fallback_to_remaining else None
+        return min(value, remaining)
+    @staticmethod
+    def _lease_expired(lease_guard):
+        return lease_guard is not None and not lease_guard()
+    @staticmethod
+    def _parse_conversation_list_page(body):
+        try:
+            payload = json.loads(body)
+        except json.JSONDecodeError:
+            return None, "invalid JSON in conversation list"
+        if isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, dict):
+            items = payload.get("items", payload.get("conversations", []))
+        else:
+            return None, "unrecognized conversation list response"
+        if not isinstance(items, list):
+            return None, "unrecognized conversation list response"
+        return items, None
+    def _collect_conversation_page(self, items, seen, conversations, min_ep):
+        fresh = 0
+        page_max_epoch = None
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("id") or item.get("conversation_id")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            upd_raw = item.get("update_time") or item.get("updated_at") or item.get("create_time")
+            if min_ep is not None:
+                # Only trust update_time/updated_at for early-stop (never create_time),
+                # and stop only when the page's MAX timestamp is older than min_ep
+                # so pinned/out-of-order old items never truncate page 1.
+                sort_raw = item.get("update_time") or item.get("updated_at")
+                upd_ep = parse_utc_epoch(sort_raw)
+                if upd_ep is not None and (page_max_epoch is None or upd_ep > page_max_epoch):
+                    page_max_epoch = upd_ep
+            conversations.append({
+                "account": self.account,
+                "id": cid,
+                "title": item.get("title") or "",
+                "updated": upd_raw,
+            })
+            fresh += 1
+        return fresh, page_max_epoch

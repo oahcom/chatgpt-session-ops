@@ -271,6 +271,43 @@ def _save_receipt(
         (event_id, identity.consumer_id),
     ).fetchone()
     return _receipt_dict(row)
+def _mark_reconciliation_blocked_if_needed(
+    conn: sqlite3.Connection,
+    event_id: str,
+    identity: ConsumerIdentity,
+    receipt: dict[str, Any],
+    now: float,
+) -> None:
+    if receipt["state"] != "enqueued" or not receipt["job_id"]:
+        return
+    has_jobs = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'"
+    ).fetchone()
+    if not has_jobs:
+        return
+    job = conn.execute(
+        "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
+        (receipt["job_id"],),
+    ).fetchone()
+    if not job:
+        return
+    attempt = None
+    has_attempts = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_session_send_attempts'"
+    ).fetchone()
+    if has_attempts:
+        attempt = conn.execute(
+            "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
+            (receipt["job_id"],),
+        ).fetchone()
+    blocked_states = ("OUTCOME_UNKNOWN", "RECONCILIATION_BLOCKED", "DISPATCH_ARMED", "SUBMITTED")
+    if job["outcome_unknown"] or (attempt and attempt["state"] in blocked_states):
+        detail = "RECONCILIATION_BLOCKED: correlated session.send may have reached remote service; operator reconciliation required"
+        conn.execute(
+            f"UPDATE {RECEIPT_TABLE} SET detail=?,updated_at=? WHERE event_id=? AND consumer_id=?",
+            (detail, now, event_id, identity.consumer_id),
+        )
+        receipt["detail"] = detail
 def _existing_receipt(
     conn: sqlite3.Connection, event_id: str, identity: ConsumerIdentity, now: float
 ) -> dict[str, Any] | None:
@@ -289,37 +326,10 @@ def _existing_receipt(
     if receipt["tenant_id"] != identity.tenant_id or receipt["principal_id"] != identity.principal_id:
         logger.error("event_consumer_receipt_identity_mismatch event_id=%s consumer_id=%s", event_id, identity.consumer_id)
         raise ReceiptIdentityMismatch("receipt identity does not match authoritative event_outbox identity")
-    if receipt["state"] != "retryable" or receipt["next_attempt_at"] is None or float(receipt["next_attempt_at"]) > now:
-        if receipt["state"] == "enqueued" and receipt["job_id"]:
-            has_jobs = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_jobs'"
-            ).fetchone()
-            if has_jobs:
-                job = conn.execute(
-                    "SELECT status,outcome_unknown FROM chatgpt_jobs WHERE job_id=?",
-                    (receipt["job_id"],),
-                ).fetchone()
-                attempt = None
-                has_attempts = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_session_send_attempts'"
-                ).fetchone()
-                if has_attempts:
-                    attempt = conn.execute(
-                        "SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?",
-                        (receipt["job_id"],),
-                    ).fetchone()
-                if (job and (
-                    job["outcome_unknown"]
-                    or (attempt and attempt["state"] in ("OUTCOME_UNKNOWN", "RECONCILIATION_BLOCKED"))
-                    or (attempt and attempt["state"] in ("DISPATCH_ARMED", "SUBMITTED"))
-                )):
-                    conn.execute(
-                        f"UPDATE {RECEIPT_TABLE} SET detail=?,updated_at=? WHERE event_id=? AND consumer_id=?",
-                        ("RECONCILIATION_BLOCKED: correlated session.send may have reached remote service; operator reconciliation required", now, event_id, identity.consumer_id),
-                    )
-                    receipt["detail"] = "RECONCILIATION_BLOCKED: correlated session.send may have reached remote service; operator reconciliation required"
-        return receipt
-    return None
+    if receipt["state"] == "retryable" and receipt["next_attempt_at"] is not None and float(receipt["next_attempt_at"]) <= now:
+        return None
+    _mark_reconciliation_blocked_if_needed(conn, event_id, identity, receipt, now)
+    return receipt
 def _work_item_owner_matches(
     conn: sqlite3.Connection,
     *,
@@ -371,6 +381,85 @@ def _session_owner_matches(
         (session_id, identity.tenant_id, identity.principal_id),
     ).fetchone()
     return row is not None
+def _extract_completion_work_item_id(event: Mapping[str, Any]) -> str:
+    raw_data = _row_value(event, "data_json")
+    data = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+    if not isinstance(data, dict):
+        raise ValueError("event data_json must contain a JSON object")
+    work_item_id = data.get("work_item_id")
+    if not isinstance(work_item_id, str) or not work_item_id:
+        raise ValueError("completion event has no valid work_item_id")
+    return work_item_id
+def _cleanup_prompt_paths_safely(
+    conn: sqlite3.Connection,
+    event_id: str,
+    cleanup_prompt_paths: Callable[[sqlite3.Connection, list[str]], None] | None,
+    created_prompt_paths: list[str] | None,
+    paths_before: int,
+) -> None:
+    if cleanup_prompt_paths is None or created_prompt_paths is None:
+        return
+    new_paths = created_prompt_paths[paths_before:]
+    if not new_paths:
+        return
+    try:
+        cleanup_prompt_paths(conn, list(new_paths))
+        del created_prompt_paths[paths_before:]
+    except Exception:
+        logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
+def _handle_consume_exception(
+    conn: sqlite3.Connection,
+    exc: Exception,
+    *,
+    event_id: str,
+    identity: ConsumerIdentity,
+    idempotency_key: str,
+    clock: Callable[[], float],
+    cleanup_prompt_paths: Callable[[sqlite3.Connection, list[str]], None] | None,
+    created_prompt_paths: list[str] | None,
+    paths_before: int,
+) -> dict[str, Any]:
+    if isinstance(exc, sqlite3.OperationalError):
+        message = str(exc).lower()
+        if "locked" in message or "busy" in message:
+            logger.info("WorkItem completion consumer will retry event %s", event_id)
+            _cleanup_prompt_paths_safely(conn, event_id, cleanup_prompt_paths, created_prompt_paths, paths_before)
+            return _save_receipt(
+                conn,
+                event_id=event_id,
+                identity=identity,
+                state="retryable",
+                idempotency_key=idempotency_key,
+                detail="SQLite busy or locked",
+                clock=clock,
+            )
+        logger.exception("WorkItem completion consumer failed for event %s", event_id)
+        _cleanup_prompt_paths_safely(conn, event_id, cleanup_prompt_paths, created_prompt_paths, paths_before)
+        return _save_receipt(
+            conn,
+            event_id=event_id,
+            identity=identity,
+            state="failed",
+            idempotency_key=idempotency_key,
+            detail="SQLite operation failed",
+            clock=clock,
+        )
+    code = getattr(exc, "code", None)
+    transient_detail = str(getattr(exc, "message", exc)).lower()[:300]
+    retryable = bool(getattr(exc, "retryable", False)) or (
+        code == "RESOURCE_EXHAUSTED" and any(token in transient_detail for token in ("queue is full", "capacity", "cooldown", "currently unavailable", "rate limit"))
+    ) or code in {"DEPENDENCY_UNAVAILABLE", "SERVICE_UNAVAILABLE", "TEMPORARILY_UNAVAILABLE"}
+    logger.warning("WorkItem completion admission %s event_id=%s code=%s", "deferred" if retryable else "failed", event_id, code or type(exc).__name__)
+    _cleanup_prompt_paths_safely(conn, event_id, cleanup_prompt_paths, created_prompt_paths, paths_before)
+    return _save_receipt(
+        conn,
+        event_id=event_id,
+        identity=identity,
+        state="retryable" if retryable else "failed",
+        idempotency_key=idempotency_key,
+        detail=(str(code or "ADMISSION_FAILED") + ": " + ("temporary resource pressure" if retryable else "admission failed: " + type(exc).__name__))[:300],
+        clock=clock,
+    )
 def consume(
     conn: sqlite3.Connection,
     *,
@@ -419,13 +508,7 @@ def consume(
         )
 
     try:
-        raw_data = _row_value(event, "data_json")
-        data = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
-        if not isinstance(data, dict):
-            raise ValueError("event data_json must contain a JSON object")
-        work_item_id = data.get("work_item_id")
-        if not isinstance(work_item_id, str) or not work_item_id:
-            raise ValueError("completion event has no valid work_item_id")
+        work_item_id = _extract_completion_work_item_id(event)
     except (TypeError, ValueError, json.JSONDecodeError) as exc:
         return _save_receipt(
             conn,
@@ -438,14 +521,6 @@ def consume(
         )
 
     paths_before = len(created_prompt_paths or [])
-
-    def cleanup_new_prompt_paths() -> None:
-        if cleanup_prompt_paths is None or created_prompt_paths is None:
-            return
-        new_paths = created_prompt_paths[paths_before:]
-        if new_paths:
-            cleanup_prompt_paths(conn, list(new_paths))
-            del created_prompt_paths[paths_before:]
 
     try:
         if not _work_item_owner_matches(
@@ -513,56 +588,17 @@ def consume(
             job_id=job_id,
             clock=clock,
         )
-    except sqlite3.OperationalError as exc:
-        message = str(exc).lower()
-        if "locked" in message or "busy" in message:
-            logger.info("WorkItem completion consumer will retry event %s", event_id)
-            try:
-                cleanup_new_prompt_paths()
-            except Exception:
-                logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-            return _save_receipt(
-                conn,
-                event_id=event_id,
-                identity=identity,
-                state="retryable",
-                idempotency_key=idempotency_key,
-                detail="SQLite busy or locked",
-                clock=clock,
-            )
-        logger.exception("WorkItem completion consumer failed for event %s", event_id)
-        try:
-            cleanup_new_prompt_paths()
-        except Exception:
-            logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-        return _save_receipt(
-            conn,
-            event_id=event_id,
-            identity=identity,
-            state="failed",
-            idempotency_key=idempotency_key,
-            detail="SQLite operation failed",
-            clock=clock,
-        )
     except Exception as exc:
-        code = getattr(exc, "code", None)
-        transient_detail = str(getattr(exc, "message", exc)).lower()[:300]
-        retryable = bool(getattr(exc, "retryable", False)) or (
-            code == "RESOURCE_EXHAUSTED" and any(token in transient_detail for token in ("queue is full", "capacity", "cooldown", "currently unavailable", "rate limit"))
-        ) or code in {"DEPENDENCY_UNAVAILABLE", "SERVICE_UNAVAILABLE", "TEMPORARILY_UNAVAILABLE"}
-        logger.warning("WorkItem completion admission %s event_id=%s code=%s", "deferred" if retryable else "failed", event_id, code or type(exc).__name__)
-        try:
-            cleanup_new_prompt_paths()
-        except Exception:
-            logger.error("event_consumer_prompt_cleanup_failed event_id=%s", event_id)
-        return _save_receipt(
+        return _handle_consume_exception(
             conn,
+            exc,
             event_id=event_id,
             identity=identity,
-            state="retryable" if retryable else "failed",
             idempotency_key=idempotency_key,
-            detail=(str(code or "ADMISSION_FAILED") + ": " + ("temporary resource pressure" if retryable else "admission failed: " + type(exc).__name__))[:300],
             clock=clock,
+            cleanup_prompt_paths=cleanup_prompt_paths,
+            created_prompt_paths=created_prompt_paths,
+            paths_before=paths_before,
         )
 
 __all__ = [
