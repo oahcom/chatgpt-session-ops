@@ -72,60 +72,203 @@ def load_rotation(path: str | None) -> list[dict]:
     except (OSError, ValueError):
         return []
 
-    result = []
-
     if isinstance(data, dict) and any(
         key in data
         for key in ("order", "unavailable", "operator_disabled")
     ):
-        order = data.get("order", [])
-        unavailable = data.get("unavailable", {})
-        operator_disabled = data.get("operator_disabled", [])
+        return _parse_structured_rotation(data)
+    return _parse_legacy_rotation(data)
 
-        if isinstance(order, list):
-            for account in order:
-                if isinstance(account, str) and account:
-                    result.append({
-                        "account": account,
-                        "in_rotation_order": True,
-                    })
 
-        if isinstance(unavailable, dict):
-            for account, value in unavailable.items():
-                if not isinstance(account, str) or not account:
-                    continue
-                entry = dict(value) if isinstance(value, dict) else {
-                    "reason": str(value)
-                }
-                entry.update({
-                    "account": account,
-                    "unavailable": True,
-                })
-                result.append(entry)
-
-        if isinstance(operator_disabled, list):
-            for account in operator_disabled:
-                if isinstance(account, str) and account:
-                    result.append({
-                        "account": account,
-                        "operator_disabled": True,
-                    })
-    else:
-        entries = (
-            data.get("accounts", data)
-            if isinstance(data, dict)
-            else data
+def _parse_structured_rotation(data: dict) -> list[dict]:
+    result: list[dict] = []
+    order = data.get("order", [])
+    if isinstance(order, list):
+        result.extend(
+            {"account": account, "in_rotation_order": True}
+            for account in order
+            if isinstance(account, str) and account
         )
-        if isinstance(entries, dict):
-            for account, value in entries.items():
-                if isinstance(value, dict):
-                    result.append({"account": account, **value})
-        elif isinstance(entries, list):
-            for value in entries:
-                if isinstance(value, dict):
-                    result.append(value)
 
+    unavailable = data.get("unavailable", {})
+    if isinstance(unavailable, dict):
+        for account, value in unavailable.items():
+            if not isinstance(account, str) or not account:
+                continue
+            entry = dict(value) if isinstance(value, dict) else {"reason": str(value)}
+            entry.update({"account": account, "unavailable": True})
+            result.append(entry)
+
+    operator_disabled = data.get("operator_disabled", [])
+    if isinstance(operator_disabled, list):
+        result.extend(
+            {"account": account, "operator_disabled": True}
+            for account in operator_disabled
+            if isinstance(account, str) and account
+        )
     return result
+
+
+def _parse_legacy_rotation(data: Any) -> list[dict]:
+    entries = data.get("accounts", data) if isinstance(data, dict) else data
+    if isinstance(entries, dict):
+        return [
+            {"account": account, **value}
+            for account, value in entries.items()
+            if isinstance(value, dict)
+        ]
+    if isinstance(entries, list):
+        return [value for value in entries if isinstance(value, dict)]
+    return []
+
+
+def _classify_status(status: str) -> str:
+    if status in ("succeeded", "completed", "success"):
+        return "success"
+    if status in ("failed", "error"):
+        return "failure"
+    return "other"
+
+
+def _resolve_job_account(
+    job: dict,
+    operation: str,
+    owner_by_conversation: dict[Any, Any],
+) -> Any:
+    account = job.get("resolved_account")
+    if not account and operation == "session.send":
+        account = owner_by_conversation.get(job.get("conversation_id"))
+    if not account:
+        account = job.get("requested_account")
+    return account
+
+
+def _record_job_error(
+    errors: dict[str, dict],
+    dependency: dict[str, dict],
+    job: dict,
+    operation: str,
+) -> None:
+    code = json_object(job.get("error_json")).get("code")
+    if not code:
+        return
+    errors.setdefault(code, {})
+    errors[code]["total"] = errors[code].get("total", 0) + 1
+    errors[code][operation] = errors[code].get(operation, 0) + 1
+    if code == "DEPENDENCY_UNAVAILABLE" and operation in dependency:
+        submitted = bool(job.get("submitted_at"))
+        bucket = "pre_submit" if not submitted and not job.get("outcome_unknown") else "post_submit"
+        dependency[operation][bucket] += 1
+
+
+def _aggregate_jobs(
+    jobs: list[dict],
+    owner_by_conversation: dict[Any, Any],
+) -> tuple[dict[str, int], dict[str, dict], dict[str, dict], dict[str, dict], dict[str, dict]]:
+    operations: dict[str, dict] = {}
+    errors: dict[str, dict] = {}
+    account_stats: dict[str, dict] = {}
+    dependency = {
+        "session.create": {"pre_submit": 0, "post_submit": 0},
+        "session.send": {"pre_submit": 0, "post_submit": 0},
+    }
+    overall = {"success": 0, "failure": 0, "other": 0}
+
+    for job in jobs:
+        operation = job.get("operation") or "unknown"
+        status = job.get("status") or "unknown"
+        operations.setdefault(operation, {})
+        operations[operation][status] = operations[operation].get(status, 0) + 1
+        _record_job_error(errors, dependency, job, operation)
+
+        bucket = _classify_status(status)
+        overall[bucket] += 1
+
+        account = _resolve_job_account(job, operation, owner_by_conversation)
+        if not account or account == "auto":
+            continue
+        stats = account_stats.setdefault(
+            account, {"success": 0, "failure": 0, "other": 0}
+        )
+        stats[bucket] += 1
+
+    for stats in account_stats.values():
+        total = stats["success"] + stats["failure"]
+        stats["total"] = total + stats["other"]
+        stats["success_rate"] = (
+            round(stats["success"] / total * 100, 2)
+            if total else None
+        )
+    return overall, operations, errors, dependency, account_stats
+
+
+def _collect_account_health(
+    health: list[dict],
+    jobs: list[dict],
+    rotations: list[dict],
+) -> tuple[dict[str, dict], set, set]:
+    refresh = set()
+    disabled = set()
+    health_details: dict[str, dict] = {}
+
+    for item in health:
+        account = item.get("account")
+        state = item.get("state")
+        if not account:
+            continue
+        health_details[account] = {"state": state, "reason": item.get("reason")}
+        if state == "auth_unavailable":
+            refresh.add(account)
+        elif state == "operator_disabled":
+            disabled.add(account)
+
+    for job in jobs:
+        if json_object(job.get("error_json")).get("code") != "UNAUTHENTICATED":
+            continue
+        account = job.get("resolved_account") or job.get("requested_account")
+        if account and account != "auto":
+            refresh.add(account)
+
+    rotation_401 = set()
+    for item in rotations:
+        account = item.get("account") or item.get("name")
+        if not account:
+            continue
+        reason = str(item.get("reason", ""))
+        state = str(item.get("state", ""))
+        if item.get("operator_disabled"):
+            disabled.add(account)
+        if "401" in reason or state in ("auth_unavailable", "unauthorized"):
+            rotation_401.add(account)
+
+    refresh.update(rotation_401)
+    refresh.difference_update(disabled)
+    return health_details, refresh, disabled
+
+
+def _collect_healthy_accounts(
+    account_stats: dict[str, dict],
+    health_details: dict[str, dict],
+    rotations: list[dict],
+    refresh: set,
+    disabled: set,
+) -> list[str]:
+    known_accounts = (
+        set(account_stats)
+        | set(health_details)
+        | {
+            str(x.get("account") or x.get("name"))
+            for x in rotations
+            if x.get("account") or x.get("name")
+        }
+    )
+    return sorted(
+        account for account in known_accounts
+        if account not in refresh
+        and account not in disabled
+        and health_details.get(account, {}).get("state")
+        not in ("cooldown_persistence_failed", "unavailable")
+    )
 
 
 def build_report(
@@ -155,133 +298,14 @@ def build_report(
         return created is not None and created >= cutoff
 
     jobs = [job for job in jobs if in_window(job)]
-
-    operations: dict[str, dict] = {}
-    errors: dict[str, dict] = {}
-    account_stats: dict[str, dict] = {}
-    dependency = {
-        "session.create": {"pre_submit": 0, "post_submit": 0},
-        "session.send": {"pre_submit": 0, "post_submit": 0},
-    }
-
-    successes = 0
-    failures = 0
-    other = 0
-
-    for job in jobs:
-        operation = job.get("operation") or "unknown"
-        status = job.get("status") or "unknown"
-        operations.setdefault(operation, {})
-        operations[operation][status] = (
-            operations[operation].get(status, 0) + 1
-        )
-
-        error = json_object(job.get("error_json"))
-        code = error.get("code")
-        if code:
-            errors.setdefault(code, {})
-            errors[code]["total"] = errors[code].get("total", 0) + 1
-            errors[code][operation] = (
-                errors[code].get(operation, 0) + 1
-            )
-
-        if status in ("succeeded", "completed", "success"):
-            successes += 1
-        elif status in ("failed", "error"):
-            failures += 1
-        else:
-            other += 1
-
-        if code == "DEPENDENCY_UNAVAILABLE" and operation in dependency:
-            submitted = bool(job.get("submitted_at"))
-            if not submitted and not job.get("outcome_unknown"):
-                dependency[operation]["pre_submit"] += 1
-            else:
-                dependency[operation]["post_submit"] += 1
-
-        account = job.get("resolved_account")
-        if not account and operation == "session.send":
-            account = owner_by_conversation.get(
-                job.get("conversation_id")
-            )
-        if not account:
-            account = job.get("requested_account")
-        if not account or account == "auto":
-            continue
-
-        stats = account_stats.setdefault(
-            account, {"success": 0, "failure": 0, "other": 0}
-        )
-        if status in ("succeeded", "completed", "success"):
-            stats["success"] += 1
-        elif status in ("failed", "error"):
-            stats["failure"] += 1
-        else:
-            stats["other"] += 1
-
-    for stats in account_stats.values():
-        total = stats["success"] + stats["failure"]
-        stats["total"] = total + stats["other"]
-        stats["success_rate"] = (
-            round(stats["success"] / total * 100, 2)
-            if total else None
-        )
-
-    refresh = set()
-    disabled = set()
-    health_details = {}
-
-    for item in health:
-        account = item.get("account")
-        state = item.get("state")
-        if not account:
-            continue
-        health_details[account] = {
-            "state": state,
-            "reason": item.get("reason"),
-        }
-        if state == "auth_unavailable":
-            refresh.add(account)
-        elif state == "operator_disabled":
-            disabled.add(account)
-
-    for job in jobs:
-        error = json_object(job.get("error_json"))
-        if error.get("code") == "UNAUTHENTICATED":
-            account = job.get("resolved_account") or job.get(
-                "requested_account"
-            )
-            if account and account != "auto":
-                refresh.add(account)
-
-    rotation_401 = set()
-    for item in rotations:
-        account = item.get("account") or item.get("name")
-        reason = str(item.get("reason", ""))
-        state = str(item.get("state", ""))
-        if account and item.get("operator_disabled"):
-            disabled.add(account)
-        if account and (
-            "401" in reason
-            or state in ("auth_unavailable", "unauthorized")
-        ):
-            rotation_401.add(account)
-
-    refresh.update(rotation_401)
-    refresh.difference_update(disabled)
-
-    known_accounts = (
-        set(account_stats)
-        | set(health_details)
-        | {str(x.get("account") or x.get("name"))
-           for x in rotations if x.get("account") or x.get("name")}
+    overall, operations, errors, dependency, account_stats = _aggregate_jobs(
+        jobs, owner_by_conversation
     )
-    healthy = sorted(
-        account for account in known_accounts
-        if account not in refresh
-        and account not in disabled
-        and health_details.get(account, {}).get("state")
-        not in ("cooldown_persistence_failed", "unavailable")
+    health_details, refresh, disabled = _collect_account_health(
+        health, jobs, rotations
+    )
+    healthy = _collect_healthy_accounts(
+        account_stats, health_details, rotations, refresh, disabled
     )
 
     return {
@@ -290,9 +314,9 @@ def build_report(
         "database": str(getattr(db, "_report_path", "")),
         "overall": {
             "total": len(jobs),
-            "success": successes,
-            "failure": failures,
-            "other": other,
+            "success": overall["success"],
+            "failure": overall["failure"],
+            "other": overall["other"],
         },
         "operations": operations,
         "dependency_unavailable": dependency,

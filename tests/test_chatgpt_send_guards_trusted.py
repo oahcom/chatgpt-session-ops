@@ -312,6 +312,18 @@ class TrustedRootGuardTests(unittest.TestCase):
                     accepted = sender.require_trusted_worktree_root()
                 self.assertEqual(accepted, root.resolve())
 
+    def test_trusted_root_deduplicates_and_prioritizes_sys_path(self):
+        root = self.make_repo(name="wf-syspath")
+        resolved = str(root.resolve())
+        original_path = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), original_path))
+        sys.path.append(resolved)
+        with self.declared(root):
+            accepted = sender.require_trusted_worktree_root()
+        self.assertEqual(accepted, root.resolve())
+        self.assertEqual(sys.path[0], resolved)
+        self.assertEqual(sys.path.count(resolved), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

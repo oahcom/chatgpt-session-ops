@@ -698,6 +698,8 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertEqual(payload["job_id"], "cgj_diag_degrade")
         self.assertEqual(payload["status"], "running")
         self.assertIsNone(payload["worker_heartbeat_stale"])
+        self.assertIsNone(payload["account_cooldown_remaining_seconds"])
+        self.assertNotEqual(payload["stall_reason"], "worker_heartbeat_stale")
         self.assertTrue(
             any("heartbeat" in msg.lower() for msg in logs.output),
             f"Expected warning log about heartbeat degradation, got: {logs.output}",

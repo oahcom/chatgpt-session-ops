@@ -297,11 +297,10 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                 finally:
                     os.close(fd)
 
-                # Process-global CLI owner lock must still have been released in finally.
-                self.assertTrue(
+                # Process-global CLI owner lock must remain held while resources are pinned.
+                self.assertFalse(
                     lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.acquire(blocking=False)
                 )
-                lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.release()
             finally:
                 release_harvest.set()
                 if harvest_thread is not None:
@@ -310,6 +309,7 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                     lifecycle_runtime._cleanup_runtime_resources(
                         wal_anchor_conn=pinned_entry[0],
                         lock_files=pinned_entry[1],
+                        owner_lock=lifecycle_runtime._PROCESS_CLI_OWNER_LOCK,
                         preserve_wal_and_locks=False,
                         suppress_lock_errors=False,
                     )
@@ -319,6 +319,10 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                 before_pinned,
             )
             self.assertFalse(shm_path.exists())
+            self.assertTrue(
+                lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.acquire(blocking=False)
+            )
+            lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.release()
 
     @unittest.skipIf(
         os.name != "posix" or fcntl is None,
@@ -421,6 +425,9 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 finally:
                     os.close(fd)
+                self.assertFalse(
+                    lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.acquire(blocking=False)
+                )
             finally:
                 release_all.set()
                 if captured_threads:
@@ -434,6 +441,7 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                     lifecycle_runtime._cleanup_runtime_resources(
                         wal_anchor_conn=pinned_entry[0],
                         lock_files=pinned_entry[1],
+                        owner_lock=lifecycle_runtime._PROCESS_CLI_OWNER_LOCK,
                         preserve_wal_and_locks=False,
                         suppress_lock_errors=False,
                     )
@@ -443,3 +451,43 @@ class SQLiteWalStopTimeoutGuardTests(unittest.TestCase):
                 before_pinned,
             )
             self.assertFalse(shm_path.exists())
+            self.assertTrue(
+                lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.acquire(blocking=False)
+            )
+            lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.release()
+
+    def test_stop_clear_heartbeat_error_does_not_skip_cleanup_or_lock_release(
+        self,
+    ) -> None:
+        from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+        from src.session_ops.direct_client_pkg import lifecycle_runtime
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            os.chmod(root, 0o700)
+            accounts_dir = root / "accounts"
+            accounts_dir.mkdir(mode=0o700)
+            runtime_dir = root / "runtime"
+            runtime_dir.mkdir(mode=0o700)
+            client = ChatGPTDirectClient(
+                root / "so_mcp.sqlite3",
+                repository_root=REPO_ROOT,
+                accounts_dir=accounts_dir,
+                runtime_dir=runtime_dir,
+                execution_mode="worker",
+                enable_async_harvest=False,
+            )
+            with (
+                patch.object(
+                    client, "_clear_worker_heartbeat", side_effect=RuntimeError("hb_boom")
+                ),
+                self.assertLogs(lifecycle_runtime.logger, level="WARNING"),
+            ):
+                client.stop()
+            self.assertNotIn(client, lifecycle_runtime._ACTIVE_DIRECT_CLIENTS)
+            self.assertIsNone(client._wal_anchor_conn)
+            self.assertEqual(client._process_lock_files, ())
+            self.assertTrue(
+                lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.acquire(blocking=False)
+            )
+            lifecycle_runtime._PROCESS_CLI_OWNER_LOCK.release()

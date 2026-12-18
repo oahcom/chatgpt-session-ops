@@ -52,6 +52,8 @@ from src.session_ops.mcp_auth_fetch import (
 )
 
 DEFAULT_CACHE_SECONDS = 300.0
+DEFAULT_STALE_GRACE_SECONDS = 30.0
+DEFAULT_REFRESH_WAIT_SECONDS = 0.4
 MIN_RSA_BITS = 2048
 
 class JWKSProvider:
@@ -76,6 +78,8 @@ class JWKSProvider:
         fetch_json: Optional[Callable[[str, float, int], Mapping[str, Any]]] = None,
         timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
         cache_seconds: float = DEFAULT_CACHE_SECONDS,
+        stale_grace_seconds: float = DEFAULT_STALE_GRACE_SECONDS,
+        refresh_wait_seconds: float = DEFAULT_REFRESH_WAIT_SECONDS,
     ) -> None:
         self.issuer = issuer.rstrip("/")
         _validate_https_url(self.issuer, "issuer")
@@ -100,13 +104,20 @@ class JWKSProvider:
         self.fetch_json = fetch_json or _default_json_fetcher
         self.timeout_seconds = float(timeout_seconds)
         self.cache_seconds = float(cache_seconds)
+        self.stale_grace_seconds = float(stale_grace_seconds)
+        self.refresh_wait_seconds = float(refresh_wait_seconds)
 
         if self.timeout_seconds <= 0:
             raise AuthConfigurationError("HTTP timeout must be positive")
         if self.cache_seconds < 0:
             raise AuthConfigurationError("cache duration must not be negative")
+        if self.stale_grace_seconds < 0:
+            raise AuthConfigurationError("stale grace duration must not be negative")
+        if self.refresh_wait_seconds < 0:
+            raise AuthConfigurationError("refresh wait duration must not be negative")
 
         self._lock = threading.RLock()
+        self._refresh_cond = threading.Condition(self._lock)
         self._jwks_uri = None
         self._jwks = None
         self._expires_at = 0.0
@@ -195,6 +206,31 @@ class JWKSProvider:
         # requested key and rejects ambiguous duplicate key IDs.
         return document
 
+    def _can_serve_stale(self, now: float) -> bool:
+        return (
+            self._jwks is not None
+            and self.cache_seconds > 0
+            and self.stale_grace_seconds > 0
+            and self._expires_at > 0.0
+            and now < self._expires_at + self.stale_grace_seconds
+        )
+
+    def _wait_for_inflight_refresh(self, kid: str) -> Dict[str, Any]:
+        """Wait boundedly for an in-flight refresh; fail closed on timeout or failure."""
+        deadline = time.monotonic() + self.refresh_wait_seconds
+        while self._refresh_in_progress:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise JWKSFetchError("JWKS refresh is already in progress")
+            self._refresh_cond.wait(timeout=remaining)
+
+        now = time.monotonic()
+        if self._jwks is not None and now < self._expires_at:
+            return select_jwk(self._jwks, kid)
+        if now < self._refresh_retry_at:
+            raise JWKSFetchError("JWKS refresh is in backoff")
+        raise JWKSFetchError("JWKS refresh is already in progress")
+
     def get_jwk(self, kid: str) -> Dict[str, Any]:
         """Return a matching JWK without allowing attacker-controlled kid
         values to trigger refreshes against a fresh cache.
@@ -215,7 +251,14 @@ class JWKSProvider:
                 return select_jwk(self._jwks, kid)
 
             if self._refresh_in_progress:
-                raise JWKSFetchError("JWKS refresh is already in progress")
+                if self._can_serve_stale(now):
+                    try:
+                        return select_jwk(self._jwks, kid)
+                    except AuthenticationError:
+                        # Unknown/rotated kid not in stale cache: wait briefly
+                        # for the in-flight refresh to fetch the new key set.
+                        pass
+                return self._wait_for_inflight_refresh(kid)
 
             if now < self._refresh_retry_at:
                 raise JWKSFetchError("JWKS refresh is in backoff")
@@ -231,6 +274,12 @@ class JWKSProvider:
                 self._refresh_retry_at = (
                     time.monotonic() + self._refresh_backoff_seconds
                 )
+                self._refresh_cond.notify_all()
+            raise
+        except BaseException:
+            with self._lock:
+                self._refresh_in_progress = False
+                self._refresh_cond.notify_all()
             raise
 
         with self._lock:
@@ -238,6 +287,7 @@ class JWKSProvider:
             self._expires_at = time.monotonic() + self.cache_seconds
             self._refresh_retry_at = 0.0
             self._refresh_in_progress = False
+            self._refresh_cond.notify_all()
             return select_jwk(self._jwks, kid)
 
 

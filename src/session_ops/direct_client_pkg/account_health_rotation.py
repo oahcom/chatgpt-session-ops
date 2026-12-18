@@ -216,7 +216,7 @@ class AccountHealthRotationMixin:
             return False
 
     def _read_account_cooldown_remaining_seconds(
-        self, account: str | None, *, worker_stale: bool
+        self, account: str | None, *, worker_stale: bool | None
     ) -> float | None:
         if not account:
             return None
@@ -228,11 +228,12 @@ class AccountHealthRotationMixin:
                 ).fetchone()
         except Exception:
             return None
+        stale_or_unknown = worker_stale is not False
         if row is None:
-            return None if worker_stale else 0.0
+            return None if stale_or_unknown else 0.0
         raw_ts = row["cooldown_until"]
         if not raw_ts:
-            return None if worker_stale else 0.0
+            return None if stale_or_unknown else 0.0
         try:
             dt = datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
             if dt.tzinfo is None:
@@ -240,7 +241,7 @@ class AccountHealthRotationMixin:
             remaining = dt.timestamp() - time.time()
             if remaining > 0:
                 return round(remaining, 1)
-            return None if worker_stale else 0.0
+            return None if stale_or_unknown else 0.0
         except (TypeError, ValueError, OverflowError):
             return None
 

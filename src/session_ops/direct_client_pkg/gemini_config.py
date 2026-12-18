@@ -344,7 +344,7 @@ def load_gemini_config_from_env(
         source, "SO_MCP_GEMINI_FIRST_BYTE_TIMEOUT_SEC", 20.0, min_val=5.0, max_val=60.0
     )
     total_timeout_sec = _parse_float(
-        source, "SO_MCP_GEMINI_TOTAL_TIMEOUT_SEC", 300.0, min_val=30.0, max_val=480.0
+        source, "SO_MCP_GEMINI_TOTAL_TIMEOUT_SEC", 300.0, min_val=30.0, max_val=3600.0
     )
     queue_wait_timeout_sec = _parse_float(
         source, "SO_MCP_GEMINI_QUEUE_WAIT_TIMEOUT_SEC", 90.0, min_val=5.0, max_val=300.0

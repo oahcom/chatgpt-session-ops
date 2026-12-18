@@ -4,11 +4,12 @@
 class WorkItemSubmitEvidenceError(RuntimeError):
     """A WorkItem send failed before evidence could be safely handed to SO."""
 
-    def __init__(self, code, detail, outcome_unknown, status=None):
+    def __init__(self, code, detail, outcome_unknown, status=None, *, in_progress=False):
         super().__init__(detail)
         self.code = code
         self.outcome_unknown = bool(outcome_unknown)
         self.status = status
+        self.in_progress = bool(in_progress)
 def _read_work_item_reply_archive(api, archive_path, conv_id, prompt_file, reply):
     """Read back the exact full reply archive without following path symlinks."""
     base_dir = os.path.abspath(os.fspath(api.base_dir))
@@ -552,7 +553,7 @@ def reconcile_session_create(
             ]
         except Exception as exc:
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "candidate conversation mapping is malformed", True
+                "OUTCOME_UNKNOWN", "candidate conversation mapping is malformed", True, status=200
             ) from exc
         if not user_nodes:
             continue
@@ -563,8 +564,15 @@ def reconcile_session_create(
             or digest.get("chars") != len(reply)
             or digest.get("sha256") != hashlib.sha256(reply.encode("utf-8")).hexdigest()
         ):
+            is_in_progress = (
+                not complete or not isinstance(reply, str) or not reply
+            )
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create mapping does not contain a complete assistant reply", True, status=200
+                "OUTCOME_UNKNOWN",
+                "session.create mapping does not contain a complete assistant reply",
+                True,
+                status=200,
+                in_progress=is_in_progress,
             )
         assistant_message_id = _verify_work_item_mapping(
             raw_body, user_message_id, prompt_text, digest, reply, candidate_id
@@ -580,8 +588,23 @@ def reconcile_session_create(
             or terminal[0].get("end_turn") is not True
             or terminal[0].get("recipient") not in (None, "all")
         ):
+            is_in_progress = (
+                len(terminal) == 1
+                and terminal[0].get("recipient") in (None, "all")
+                and (
+                    terminal[0].get("status") in (None, "in_progress")
+                    or (
+                        terminal[0].get("status") == "finished_successfully"
+                        and terminal[0].get("end_turn") is not True
+                    )
+                )
+            )
             raise WorkItemSubmitEvidenceError(
-                "OUTCOME_UNKNOWN", "session.create assistant response is not terminal", True, status=200
+                "OUTCOME_UNKNOWN",
+                "session.create assistant response is not terminal",
+                True,
+                status=200,
+                in_progress=is_in_progress,
             )
         matches.append((candidate_id, reply))
         if len(matches) > 1:
