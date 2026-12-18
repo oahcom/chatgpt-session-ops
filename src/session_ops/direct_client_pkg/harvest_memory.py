@@ -408,6 +408,8 @@ class HarvestMemoryMixin:
                     attempt_id=row["active_attempt_id"],
                 )
                 self._notify_events_dispatcher()
+                if conversation_id:
+                    self._dispatch_next_queued_session_send(conversation_id)
             else:
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
@@ -424,6 +426,8 @@ class HarvestMemoryMixin:
                         if attempt and attempt["state"] == "SUBMITTED":
                             self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
                     self._notify_events_dispatcher()
+                    if not is_session_create and conversation_id:
+                        self._dispatch_next_queued_session_send(conversation_id)
             self._notify_job_waiters()
             return
         try:
@@ -733,6 +737,8 @@ class HarvestMemoryMixin:
                         except Exception:
                             logger.exception("chatgpt_harvest_memory_persist_error job_id=%s", job_id)
                     self._notify_job_waiters()
+                    if cur.rowcount == 1 and not is_session_create and conversation_id:
+                        self._dispatch_next_queued_session_send(conversation_id)
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
             if status == 200:
@@ -795,6 +801,8 @@ class HarvestMemoryMixin:
                 attempt_id=row["active_attempt_id"],
             )
             self._notify_events_dispatcher()
+            if conversation_id:
+                self._dispatch_next_queued_session_send(conversation_id)
         else:
             with self._db_lock, self._connect() as conn:
                 term_at = _now()
@@ -816,6 +824,8 @@ class HarvestMemoryMixin:
                 if attempt and attempt["state"] == "SUBMITTED":
                     self._set_session_send_attempt_state(job_id, "OUTCOME_UNKNOWN")
                 self._notify_events_dispatcher()
+                if conversation_id:
+                    self._dispatch_next_queued_session_send(conversation_id)
         self._notify_job_waiters()
         logger.warning(
             "chatgpt_harvest_timeout job_id=%s account=%s "
