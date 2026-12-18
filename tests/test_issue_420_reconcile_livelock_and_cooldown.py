@@ -159,7 +159,7 @@ class TestIssue420ReconcileLivelockAndCooldown(ClientTestCase):
         with self._send_stack((self.client._cli, "ChatGPTAPI", {"return_value": fa}), (self.client._cli, "send_prompt", {"return_value": (200, "/tmp/r.md", fc)}), (self.client, "_set_session_send_attempt_state", {})):
             res = self._send("job-hc", "conv-1", pp)
         self.assertEqual((res["account"], res["reply_state"]), ("acct1", "captured"))
-        self.client._record_submit_rate_limit("acct1", time.time() + 60.0)
+        self.client._record_submit_rate_limit("acct1", time.time() + 180.0)
         with self._send_stack() as st:
             api = st.enter_context(patch.object(self.client._cli, "ChatGPTAPI"))
             with self.assertRaises(SessionOpsError) as ctx:

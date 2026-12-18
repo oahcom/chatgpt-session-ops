@@ -477,7 +477,7 @@ class AccountHealthRotationMixin:
                 if reason:
                     detail += f": {reason}"
             raise SessionOpsError("RESOURCE_EXHAUSTED", detail)
-        if requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
+        if not getattr(self, "_defer_submit_cooldown_in_validate", False) and requested_account != "auto" and self._get_submit_cooldown_until(requested_account) > time.time():
             raise SessionOpsError("RESOURCE_EXHAUSTED", f"account {requested_account} is in submit cooldown", retryable=True)
         return active
 

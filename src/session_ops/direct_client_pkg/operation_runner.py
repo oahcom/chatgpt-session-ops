@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from .common import *  # noqa: F401,F403
+from .cooldown_deferral import (
+    get_send_cooldown_max_wait_seconds,
+    resolve_deferrable_account_cooldown_until,
+    wait_for_account_cooldown_or_raise,
+)
 
 
 class OperationRunnerMixin:
@@ -177,7 +182,11 @@ class OperationRunnerMixin:
         prompt_path,
     ):
         # Re-check at execution: health can change after enqueue preflight.
-        active = self._validate_create_account(requested)
+        self._defer_submit_cooldown_in_validate = True
+        try:
+            active = self._validate_create_account(requested)
+        finally:
+            self._defer_submit_cooldown_in_validate = False
         acct_lock = self._get_account_submit_lock(requested if requested != "auto" else "create_rotation")
         job_id = row["job_id"]
         create_result = {}
@@ -242,10 +251,12 @@ class OperationRunnerMixin:
                             and getattr(self, "_db_lock", None) is not None
                             and self._get_submit_cooldown_until(requested) > now_epoch
                         ):
-                            raise SessionOpsError(
-                                "RESOURCE_EXHAUSTED",
-                                "requested account is rate limited and cooling down",
-                                retryable=True,
+                            self._wait_for_account_cooldown_or_raise(
+                                requested,
+                                error_detail="requested account is rate limited and cooling down",
+                                include_rotation=False,
+                                allow_wait=True,
+                                cooldown_scope="submit",
                             )
                         candidate_pool = base_pool
                         if requested == "auto" and base_pool and retry_number:
@@ -740,19 +751,19 @@ class OperationRunnerMixin:
             raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
         if requested != "auto" and requested != account:
             raise SessionOpsError("CONFLICT", "requested account does not match the recorded session owner")
-        def _ensure_account_send_admitted() -> None:
-            rotation = self._load_rotation_state()
-            if not self._admissible_accounts((account,)): raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
-            if self._cli.is_unavailable(rotation, account) or (
-                getattr(self, "_db_lock", None) is not None
-                and self._get_submit_cooldown_until(account) > time.time()
-            ):
-                raise SessionOpsError(
-                    "RESOURCE_EXHAUSTED",
+        def _ensure_account_send_admitted(*, allow_wait: bool = False) -> None:
+            if not self._admissible_accounts((account,)):
+                raise SessionOpsError("RESOURCE_EXHAUSTED", "recorded session account is currently unavailable")
+            self._wait_for_account_cooldown_or_raise(
+                account,
+                error_detail=(
                     "recorded session account is rate limited and cooling down; "
-                    "conversation ownership prevents account rotation",
-                    retryable=True,
-                )
+                    "conversation ownership prevents account rotation"
+                ),
+                include_rotation=True,
+                allow_wait=allow_wait,
+                cooldown_scope="submit",
+            )
 
         def _raise_known_429_cooldown(cause: Exception | None = None) -> None:
             cooldown_persisted = self._cooldown_bound_account_after_429(
@@ -771,7 +782,7 @@ class OperationRunnerMixin:
                 raise err from cause
             raise err
 
-        _ensure_account_send_admitted()
+        _ensure_account_send_admitted(allow_wait=True)
         api = self._cli.ChatGPTAPI(account=account)
         conv_lock = self._get_conv_lock(conversation_id)
         acct_lock = self._get_account_submit_lock(account)
@@ -798,7 +809,7 @@ class OperationRunnerMixin:
                 lock.__exit__(None, None, None)
 
         with conv_lock, _retryable_submit_lock(acct_lock):
-            _ensure_account_send_admitted()
+            _ensure_account_send_admitted(allow_wait=False)
             local_tail_id = None
             if self.enable_async_harvest:
                 try:
@@ -949,3 +960,31 @@ class OperationRunnerMixin:
         if not row or row["tenant_id"] != tenant_id or row["principal_id"] != principal_id:
             raise SessionOpsError("NOT_FOUND", "conversation not found")
         return dict(row)
+
+    def _get_send_cooldown_max_wait_seconds(self) -> float:
+        return get_send_cooldown_max_wait_seconds(self)
+
+    def _resolve_deferrable_account_cooldown_until(
+        self, account: str, *, include_rotation: bool = True, cooldown_scope: str = "harvest"
+    ) -> tuple[bool, float | None]:
+        return resolve_deferrable_account_cooldown_until(
+            self, account, include_rotation=include_rotation, cooldown_scope=cooldown_scope
+        )
+
+    def _wait_for_account_cooldown_or_raise(
+        self,
+        account: str,
+        *,
+        error_detail: str,
+        include_rotation: bool = True,
+        allow_wait: bool = True,
+        cooldown_scope: str = "harvest",
+    ) -> None:
+        wait_for_account_cooldown_or_raise(
+            self,
+            account,
+            error_detail=error_detail,
+            include_rotation=include_rotation,
+            allow_wait=allow_wait,
+            cooldown_scope=cooldown_scope,
+        )
