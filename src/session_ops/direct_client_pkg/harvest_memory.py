@@ -513,11 +513,15 @@ class HarvestMemoryMixin:
                     job_id, account, conversation_id, cooldown_seconds,
                 )
                 return
+            timed_msgs: list[tuple[float, str]] = []
+            complete = False
+            base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
+            count_matched = False
+            time_matched = False
             if status == 200 and raw:
                 timed_msgs, complete = self._extract_completed_assistant_replies_with_times(
                     raw, require_complete=True
                 )
-                base_asst_count = row["base_asst_count"] if "base_asst_count" in row.keys() else None
                 submitted_raw = row["submitted_at"] if "submitted_at" in row.keys() else None
                 if base_asst_count is not None:
                     try:
@@ -603,6 +607,35 @@ class HarvestMemoryMixin:
                 self._record_harvest_incomplete_200(
                     account, rate_limit_gen
                 )
+                is_final_attempt = soft_deadline_exceeded or attempts >= max_attempts
+                if (
+                    attempts in (1, 5, 10, 20)
+                    or (attempts > 20 and attempts % 20 == 0)
+                    or is_final_attempt
+                ):
+                    latest_node_status, latest_end_turn, latest_ctype, raw_bytes = (
+                        self._summarize_harvest_200_diag(raw)
+                    )
+                    log_fn = logger.warning if is_final_attempt else logger.info
+                    log_fn(
+                        "chatgpt_harvest_200_miss job_id=%s account=%s conv_id=%s "
+                        "attempts=%d complete=%s timed_msgs_count=%d base_asst_count=%s "
+                        "count_matched=%s time_matched=%s latest_node_status=%s "
+                        "latest_end_turn=%s latest_ctype=%s raw_bytes=%d",
+                        job_id,
+                        account,
+                        conversation_id,
+                        attempts,
+                        complete,
+                        len(timed_msgs),
+                        base_asst_count,
+                        count_matched,
+                        time_matched,
+                        latest_node_status,
+                        latest_end_turn,
+                        latest_ctype,
+                        raw_bytes,
+                    )
             else:
                 self._reset_harvest_clean_200_streak(account)
             if soft_deadline_exceeded:
@@ -686,6 +719,68 @@ class HarvestMemoryMixin:
             "conv_id=%s attempts=%d elapsed_seconds=%.1f",
             job_id, account, conversation_id, attempts, elapsed_seconds,
         )
+
+    def _summarize_harvest_200_diag(
+        self, raw: str | None
+    ) -> tuple[str, str, str, int]:
+        """Extract non-sensitive metadata from an HTTP 200 harvest snapshot."""
+        raw_bytes = len(raw.encode("utf-8")) if isinstance(raw, str) else 0
+        if not isinstance(raw, str) or not raw:
+            return "missing", "missing", "missing", raw_bytes
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return "invalid_json", "missing", "missing", raw_bytes
+        if not isinstance(data, dict):
+            return "invalid_shape", "missing", "missing", raw_bytes
+        mapping = data.get("mapping")
+        if not isinstance(mapping, dict) or not mapping:
+            return "no_mapping", "missing", "missing", raw_bytes
+        current_node = data.get("current_node")
+        if isinstance(current_node, str) and current_node in mapping:
+            active_nodes: list[Any] = []
+            visited: set[str] = set()
+            node_id: Any = current_node
+            while isinstance(node_id, str) and node_id in mapping and node_id not in visited:
+                visited.add(node_id)
+                node = mapping[node_id]
+                active_nodes.append(node)
+                node_id = node.get("parent") if isinstance(node, dict) else None
+            active_nodes.reverse()
+            is_chain = True
+        else:
+            active_nodes = list(mapping.values())
+            is_chain = False
+        latest_msg: dict[str, Any] | None = None
+        latest_key: tuple[float, int] | None = None
+        for idx, node in enumerate(active_nodes):
+            if not isinstance(node, dict):
+                continue
+            msg = node.get("message")
+            if not isinstance(msg, dict):
+                continue
+            author = msg.get("author")
+            if not isinstance(author, dict) or author.get("role") != "assistant":
+                continue
+            if is_chain:
+                latest_msg = msg
+            else:
+                ok_ct, ctime = self._cli._as_ctime(msg.get("create_time"))
+                key = (ctime if ok_ct else -1.0, idx)
+                if latest_key is None or key >= latest_key:
+                    latest_key = key
+                    latest_msg = msg
+        if latest_msg is None:
+            return "no_assistant", "missing", "missing", raw_bytes
+        latest_status = str(latest_msg.get("status")) if "status" in latest_msg else "missing"
+        latest_end_turn = str(latest_msg.get("end_turn")) if "end_turn" in latest_msg else "missing"
+        content = latest_msg.get("content")
+        latest_ctype = (
+            str(content.get("content_type"))
+            if isinstance(content, dict) and "content_type" in content
+            else "missing"
+        )
+        return latest_status, latest_end_turn, latest_ctype, raw_bytes
 
     def _harvest_session_create_one(
         self, row: Any, attempts: int, elapsed_seconds: float
