@@ -10,6 +10,7 @@ import re
 import selectors
 import signal
 import subprocess
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -69,6 +70,37 @@ def _run_bounded_process(
     )
 
 
+_ACTIVE_CHILD_PGIDS_LOCK = threading.Lock()
+_ACTIVE_CHILD_PGIDS: set[int] = set()
+
+
+def _register_active_child_pgid(pgid: int) -> None:
+    if pgid > 0:
+        with _ACTIVE_CHILD_PGIDS_LOCK:
+            _ACTIVE_CHILD_PGIDS.add(pgid)
+
+
+def _unregister_active_child_pgid(pgid: int) -> None:
+    if pgid > 0:
+        with _ACTIVE_CHILD_PGIDS_LOCK:
+            _ACTIVE_CHILD_PGIDS.discard(pgid)
+
+
+def reclaim_active_child_process_groups() -> int:
+    """Forcefully reclaim active start_new_session child groups before os._exit."""
+    if os.name != "posix":
+        return 0
+    reclaimed = 0
+    with _ACTIVE_CHILD_PGIDS_LOCK:
+        for pgid in tuple(_ACTIVE_CHILD_PGIDS):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+                reclaimed += 1
+            except OSError:
+                pass
+    return reclaimed
+
+
 def _kill_direct_child(process: subprocess.Popen[bytes]) -> None:
     try:
         process.kill()
@@ -77,6 +109,7 @@ def _kill_direct_child(process: subprocess.Popen[bytes]) -> None:
 
 
 def _wait_child_once(process: subprocess.Popen[bytes], timeout: float) -> bool:
+    _unregister_active_child_pgid(process.pid)
     try:
         process.wait(timeout=timeout)
         return True
@@ -124,6 +157,7 @@ class _PosixBoundedProcess:
             return
         _kill_direct_child(self.process)
         try:
+            _unregister_active_child_pgid(self.process.pid)
             self.process.wait(timeout=1.0)
         except ChildProcessError:
             self.process.returncode = -signal.SIGCHLD
@@ -282,6 +316,7 @@ class _PosixBoundedProcess:
             else max(0.0, self.deadline - time.monotonic())
         )
         try:
+            _unregister_active_child_pgid(self.process.pid)
             self.process.wait(timeout=wait_timeout)
             self.group_identity_held = False
         except ChildProcessError:
@@ -293,10 +328,12 @@ class _PosixBoundedProcess:
                 self.timed_out = True
                 self.stop_group()
             self.process.kill()
+            _unregister_active_child_pgid(self.process.pid)
             self.process.wait(timeout=1.0)
             self.group_identity_held = False
 
     def cleanup(self) -> None:
+        _unregister_active_child_pgid(self.process.pid)
         for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
             if pipe is not None:
                 self.close_pipe(pipe)
@@ -326,6 +363,7 @@ def _run_bounded_process_posix(
     except BaseException:
         selector.close()
         raise
+    _register_active_child_pgid(process.pid)
     runner = _PosixBoundedProcess(
         process=process,
         selector=selector,
