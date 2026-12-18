@@ -56,14 +56,12 @@ class WorkItemStore:
         )
 
     def _connect(self) -> sqlite3.Connection:
+        from src.session_ops import sqlite_security as s
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(
-            str(self.database_path), isolation_level=None, timeout=10.0
-        )
+        conn = sqlite3.connect(str(self.database_path), isolation_level=None, timeout=s.sqlite_connect_timeout_seconds())
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 10000")
+            s.apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:
@@ -71,6 +69,10 @@ class WorkItemStore:
             raise
 
     def initialize(self) -> None:
+        from src.session_ops import sqlite_security as s
+        s.run_with_sqlite_lock_retry(self._initialize_once)
+
+    def _initialize_once(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode = WAL")

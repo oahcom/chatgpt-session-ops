@@ -150,10 +150,8 @@ class MCPEventDispatcher:
                 except Exception as exc:
                     had_error = True
                     self._record_error(exc)
-                    logging.error(
-                        "MCP webhook delivery failed; exception_category=%s",
-                        type(exc).__name__,
-                    )
+                    d = f" sqlite_errorcode={exc.sqlite_errorcode} sqlite_errorname={exc.sqlite_errorname}" if hasattr(exc, "sqlite_errorcode") else ""
+                    logging.error("MCP webhook delivery failed; exception_category=%s%s", type(exc).__name__, d)
             delivered += wave_delivered
             remaining -= width
             if wave_delivered == 0:

@@ -266,7 +266,7 @@ class Round3FixTests(unittest.TestCase):
             self.assertEqual(enabled.memory_capability_key, key)
 
     def test_authority_db_timeout_aligned_with_busy_timeout(self):
-        self.assertEqual(authority.DB_TIMEOUT_SECONDS, 10.0)
+        self.assertEqual(authority.DB_TIMEOUT_SECONDS, 30.0)
 
 
 if __name__ == "__main__":

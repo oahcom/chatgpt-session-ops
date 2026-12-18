@@ -649,14 +649,12 @@ class LifecycleRuntimeMixin:
                 self._release_process_cli_owner()
 
     def _connect(self):
+        from src.session_ops import sqlite_security as s
         prepare_private_sqlite_path(self.database_path)
-        conn = sqlite3.connect(
-            str(self.database_path), timeout=10, factory=_ClosingSQLiteConnection
-        )
+        conn = sqlite3.connect(str(self.database_path), timeout=s.sqlite_connect_timeout_seconds(), factory=_ClosingSQLiteConnection)
         try:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=10000")
+            s.apply_sqlite_connection_pragmas(conn)
             secure_sqlite_artifacts(self.database_path)
             return conn
         except BaseException:

@@ -139,11 +139,15 @@ class _EventsSchemaInitMixin:
         )
         self._key_check = hmac.digest(encryption_key, _KEY_CHECK_CONTEXT, "sha256")
         prepare_private_sqlite_path(self.database)
+        from src.session_ops import sqlite_security as s
+        s.run_with_sqlite_lock_retry(lambda: self._initialize_events_schema(recover_inflight=recover_inflight))
+
+    def _initialize_events_schema(self, *, recover_inflight: bool) -> None:
         with self._db() as db:
             self._run_sqlite_lock_retry(lambda: db.executescript(
                 """
                 PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=FULL;
+                PRAGMA synchronous=NORMAL;
                 CREATE TABLE IF NOT EXISTS event_key_metadata (
                     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                     key_check BLOB NOT NULL
@@ -699,12 +703,12 @@ class _EventsSchemaInitMixin:
                 time.sleep(delay)
 
     def _connect(self) -> sqlite3.Connection:
+        from src.session_ops import sqlite_security as s
         prepare_private_sqlite_path(self.database)
-        db = sqlite3.connect(self.database, timeout=10.0)
+        db = sqlite3.connect(self.database, timeout=s.sqlite_connect_timeout_seconds())
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA busy_timeout=10000")
+            s.apply_sqlite_connection_pragmas(db)
             secure_sqlite_artifacts(self.database)
             return db
         except BaseException:
@@ -738,11 +742,11 @@ class _EventsSchemaInitMixin:
         # create a missing database. Initialization and writes own those
         # filesystem responsibilities through __init__/_connect/_db.
         database_uri = "file:%s?mode=ro" % quote(self.database, safe="/")
-        db = sqlite3.connect(database_uri, timeout=10.0, uri=True)
+        from src.session_ops import sqlite_security as s
+        db = sqlite3.connect(database_uri, timeout=s.sqlite_connect_timeout_seconds(), uri=True)
         try:
             db.row_factory = sqlite3.Row
-            db.execute("PRAGMA busy_timeout=10000")
-            db.execute("PRAGMA query_only=ON")
+            s.apply_sqlite_connection_pragmas(db, foreign_keys=False, read_only=True)
             yield db
         except Exception as exc:
             if isinstance(exc, sqlite3.OperationalError) and (

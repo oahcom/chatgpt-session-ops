@@ -416,7 +416,7 @@ def dispatch_session_event_tool(self, name, args, auth, principal, *, request_id
         data = self._run_db(lambda: retirement_service.get_rotation_run(principal, args['rotation_id']))
     elif name == 'session.context':
         data = self._session_context(principal=principal, session_id=args['session_id'], query=args['query'], limit=args['limit'], started=started)
-    if name == 'chatgpt.session.create':
+    elif name == 'chatgpt.session.create':
         data = _handle_chatgpt_session_create(self, args, auth, principal, request_id=request_id, effective_deadline=effective_deadline)
     elif name == 'chatgpt.session.list':
         data = _facade_attr('_project_sessions', _project_sessions)(self._session_ops().list_sessions(principal_id=principal.principal_id, tenant_id=principal.tenant_id, page_size=args['page_size'], cursor=args.get('cursor')))

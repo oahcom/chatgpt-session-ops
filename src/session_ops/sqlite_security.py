@@ -8,14 +8,32 @@ other users. Files are additionally forced to mode 0600 as defense in depth.
 
 from __future__ import annotations
 
-import os
-import stat
+import os, sqlite3, stat, time
 from pathlib import Path
 
 
 _PRIVATE_DIRECTORY_MODE = 0o700
 _PRIVATE_FILE_MODE = 0o600
 _SQLITE_SUFFIXES = ("", "-wal", "-shm", "-journal")
+
+DEFAULT_SQLITE_BUSY_TIMEOUT_MS, MIN_SQLITE_BUSY_TIMEOUT_MS, MAX_SQLITE_BUSY_TIMEOUT_MS, SQLITE_BUSY_TIMEOUT_ENV = 30000, 1000, 300000, "SO_MCP_SQLITE_BUSY_TIMEOUT_MS"
+def sqlite_busy_timeout_ms():
+    r = os.environ.get(SQLITE_BUSY_TIMEOUT_ENV, "").strip()
+    try: return max(1000, min(int(r) if r else 30000, 300000))
+    except ValueError: return 30000
+def sqlite_connect_timeout_seconds(): return sqlite_busy_timeout_ms() / 1000.0
+def is_sqlite_lock_error(e): return isinstance(e, sqlite3.OperationalError) and any(k in str(e).lower() for k in ("locked", "busy"))
+def apply_sqlite_connection_pragmas(conn, *, foreign_keys=True, read_only=False):
+    ms = sqlite_busy_timeout_ms()
+    for p in (f"busy_timeout = {ms}", "temp_store = MEMORY") + (("query_only = ON",) if read_only else (("foreign_keys = ON",) if foreign_keys else ()) + ("synchronous = NORMAL",)): conn.execute("PRAGMA " + p)
+    return ms
+def run_with_sqlite_lock_retry(op, *, max_attempts=6, base_delay_seconds=0.25, max_delay_seconds=4.0, sleep_fn=None):
+    n, s = max(1, int(max_attempts)), sleep_fn or time.sleep
+    for i in range(n):
+        try: return op()
+        except sqlite3.OperationalError as e:
+            if not is_sqlite_lock_error(e) or i + 1 >= n: raise
+            s(min(max_delay_seconds, base_delay_seconds * 2 ** i))
 
 
 def _service_uid() -> int:
