@@ -416,8 +416,8 @@ class ReconciliationEngineMixin:
                 "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
                 "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
-                "WHERE (r.state='pending' AND r.next_probe_at<=?) OR "
-                "(r.state='leased' AND (l.expires_at IS NULL OR l.expires_at<=?)) "
+                "WHERE ((r.state='pending' AND r.next_probe_at<=?) OR r.state='leased') "
+                "AND (l.expires_at IS NULL OR l.expires_at<=?) "
                 "ORDER BY r.account_id LIMIT 64",
                 (now_ts, now_ts),
             ).fetchall()
@@ -742,6 +742,15 @@ class ReconciliationEngineMixin:
         )
         if isinstance(result, dict) and result.get("_cooldown_deferred"):
             self._release_cooldown_deferred_reconciliation(lease, row, job)
+            return
+        if isinstance(result, dict) and result.get("_in_progress_200"):
+            self._finalize_or_reschedule_reconciliation(
+                lease, row, job,
+                probe_started=probe_started,
+                error=result.get("_reconcile_detail") or "session.create response in progress",
+                status=200,
+                error_type="SessionCreateInProgress",
+            )
             return
         if isinstance(result, dict) and result.get("_harvest_pending"):
             self._finalize_or_reschedule_reconciliation(
