@@ -275,10 +275,20 @@ class ChatGPTAPIModelsReplyMixin:
         )
         if 200 <= status < 300:
             self.last_send_certainty = "SUBMITTED"
+        elif status == 429:
+            # Conversation POST HTTP 429 lacks a server-side idempotency key;
+            # preserve UNKNOWN certainty so callers never replay across accounts
+            # without deterministic zero-side-effect proof, while still exposing
+            # bounded Retry-After for cooldown persistence and cursor advance.
+            self.last_send_certainty = "UNKNOWN"
+            self.last_failure_stage, self.last_failure_submitted, self.last_failure_status = "conversation_post", None, 429
+            try:
+                fn = getattr(self, "_retry_after", None)
+                val = float(fn(COOLDOWN_429, response)) if callable(fn) else None
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                val = _as_float((getattr(self, "last_headers", None) or {}).get("retry-after"), None)
+            self.last_failure_retry_after = float(max(5, min(val, 3600))) if val and math.isfinite(val) and val > 0 else None
         elif status in (400, 401, 403, 404, 413, 422):
-            # A conversation POST 429 is not proven side-effect-free by the
-            # upstream contract. Keep UNKNOWN; only requirements preflight 429
-            # is safely NOT_SUBMITTED because no conversation POST was made.
             self.last_send_certainty = "NOT_SUBMITTED"
             if status in (400, 403, 404, 422):
                 resp_text = response if isinstance(response, str) else (
