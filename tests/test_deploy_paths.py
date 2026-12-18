@@ -103,6 +103,7 @@ def test_manifest_paths_exactly_match_the_documented_release_archive():
         "src",
         "requirements-mcp.txt",
         "tools/verify_deploy.py",
+        "tools/verify_so_mcp_rollout.py",
     )
     archived = set()
     for archive_root in archive_roots:
