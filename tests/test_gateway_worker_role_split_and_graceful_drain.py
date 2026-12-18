@@ -6,6 +6,10 @@ from datetime import datetime, timezone
 import threading
 import time
 import uuid
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 import scripts.run_mcp_server as run_mcp_server
 from scripts.run_mcp_server import run_worker
 from pathlib import Path
@@ -745,13 +749,79 @@ class TestGatewayWorkerRoleSplitAndGracefulDrain(ClientTestCase):
         )
         self.addCleanup(worker.stop)
 
+        lock_paths = (
+            Path(f"{worker.database_path}.lock"),
+            Path(worker.runtime_dir) / ".chatgpt-direct-client.lock",
+        )
         worker._shutdown_timed_out = True
-
-        with patch.object(worker, "_release_process_lock") as release_lock:
+        try:
             worker.stop(wait_timeout=0.01)
-            release_lock.assert_not_called()
 
-        worker._release_process_lock()
+            self.assertTrue(worker._process_lock_files)
+            self.assertEqual(len(worker._process_lock_files), len(lock_paths))
+            self.assertTrue(all(not f.closed for f in worker._process_lock_files))
+
+            if fcntl is not None:
+                for lock_path in lock_paths:
+                    fd = os.open(lock_path, os.O_RDWR)
+                    try:
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+        finally:
+            worker._close_wal_anchor()
+            worker._release_process_lock()
+
+        if fcntl is not None:
+            for lock_path in lock_paths:
+                fd = os.open(lock_path, os.O_RDWR)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+    def test_timed_out_stop_skips_clear_heartbeat_and_does_not_deadlock_on_db_lock(self):
+        worker = self.make_client(
+            execution_mode="worker",
+            enable_async_harvest=False,
+        )
+        gateway = self.make_client(
+            execution_mode="gateway",
+            enable_async_harvest=False,
+        )
+        self.addCleanup(gateway.stop)
+        worker._record_worker_heartbeat(force=True)
+        self.assertTrue(gateway.worker_heartbeat_snapshot()["present"])
+
+        lock_held = threading.Event()
+        release_task = threading.Event()
+
+        def _hold_db_lock():
+            with worker._db_lock:
+                lock_held.set()
+                release_task.wait(timeout=5.0)
+
+        future = worker._executor.submit(_hold_db_lock)
+        self.assertTrue(lock_held.wait(timeout=2.0))
+        try:
+            started_at = time.monotonic()
+            worker.stop(wait_timeout=0.05)
+            elapsed = time.monotonic() - started_at
+
+            self.assertTrue(worker.shutdown_timed_out)
+            self.assertLess(elapsed, 1.0)
+        finally:
+            release_task.set()
+            future.result(timeout=2.0)
+            worker._executor.shutdown(wait=True)
+            worker._close_wal_anchor()
+            worker._release_process_lock()
+
+        snapshot = gateway.worker_heartbeat_snapshot()
+        self.assertTrue(snapshot["present"])
+        self.assertEqual(snapshot["pid"], os.getpid())
 
     def test_gateway_does_not_migrate_legacy_v0_session_create_receipts(self):
         conn = sqlite3.connect(self.db)

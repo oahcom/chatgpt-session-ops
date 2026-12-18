@@ -491,6 +491,9 @@ class TestChatGPTDirectClientTwoPhase(unittest.TestCase):
         finally:
             release.set()
             future.result(timeout=2.0)
+            client._executor.shutdown(wait=True)
+            client._close_wal_anchor()
+            client._release_process_lock()
 
     def test_stop_default_waits_for_active_worker_cleanly(self):
         client = ChatGPTDirectClient(

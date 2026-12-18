@@ -108,6 +108,7 @@ class _EventsSchemaInitMixin:
         self._enqueue_bridge: Any = None
         self.post_json = post_json or _post_public_https
         self.clock = clock
+        self._claim_lock = threading.Lock()
         self._metrics_lock = threading.Lock()
         self._process_metrics = {
             "callback_count": 0,

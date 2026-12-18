@@ -18,8 +18,9 @@ class JobQueueRecoveryMixin:
             rows = conn.execute(
                 "SELECT job_id FROM chatgpt_jobs WHERE status='queued' ORDER BY created_at, job_id"
             ).fetchall()
-        for row in rows:
-            self._executor.submit(self._execute_job, row["job_id"])
+            runnable = [r["job_id"] for r in rows if not self._gemini_is_recovery_blocked(conn, r["job_id"])]
+        for job_id in runnable:
+            self._executor.submit(self._execute_job, job_id)
 
     def _recover_finalization_jobs(self):
         """Replay only local finalization for already durable WorkItem evidence."""
@@ -299,6 +300,8 @@ class JobQueueRecoveryMixin:
     def _validate_enqueue_target(
         self, operation, args, *, tenant_id, principal_id, requested_account, existing_checked
     ):
+        if self._gemini_allow_enqueue_without_chatgpt_account(operation, args, tenant_id=tenant_id, principal_id=principal_id, requested_account=requested_account):
+            return
         if operation == "session.create":
             if not existing_checked:
                 self._validate_create_account(requested_account)
@@ -377,13 +380,14 @@ class JobQueueRecoveryMixin:
             created_prompt_paths.append(prompt_path)
         created = _now()
         job_id = "cgj_" + str(uuid.uuid4())
+        target_channel = self._gemini_resolve_target_channel(operation, args, tenant_id=tenant_id, principal_id=principal_id)
         conn.execute(
             """INSERT INTO chatgpt_jobs(job_id,tenant_id,principal_id,operation,idempotency_key,status,
-               conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json)
-               VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?)""",
+               conversation_id,requested_account,prompt_path,created_at,payload_hash,arguments_json,target_channel)
+               VALUES(?,?,?,?,?,'queued',?,?,?,?,?,?,?)""",
             (job_id, tenant_id, principal_id, operation, idempotency_key,
              args.get("conversation_id"), requested_account, prompt_path, created, payload_hash,
-             json.dumps(args, ensure_ascii=False, sort_keys=True)),
+             json.dumps(args, ensure_ascii=False, sort_keys=True), target_channel),
         )
         if operation == "session.create":
             aid = "sca_" + uuid.uuid4().hex
@@ -466,7 +470,10 @@ class JobQueueRecoveryMixin:
                 # Phase 2: preflight outside _db_lock so concurrent creates can
                 # reach the account check together instead of serializing on it.
                 if operation == "session.create":
-                    self._validate_create_account(dict(arguments or {}).get("account", "auto"))
+                    args_dict = dict(arguments or {})
+                    req_acct = args_dict.get("account", "auto")
+                    if not self._gemini_allow_enqueue_without_chatgpt_account(operation, args_dict, tenant_id=tenant_id, principal_id=principal_id, requested_account=req_acct):
+                        self._validate_create_account(req_acct)
 
                 # Phase 3: recheck idempotency and insert atomically. A job
                 # inserted by a racing caller is returned through the normal

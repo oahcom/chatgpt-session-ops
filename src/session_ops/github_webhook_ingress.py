@@ -147,59 +147,26 @@ class GitHubWebhookIngress:
         )
         return self.events_store.publish_github_event(normalized)
 
-    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
-        if scope.get("type") != "http" or scope.get("path") != self.path:
-            await self._respond(send, 404, {"error": "not_found"})
-            return
-        if scope.get("method") != "POST":
-            await self._respond(send, 405, {"error": "method_not_allowed"})
-            return
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())}
+    async def _read_request_body(self, receive: Any, send: Any) -> bytes | None:
         body = bytearray()
         while True:
             message = await receive()
             if message.get("type") == "http.disconnect":
-                return
+                return None
             if message.get("type") != "http.request":
                 continue
             body.extend(message.get("body", b""))
             if len(body) > MAX_GITHUB_WEBHOOK_BYTES:
                 await self._respond(send, 413, {"error": "payload_too_large"})
-                return
+                return None
             if not message.get("more_body", False):
-                break
-        delivery_id = headers.get("x-github-delivery")
-        event_name = headers.get("x-github-event")
+                return bytes(body)
+
+    async def _process_signed_webhook(
+        self, delivery_id: Any, event_name: str, raw_body: bytes, send: Any
+    ) -> None:
         try:
-            # This is deliberately the first content-dependent operation.
-            verify_signature(self.secret, bytes(body), headers.get("x-hub-signature-256", ""))
-        except WebhookError as exc:
-            self._log_rejected(
-                status=401,
-                category="signature_rejected",
-                event_name=event_name,
-                delivery_id=delivery_id,
-            )
-            await self._audit_webhook(delivery_id, event_name, "rejected", str(exc))
-            await self._respond(send, 401, {"error": "signature_rejected"})
-            return
-        if not isinstance(event_name, str) or not event_name.strip():
-            reason = "X-GitHub-Event is required"
-            self._log_rejected(
-                status=422,
-                category="missing_event_header",
-                event_name=event_name,
-                delivery_id=delivery_id,
-            )
-            await self._audit_webhook(delivery_id, event_name, "rejected", reason)
-            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
-            return
-        if event_name not in SUPPORTED_EVENTS:
-            await self._audit_webhook(delivery_id, event_name, "ignored", "unsupported_event")
-            await self._respond(send, 202, {"status": "ignored", "reason": "unsupported_event"})
-            return
-        try:
-            payload = json.loads(bytes(body).decode("utf-8"))
+            payload = json.loads(raw_body.decode("utf-8"))
             if not isinstance(payload, dict):
                 raise WebhookError("webhook JSON root must be an object")
             created = await asyncio.to_thread(
@@ -252,5 +219,53 @@ class GitHubWebhookIngress:
             await self._audit_webhook(delivery_id, event_name, "rejected", reason)
             await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason[:160]})
             return
-        await self._audit_webhook(delivery_id, event_name, "accepted", "published" if created else "idempotent_replay")
+        await self._audit_webhook(
+            delivery_id,
+            event_name,
+            "accepted",
+            "published" if created else "idempotent_replay",
+        )
         await self._respond(send, 202, {"status": "accepted" if created else "duplicate"})
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("path") != self.path:
+            await self._respond(send, 404, {"error": "not_found"})
+            return
+        if scope.get("method") != "POST":
+            await self._respond(send, 405, {"error": "method_not_allowed"})
+            return
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())}
+        raw_body = await self._read_request_body(receive, send)
+        if raw_body is None:
+            return
+        delivery_id = headers.get("x-github-delivery")
+        event_name = headers.get("x-github-event")
+        try:
+            # This is deliberately the first content-dependent operation.
+            verify_signature(self.secret, raw_body, headers.get("x-hub-signature-256", ""))
+        except WebhookError as exc:
+            self._log_rejected(
+                status=401,
+                category="signature_rejected",
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", str(exc))
+            await self._respond(send, 401, {"error": "signature_rejected"})
+            return
+        if not isinstance(event_name, str) or not event_name.strip():
+            reason = "X-GitHub-Event is required"
+            self._log_rejected(
+                status=422,
+                category="missing_event_header",
+                event_name=event_name,
+                delivery_id=delivery_id,
+            )
+            await self._audit_webhook(delivery_id, event_name, "rejected", reason)
+            await self._respond(send, 422, {"error": "webhook_rejected", "reason": reason})
+            return
+        if event_name not in SUPPORTED_EVENTS:
+            await self._audit_webhook(delivery_id, event_name, "ignored", "unsupported_event")
+            await self._respond(send, 202, {"status": "ignored", "reason": "unsupported_event"})
+            return
+        await self._process_signed_webhook(delivery_id, event_name, raw_body, send)
