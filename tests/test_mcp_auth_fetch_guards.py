@@ -564,6 +564,11 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             def connect(self, address):
                 self.connected_to = address
 
+            def settimeout(self, value):
+                # Force the absolute watchdog, not the per-operation socket
+                # timeout, to interrupt the blocked OpenSSL handshake.
+                return super().settimeout(5.0 if value is not None else None)
+
         left, peer = socket.socketpair()
         client_socket = SocketPairClientSocket(
             family=socket.AF_UNIX,
@@ -574,6 +579,7 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
         handshake_started = threading.Event()
         handshake_sockets = []
         original_handshake = ssl.SSLSocket.do_handshake
+        original_ssl_settimeout = ssl.SSLSocket.settimeout
         errors = []
         connection = _PinnedHTTPSConnection(
             "issuer.example.test",
@@ -588,6 +594,11 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
             handshake_sockets.append(sock)
             handshake_started.set()
             return original_handshake(sock, *args, **kwargs)
+
+        def keep_watchdog_timeout(sock, value):
+            # _apply_deadline_timeout sets the SSLSocket timeout to the exact
+            # same deadline instant as threading.Timer, racing the watchdog.
+            return original_ssl_settimeout(sock, 5.0 if value is not None else None)
 
         def connect():
             try:
@@ -605,6 +616,10 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
                 ssl.SSLSocket,
                 "do_handshake",
                 observed_handshake,
+            ), patch.object(
+                ssl.SSLSocket,
+                "settimeout",
+                keep_watchdog_timeout,
             ):
                 worker.start()
                 self.assertTrue(
