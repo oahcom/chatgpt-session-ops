@@ -21,6 +21,7 @@ class HarvestPacingExecutorMixin:
                 "_harvest_account_last_429",
                 "_harvest_account_last_get",
                 "_submit_account_cooldowns",
+                "_harvest_job_cooldown_seconds",
             ):
                 if getattr(self, name, None) is None:
                     setattr(self, name, {})
@@ -94,7 +95,100 @@ class HarvestPacingExecutorMixin:
     def _get_effective_harvest_min_interval_seconds(self, account: str) -> float:
         base = self._get_harvest_account_min_interval_seconds()
         strikes = self._get_harvest_rate_limit_strikes(account)
-        return min(60.0, base * (2 ** min(strikes, 2)))
+        if strikes <= 0:
+            return min(60.0, base)
+        return min(60.0, base * (2 ** min(strikes, 3)))
+
+    def _get_harvest_429_max_compensation_seconds(self, max_seconds: float) -> float:
+        raw = getattr(
+            self,
+            "_harvest_429_max_compensation_seconds",
+            os.getenv("SO_MCP_HARVEST_429_MAX_COMPENSATION_SEC", ""),
+        )
+        default_cap = min(max(1.0, float(max_seconds)), 1800.0)
+        if raw is None or str(raw).strip() == "":
+            return default_cap
+        try:
+            value = float(raw)
+            if not math.isfinite(value):
+                return default_cap
+        except (TypeError, ValueError, OverflowError):
+            return default_cap
+        return max(0.0, min(value, 3600.0))
+
+    def _record_harvest_job_cooldown_wait(
+        self,
+        job_id: str,
+        *,
+        cooldown_until: float,
+        duration_seconds: float,
+    ) -> float:
+        self._ensure_harvest_rate_limit_state()
+        if not job_id or not math.isfinite(cooldown_until) or not math.isfinite(duration_seconds):
+            return 0.0
+        now = time.time()
+        started_at = min(now, float(cooldown_until))
+        with self._harvest_rate_limit_lock:
+            completed, active_start, active_until = self._harvest_job_cooldown_seconds.get(
+                job_id, (0.0, 0.0, 0.0)
+            )
+            if active_until > 0.0 and now >= active_until:
+                completed += max(0.0, active_until - active_start)
+                active_start, active_until = 0.0, 0.0
+            if float(cooldown_until) <= active_until:
+                return completed + (
+                    max(0.0, min(now, active_until) - active_start)
+                    if active_until > 0.0
+                    else 0.0
+                )
+            if active_until > 0.0:
+                active_until = float(cooldown_until)
+            else:
+                active_start = started_at
+                active_until = float(cooldown_until)
+            self._harvest_job_cooldown_seconds[job_id] = (
+                completed,
+                active_start,
+                active_until,
+            )
+            return completed + max(0.0, min(now, active_until) - active_start)
+
+    def _clear_harvest_job_cooldown_wait(self, job_id: str) -> None:
+        self._ensure_harvest_rate_limit_state()
+        if not job_id:
+            return
+        with self._harvest_rate_limit_lock:
+            self._harvest_job_cooldown_seconds.pop(job_id, None)
+
+    def _get_harvest_effective_deadlines(
+        self,
+        row: Any,
+        max_seconds: float,
+        *,
+        account_in_cooldown: bool = False,
+    ) -> tuple[float, float, float]:
+        self._ensure_harvest_rate_limit_state()
+        keys = row.keys() if hasattr(row, "keys") else ()
+        job_id = row["job_id"] if "job_id" in keys else ""
+        now = time.time()
+        with self._harvest_rate_limit_lock:
+            completed, active_start, active_until = self._harvest_job_cooldown_seconds.get(
+                job_id, (0.0, 0.0, 0.0)
+            )
+            mem_wait = float(completed)
+            if active_until > 0.0:
+                mem_wait += max(0.0, min(now, active_until) - active_start)
+        try:
+            db_deferrals = int(row["rate_limit_deferrals"] or 0) if "rate_limit_deferrals" in keys else 0
+        except (TypeError, ValueError):
+            db_deferrals = 0
+        completed_deferrals = max(0, db_deferrals - (1 if account_in_cooldown else 0))
+        db_wait = completed_deferrals * 60.0
+        max_comp = self._get_harvest_429_max_compensation_seconds(max_seconds)
+        compensation = min(max_comp, max(mem_wait, db_wait))
+        effective_soft_max = max_seconds + compensation
+        effective_hard_max = effective_soft_max + min(max_seconds, 600.0)
+        return effective_soft_max, effective_hard_max, compensation
 
     def _reset_harvest_clean_200_streak(self, account: str) -> None:
         self._ensure_harvest_rate_limit_state()
