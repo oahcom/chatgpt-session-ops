@@ -582,3 +582,70 @@ class AID2026011ReconcileTestCase(unittest.TestCase):
                 },
             ],
         )
+
+    def test_reconcile_non_list_items_marks_failed_and_clears_eligible(self):
+        results = complete_results({"acct1": [{"id": "valid-conv"}]})
+        results["acct2"]["items"] = "not-a-list"
+
+        result = self.reconcile(results)
+
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["enumeration"]["acct2"]["state"], "failed")
+        self.assertEqual(
+            result["enumeration"]["acct2"]["error"],
+            "invalid internal item collection",
+        )
+        self.assertEqual(result["eligible_registrations"], [])
+        self.assertEqual(
+            result["observed_not_registered"],
+            [{"id": "valid-conv", "account": "acct1"}],
+        )
+
+    def test_reconcile_observed_registry_malformed_and_legacy_invalid(self):
+        results = complete_results({
+            "acct1": [{"id": "conv-nondict"}, {"id": "conv-bad-acct"}],
+        })
+        registry = {
+            "conv-nondict": ["not-a-dict"],
+            "conv-bad-acct": {"account": "bad/acct"},
+            "unobserved-bad-legacy": "bad/acct",
+            "unobserved-good-legacy": "acct2",
+        }
+
+        result = self.reconcile(results, registry)
+
+        self.assertEqual(
+            [(c["id"], c["registry_account"], c["reason"]) for c in result["registry_conflicts"]],
+            [
+                ("conv-bad-acct", None, "existing registry account is invalid"),
+                ("conv-nondict", None, "existing registry record is not a canonical dictionary"),
+            ],
+        )
+        self.assertEqual(
+            result["malformed_registry_records"],
+            [{"id": "unobserved-bad-legacy", "reason": "legacy registry account identity is invalid"}],
+        )
+        self.assertEqual(
+            result["registered_not_observed"],
+            [{"id": "unobserved-good-legacy", "account": "acct2"}],
+        )
+
+    def test_reconcile_nologin_observed_not_eligible_and_non_dict_snapshot(self):
+        results = complete_results({"nologin": [{"id": "anon-conv"}]})
+        results["nologin"] = {
+            "status": 200,
+            "error": "",
+            "items": [{"id": "anon-conv"}, "skip-non-dict"],
+            "state": "complete",
+        }
+
+        result = MODULE.reconcile_conversation_ownership(
+            results, ["not-a-dict"], ACCOUNTS + ("nologin",)
+        )
+
+        self.assertTrue(result["complete"])
+        self.assertEqual(
+            result["observed_not_registered"],
+            [{"id": "anon-conv", "account": "nologin"}],
+        )
+        self.assertEqual(result["eligible_registrations"], [])
