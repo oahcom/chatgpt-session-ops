@@ -605,6 +605,14 @@ class TestPinnedHTTPSConnectionConnect(unittest.TestCase):
                 ssl.SSLSocket,
                 "do_handshake",
                 observed_handshake,
+            ), patch.object(
+                connection,
+                "_apply_deadline_timeout",
+                # Isolate the watchdog timer from the socket timeout race:
+                # _open_pinned_socket also sets sock timeout to deadline, so
+                # extend the SSLSocket timeout past the 0.3s deadline while
+                # keeping every watchdog assertion intact.
+                lambda wrapped: wrapped.settimeout(5.0),
             ):
                 worker.start()
                 self.assertTrue(
