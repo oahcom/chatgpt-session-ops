@@ -313,6 +313,55 @@ class SessionCreateReconciliationMixin:
                     account,
                     "session.create GET reconciliation upstream HTTP 401; credentials rejected",
                 )
+            if (
+                status == 200
+                and bool(getattr(exc, "in_progress", False))
+                and self.enable_async_harvest
+            ):
+                if reconcile_lease is not None:
+                    logger.info(
+                        "chatgpt_create_reconcile_in_progress job_id=%s account=%s conv_id=%s status=200 exc_type=%s detail=%s",
+                        job_id,
+                        account,
+                        effective_conv_id or "-",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return {
+                        "_harvest_pending": True,
+                        "_in_progress_200": True,
+                        "_reconcile_detail": str(exc),
+                        "conversation_id": effective_conv_id,
+                        "account": account,
+                    }
+                with self._connect() as conn:
+                    db_row = conn.execute(
+                        "SELECT harvest_attempts FROM chatgpt_jobs WHERE job_id=?",
+                        (job_id,),
+                    ).fetchone()
+                harvest_attempts = (
+                    int(db_row["harvest_attempts"] or 0)
+                    if db_row is not None
+                    else 0
+                )
+                if harvest_attempts < CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS:
+                    logger.info(
+                        "chatgpt_create_reconcile_in_progress job_id=%s account=%s conv_id=%s status=200 attempt=%d/%d exc_type=%s detail=%s",
+                        job_id,
+                        account,
+                        effective_conv_id or "-",
+                        harvest_attempts + 1,
+                        CHATGPT_CREATE_RECONCILE_TRANSIENT_MAX_ATTEMPTS,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    return {
+                        "_harvest_pending": True,
+                        "_transient_retry": True,
+                        "_in_progress_200": True,
+                        "conversation_id": effective_conv_id,
+                        "account": account,
+                    }
             if type(status) is int and status == 0 and self.enable_async_harvest and reconcile_lease is None:
                 with self._connect() as conn:
                     db_row = conn.execute(
