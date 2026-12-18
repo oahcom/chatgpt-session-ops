@@ -914,7 +914,15 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
 
                 class _FailBeginImmediateConn:
                     def execute(self, sql, *args, **kwargs):
-                        if str(sql).strip().upper() == "BEGIN IMMEDIATE":
+                        normalized = " ".join(str(sql).strip().upper().split())
+                        if normalized == "BEGIN IMMEDIATE":
+                            raise AssertionError(
+                                "snapshot poll must not issue BEGIN IMMEDIATE"
+                            )
+                        if (
+                            normalized.startswith("SELECT ")
+                            and "FROM CHATGPT_SNAPSHOT_REFRESH_REQUESTS" in normalized
+                        ):
                             raise WorkerHeartbeatReadonlyTests._make_cantopen_error(
                                 by_code=by_code
                             )

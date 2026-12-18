@@ -116,7 +116,7 @@ class SnapshotSessionsMixin(
         due_rows = self._run_with_sqlite_cantopen_retry(
             _select_due_rows,
             with_db_lock=True,
-            begin_immediate=True,
+            begin_immediate=False,
         )
 
         processed = 0
