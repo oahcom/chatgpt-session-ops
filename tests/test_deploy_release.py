@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -339,6 +340,120 @@ class DeployReleaseTests(unittest.TestCase):
         self.assertEqual(self.db_path.read_bytes(), original_db)
         self.assertEqual(self.db_value(), [("original",)])
 
+
+    def test_build_release_rejects_existing_stage_and_nested_manifest(self):
+        self.stage.mkdir()
+        with self.assertRaisesRegex(deploy.DeployError, "Stage already exists"):
+            self.build()
+        self.stage.rmdir()
+
+        with self.assertRaisesRegex(deploy.DeployError, "outside stage directory"):
+            deploy.build_release(self.repo, self.deploy_root, self.stage / "manifest.json", commit_ref="HEAD", stage_dir=self.stage)
+        with self.assertRaisesRegex(deploy.DeployError, "outside deploy root"):
+            deploy.build_release(self.repo, self.deploy_root, self.deploy_root / "manifest.json", commit_ref="HEAD", stage_dir=self.stage)
+
+    def test_capture_runtime_rejects_symlink(self):
+        (self.deploy_root / "link.py").symlink_to(self.deploy_root / "app.py")
+        with self.assertRaisesRegex(deploy.DeployError, "Runtime symlink rejected"):
+            deploy.capture_runtime(self.deploy_root, self.base / "runtime.tar.gz")
+
+    def test_verify_snapshot_rejects_malformed_and_duplicate_checksums(self):
+        self.snapshot_release()
+        sums = self.snapshot / "SHA256SUMS"
+        original = sums.read_text(encoding="ascii")
+        sums.write_text("not-a-valid-line\n", encoding="ascii")
+        with self.assertRaisesRegex(deploy.DeployError, "Malformed SHA256SUMS"):
+            deploy.verify_snapshot(self.snapshot)
+        first_line = original.splitlines()[0]
+        sums.write_text(f"{first_line}\n{first_line}\n", encoding="ascii")
+        with self.assertRaisesRegex(deploy.DeployError, "Duplicate checksum entry"):
+            deploy.verify_snapshot(self.snapshot)
+
+    def _mutate_targets(self, tag):
+        self.snapshot_release()
+        self.write(self.deploy_root / "app.py", f"VALUE = '{tag}'\n")
+        self.write(self.unit, f"[Service]\nExecStart=/{tag}\n")
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("UPDATE work_items SET name=?", (tag,))
+            conn.commit()
+
+    def _assert_targets(self, tag):
+        self.assertEqual((self.deploy_root / "app.py").read_text(encoding="utf-8"), f"VALUE = '{tag}'\n")
+        self.assertEqual(self.unit.read_text(encoding="utf-8"), f"[Service]\nExecStart=/{tag}\n")
+        self.assertEqual(self.db_value(), [(tag,)])
+
+    def _assert_interrupt_recovery(self, fail_call, msg):
+        self._mutate_targets("before-interrupt")
+        real_replace, calls = deploy.os.replace, {"n": 0}
+        def interrupt_after(src, dst):
+            calls["n"] += 1
+            res = real_replace(src, dst)
+            if calls["n"] == fail_call:
+                raise KeyboardInterrupt(msg)
+            return res
+        with mock.patch.object(deploy.os, "replace", side_effect=interrupt_after):
+            with self.assertRaisesRegex(KeyboardInterrupt, msg):
+                deploy.rollback(self.snapshot, self.deploy_root, systemd_unit=self.unit, db_path=self.db_path)
+        self._assert_targets("before-interrupt")
+        self.assertFalse(list(self.base.glob(self.deploy_root.name + ".restore-*")))
+        self.assertFalse(list(self.base.glob(self.deploy_root.name + ".failed-*")))
+
+    def test_rollback_recovers_all_targets_and_cleans_new_targets_on_health_failure(self):
+        self._mutate_targets("pre-rollback")
+        failing_health = self.start_server(500)
+        with self.assertRaisesRegex(deploy.DeployError, "Health check returned HTTP 500"):
+            deploy.rollback(self.snapshot, self.deploy_root, systemd_unit=self.unit, db_path=self.db_path, health_url=failing_health)
+        self._assert_targets("pre-rollback")
+        new_unit, new_db = self.base / "absent.service", self.base / "absent-db" / "work-items.sqlite3"
+        with self.assertRaisesRegex(deploy.DeployError, "Health check returned HTTP 500"):
+            deploy.rollback(self.snapshot, self.deploy_root, systemd_unit=new_unit, db_path=new_db, health_url=failing_health)
+        self.assertFalse(new_unit.exists())
+        self.assertFalse(new_db.exists())
+
+    def test_rollback_rejects_snapshot_missing_requested_unit_or_db(self):
+        minimal_snap = self.base / "minimal-snapshot"
+        deploy.capture_snapshot(minimal_snap, self.deploy_root)
+        with self.assertRaisesRegex(deploy.DeployError, "Snapshot lacks systemd unit"):
+            deploy.rollback(minimal_snap, self.deploy_root, systemd_unit=self.unit)
+        with self.assertRaisesRegex(deploy.DeployError, "Snapshot lacks database"):
+            deploy.rollback(minimal_snap, self.deploy_root, db_path=self.db_path)
+
+    def test_rollback_preserves_deploy_root_on_first_or_second_replace_failure(self):
+        self.snapshot_release()
+        self.write(self.deploy_root / "app.py", "VALUE = 'original'\n")
+        real_replace = deploy.os.replace
+        for fail_call, msg in ((1, "injected first rename failure"), (2, "injected second rename failure")):
+            calls = {"n": 0}
+            def fail_on(src, dst, target=fail_call, err=msg, state=calls):
+                state["n"] += 1
+                if state["n"] == target:
+                    raise OSError(err)
+                return real_replace(src, dst)
+            with mock.patch.object(deploy.os, "replace", side_effect=fail_on):
+                with self.assertRaisesRegex(OSError, msg):
+                    deploy.rollback(self.snapshot, self.deploy_root)
+            self.assertEqual((self.deploy_root / "app.py").read_text(encoding="utf-8"), "VALUE = 'original'\n")
+            self.assertFalse(list(self.base.glob(self.deploy_root.name + ".restore-*")))
+
+    def test_rollback_recovery_attaches_note_and_still_recovers_database(self):
+        self._mutate_targets("pre")
+        failing_health, real_restore, calls = self.start_server(500), deploy.restore_file, {"n": 0}
+        def fail_unit_recovery(src, dst):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise OSError("unit recovery boom")
+            return real_restore(src, dst)
+        with mock.patch.object(deploy, "restore_file", side_effect=fail_unit_recovery):
+            with self.assertRaises(deploy.DeployError) as ctx:
+                deploy.rollback(self.snapshot, self.deploy_root, systemd_unit=self.unit, db_path=self.db_path, health_url=failing_health)
+        self.assertIn("unit recovery boom", "\n".join(getattr(ctx.exception, "__notes__", [])))
+        self.assertEqual(self.db_value(), [("pre",)])
+
+    def test_rollback_recovers_on_keyboard_interrupt_after_first_replace(self):
+        self._assert_interrupt_recovery(1, "after first rename completed")
+
+    def test_rollback_recovers_on_keyboard_interrupt_after_second_replace(self):
+        self._assert_interrupt_recovery(2, "after second rename completed")
 
 if __name__ == "__main__":
     unittest.main()
