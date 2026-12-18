@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -20,7 +21,6 @@ from src.session_ops.hardening import (
 )
 
 TENANT, PRINCIPAL = "tenant-prod", "principal-worker-1"
-
 _DDL = (
     "CREATE TABLE IF NOT EXISTS chatgpt_jobs ("
     "job_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL, "
@@ -74,13 +74,16 @@ class TestTurnReceiptVerifier(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.db_path = Path(self._tmp.name) / "tr.db"
-        conn = _open_db(self.db_path)
-        conn.executescript(_DDL)
-        conn.close()
+        with closing(_open_db(self.db_path)) as conn:
+            conn.executescript(_DDL)
         self.verifier = TurnReceiptVerifier()
+        self._v = self.verifier.verify_and_commit_receipt
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def _db(self) -> closing[sqlite3.Connection]:
+        return closing(_open_db(self.db_path))
 
     def test_table_validation_canonicalize_and_utc(self) -> None:
         for bad in ("chatgpt_jobs; DROP TABLE chatgpt_jobs", "1invalid", "", "a-b"):
@@ -96,12 +99,11 @@ class TestTurnReceiptVerifier(unittest.TestCase):
         self.assertEqual(utc_now_iso(datetime(2026, 12, 10, 5, 30, 0)), "2026-12-10T05:30:00Z")
 
     def test_verify_commit_nfc_normalized_receipt(self) -> None:
-        conn = _open_db(self.db_path)
-        try:
+        with self._db() as conn:
             exp = _seed(conn, "j-norm", conv="c-norm", prompt="\n  Re\u0301sume\u0301:\r\n- A\r- B  \r\n")
             turns = [{"role": "user", "content": "R\u00e9sum\u00e9:\n- A\n- B"}, {"role": "assistant", "content": "Audit passed."}]
             now = datetime(2026, 12, 10, 6, 0, 0, tzinfo=timezone.utc)
-            res = self.verifier.verify_and_commit_receipt(conn, TENANT, "c-norm", "j-norm", turns, now=now)
+            res = self._v(conn, TENANT, "c-norm", "j-norm", turns, now=now)
             self.assertIsInstance(res, ReceiptVerificationResult)
             self.assertTrue(res.ok and res.receipt_durable)
             self.assertEqual((res.status, res.terminal_version, res.reply_text), ("succeeded", 1, "Audit passed."))
@@ -112,16 +114,13 @@ class TestTurnReceiptVerifier(unittest.TestCase):
             self.assertEqual((row["status"], row["completed_at"], row["terminal_version"]), ("succeeded", "2026-12-10T06:00:00Z", 1))
             self.assertIsNone(row["error_json"])
             self.assertEqual(json.loads(row["result_json"])["reply_text"], "Audit passed.")
-        finally:
-            conn.close()
 
     def test_dual_view_provenance_and_tamper_rejection(self) -> None:
-        conn = _open_db(self.db_path)
-        try:
+        with self._db() as conn:
             raw = "<badge>Clean</badge> reply"
             sha = hashlib.sha256(raw.encode("utf-8")).hexdigest()
             _seed(conn, "j-dv", conv="c-dv", prompt="Dual")
-            ok = self.verifier.verify_and_commit_receipt(
+            ok = self._v(
                 conn, TENANT, "c-dv", "j-dv",
                 [{"role": "user", "content": "Dual"}, {"role": "assistant", "display_text": "Clean", "raw_text": raw, "raw_sha256": sha}],
             )
@@ -141,26 +140,18 @@ class TestTurnReceiptVerifier(unittest.TestCase):
             ]
             for suf, msg, code in cases:
                 _seed(conn, f"j-{suf}", conv=f"c-{suf}", prompt="P")
-                r = self.verifier.verify_and_commit_receipt(
-                    conn, TENANT, f"c-{suf}", f"j-{suf}", [{"role": "user", "content": "P"}, {"role": "assistant", **msg}]
-                )
+                r = self._v(conn, TENANT, f"c-{suf}", f"j-{suf}", [{"role": "user", "content": "P"}, {"role": "assistant", **msg}])
                 self.assertEqual((r.ok, r.receipt_durable, r.error_code, r.terminal_version), (False, False, code, 1), suf)
-        finally:
-            conn.close()
 
     def test_mismatch_orphan_missing_reply_and_replay_fencing(self) -> None:
-        conn = _open_db(self.db_path)
-        try:
+        with self._db() as conn:
             _seed(conn, "j-h", conv="c-h", prompt="Orig")
-            hijack = self.verifier.verify_and_commit_receipt(
+            hijack = self._v(
                 conn, TENANT, "c-h", "j-h",
                 [{"role": "user", "content": "Orig"}, {"role": "assistant", "content": "R1"}, {"role": "user", "content": "Hijack"}, {"role": "assistant", "content": "R2"}],
             )
             self.assertEqual((hijack.ok, hijack.error_code, hijack.terminal_version), (False, "TURN_MISMATCH", 1))
-
-            replay = self.verifier.verify_and_commit_receipt(
-                conn, TENANT, "c-h", "j-h", [{"role": "user", "content": "Orig"}, {"role": "assistant", "content": "R1"}]
-            )
+            replay = self._v(conn, TENANT, "c-h", "j-h", [{"role": "user", "content": "Orig"}, {"role": "assistant", "content": "R1"}])
             self.assertEqual((replay.ok, replay.error_code, replay.status, replay.terminal_version), (False, "JOB_ALREADY_TERMINAL", "failed", 1))
 
             for jid, cid, p, turns, code in (
@@ -169,27 +160,22 @@ class TestTurnReceiptVerifier(unittest.TestCase):
                 ("j-w", "c-w", "Ws", [{"role": "user", "content": "Ws"}, {"role": "assistant", "content": " \n\t "}], "MISSING_ASSISTANT_REPLY"),
             ):
                 _seed(conn, jid, conv=cid, prompt=p)
-                self.assertEqual(self.verifier.verify_and_commit_receipt(conn, TENANT, cid, jid, turns).error_code, code)
+                self.assertEqual(self._v(conn, TENANT, cid, jid, turns).error_code, code)
                 row = conn.execute("SELECT error_json FROM chatgpt_jobs WHERE job_id=?", (jid,)).fetchone()
                 assert json.loads(row["error_json"])["code"] == code
-        finally:
-            conn.close()
 
     def test_isolation_and_fail_closed_extreme_inputs(self) -> None:
-        conn = _open_db(self.db_path)
-        try:
+        with self._db() as conn:
             _seed(conn, "j-iso", tenant="ta", conv="ca", prompt="Sec")
             turns = [{"role": "user", "content": "Sec"}, {"role": "assistant", "content": "Rep"}]
             for tid, cid, jid in (("tb", "ca", "j-iso"), ("ta", "cb", "j-iso"), ("ta", "ca", "j-no"), ("ta\ud800", "ca", "j-iso"), ("", "ca", "j-iso")):
-                r = self.verifier.verify_and_commit_receipt(conn, tid, cid, jid, turns)
+                r = self._v(conn, tid, cid, jid, turns)
                 self.assertEqual((r.ok, r.error_code, r.terminal_version), (False, "JOB_NOT_FOUND", None))
 
             deep, huge = "[" * 1500 + "0" + "]" * 1500, '{"n":' + ("9" * 6000) + "}"
             for suf, raw_args in (("deep", deep), ("huge", huge), ("leg", '{"legacy":true}')):
                 _seed(conn, f"j-{suf}", conv=f"c-{suf}", prompt=None, args_json=raw_args)
-                r = self.verifier.verify_and_commit_receipt(
-                    conn, TENANT, f"c-{suf}", f"j-{suf}", [{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}]
-                )
+                r = self._v(conn, TENANT, f"c-{suf}", f"j-{suf}", [{"role": "user", "content": "P"}, {"role": "assistant", "content": "A"}])
                 self.assertEqual((r.ok, r.error_code, r.terminal_version), (False, "MISSING_PROMPT_SHA256", 1), suf)
 
             for suf, bad_turns in (
@@ -197,57 +183,37 @@ class TestTurnReceiptVerifier(unittest.TestCase):
                 ("sa", [{"role": "user", "content": "Good"}, {"role": "assistant", "content": "bad \ud800"}]),
             ):
                 _seed(conn, f"j-{suf}", conv=f"c-{suf}", prompt="Good")
-                self.assertEqual(
-                    self.verifier.verify_and_commit_receipt(conn, TENANT, f"c-{suf}", f"j-{suf}", bad_turns).error_code,
-                    "INVALID_UTF8_SURROGATE",
-                )
+                self.assertEqual(self._v(conn, TENANT, f"c-{suf}", f"j-{suf}", bad_turns).error_code, "INVALID_UTF8_SURROGATE")
 
             _seed(conn, "j-bt", conv="c-bt", prompt="Good")
-            bt = self.verifier.verify_and_commit_receipt(
-                conn, TENANT, "c-bt", "j-bt", [None, 123, {"role": 99, "content": 45}]  # type: ignore[list-item]
-            )
+            bt = self._v(conn, TENANT, "c-bt", "j-bt", [None, 123, {"role": 99, "content": 45}])  # type: ignore[list-item]
             self.assertEqual(bt.error_code, "TURN_MISMATCH")
-        finally:
-            conn.close()
 
     def test_row_factory_none_nested_tx_rollback_and_concurrency(self) -> None:
-        conn = _open_db(self.db_path)
-        conn.row_factory = None
-        try:
+        with self._db() as conn:
+            conn.row_factory = None
             _seed(conn, "j-raw", conv="c-raw", prompt="Raw")
-            r = self.verifier.verify_and_commit_receipt(
-                conn, TENANT, "c-raw", "j-raw", [{"role": "user", "content": "Raw"}, {"role": "assistant", "content": "OK"}]
-            )
+            r = self._v(conn, TENANT, "c-raw", "j-raw", [{"role": "user", "content": "Raw"}, {"role": "assistant", "content": "OK"}])
             self.assertTrue(r.ok and r.receipt_durable)
             conn.execute("BEGIN")
             with self.assertRaises(sqlite3.OperationalError):
-                self.verifier.verify_and_commit_receipt(conn, TENANT, "c-raw", "j-raw", [])
+                self._v(conn, TENANT, "c-raw", "j-raw", [])
             conn.execute("ROLLBACK")
-        finally:
-            conn.close()
 
         with self.assertRaisesRegex(RuntimeError, "primary query failure"):
-            self.verifier.verify_and_commit_receipt(_BrokenRollbackConn(), TENANT, "c-rb", "j-rb", [])  # type: ignore[arg-type]
+            self._v(_BrokenRollbackConn(), TENANT, "c-rb", "j-rb", [])  # type: ignore[arg-type]
 
-        seed = _open_db(self.db_path)
-        try:
+        with self._db() as seed:
             _seed(seed, "j-race", conv="c-race", prompt="Race")
-        finally:
-            seed.close()
 
         barrier, outcomes, lock = threading.Barrier(6), [], threading.Lock()
 
         def worker(idx: int) -> None:
-            c = _open_db(self.db_path)
-            try:
+            with self._db() as c:
                 barrier.wait()
-                res = self.verifier.verify_and_commit_receipt(
-                    c, TENANT, "c-race", "j-race", [{"role": "user", "content": "Race"}, {"role": "assistant", "content": f"R{idx}"}]
-                )
+                res = self._v(c, TENANT, "c-race", "j-race", [{"role": "user", "content": "Race"}, {"role": "assistant", "content": f"R{idx}"}])
                 with lock:
                     outcomes.append(res)
-            finally:
-                c.close()
 
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
         for t in threads:
@@ -257,12 +223,9 @@ class TestTurnReceiptVerifier(unittest.TestCase):
 
         self.assertEqual(sum(1 for o in outcomes if o.ok), 1)
         self.assertTrue(all(o.error_code == "JOB_ALREADY_TERMINAL" for o in outcomes if not o.ok))
-        check = _open_db(self.db_path)
-        try:
+        with self._db() as check:
             row = check.execute("SELECT status, terminal_version FROM chatgpt_jobs WHERE job_id='j-race'").fetchone()
             self.assertEqual((row["status"], row["terminal_version"]), ("succeeded", 1))
-        finally:
-            check.close()
 
 
 if __name__ == "__main__":
