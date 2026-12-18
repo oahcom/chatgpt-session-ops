@@ -3,12 +3,60 @@
 
 from __future__ import annotations
 
-import argparse, hashlib, json, os, re, sqlite3, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
+import argparse, hashlib, json, math, os, re, sqlite3, stat, subprocess, sys, time, urllib.error, urllib.parse, urllib.request, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 EXIT_CGROUP_DRAIN_FAILED = 21
 EXIT_RECEIPT_AUDIT_FAILED = 22
+
+_RESTART_TIMEOUT_RANGE = (1.0, 300.0)
+_PROBE_TIMEOUT_RANGE = (10, 600)
+_WINDOW_MINUTES_RANGE = (1, 1440)
+_STALE_JOB_SECONDS_RANGE = (30, 86400)
+_MIN_FINALIZED_RECEIPTS_RANGE = (0, 100000)
+
+
+def _bounded_int(value, *, name, limits):
+  if isinstance(value, bool):
+    raise ValueError(f"{name} must be an integer in {limits[0]}..{limits[1]}")
+  if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+    raise ValueError(f"{name} must be an integer in {limits[0]}..{limits[1]}")
+  try:
+    parsed = int(value)
+  except (TypeError, ValueError, OverflowError) as exc:
+    raise ValueError(f"{name} must be an integer in {limits[0]}..{limits[1]}") from exc
+  if not limits[0] <= parsed <= limits[1]:
+    raise ValueError(f"{name} must be in {limits[0]}..{limits[1]}")
+  return parsed
+
+
+def _bounded_float(value, *, name, limits):
+  try:
+    parsed = float(value)
+  except (TypeError, ValueError, OverflowError) as exc:
+    raise ValueError(f"{name} must be finite and in {limits[0]}..{limits[1]}") from exc
+  if not math.isfinite(parsed) or not limits[0] <= parsed <= limits[1]:
+    raise ValueError(f"{name} must be finite and in {limits[0]}..{limits[1]}")
+  return parsed
+
+
+def _int_arg(name, limits):
+  def parse(value):
+    try:
+      return _bounded_int(value, name=name, limits=limits)
+    except ValueError as exc:
+      raise argparse.ArgumentTypeError(str(exc)) from exc
+  return parse
+
+
+def _float_arg(name, limits):
+  def parse(value):
+    try:
+      return _bounded_float(value, name=name, limits=limits)
+    except ValueError as exc:
+      raise argparse.ArgumentTypeError(str(exc)) from exc
+  return parse
 
 _FATAL_LOG_PATTERNS = (
   re.compile(r"Traceback \(most recent call last\):"),
@@ -62,7 +110,8 @@ def _fetch_readyz(readyz_url: str, *, timeout_sec: float = 5.0):
 
 
 def _poll_cgroup_drain(*, unit, old_pid, old_pids, cg_rel, readyz_url, timeout_sec, cgroup_root, proc_root, systemctl_show_fn, readyz_fn, sleep_fn):
-  deadline = time.monotonic() + max(1.0, float(timeout_sec))
+  timeout_sec = _bounded_float(timeout_sec, name="restart_timeout_sec", limits=_RESTART_TIMEOUT_RANGE)
+  deadline = time.monotonic() + timeout_sec
   lingering, new_pid = [], 0
   while time.monotonic() < deadline:
     cur = read_cgroup_pids(cg_rel, cgroup_root=cgroup_root)
@@ -88,6 +137,7 @@ def check_busy_restart_cgroup_drain(
   timeout_sec: float = 35.0, cgroup_root: str = "/sys/fs/cgroup", proc_root: str = "/proc",
   systemctl_show_fn=_systemctl_show, restart_fn=None, readyz_fn=_fetch_readyz, sleep_fn=time.sleep,
 ):
+  timeout_sec = _bounded_float(timeout_sec, name="restart_timeout_sec", limits=_RESTART_TIMEOUT_RANGE)
   try:
     old_pid, cg_rel = systemctl_show_fn(unit)
   except Exception as exc:
@@ -128,9 +178,12 @@ def _connect_ro(db_path: Path):
 
 def audit_business_cycle_receipts(
   db_path: Path, *, window_minutes: int = 60, stale_job_seconds: int = 600,
-  allow_full_fallback: bool = False, min_finalized_receipts: int = 0,
+  allow_full_fallback: bool = False, min_finalized_receipts: int = 1,
   journal_lines=None, unit: str = "so-mcp-worker.service",
 ):
+  window_minutes = _bounded_int(window_minutes, name="window_minutes", limits=_WINDOW_MINUTES_RANGE)
+  stale_job_seconds = _bounded_int(stale_job_seconds, name="stale_job_seconds", limits=_STALE_JOB_SECONDS_RANGE)
+  min_finalized_receipts = _bounded_int(min_finalized_receipts, name="min_finalized_receipts", limits=_MIN_FINALIZED_RECEIPTS_RANGE)
   iss, nts = [], []
   if not db_path.is_file():
     return {"ok": False, "issues": [f"database missing: {db_path}"]}
@@ -144,10 +197,12 @@ def audit_business_cycle_receipts(
       return {"ok": False, "issues": ["channel_dispatch_receipts table missing"]}
     recs = conn.execute("SELECT * FROM channel_dispatch_receipts WHERE created_at >= ? ORDER BY created_at DESC", (since,)).fetchall()
     fin = [r for r in recs if r["state"] == "FINALIZED"]
-    min_req = max(0, int(min_finalized_receipts))
-    if len(fin) < min_req:
+    min_req = min_finalized_receipts
+    if not recs:
+      iss.append(f"no receipts in {window_minutes}m; zero-traffic audit is not healthy")
+    elif len(fin) < min_req:
       iss.append(f"only {len(fin)} FINALIZED receipts in {window_minutes}m (min={min_req})")
-    elif recs and not fin:
+    elif not fin:
       iss.append(f"{len(recs)} receipts in {window_minutes}m but 0 FINALIZED")
     bad = [r for r in recs if r["state"] in ("OUTCOME_UNKNOWN", "NOT_SUBMITTED")]
     if bad:
@@ -229,6 +284,7 @@ def _has_gemini_runtime_capability(client):
 
 
 def run_probe_verification(db_path: Path, *, timeout_sec: int = 120, geteuid_fn=None):
+  timeout_sec = _bounded_int(timeout_sec, name="probe_timeout_sec", limits=_PROBE_TIMEOUT_RANGE)
   if hasattr(os, "umask"):
     os.umask(0o077)
   if err := _verify_probe_euid_matches_db_owner(db_path, geteuid_fn=geteuid_fn):
@@ -283,13 +339,13 @@ def main(argv=None):
   p.add_argument("--unit", default="so-mcp-worker.service")
   p.add_argument("--readyz-url", default="http://127.0.0.1:8791/readyz?require_worker=1")
   p.add_argument("--check-cgroup-restart", action="store_true")
-  p.add_argument("--restart-timeout-sec", type=float, default=35.0)
+  p.add_argument("--restart-timeout-sec", type=_float_arg("restart_timeout_sec", _RESTART_TIMEOUT_RANGE), default=os.environ.get("SO_MCP_ROLLOUT_RESTART_TIMEOUT_SEC", "35"))
   p.add_argument("--mode", choices=("none", "probe", "audit"), default="audit")
-  p.add_argument("--window-minutes", type=int, default=60)
-  p.add_argument("--stale-job-seconds", type=int, default=600)
+  p.add_argument("--window-minutes", type=_int_arg("window_minutes", _WINDOW_MINUTES_RANGE), default=os.environ.get("SO_MCP_ROLLOUT_WINDOW_MINUTES", "60"))
+  p.add_argument("--stale-job-seconds", type=_int_arg("stale_job_seconds", _STALE_JOB_SECONDS_RANGE), default=os.environ.get("SO_MCP_ROLLOUT_STALE_JOB_SECONDS", "600"))
   p.add_argument("--allow-full-fallback", action="store_true")
-  p.add_argument("--min-finalized-receipts", type=int, default=0)
-  p.add_argument("--probe-timeout-sec", type=int, default=120)
+  p.add_argument("--min-finalized-receipts", type=_int_arg("min_finalized_receipts", _MIN_FINALIZED_RECEIPTS_RANGE), default=os.environ.get("SO_MCP_ROLLOUT_MIN_FINALIZED_RECEIPTS", "1"))
+  p.add_argument("--probe-timeout-sec", type=_int_arg("probe_timeout_sec", _PROBE_TIMEOUT_RANGE), default=os.environ.get("SO_MCP_ROLLOUT_PROBE_TIMEOUT_SEC", "120"))
   a = p.parse_args(argv)
   summary = {"ok": True}
   if a.check_cgroup_restart and a.mode == "probe":

@@ -1,5 +1,5 @@
 from __future__ import annotations
-import asyncio,hashlib,json,os,sqlite3,threading,urllib.error
+import asyncio,hashlib,json,os,sqlite3,subprocess,sys,threading,urllib.error
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory as TD
@@ -97,8 +97,8 @@ class RolloutVerifierTestCase(TestCase):
   with TD() as t:
    root=Path(t);db,arch=root/"w.sqlite3",root/"r.md";arch.write_bytes(b"ok")
    c=_db(db);_job(c,"j0");c.commit()
-   self.assertTrue(_aud(db)["ok"])
-   self.assertFalse(_aud(db,min_finalized_receipts=1)["ok"])
+   self.assertFalse(_aud(db)["ok"])  # zero traffic must never report healthy
+   self.assertFalse(_aud(db,min_finalized_receipts=0)["ok"])
    with self.assertRaises(sqlite3.IntegrityError):
     c.execute(f"{INS}(receipt_id,job_id,state) VALUES('x','j0','FAILED')")
    c.close()
@@ -138,6 +138,7 @@ class RolloutVerifierTestCase(TestCase):
    for name,jobs,key in (("a.sqlite3",True,"target_channel"),("b.sqlite3",False,J)):
     p=Path(t)/name;c=_db(p,alter=False,jobs=jobs)
     if jobs:c.execute(f"INSERT INTO {J}(job_id,status,created_at) VALUES('o','queued',?)",(OLD,))
+    arch=Path(t)/"receipt.md";arch.write_bytes(b"ok");_final(c,"r","j",arch,routing_policy="gemini_only")
     c.commit();c.close();r=_aud(p)
     self.assertTrue(r["ok"] and any(key in n for n in r["notes"]),r)
 
@@ -193,6 +194,23 @@ class RolloutVerifierTestCase(TestCase):
    self.assertTrue(ok["ok"] and ok["receipt_id"]=="cdr_p",ok)
    self.assertFalse(run(NS(_gemini_router=object(),enqueue=lambda **_:{"job_id":"cgj_f"},get_job=lambda **_:{"status":"failed","error":"boom"}))["ok"])
    c.close()
+
+
+ def test_pid_exists_tracks_real_child_exit(self):
+  child=subprocess.Popen([sys.executable,"-c","import time; time.sleep(30)"])
+  try:self.assertTrue(M.pid_exists(child.pid))
+  finally:child.terminate();child.wait(timeout=5)
+  self.assertFalse(M.pid_exists(child.pid))
+
+ def test_rollout_numeric_limits_reject_nonfinite_and_unbounded_values(self):
+  for value in ("nan","inf","-inf","301"):
+   with self.assertRaises(SystemExit):M.main(["--mode","none","--restart-timeout-sec",value])
+  for env,value in (("SO_MCP_ROLLOUT_RESTART_TIMEOUT_SEC","NaN"),("SO_MCP_ROLLOUT_RESTART_TIMEOUT_SEC","301"),("SO_MCP_ROLLOUT_PROBE_TIMEOUT_SEC","Inf"),("SO_MCP_ROLLOUT_WINDOW_MINUTES","1441"),("SO_MCP_ROLLOUT_STALE_JOB_SECONDS","86401"),("SO_MCP_ROLLOUT_MIN_FINALIZED_RECEIPTS","100001")):
+   with mock.patch.dict(os.environ,{env:value}):
+    with self.assertRaises(SystemExit):M.main(["--mode","none"])
+  with self.assertRaises(ValueError):M.check_busy_restart_cgroup_drain(timeout_sec=float("inf"))
+  with self.assertRaises(ValueError):M.run_probe_verification(Path("unused"),timeout_sec=601)
+  with self.assertRaises(ValueError):M.audit_business_cycle_receipts(Path("unused"),window_minutes=1441)
 
  def test_main_mode_none(self):
   with mock.patch.object(M,"check_busy_restart_cgroup_drain",return_value={"ok":True,"old_main_pid":100,"new_main_pid":200}) as md,mock.patch.object(M,"run_probe_verification") as mp:
