@@ -58,6 +58,41 @@ def _record_pending_claim(base, record):
         print("FAIL: 待认领登记加锁超时（%s）——actual 会话可能无人认领" % e, flush=True)
         return False
     return True
+def _reserve_quarantine_slot(base, prefix):
+    """使用内核级 O_EXCL 独占创建占名，避免并发覆盖隔离证据（F-21）。"""
+    for seq in range(1000):
+        name = prefix if seq == 0 else "%s-%d" % (prefix, seq)
+        candidate = os.path.join(base, QUARANTINE_DIR, name + ".md")
+        try:
+            _atomic_create_exclusive(candidate, "")   # 原子占名，内容随后写
+            return name, candidate
+        except FileExistsError:
+            continue
+        except OSError as e:
+            print("FAIL: 隔离档案占名失败（%s）——回复可能丢失！" % e, flush=True)
+            return None
+    print("FAIL: 隔离档案连续 1000 次占名冲突——回复可能丢失！", flush=True)
+    return None
+def _preserve_quarantine_response(resp_path, resp_text):
+    """保全完整原始响应（F-18/N-01），返回 (resp_ok, resp_err)。"""
+    try:
+        _atomic_create_exclusive(resp_path, resp_text)
+        return True, ""
+    except OSError as e:
+        print("FAIL: 原始响应保全失败（%s）——隔离证据不完整" % e, flush=True)
+        return False, "%s: %s" % (type(e).__name__, e)
+def _write_quarantine_file(path, body):
+    """原子发布隔离档案，失败时清理占名空壳（N-02）。"""
+    try:
+        _atomic_write(path, body)
+        return True
+    except OSError as e:
+        print("FAIL: 隔离档案写入失败（%s）——回复可能丢失！" % e, flush=True)
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return False
 def _quarantine_reply(api, target_conv, actual_conv, reply, resp, status, pfile):
     """落点不一致的回复隔离归档：保全，但不归属。
 
@@ -81,43 +116,17 @@ def _quarantine_reply(api, target_conv, actual_conv, reply, resp, status, pfile)
         pass
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     prefix = "quarantine-reply-%s-%s-%s" % (id8(target_conv), id8(actual_conv), stamp)
-    # F-21：用内核级 O_EXCL 独占创建占名，**不再**「先检查不存在再写」——
-    # 那是 TOCTOU，两个进程能通过同一检查后互相覆盖隔离证据。
-    # 独占创建失败（FileExistsError）就换下一个序号；绝不覆盖已存在的证据。
     resp_text = resp or ""
     resp_sha = hashlib.sha256(resp_text.encode("utf-8")).hexdigest()
     reply_text = reply or ""
-    reserved = None
-    for seq in range(1000):
-        name = prefix if seq == 0 else "%s-%d" % (prefix, seq)
-        candidate = os.path.join(base, QUARANTINE_DIR, name + ".md")
-        try:
-            _atomic_create_exclusive(candidate, "")   # 原子占名，内容随后写
-            reserved = (name, candidate)
-            break
-        except FileExistsError:
-            continue
-        except OSError as e:
-            print("FAIL: 隔离档案占名失败（%s）——回复可能丢失！" % e, flush=True)
-            return None, False
+    reserved = _reserve_quarantine_slot(base, prefix)
     if reserved is None:
-        print("FAIL: 隔离档案连续 1000 次占名冲突——回复可能丢失！", flush=True)
         return None, False
     name, path = reserved
     rel = os.path.join(QUARANTINE_DIR, name + ".md")
     resp_rel = os.path.join(QUARANTINE_DIR, name + ".resp.txt")
     resp_path = os.path.join(base, resp_rel)
-    # 先落**完整**原始响应（F-18：800 字符的头部不足以保全证据，关键 id 与
-    # 后续事件可能正好落在截断部分）。保全结果决定档案正文的真实性声明——
-    # N-01：失败的保全操作绝不能在正式证据里继续声称成功。
-    resp_ok = True
-    resp_err = ""
-    try:
-        _atomic_create_exclusive(resp_path, resp_text)
-    except OSError as e:
-        resp_ok = False
-        resp_err = "%s: %s" % (type(e).__name__, e)
-        print("FAIL: 原始响应保全失败（%s）——隔离证据不完整" % e, flush=True)
+    resp_ok, resp_err = _preserve_quarantine_response(resp_path, resp_text)
     header = {
         "type": "landing_mismatch_quarantine",
         "target_conv_id": target_conv,
@@ -154,16 +163,7 @@ def _quarantine_reply(api, target_conv, actual_conv, reply, resp, status, pfile)
     ) % (target_conv, actual_conv, target_conv, target_conv,
          resp_line, json.dumps(header, ensure_ascii=False, indent=2),
          resp_text[:800], reply_text)
-    # N-02：占名后先用临时文件完整写入 + fsync，再 os.replace 发布到已占名路径
-    # ——避免「占名成功但写到一半磁盘满」留下空壳/部分档案；失败则清除占名。
-    try:
-        _atomic_write(path, body)
-    except OSError as e:
-        print("FAIL: 隔离档案写入失败（%s）——回复可能丢失！" % e, flush=True)
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    if not _write_quarantine_file(path, body):
         return None, False
     claimed = _record_pending_claim(base, {
         "target_conv_id": target_conv,
@@ -237,6 +237,21 @@ def pending_log_path(turn_id):
     return os.path.join(log_pending_dir(), _sanitize_segment(turn_id) + ".jsonl")
 def unassigned_log_path(raw_id):
     return os.path.join(log_unassigned_dir(), _sanitize_segment(raw_id) + ".jsonl")
+def _ensure_trailing_newline(f, path):
+    """若 JSONL 尾字节不是换行，先补一个换行以隔离旧残行（R388-A1）。"""
+    f.seek(0, os.SEEK_END)
+    if not f.tell():
+        return
+    f.seek(-1, os.SEEK_END)
+    if f.read(1) == b"\n":
+        return
+    f.seek(0, os.SEEK_END)
+    f.write(b"\n")
+    print(
+        "WARN: JSONL 尾部缺少换行，已隔离旧残行：%s" % path,
+        file=sys.stderr,
+        flush=True,
+    )
 def _log_write(path, record):
     """追加一行并确保落盘；隔离历史上的不完整尾行（R388-A1）。
 
@@ -250,21 +265,7 @@ def _log_write(path, record):
 
     with _file_lock(path, timeout=max(LOCK_TIMEOUT_SEC, 5.0)):
         with open(path, "a+b") as f:
-            f.seek(0, os.SEEK_END)
-            size = f.tell()
-
-            if size:
-                f.seek(-1, os.SEEK_END)
-                last = f.read(1)
-                if last != b"\n":
-                    # 隔离旧的不完整尾行，绝不与新 JSON 拼接。
-                    f.seek(0, os.SEEK_END)
-                    f.write(b"\n")
-                    print(
-                        "WARN: JSONL 尾部缺少换行，已隔离旧残行：%s" % path,
-                        file=sys.stderr,
-                        flush=True,
-                    )
+            _ensure_trailing_newline(f, path)
 
             f.seek(0, os.SEEK_END)
             f.write(line)
@@ -359,6 +360,41 @@ def _merge_scalar(slot, key, value):
 _TURN_PROMPT_KEYS = ("prompt", "prompt_chars", "prompt_sha256")
 _TURN_REPLY_KEYS = ("reply", "reply_chars", "reply_sha256", "reply_state",
                     "reply_file", "status", "error")
+_TURN_META_KEYS = frozenset(("_file", "_files"))
+_TURN_BEGIN_SKIP_KEYS = frozenset(_TURN_REPLY_KEYS) | _TURN_META_KEYS
+_TURN_END_SKIP_KEYS = frozenset(_TURN_PROMPT_KEYS) | _TURN_META_KEYS
+def _merge_record_fields(slot, rec, skip_keys):
+    for k, v in rec.items():
+        if k in skip_keys:
+            continue
+        _merge_scalar(slot, k, v)
+def _merge_turn_record(merged, order, fp, file_index, row_index, rec):
+    tid = str(rec.get("turn_id") or "")
+    # 没有 turn_id 的历史记录不能意外合并。
+    key = tid or "__legacy__%d_%d" % (file_index, row_index)
+    slot = merged.get(key)
+    if slot is None:
+        slot = {"_file": fp, "_files": [fp]}
+        merged[key] = slot
+        order.append(key)
+    elif fp not in slot["_files"]:
+        slot["_files"].append(fp)     # R389-04：记录全部来源
+
+    phase = rec.get("phase") or "turn"
+    if phase == "begin":
+        _merge_record_fields(slot, rec, _TURN_BEGIN_SKIP_KEYS)
+    elif phase == "end":
+        _merge_record_fields(slot, rec, _TURN_END_SKIP_KEYS)
+    else:
+        # 兼容历史单行格式。
+        _merge_record_fields(slot, rec, _TURN_META_KEYS)
+        slot["reply_state"] = _reply_state_of(
+            rec.get("status"), rec.get("reply"), None)
+
+    slot.setdefault("reply_state", "unrecorded")
+    if slot.get("status", "__missing__") == "__missing__":
+        slot["status"] = None
+    slot.setdefault("error", "")
 def _aggregate_turns(files):
     """把若干日志文件按 turn_id 聚合；返回 (merged, order)。"""
     merged = {}
@@ -372,46 +408,7 @@ def _aggregate_turns(files):
             continue
 
         for row_index, rec in enumerate(rows):
-            tid = str(rec.get("turn_id") or "")
-            # 没有 turn_id 的历史记录不能意外合并。
-            key = tid or "__legacy__%d_%d" % (file_index, row_index)
-
-            if key not in merged:
-                merged[key] = {"_file": fp, "_files": [fp]}
-                order.append(key)
-            else:
-                srcs = merged[key]["_files"]
-                if fp not in srcs:
-                    srcs.append(fp)     # R389-04：记录全部来源
-
-            slot = merged[key]
-            phase = rec.get("phase") or "turn"
-
-            if phase == "begin":
-                for k, v in rec.items():
-                    if k in _TURN_REPLY_KEYS or k in ("_file", "_files"):
-                        continue
-                    _merge_scalar(slot, k, v)
-
-            elif phase == "end":
-                for k, v in rec.items():
-                    if k in _TURN_PROMPT_KEYS or k in ("_file", "_files"):
-                        continue
-                    _merge_scalar(slot, k, v)
-
-            else:
-                # 兼容历史单行格式。
-                for k, v in rec.items():
-                    if k in ("_file", "_files"):
-                        continue
-                    _merge_scalar(slot, k, v)
-                slot["reply_state"] = _reply_state_of(
-                    rec.get("status"), rec.get("reply"), None)
-
-            slot.setdefault("reply_state", "unrecorded")
-            if slot.get("status", "__missing__") == "__missing__":
-                slot["status"] = None
-            slot.setdefault("error", "")
+            _merge_turn_record(merged, order, fp, file_index, row_index, rec)
 
     return merged, order
 def iter_turns(conv_id=None):
@@ -481,6 +478,95 @@ def log_begin(api, target_conv, prompt_file, prompt_text):
 def _turn_payload(rec):
     """比较同键记录内容是否等价（忽略迁移时会改写的 conv_id）。"""
     return {k: v for k, v in rec.items() if k != "conv_id"}
+def _validate_migrate_inputs(begin_path, real_conv):
+    """校验迁移入参合法性，返回 (cid, target) 或 (None, None)。"""
+    cid = _safe_conv_id(real_conv)
+    if cid is None:
+        print("FAIL: 迁移目标 conv_id 畸形（%r）——pending 保留" % (real_conv,), flush=True)
+        return None, None
+    if not begin_path:
+        return None, None
+    if not cid:
+        print("FAIL: 迁移目标 conv_id 缺失——pending 保留", flush=True)
+        return None, None
+    if os.path.dirname(os.path.abspath(begin_path)) != os.path.abspath(log_pending_dir()):
+        return None, None
+    return cid, conversation_log_path(cid)
+def _copy_pending_rows(source, target, cid, existing):
+    """幂等复制 pending 行至目标文件，遇同键冲突或写失败返回 False。"""
+    for rec in source:
+        key = (rec.get("turn_id"), rec.get("phase") or "turn")
+        prev = existing.get(key)
+        if prev is not None:
+            if _turn_payload(prev) != _turn_payload(rec):
+                print("FAIL: 迁移发现同键冲突 %r（内容不同）——保留 pending 待人工处理"
+                      % (key,), flush=True)
+                return False
+            continue
+        try:
+            moved = dict(rec)
+            moved["conv_id"] = cid
+            _log_write(target, moved)
+            existing[key] = moved          # 写成功才登记
+        except Exception as e:
+            print("FAIL: 迁移写入失败（%s）——pending 保留，可重试" % e, flush=True)
+            return False
+    return True
+def _check_target_rows_ownership(verify_rows, cid):
+    """A. 归属校验（R378-01）：目标里任何一条记录的 conv_id 均不得畸形或属于异会话。"""
+    for r in verify_rows:
+        rid = _safe_conv_id(r.get("conv_id"))
+        if rid is None:
+            print("FAIL: 目标记录 conv_id 畸形 %r——pending 保留"
+                  % ((r.get("turn_id"), r.get("phase") or "turn"),), flush=True)
+            return False
+        if rid and rid != cid:
+            print("FAIL: 目标记录 conv_id 与本次迁移不符 %r（期望 %s，实际 %s）——pending 保留"
+                  % ((r.get("turn_id"), r.get("phase") or "turn"), cid, rid), flush=True)
+            return False
+    return True
+def _dedup_verified_rows(verify_rows, cid):
+    """C-1. 同键去重并校验 payload 一致，优先保留带本次 cid 的记录（R379）。"""
+    verified = {}
+    for r in verify_rows:
+        k = (r.get("turn_id"), r.get("phase") or "turn")
+        rid = _safe_conv_id(r.get("conv_id"))
+        if rid is None:
+            print("FAIL: 目标记录 conv_id 畸形 %r——pending 保留"
+                  % (k,), flush=True)
+            return None
+        prev = verified.get(k)
+        if prev is None:
+            verified[k] = r
+            continue
+        if _turn_payload(prev) != _turn_payload(r):
+            print("FAIL: 目标存在重复键且内容冲突 %r——pending 保留" % (k,), flush=True)
+            return None
+        # 已有记录身份不对（空或别人），但本条是本次 cid → 换成它
+        if _safe_conv_id(prev.get("conv_id")) != cid and rid == cid:
+            verified[k] = r
+    return verified
+def _verify_migrated_source_rows(source, verified, cid):
+    """B + C-2. 校验每条 source 均已落盘、内容一致且归属本次 cid（R377-02/R379）。"""
+    for rec in source:
+        key = (rec.get("turn_id"), rec.get("phase") or "turn")
+        actual = verified.get(key)
+        if actual is None:
+            print("FAIL: 迁移后缺行 %r——pending 保留，可重试" % (key,), flush=True)
+            return False
+        if _turn_payload(actual) != _turn_payload(rec):
+            print("FAIL: 迁移后内容不一致 %r——pending 保留" % (key,), flush=True)
+            return False
+        _aid = _safe_conv_id(actual.get("conv_id"))
+        if _aid is None:
+            print("FAIL: 迁移凭据身份畸形 %r——空/畸形/异会话记录不得冒充"
+                  % (key,), flush=True)
+            return False
+        if _aid != cid:
+            print("FAIL: 迁移凭据身份不明 %r（期望 %s，实际 %r）——空/异会话记录不得冒充"
+                  % (key, cid, actual.get("conv_id")), flush=True)
+            return False
+    return True
 def _migrate_pending(turn_id, begin_path, real_conv):
     """把 pending 的整轮复制进真实会话文件，**确认目标已完整**后才删 pending。
 
@@ -492,18 +578,9 @@ def _migrate_pending(turn_id, begin_path, real_conv):
     任何一步失败或中途崩溃 → pending 仍在（它持有唯一完整副本）→ 下次重试补齐。
     读不出来一律中止且不删，绝不把"读不到"当成"没有"。
     """
-    cid = _safe_conv_id(real_conv)
-    if cid is None:
-        print("FAIL: 迁移目标 conv_id 畸形（%r）——pending 保留" % (real_conv,), flush=True)
-        return None
-    if not begin_path:
-        return None
+    cid, target = _validate_migrate_inputs(begin_path, real_conv)
     if not cid:
-        print("FAIL: 迁移目标 conv_id 缺失——pending 保留", flush=True)
         return None
-    if os.path.dirname(os.path.abspath(begin_path)) != os.path.abspath(log_pending_dir()):
-        return None
-    target = conversation_log_path(cid)
 
     source = _read_jsonl(begin_path)
     if source is None:
@@ -520,90 +597,22 @@ def _migrate_pending(turn_id, begin_path, real_conv):
         print("FAIL: 目标日志读不出来（%s）——迁初中止，pending 保留" % target, flush=True)
         return None
 
-    existing = {}
-    for r in target_rows:
-        existing[(r.get("turn_id"), r.get("phase") or "turn")] = r
-
-    for rec in source:
-        key = (rec.get("turn_id"), rec.get("phase") or "turn")
-        if key in existing:
-            if _turn_payload(existing[key]) != _turn_payload(rec):
-                print("FAIL: 迁移发现同键冲突 %r（内容不同）——保留 pending 待人工处理"
-                      % (key,), flush=True)
-                return None
-            continue
-        try:
-            moved = dict(rec)
-            moved["conv_id"] = cid
-            _log_write(target, moved)
-            existing[key] = moved          # 写成功才登记
-        except Exception as e:
-            print("FAIL: 迁移写入失败（%s）——pending 保留，可重试" % e, flush=True)
-            return None
+    existing = {(r.get("turn_id"), r.get("phase") or "turn"): r for r in target_rows}
+    if not _copy_pending_rows(source, target, cid, existing):
+        return None
 
     # 回读确认：目标里该 turn_id 的 begin 与 end 都必须在
     verify_rows = _read_jsonl(target)
     if verify_rows is None:
         print("FAIL: 迁移后回读目标失败（%s）——pending 保留" % target, flush=True)
         return None
-    # R377-02：不能只校验"键存在"，必须校验**内容一致**。
-    # 反例：同键被静默写坏 → 键集合完整、missing 为空 → pending 被删，内容却已损坏。
-    # A. 归属校验（R378-01）：目标里任何一条记录的 conv_id 都必须是本次迁移的会话。
-    #    同时覆盖：同键挂到了别的会话、目标里混入别会话的记录。
-    #    空 conv_id 的历史记录**允许存在**（不要求补齐），但它不是本次迁移的凭据。
-    for r in verify_rows:
-        rid = _safe_conv_id(r.get("conv_id"))
-        if rid is None:
-            print("FAIL: 目标记录 conv_id 畸形 %r——pending 保留"
-                  % ((r.get("turn_id"), r.get("phase") or "turn"),), flush=True)
-            return None
-        if rid and rid != cid:
-            print("FAIL: 目标记录 conv_id 与本次迁移不符 %r（期望 %s，实际 %s）——pending 保留"
-                  % ((r.get("turn_id"), r.get("phase") or "turn"), cid, rid), flush=True)
-            return None
-
-    # C-1. 同键多条：彼此 payload 必须一致；且优先选"带本次 cid"的那条作为凭据
-    #      （R379：不能因为空身份记录排在前面就选中它）。
-    verified = {}
-    for r in verify_rows:
-        k = (r.get("turn_id"), r.get("phase") or "turn")
-        rid = _safe_conv_id(r.get("conv_id"))
-        if rid is None:
-            print("FAIL: 目标记录 conv_id 畸形 %r——pending 保留"
-                  % ((r.get("turn_id"), r.get("phase") or "turn"),), flush=True)
-            return None
-        if k in verified:
-            prev = verified[k]
-            if _turn_payload(prev) != _turn_payload(r):
-                print("FAIL: 目标存在重复键且内容冲突 %r——pending 保留" % (k,), flush=True)
-                return None
-            # 已有记录身份不对（空或别人），但本条是本次 cid → 换成它
-            if _safe_conv_id(prev.get("conv_id")) != cid and rid == cid:
-                verified[k] = r
-            continue
-        verified[k] = r
-
-    # B + C-2. 每条 source 都必须存在、内容一致，且**归属就是本次 cid**
-    for rec in source:
-        key = (rec.get("turn_id"), rec.get("phase") or "turn")
-        actual = verified.get(key)
-        if actual is None:
-            print("FAIL: 迁移后缺行 %r——pending 保留，可重试" % (key,), flush=True)
-            return None
-        if _turn_payload(actual) != _turn_payload(rec):
-            print("FAIL: 迁移后内容不一致 %r——pending 保留" % (key,), flush=True)
-            return None
-        # R379：内容相同还不够——必须能证明这条记录属于本次迁移。
-        # 空 conv_id 是历史遗留，不得当作迁移成功的凭据。
-        _aid = _safe_conv_id(actual.get("conv_id"))
-        if _aid is None:
-            print("FAIL: 迁移凭据身份畸形 %r——空/畸形/异会话记录不得冒充"
-                  % (key,), flush=True)
-            return None
-        if _aid != cid:
-            print("FAIL: 迁移凭据身份不明 %r（期望 %s，实际 %r）——空/异会话记录不得冒充"
-                  % (key, cid, actual.get("conv_id")), flush=True)
-            return None
+    if not _check_target_rows_ownership(verify_rows, cid):
+        return None
+    verified = _dedup_verified_rows(verify_rows, cid)
+    if verified is None:
+        return None
+    if not _verify_migrated_source_rows(source, verified, cid):
+        return None
 
     try:
         os.remove(begin_path)
