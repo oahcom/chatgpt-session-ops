@@ -175,6 +175,33 @@ class TestWorkerSigtermPgidAndRestartRecovery(unittest.TestCase):
             f"STDOUT:\n{stdout}\nSTDERR:\n{stderr}"
         )
 
+    def _wait_for_session_create_schema(self) -> None:
+        """Do not seed jobs until the worker's versioned schema migration commits."""
+        deadline = time.monotonic() + STARTUP_TIMEOUT_SEC
+        while time.monotonic() < deadline:
+            try:
+                with sqlite3.connect(self.db_path, timeout=0.2) as conn:
+                    columns = {
+                        row[1] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)")
+                    }
+                    tables = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table'"
+                        )
+                    }
+                if (
+                    "active_attempt_id" in columns
+                    and "chatgpt_session_create_attempts" in tables
+                    and "chatgpt_session_create_receipts" in tables
+                ):
+                    return
+            except sqlite3.OperationalError:
+                # The worker may still hold the schema migration transaction.
+                pass
+            time.sleep(0.05)
+        self.fail("worker did not commit the session.create Attempt schema migration")
+
     def _assert_pgid_empty(self, pgid: int, label: str) -> None:
         deadline = time.monotonic() + SIGTERM_TIMEOUT_SEC
         while time.monotonic() < deadline:
@@ -313,6 +340,7 @@ class TestWorkerSigtermPgidAndRestartRecovery(unittest.TestCase):
         # 1. Start Worker #1 and verify both process locks are held.
         worker1 = self._spawn_worker(worker_cmd, shutdown_wait_sec="2")
         self._wait_for_worker_locks(worker1)
+        self._wait_for_session_create_schema()
 
         # 2. Seed busy in-flight + finalized-receipt + queued SQLite state while Worker #1 is live.
         now = "2026-12-18T14:00:00Z"
