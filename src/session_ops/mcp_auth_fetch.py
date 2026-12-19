@@ -413,7 +413,13 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             self.sock = None
             wrapped.close()
             raise TimeoutError("HTTPS request exceeded its total deadline")
-        wrapped.settimeout(remaining)
+        # The timer owns the absolute deadline and closes this exact socket.
+        # Giving the TLS socket the same per-operation timeout creates a race:
+        # OpenSSL can raise its own TimeoutError before the watchdog thread runs,
+        # so the request exits without the watchdog interrupting the handshake
+        # (or a response-body read). Keep the socket blocking while the watchdog
+        # is armed; cancel_deadline() is called only after the request completes.
+        wrapped.settimeout(None)
 
     def _finalize_tls_handshake(self, wrapped: Any) -> None:
         with self._deadline_lock:

@@ -126,6 +126,7 @@ src/session_ops/direct_client_pkg/job_queries_wait.py
 src/session_ops/direct_client_pkg/job_queue_recovery.py
 src/session_ops/direct_client_pkg/lifecycle_runtime.py
 src/session_ops/direct_client_pkg/operation_runner.py
+src/session_ops/direct_client_pkg/session_create_runner.py
 src/session_ops/direct_client_pkg/reconciliation_engine.py
 src/session_ops/direct_client_pkg/session_create_reconciliation.py
 src/session_ops/direct_client_pkg/snapshot_session_read.py
