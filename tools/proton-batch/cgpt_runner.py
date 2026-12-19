@@ -99,6 +99,24 @@ def pm_login(email: str, password: str):
     return pm
 
 
+def _extract_code_from_messages(pm, msgs) -> str | None:
+    for m in (msgs or [])[:3]:
+        subj = getattr(m, "subject", "") or ""
+        sender = str(getattr(getattr(m, "sender", None), "address", "") or "")
+        if not re.search(r"openai|code|verif", f"{sender} {subj}", re.I):
+            continue
+        try:
+            body = getattr(pm.read_message(m), "body", "") or ""
+        except Exception as exc:  # noqa: BLE001
+            log.warning("读信失败: %s", str(exc)[:80])
+            continue
+        hit = re.search(r"(?<!\d)(\d{6})(?!\d)", body)
+        if hit:
+            log.info("验证码 %s（%s | %s）", hit.group(1), sender[:30], subj[:40])
+            return hit.group(1)
+    return None
+
+
 def wait_code(pm, timeout: int = 240) -> str:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -108,20 +126,9 @@ def wait_code(pm, timeout: int = 240) -> str:
             log.warning("取信列表失败: %s", str(exc)[:80])
             time.sleep(8)
             continue
-        for m in (msgs or [])[:3]:
-            subj = getattr(m, "subject", "") or ""
-            sender = str(getattr(getattr(m, "sender", None), "address", "") or "")
-            if not re.search(r"openai|code|verif", f"{sender} {subj}", re.I):
-                continue
-            try:
-                body = getattr(pm.read_message(m), "body", "") or ""
-            except Exception as exc:  # noqa: BLE001
-                log.warning("读信失败: %s", str(exc)[:80])
-                continue
-            hit = re.search(r"(?<!\d)(\d{6})(?!\d)", body)
-            if hit:
-                log.info("验证码 %s（%s | %s）", hit.group(1), sender[:30], subj[:40])
-                return hit.group(1)
+        code = _extract_code_from_messages(pm, msgs)
+        if code:
+            return code
         time.sleep(8)
     raise TimeoutError("收件箱 240s 内无验证码")
 
@@ -134,6 +141,49 @@ def dump(pg, tag):
         print("   txt:", pg.inner_text("body")[:200].replace("\n", " | "))
     except Exception as exc:  # noqa: BLE001
         print(f"  [{tag}] dump 失败 {str(exc)[:60]}")
+
+
+def _click_continue_or_enter(pg, timeout: int = 8000) -> None:
+    try:
+        pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=timeout)
+    except PWTimeout:
+        pg.keyboard.press("Enter")
+
+
+def _complete_password_and_profile(pg, chat_pw: str) -> None:
+    if pg.query_selector('input[type="password"]'):
+        pg.fill('input[type="password"]', chat_pw)
+        _click_continue_or_enter(pg)
+        time.sleep(9)
+        dump(pg, "密码后")
+
+    for _ in range(4):
+        name_in = pg.query_selector('input[name="name"]')
+        bd_in = pg.query_selector('input[name="birthdate"]')
+        if not (name_in or bd_in):
+            break
+        if name_in:
+            pg.fill('input[name="name"]', "Alex Chen")
+        if bd_in:
+            pg.fill('input[name="birthdate"]', "1994-06-12")
+        _click_continue_or_enter(pg)
+        time.sleep(9)
+        dump(pg, "资料后")
+
+
+def _save_session_artifacts(ctx, pg, state_path: str):
+    sess = pg.evaluate("""async () => {
+        const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
+        return await r.json();
+    }""")
+    token = (sess or {}).get("accessToken") or ""
+    ctx.storage_state(path=state_path)
+    if token:
+        with open(state_path.replace(".json", ".token"), "w", encoding="utf-8") as f:
+            f.write(token)
+        with open(state_path.replace(".json", ".session.json"), "w", encoding="utf-8") as f:
+            json.dump(sess, f, ensure_ascii=False, indent=1)
+    return token, sess
 
 
 def register(browser, email: str, code_getter, chat_pw: str, state_path: str):
@@ -160,47 +210,87 @@ def register(browser, email: str, code_getter, chat_pw: str, state_path: str):
         time.sleep(9)
         dump(pg, "验证后")
 
-        if pg.query_selector('input[type="password"]'):
-            pg.fill('input[type="password"]', chat_pw)
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            time.sleep(9)
-            dump(pg, "密码后")
-
-        for _ in range(4):
-            name_in = pg.query_selector('input[name="name"]')
-            bd_in = pg.query_selector('input[name="birthdate"]')
-            if not (name_in or bd_in):
-                break
-            if name_in:
-                pg.fill('input[name="name"]', "Alex Chen")
-            if bd_in:
-                pg.fill('input[name="birthdate"]', "1994-06-12")
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            time.sleep(9)
-            dump(pg, "资料后")
+        _complete_password_and_profile(pg, chat_pw)
 
         pg.wait_for_url(re.compile(r"chatgpt\.com/?$"), timeout=120000)
         time.sleep(6)
         dump(pg, "完成")
-        sess = pg.evaluate("""async () => {
-            const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
-            return await r.json();
-        }""")
-        token = (sess or {}).get("accessToken") or ""
-        ctx.storage_state(path=state_path)
-        if token:
-            open(state_path.replace(".json", ".token"), "w", encoding="utf-8").write(token)
-            json.dump(sess, open(state_path.replace(".json", ".session.json"), "w", encoding="utf-8"),
-                      ensure_ascii=False, indent=1)
-        return token, sess
+        return _save_session_artifacts(ctx, pg, state_path)
     finally:
         ctx.close()
+
+
+def _record_discarded(discarded: dict, store, acc, reason: str, msg: str, event_msg: str) -> None:
+    discarded[str(acc)] = {"reason": reason, "ts": time.strftime("%F %T")}
+    _save(DISCARDED, discarded)
+    store.update(acc, chatgpt_status="discarded", chatgpt_error=msg)
+    store.event(acc, "chatgpt", "error", event_msg)
+
+
+def _try_pm_login_once(email: str, encrypted_password: str):
+    try:
+        return pm_login(email, decrypt_secret(encrypted_password or "")), None
+    except Exception as exc:  # noqa: BLE001
+        return None, str(exc)[:140]
+
+
+def _acquire_proton_client(clash, store, discarded: dict, row: dict):
+    acc = row["id"]
+    email = row["proton_email"]
+    enc_pw = row["proton_password"] or ""
+    for _ in range(3):
+        try:
+            node, ip = pick_node(clash)
+        except RuntimeError as exc:
+            log.error("出口耗尽: %s", exc)
+            return None, ""
+        log.info("出口 %s (%s)", node[:34], ip)
+        pm, msg = _try_pm_login_once(email, enc_pw)
+        if pm is not None:
+            return pm, node
+        if "Too many recent logins" in msg:
+            log.error("Proton 风控限流: %s", msg[:90])
+            _record_discarded(discarded, store, acc, "proton_login_limited", msg, f"丢弃: {msg[:120]}")
+            return None, ""
+        log.warning("出口不可用（%s），换节点重试", msg[:70])
+    return None, ""
+
+
+def _process_account(browser, clash, store, discarded: dict, row: dict) -> bool:
+    acc = row["id"]
+    email = row["proton_email"]
+    log.info("===== id=%s %s =====", acc, email)
+    pm, node = _acquire_proton_client(clash, store, discarded, row)
+    if pm is None:
+        return False
+
+    chat_pw = f"Qz{os.urandom(5).hex().capitalize()}!7a"
+    state_path = f"{WORK}/cgpt_{acc}.json"
+    try:
+        token, sess = register(browser, email, lambda: wait_code(pm), chat_pw, state_path)
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{exc.__class__.__name__}: {str(exc)[:120]}"
+        log.error("注册失败: %s", msg)
+        if "TimeoutError" in msg or "验证码" in msg:
+            _record_discarded(discarded, store, acc, "收件箱无验证码（疑似邮箱风控）", msg, f"丢弃: {msg}")
+        else:
+            store.update(acc, chatgpt_status="failed", chatgpt_error=msg)
+            store.event(acc, "chatgpt", "error", msg)
+        return False
+
+    if token:
+        store.update(acc, chatgpt_status="registered", chatgpt_email=email,
+                     chatgpt_password=chat_pw, chatgpt_session=state_path,
+                     chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
+                     chatgpt_error=None)
+        store.event(acc, "chatgpt", "info", f"注册完成 node={node[:30]}")
+        log.info("注册成功: %s（token %d）", email, len(token))
+        return True
+
+    store.update(acc, chatgpt_status="session_missing",
+                 chatgpt_error="流程走完但无 accessToken")
+    store.event(acc, "chatgpt", "warn", "完成但无 accessToken")
+    return False
 
 
 def main(limit: int) -> int:
@@ -219,63 +309,8 @@ def main(limit: int) -> int:
         b = p.chromium.launch(channel="msedge", headless=False, proxy=PROXY,
                               args=["--disable-blink-features=AutomationControlled"])
         for row in rows[:limit]:
-            acc = row["id"]
-            email = row["proton_email"]
-            log.info("===== id=%s %s =====", acc, email)
-            pm = None
-            for attempt in range(3):
-                try:
-                    node, ip = pick_node(clash)
-                except RuntimeError as exc:
-                    log.error("出口耗尽: %s", exc)
-                    break
-                log.info("出口 %s (%s)", node[:34], ip)
-                try:
-                    pm = pm_login(email, decrypt_secret(row["proton_password"] or ""))
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    msg = str(exc)[:140]
-                    if "Too many recent logins" in msg:
-                        log.error("Proton 风控限流: %s", msg[:90])
-                        discarded[str(acc)] = {"reason": "proton_login_limited", "ts": time.strftime("%F %T")}
-                        _save(DISCARDED, discarded)
-                        store.update(acc, chatgpt_status="discarded", chatgpt_error=msg)
-                        store.event(acc, "chatgpt", "error", f"丢弃: {msg[:120]}")
-                        break
-                    log.warning("出口不可用（%s），换节点重试", msg[:70])
-            if pm is None:
-                continue
-
-            chat_pw = f"Qz{os.urandom(5).hex().capitalize()}!7a"
-            state_path = f"{WORK}/cgpt_{acc}.json"
-            try:
-                token, sess = register(b, email, lambda: wait_code(pm), chat_pw, state_path)
-            except Exception as exc:  # noqa: BLE001
-                msg = f"{exc.__class__.__name__}: {str(exc)[:120]}"
-                log.error("注册失败: %s", msg)
-                if "TimeoutError" in msg or "验证码" in msg:
-                    discarded[str(acc)] = {"reason": "收件箱无验证码（疑似邮箱风控）",
-                                           "ts": time.strftime("%F %T")}
-                    _save(DISCARDED, discarded)
-                    store.update(acc, chatgpt_status="discarded", chatgpt_error=msg)
-                    store.event(acc, "chatgpt", "error", f"丢弃: {msg}")
-                else:
-                    store.update(acc, chatgpt_status="failed", chatgpt_error=msg)
-                    store.event(acc, "chatgpt", "error", msg)
-                continue
-
-            if token:
-                store.update(acc, chatgpt_status="registered", chatgpt_email=email,
-                             chatgpt_password=chat_pw, chatgpt_session=state_path,
-                             chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
-                             chatgpt_error=None)
-                store.event(acc, "chatgpt", "info", f"注册完成 node={node[:30]}")
-                log.info("注册成功: %s（token %d）", email, len(token))
+            if _process_account(b, clash, store, discarded, row):
                 done += 1
-            else:
-                store.update(acc, chatgpt_status="session_missing",
-                             chatgpt_error="流程走完但无 accessToken")
-                store.event(acc, "chatgpt", "warn", "完成但无 accessToken")
         b.close()
     log.info("本轮成功 %d 个", done)
     return 0 if done else 1
