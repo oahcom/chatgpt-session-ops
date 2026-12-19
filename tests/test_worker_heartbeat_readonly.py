@@ -569,8 +569,10 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
 
     def test_dispatch_due_reconciliations_retries_transient_execute_open_error(self):
         from contextlib import contextmanager
+        from src.session_ops import sqlite_security
 
         worker = self._make_client(execution_mode="worker")
+        expected_busy_timeout_ms = sqlite_security.sqlite_busy_timeout_ms()
         real_connect = worker._connect
         connect_calls = 0
         closed_flags: list[bool] = []
@@ -640,7 +642,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertEqual(connect_calls, 2)
         self.assertEqual(len(closed_flags), 2)
         self.assertEqual(lock_acquired_counts, [1, 1])
-        self.assertEqual(observed_busy_timeouts, [10000, 10000])
+        self.assertEqual(observed_busy_timeouts, [expected_busy_timeout_ms] * 2)
         sleep_mock.assert_called_once_with(0.01)
 
     def test_job_payload_with_diagnostics_degrades_on_exhausted_heartbeat_open_error(
