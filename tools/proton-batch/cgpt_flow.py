@@ -42,37 +42,68 @@ def pick_node() -> str:
     return "?"
 
 
-def pm_login(email: str, password: str):
-    import protonmail.constants as C
-    import protonmail.client as PC
-    from protonmail import ProtonMail
-
+def _configure_protonmail_versions(C, PC) -> None:
     for mod in (C, PC):
         setattr(mod, "PM_APP_VERSION_ACCOUNT", VER_ACCOUNT)
         if hasattr(mod, "PM_APP_VERSION_MAIL"):
             setattr(mod, "PM_APP_VERSION_MAIL", VER_MAIL)
     C.DEFAULT_HEADERS["x-pm-appversion"] = VER_ACCOUNT
 
+
+def _try_pm_login_host(C, PC, protonmail_cls, host: str, email: str, password: str, attempt: int):
+    C.urls_api["mail"] = host
+    PC.urls_api["mail"] = host
+    pm = protonmail_cls()
+    pm.session.headers["x-pm-appversion"] = VER_ACCOUNT
+    try:
+        pm.login(email, password)
+        log.info("Proton API 入口: %s", host)
+        return pm, None
+    except Exception as exc:  # noqa: BLE001
+        log.warning("登录失败[%s @ %s]: %s", attempt, host, str(exc)[:90])
+        if "Too many recent logins" in str(exc):
+            raise
+        pick_node()
+        time.sleep(3)
+        return None, exc
+
+
+def pm_login(email: str, password: str):
+    import protonmail.constants as C
+    import protonmail.client as PC
+    from protonmail import ProtonMail
+
+    _configure_protonmail_versions(C, PC)
     hosts = ["https://account.proton.me/api", "https://mail.proton.me/api",
              "https://api.protonmail.ch/api"]
     last = None
     for attempt, host in enumerate(hosts * 2):
-        C.urls_api["mail"] = host
-        PC.urls_api["mail"] = host
-        pm = ProtonMail()
-        pm.session.headers["x-pm-appversion"] = VER_ACCOUNT
-        try:
-            pm.login(email, password)
-            log.info("Proton API 入口: %s", host)
+        pm, exc = _try_pm_login_host(C, PC, ProtonMail, host, email, password, attempt)
+        if pm is not None:
             return pm
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            log.warning("登录失败[%s @ %s]: %s", attempt, host, str(exc)[:90])
-            if "Too many recent logins" in str(exc):
-                raise
-            pick_node()
-            time.sleep(3)
+        last = exc
     raise last
+
+
+def _extract_code_from_latest(pm, msgs) -> str | None:
+    if not msgs:
+        return None
+    m = msgs[0]
+    subj = getattr(m, "subject", "") or ""
+    sender = str(getattr(getattr(m, "sender", None), "address", "") or "")
+    if "openai" not in sender.lower() and "openai" not in subj.lower() and "code" not in subj.lower():
+        return None
+    try:
+        full = pm.read_message(m)
+        body = getattr(full, "body", "") or ""
+    except Exception as exc:  # noqa: BLE001
+        log.warning("读信失败: %s", str(exc)[:90])
+        body = ""
+    hit = re.search(r"(?<!\d)(\d{6})(?!\d)", body or subj)
+    if hit:
+        log.info("验证码来自: %s | %s", sender[:40], subj[:50])
+        return hit.group(1)
+    return None
 
 
 def wait_code(pm, since: float, timeout: int = 240) -> str:
@@ -84,21 +115,9 @@ def wait_code(pm, since: float, timeout: int = 240) -> str:
             log.warning("取信列表失败: %s", str(exc)[:90])
             time.sleep(6)
             continue
-        if msgs:
-            m = msgs[0]
-            subj = getattr(m, "subject", "") or ""
-            sender = str(getattr(getattr(m, "sender", None), "address", "") or "")
-            if "openai" in sender.lower() or "openai" in subj.lower() or "code" in subj.lower():
-                try:
-                    full = pm.read_message(m)
-                    body = getattr(full, "body", "") or ""
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("读信失败: %s", str(exc)[:90])
-                    body = ""
-                hit = re.search(r"(?<!\d)(\d{6})(?!\d)", body or subj)
-                if hit:
-                    log.info("验证码来自: %s | %s", sender[:40], subj[:50])
-                    return hit.group(1)
+        code = _extract_code_from_latest(pm, msgs)
+        if code:
+            return code
         time.sleep(6)
     raise TimeoutError("Proton 收件箱未见验证码")
 
@@ -111,6 +130,76 @@ def dump(pg, tag):
         print("   body:", pg.inner_text("body")[:220].replace("\n", " | "))
     except Exception as exc:  # noqa: BLE001
         print(f"  [{tag}] dump 失败 {str(exc)[:70]}")
+
+
+def _click_continue_or_enter(pg, timeout: int = 8000) -> None:
+    try:
+        pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=timeout)
+    except PWTimeout:
+        pg.keyboard.press("Enter")
+
+
+def _complete_password_and_profile(pg, chat_pw: str) -> None:
+    if pg.query_selector('input[type="password"]'):
+        pg.fill('input[type="password"]', chat_pw)
+        _click_continue_or_enter(pg)
+        time.sleep(8)
+        dump(pg, "密码后")
+
+    for _ in range(4):
+        name_in = pg.query_selector('input[name="name"]')
+        bd_in = pg.query_selector('input[name="birthdate"]')
+        if not (name_in or bd_in):
+            break
+        if name_in:
+            pg.fill('input[name="name"]', "Alex Chen")
+        if bd_in:
+            pg.fill('input[name="birthdate"]', "1994-06-12")
+        _click_continue_or_enter(pg)
+        time.sleep(8)
+        dump(pg, "资料后")
+
+
+def _write_secret_file(path: str, content: str) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(content)
+    os.chmod(path, 0o600)
+
+
+def _persist_flow_result(ctx, pg, store, account_id: int, email: str, chat_pw: str) -> int:
+    sess = pg.evaluate("""async () => {
+        const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
+        return await r.json();
+    }""")
+    token = (sess or {}).get("accessToken") or ""
+
+    os.makedirs(WORK, mode=0o700, exist_ok=True)
+    os.chmod(WORK, 0o700)
+    state_path = f"{WORK}/cgpt_{account_id}.json"
+    ctx.storage_state(path=state_path)
+    if os.path.exists(state_path):
+        os.chmod(state_path, 0o600)
+    token_path = f"{WORK}/cgpt_{account_id}.token"
+    session_path = f"{WORK}/cgpt_{account_id}.session.json"
+    if token:
+        _write_secret_file(token_path, token)
+        _write_secret_file(session_path, json.dumps(sess, ensure_ascii=False, indent=1))
+    else:
+        for secret_path in (token_path, session_path):
+            if os.path.exists(secret_path):
+                os.chmod(secret_path, 0o600)
+
+    store.update(account_id,
+                 chatgpt_status="registered" if token else "session_missing",
+                 chatgpt_email=email,
+                 chatgpt_password=chat_pw,
+                 chatgpt_session=state_path,
+                 chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
+                 chatgpt_error=None)
+    store.event(account_id, "chatgpt", "info", f"UI 注册完成 token_len={len(token)}")
+    log.info("token 长度 %d；state -> %s", len(token), state_path)
+    return 0 if token else 1
 
 
 def main(account_id: int) -> int:
@@ -156,61 +245,16 @@ def main(account_id: int) -> int:
         time.sleep(8)
         dump(pg, "验证后")
 
-        if pg.query_selector('input[type="password"]'):
-            pg.fill('input[type="password"]', chat_pw)
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            time.sleep(8)
-            dump(pg, "密码后")
-
-        for _ in range(4):
-            name_in = pg.query_selector('input[name="name"]')
-            bd_in = pg.query_selector('input[name="birthdate"]')
-            if not (name_in or bd_in):
-                break
-            if name_in:
-                pg.fill('input[name="name"]', "Alex Chen")
-            if bd_in:
-                pg.fill('input[name="birthdate"]', "1994-06-12")
-            try:
-                pg.get_by_role("button", name="Continue", exact=True).first.click(timeout=8000)
-            except PWTimeout:
-                pg.keyboard.press("Enter")
-            time.sleep(8)
-            dump(pg, "资料后")
+        _complete_password_and_profile(pg, chat_pw)
 
         pg.wait_for_url(re.compile(r"chatgpt\.com/?$"), timeout=120000)
         time.sleep(6)
         dump(pg, "完成")
 
-        sess = pg.evaluate("""async () => {
-            const r = await fetch('/api/auth/session', {headers: {'Accept': 'application/json'}});
-            return await r.json();
-        }""")
-        token = (sess or {}).get("accessToken") or ""
-
-        os.makedirs(WORK, exist_ok=True)
-        state_path = f"{WORK}/cgpt_{account_id}.json"
-        ctx.storage_state(path=state_path)
-        if token:
-            open(f"{WORK}/cgpt_{account_id}.token", "w", encoding="utf-8").write(token)
-            json.dump(sess, open(f"{WORK}/cgpt_{account_id}.session.json", "w", encoding="utf-8"),
-                      ensure_ascii=False, indent=1)
-
-        store.update(account_id,
-                     chatgpt_status="registered" if token else "session_missing",
-                     chatgpt_email=email,
-                     chatgpt_password=chat_pw,
-                     chatgpt_session=state_path,
-                     chatgpt_account_id=((sess or {}).get("account") or {}).get("id"),
-                     chatgpt_error=None)
-        store.event(account_id, "chatgpt", "info", f"UI 注册完成 token_len={len(token)}")
-        log.info("token 长度 %d；state -> %s", len(token), state_path)
+        rc = _persist_flow_result(ctx, pg, store, account_id, email, chat_pw)
         ctx.close()
         b.close()
-        return 0 if token else 1
+        return rc
 
 
 if __name__ == "__main__":
