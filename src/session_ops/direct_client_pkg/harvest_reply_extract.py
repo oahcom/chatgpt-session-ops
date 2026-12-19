@@ -214,4 +214,3 @@ def extract_completed_assistant_replies_with_times(
     if require_complete and not target_complete:
         return [], False
     return [(ct, txt) for ct, _idx, txt in completed_entries], target_complete
-
