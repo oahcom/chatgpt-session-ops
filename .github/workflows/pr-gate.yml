@@ -1,0 +1,127 @@
+name: PR Gate
+
+on:
+  pull_request:
+    branches:
+      - main
+      - "release/**"
+      - "hotfix/**"
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - edited
+      - labeled
+      - unlabeled
+      - ready_for_review
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-base-release-guard:
+    name: enforce-release-base
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce release/YYYY-MM-DD base branch policy
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          GH_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name != "pull_request":
+              print(f"::notice::Skipping release-base check for event={event_name}")
+              sys.exit(0)
+
+          base_ref = os.environ.get("BASE_REF", "").strip()
+          event_path = os.environ.get("GH_EVENT_PATH", "")
+          labels = set()
+          if event_path and os.path.isfile(event_path):
+              with open(event_path, encoding="utf-8") as fh:
+                  payload = json.load(fh)
+              pr = payload.get("pull_request") or {}
+              for item in pr.get("labels") or []:
+                  if isinstance(item, dict) and isinstance(item.get("name"), str):
+                      labels.add(item["name"].strip())
+
+          release_re = re.compile(r"^release/\d{4}-\d{2}-\d{2}$")
+          hotfix_re = re.compile(r"^hotfix/.+$")
+
+          if release_re.match(base_ref):
+              print(f"PASS: PR targets daily release branch '{base_ref}'.")
+              sys.exit(0)
+          if hotfix_re.match(base_ref):
+              print(f"PASS: PR targets hotfix branch '{base_ref}'.")
+              sys.exit(0)
+          if base_ref == "main" and "allow-main-base" in labels:
+              print("PASS: PR targets 'main' with 'allow-main-base' label.")
+              sys.exit(0)
+
+          print(
+              f"::error::PR base branch '{base_ref}' is not allowed for daily_batch_ff. "
+              "Retarget this PR to release/YYYY-MM-DD (or hotfix/*), "
+              "or add the 'allow-main-base' label for an approved exception."
+          )
+          sys.exit(1)
+          PY
+
+  pr-file-overlap-guard:
+    name: pr-file-overlap-guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch main and PR base refs
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "::notice::Skipping base ref fetch for event=${EVENT_NAME}"
+            exit 0
+          fi
+          if [[ -z "${BASE_REF}" ]]; then
+            echo "::error::BASE_REF is empty for pull_request event."
+            exit 1
+          fi
+          git fetch --no-tags origin \
+            "+refs/heads/main:refs/remotes/origin/main" \
+            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+
+      - name: Run PR file overlap guard
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          GH_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" != "pull_request" ]]; then
+            echo "::notice::Skipping PR file overlap guard for event=${EVENT_NAME}"
+            exit 0
+          fi
+          if [[ ! -f "scripts/ci/check_pr_file_overlap.py" ]]; then
+            echo "::notice::Bootstrap mode: scripts/ci/check_pr_file_overlap.py not yet present; passing until Wave 2 lands."
+            exit 0
+          fi
+          python3 scripts/ci/check_pr_file_overlap.py \
+            --event-path "$GH_EVENT_PATH" \
+            --base-ref "${BASE_REF}"
