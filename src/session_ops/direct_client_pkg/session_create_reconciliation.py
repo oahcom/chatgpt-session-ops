@@ -101,6 +101,89 @@ class SessionCreateReconciliationMixin:
             "account": receipt["account"],
         }
 
+    def _short_circuit_account_reconciliations_on_401(
+        self,
+        account: str,
+        *,
+        exclude_job_id: str,
+        reconcile_lease=None,
+    ) -> int:
+        """Terminalize sibling pending/leased session.create reconciliations for a 401 account."""
+        if not account or not hasattr(self, "_connect"):
+            return 0
+        now_ts = _now()
+        error_payload = json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})
+        last_error = "short-circuited: account HTTP 401 auth_unavailable"
+        converged = 0
+        try:
+            with self._db_lock, self._connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if reconcile_lease is not None:
+                    sibling_rows = conn.execute(
+                        "SELECT r.job_id, j.active_attempt_id "
+                        "FROM chatgpt_job_reconciliations r "
+                        "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                        "WHERE r.account_id=? AND r.job_id!=? "
+                        "AND j.operation='session.create' AND j.status='running' "
+                        "AND (r.state='pending' OR (r.state='leased' AND r.lease_holder=? AND r.lease_fencing_token=?))",
+                        (
+                            account,
+                            exclude_job_id,
+                            reconcile_lease.holder,
+                            reconcile_lease.fencing_token,
+                        ),
+                    ).fetchall()
+                else:
+                    sibling_rows = conn.execute(
+                        "SELECT r.job_id, j.active_attempt_id "
+                        "FROM chatgpt_job_reconciliations r "
+                        "JOIN chatgpt_jobs j ON j.job_id=r.job_id "
+                        "WHERE r.account_id=? AND r.job_id!=? "
+                        "AND j.operation='session.create' AND j.status='running' "
+                        "AND r.state='pending'",
+                        (account, exclude_job_id),
+                    ).fetchall()
+                for sib in sibling_rows:
+                    sib_job_id = sib["job_id"]
+                    sib_attempt_id = sib["active_attempt_id"]
+                    if sib_attempt_id:
+                        conn.execute(
+                            "UPDATE chatgpt_session_create_receipts SET state='OUTCOME_UNKNOWN' "
+                            "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','SUBMITTED')",
+                            (sib_job_id, sib_attempt_id),
+                        )
+                    conn.execute(
+                        "UPDATE chatgpt_jobs SET status='failed',phase='completed',"
+                        "error_json=?,outcome_unknown=1,completed_at=? "
+                        "WHERE job_id=? AND status='running' AND operation='session.create'",
+                        (error_payload, now_ts, sib_job_id),
+                    )
+                    changed = conn.execute(
+                        "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',"
+                        "last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
+                        "WHERE job_id=? AND account_id=? AND state IN ('pending','leased')",
+                        (last_error, now_ts, sib_job_id, account),
+                    )
+                    if changed.rowcount == 1:
+                        converged += 1
+                conn.execute("COMMIT")
+        except Exception:
+            logger.exception(
+                "chatgpt_create_reconcile_401_short_circuit_failed account=%s",
+                account,
+            )
+            return 0
+        if converged > 0:
+            logger.warning(
+                "chatgpt_create_reconcile_401_short_circuit account=%s exclude_job_id=%s converged=%d",
+                account,
+                exclude_job_id,
+                converged,
+            )
+            self._notify_events_dispatcher()
+            self._notify_job_waiters()
+        return converged
+
     def _reconcile_session_create(
         self, row, conversation_id=None, lease_guard=None,
         reconcile_lease=None, skip_submit_lock=False, account_lock_held=False,
@@ -205,6 +288,19 @@ class SessionCreateReconciliationMixin:
                 if receipt["state"] == "FINALIZED":
                     result = self._verify_finalized_create_archive(receipt, account)
                 else:
+                    is_auth_blocked = getattr(self, "_is_account_auth_blocked", None)
+                    if callable(is_auth_blocked) and is_auth_blocked(account):
+                        self._short_circuit_account_reconciliations_on_401(
+                            account,
+                            exclude_job_id=job_id,
+                            reconcile_lease=reconcile_lease,
+                        )
+                        raise SessionOpsError(
+                            "OUTCOME_UNKNOWN",
+                            f"session.create reconciliation skipped: account {account} is auth_unavailable or operator_disabled",
+                            retryable=False,
+                            status=401,
+                        )
                     prompt_path = current_job["prompt_path"]
                     if not prompt_path:
                         raise SessionOpsError("OUTCOME_UNKNOWN", "session.create recovery prompt was not retained")
@@ -312,6 +408,11 @@ class SessionCreateReconciliationMixin:
                 self._mark_account_auth_unavailable(
                     account,
                     "session.create GET reconciliation upstream HTTP 401; credentials rejected",
+                )
+                self._short_circuit_account_reconciliations_on_401(
+                    account,
+                    exclude_job_id=job_id,
+                    reconcile_lease=reconcile_lease,
                 )
             if (
                 status == 200

@@ -398,6 +398,23 @@ class ReconciliationEngineMixin:
                 return
             conn.commit()
 
+    def _is_account_auth_blocked(self, account: str | None) -> bool:
+        if not account or not hasattr(self, "_connect"):
+            return False
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT state FROM chatgpt_account_health WHERE account=?",
+                    (account,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return False
+            raise
+        return bool(
+            row is not None and row["state"] in ("auth_unavailable", "operator_disabled")
+        )
+
     def _dispatch_due_reconciliations(self) -> int:
         """Dispatch bounded, account-isolated workers for durable due rows."""
         if self._closed:
@@ -409,6 +426,24 @@ class ReconciliationEngineMixin:
         now_ts = _now()
 
         def _fetch_due_accounts(conn: sqlite3.Connection):
+            has_health = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_account_health'"
+                ).fetchone()
+                is not None
+            )
+            if has_health:
+                return conn.execute(
+                    "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
+                    "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
+                    "LEFT JOIN chatgpt_reconcile_leases l ON l.account_id=r.account_id "
+                    "LEFT JOIN chatgpt_account_health h ON h.account=r.account_id "
+                    "WHERE ((r.state='pending' AND r.next_probe_at<=?) OR "
+                    "(r.state='leased' AND (l.expires_at IS NULL OR l.expires_at<=?))) "
+                    "AND (h.state IS NULL OR h.state NOT IN ('auth_unavailable', 'operator_disabled')) "
+                    "ORDER BY r.account_id LIMIT 64",
+                    (now_ts, now_ts),
+                ).fetchall()
             return conn.execute(
                 "SELECT DISTINCT r.account_id FROM chatgpt_job_reconciliations r "
                 "JOIN chatgpt_jobs j ON j.job_id=r.job_id AND j.status='running' AND j.phase='RECONCILE_PENDING' "
@@ -515,6 +550,8 @@ class ReconciliationEngineMixin:
             account_cooling_down = self._get_harvest_cooldown_until(account) > time.time()
             for row in claimed:
                 if self._closed:
+                    break
+                if self._is_account_auth_blocked(account):
                     break
                 if account_cooling_down or self._get_harvest_cooldown_until(account) > time.time():
                     self._release_cooldown_deferred_reconciliation(lease, row)
