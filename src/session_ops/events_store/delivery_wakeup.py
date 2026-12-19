@@ -68,6 +68,9 @@ from src.session_ops.events_store.transport_types import (
 )
 
 
+_DELIVERY_THREAD_LOCAL = threading.local()
+
+
 class _EventsDeliveryWakeupMixin:
     def get_wakeup_hop(self, hop_id: str) -> dict[str, Any] | None:
         """Return a durable Hop snapshot without treating expired receipts as valid."""
@@ -627,6 +630,13 @@ class _EventsDeliveryWakeupMixin:
                 (error_code, int(self.clock()), row["event_id"], row["subscription_id"]),
             )
 
+    def last_delivery_claimed_count(self) -> int | None:
+        """Consume and return the claimed-row count from this thread's last delivery call."""
+        claimed_map = getattr(_DELIVERY_THREAD_LOCAL, "claimed_by_store", None)
+        if not isinstance(claimed_map, dict):
+            return None
+        return claimed_map.pop(id(self), None)
+
     @staticmethod
     def _is_sqlite_busy_error(exc: BaseException) -> bool:
         if not isinstance(exc, sqlite3.OperationalError):
@@ -652,6 +662,11 @@ class _EventsDeliveryWakeupMixin:
 
     def _deliver_pending_locked(self, *, limit: int = 100, authorize: Any = None) -> int:
         """Deliver bounded work with generation-fenced leases."""
+        claimed_map = getattr(_DELIVERY_THREAD_LOCAL, "claimed_by_store", None)
+        if not isinstance(claimed_map, dict):
+            claimed_map = {}
+            _DELIVERY_THREAD_LOCAL.claimed_by_store = claimed_map
+        claimed_map.pop(id(self), None)
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 128:
             raise ValueError("limit must be in 1..128")
         # Bound the sequential batch to the 30s lease / 10s callback budget.
@@ -760,6 +775,7 @@ class _EventsDeliveryWakeupMixin:
         with claim_lock:
             claimed = self._run_with_sqlite_busy_retry(_claim_batch)
 
+        claimed_map[id(self)] = len(claimed)
         delivered = 0
         for row in claimed:
             event_data = json.loads(row["data_json"])

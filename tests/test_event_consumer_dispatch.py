@@ -216,7 +216,7 @@ class DispatcherConsumerTests(unittest.TestCase):
         )
         self._run_one_loop(dispatcher)
 
-        self.assertEqual(store.delivery_calls, dispatcher.GLOBAL_CONCURRENCY)
+        self.assertEqual(store.delivery_calls, 1)
         self.assertEqual(calls, ["consumer"])
         self.assertEqual(dispatcher.health_snapshot()["consecutive_errors"], 1)
 
@@ -227,7 +227,7 @@ class DispatcherConsumerTests(unittest.TestCase):
         )
         self._run_one_loop(dispatcher)
 
-        self.assertEqual(store.delivery_calls, dispatcher.GLOBAL_CONCURRENCY)
+        self.assertEqual(store.delivery_calls, 1)
         self.assertEqual(dispatcher.health_snapshot()["consumed_count"], 0)
 
 

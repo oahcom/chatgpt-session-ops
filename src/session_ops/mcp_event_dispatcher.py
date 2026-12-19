@@ -133,6 +133,30 @@ class MCPEventDispatcher:
         delivered = 0
         had_error = False
         remaining = self.delivery_batch_size
+        if remaining <= 0 or stop_event.is_set():
+            return delivered, had_error
+        try:
+            probe_delivered = int(
+                self.events_store.deliver_pending(
+                    limit=1,
+                    authorize=self.authorize,
+                )
+            )
+        except Exception as exc:
+            had_error = True
+            self._record_error(exc)
+            logging.error(
+                "MCP webhook delivery failed; exception_category=%s",
+                type(exc).__name__,
+            )
+            return delivered, had_error
+        delivered += probe_delivered
+        remaining -= 1
+        last_claimed_fn = getattr(self.events_store, "last_delivery_claimed_count", None)
+        raw_claimed = last_claimed_fn() if callable(last_claimed_fn) else None
+        probe_claimed = probe_delivered if raw_claimed is None else int(raw_claimed)
+        if probe_claimed == 0:
+            return delivered, had_error
         while remaining > 0 and not stop_event.is_set():
             width = min(self.GLOBAL_CONCURRENCY, remaining)
             futures = [
