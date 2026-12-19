@@ -1,0 +1,75 @@
+{
+  "schema_version": 2,
+  "source_baseline": [
+    "README.md",
+    "SKILL.md",
+    "docs/RELEASE-AUTHORITY.md"
+  ],
+  "global_contract_path": "config/global-baseline-prompt.md",
+  "cross_repo_domain_responsibility": true,
+  "chief_owner": "A",
+  "owners": {
+    "A": {
+      "role": "Principal Integration Architect (Chief Release Owner)",
+      "is_chief_owner": true,
+      "path_prefixes": [
+        ".ai/",
+        "config/",
+        "docs/",
+        "references/"
+      ],
+      "root_files": [
+        ".gitattributes",
+        ".gitignore",
+        "LICENSE",
+        "README.md",
+        "SKILL.md",
+        "requirements-mcp.txt"
+      ]
+    },
+    "B": {
+      "role": "Core Session Operations & MCP Runtime Architect",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "src/"
+      ]
+    },
+    "C": {
+      "role": "Integration & Deployment Architect",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        "deploy/",
+        "integration/"
+      ]
+    },
+    "J": {
+      "role": "CI, Testing & Release Quality Architect",
+      "is_chief_owner": false,
+      "path_prefixes": [
+        ".github/",
+        "scripts/",
+        "tests/",
+        "tools/"
+      ]
+    },
+    "K": {
+      "role": "Anti-Over-Engineering & Simplicity Architect",
+      "is_chief_owner": false,
+      "cross_cutting": true,
+      "blocks_on_style_nits": false,
+      "path_prefixes": [],
+      "trigger_extensions": [
+        ".py",
+        ".sh",
+        ".yml",
+        ".yaml",
+        ".toml",
+        ".json",
+        ".js",
+        ".ts",
+        ".rs",
+        ".go"
+      ]
+    }
+  }
+}

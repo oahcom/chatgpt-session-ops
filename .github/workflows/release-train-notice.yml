@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   release-train-notice:
-    name: Merge via Release Train Only (cso-release-train)
+    name: Merge via Release Train Only (aimba-release-train)
     runs-on: ubuntu-latest
     steps:
       - name: Check PR diff budget and upsert sticky notice
@@ -35,7 +35,7 @@ jobs:
           repo = os.environ["REPO"]
           pr_number = os.environ["PR_NUMBER"]
           limit = int(os.environ["DIFF_LIMIT"])
-          marker = "<!-- cso-release-train-notice -->"
+          marker = "<!-- aimba-release-train-notice -->"
 
           diff_proc = subprocess.run(
               ["gh", "api", "-H", "Accept: application/vnd.github.v3.diff", f"repos/{repo}/pulls/{pr_number}"],
@@ -55,11 +55,13 @@ jobs:
 
           body = "\n".join([
               marker,
-              "### 🚂 发布列车合入须知（`cso-release-train`）",
+              "### 🚂 发布列车合入须知（`aimba-release-train` / `daily_batch_ff`）",
               "",
-              "- **独占合入通道**：本仓 `main` 由 `cso-release-train`（每日 **22:30 CST** 自动运行，两域审查+合入部署）独占锁定，**严禁手动解锁 `main` 或直接执行 `gh pr merge`**。",
+              "- **独占合入通道**：本仓 `main` 由统一发布列车 `aimba-release-train`（`daily_batch_ff` 模式，每日 **22:30 CST** 自动合入并快进晋升）独占锁定，**严禁手动解锁 `main` 或直接执行 `gh pr merge`**。",
               size_line,
-              "- **登车条件**：`base=main`、全部必需 CI 检查全绿、无 `train-needs-manual-split` 等阻断标签、PR diff `<= 28,672` 字节（28 KB），且修改的生产单文件严格 `< 1,000` 行。",
+              "- **目标分支规则**：常规 PR 必须以 `base=release/YYYY-MM-DD` 提交；仅经批准的例外才可携带 `allow-main-base` 标签直接指向 `main`（或使用 `hotfix/*` 分支）。",
+              "- **文件重叠处置标签**：若 `pr-file-overlap-guard` 检出同日/跨 PR 文件重叠，请显式标注 `overlap:merge`（合并改动）、`overlap:replace`（以新 PR 替换旧改动）或 `overlap:revert-old`（回退旧改动后重提）。",
+              "- **登车条件**：满足目标分支规则、全部必需 CI 检查全绿、无 `train-needs-manual-split` 等阻断标签、PR diff `<= 28,672` 字节（28 KB），且修改的生产单文件严格 `< 1,000` 行。",
           ])
 
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
