@@ -454,16 +454,25 @@ class HarvestMemoryMixin:
         if not math.isfinite(max_seconds):
             max_seconds = 1800.0
         max_seconds = max(1.0, max_seconds)
-        hard_max_seconds = max_seconds + min(max_seconds, 600.0)
-        soft_deadline_exceeded = elapsed_seconds >= max_seconds
+        cooldown_until = self._get_harvest_cooldown_until(account)
+        effective_soft_max, hard_max_seconds, _cooldown_comp = (
+            self._get_harvest_effective_deadlines(
+                row, max_seconds, account_in_cooldown=(cooldown_until > time.time())
+            )
+        )
+        soft_deadline_exceeded = elapsed_seconds >= effective_soft_max
         if attempts > max_attempts or elapsed_seconds >= hard_max_seconds:
             self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
             return
-        cooldown_until = self._get_harvest_cooldown_until(account)
         if cooldown_until > time.time():
             if soft_deadline_exceeded and (prior_attempts > 0 or is_session_create):
                 self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
                 return
+            self._record_harvest_job_cooldown_wait(
+                job_id,
+                cooldown_until=cooldown_until,
+                duration_seconds=max(0.0, cooldown_until - time.time()),
+            )
             next_ts = self._format_harvest_after(
                 cooldown_until + self._jitter_fn(0.5, 3.0)
             )
@@ -548,6 +557,7 @@ class HarvestMemoryMixin:
                     account,
                     "ChatGPT harvest GET upstream HTTP 401; credentials rejected",
                 )
+                self._clear_harvest_job_cooldown_wait(job_id)
                 logger.warning(
                     "chatgpt_harvest_auth_failed job_id=%s account=%s conv_id=%s",
                     job_id,
@@ -578,6 +588,11 @@ class HarvestMemoryMixin:
                 if soft_deadline_exceeded and prior_attempts > 0:
                     self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds)
                     return
+                self._record_harvest_job_cooldown_wait(
+                    job_id,
+                    cooldown_until=deferred_cooldown_until,
+                    duration_seconds=max(0.0, deferred_cooldown_until - time.time()),
+                )
                 next_ts = self._format_harvest_after(
                     deferred_cooldown_until + self._jitter_fn(0.5, 3.0)
                 )
@@ -621,6 +636,11 @@ class HarvestMemoryMixin:
                     )
                     self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
                     return
+                self._record_harvest_job_cooldown_wait(
+                    job_id,
+                    cooldown_until=cooldown_until,
+                    duration_seconds=cooldown_seconds,
+                )
                 next_ts = self._format_harvest_after(
                     cooldown_until + self._jitter_fn(0.5, 3.0)
                 )
@@ -728,6 +748,7 @@ class HarvestMemoryMixin:
                                 captured_at=term_at,
                             )
                     if cur.rowcount == 1:
+                        self._clear_harvest_job_cooldown_wait(job_id)
                         self._record_harvest_incomplete_200(
                             account, rate_limit_gen
                         )
@@ -750,11 +771,14 @@ class HarvestMemoryMixin:
             if soft_deadline_exceeded:
                 self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
                 return
+            strikes = self._get_harvest_rate_limit_strikes(account)
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,
-                strikes=self._get_harvest_rate_limit_strikes(account),
+                strikes=strikes,
             )
+            if strikes > 0:
+                backoff_s = max(backoff_s, self._get_effective_harvest_min_interval_seconds(account))
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -767,12 +791,15 @@ class HarvestMemoryMixin:
                 logger.warning("chatgpt_harvest_retry job_id=%s account=%s conv_id=%s attempts=%d exc=%s", job_id, account, conversation_id, attempts, type(exc).__name__)
                 self._terminate_harvest_timeout(row, attempts=attempts, elapsed_seconds=elapsed_seconds, record_attempt=True)
                 return
+            strikes = self._get_harvest_rate_limit_strikes(account)
             backoff_s = self._compute_harvest_backoff_seconds(
                 attempts,
                 elapsed_seconds,
                 is_error=True,
-                strikes=self._get_harvest_rate_limit_strikes(account),
+                strikes=strikes,
             )
+            if strikes > 0:
+                backoff_s = max(backoff_s, self._get_effective_harvest_min_interval_seconds(account))
             next_ts = datetime.fromtimestamp(time.time() + backoff_s, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             with self._db_lock, self._connect() as conn:
                 conn.execute(
@@ -792,6 +819,7 @@ class HarvestMemoryMixin:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
         account = row["resolved_account"]
+        self._clear_harvest_job_cooldown_wait(job_id)
         is_session_create = row["operation"] == "session.create"
         if is_session_create:
             self._record_job_failure_with_busy_retry(
