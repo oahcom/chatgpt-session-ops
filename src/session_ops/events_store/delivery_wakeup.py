@@ -677,12 +677,21 @@ class _EventsDeliveryWakeupMixin:
             batch: list[dict[str, Any]] = []
             with self._db() as db:
                 db.execute("BEGIN IMMEDIATE")
+                # Expired webhook leases may be retried. Session deliveries are
+                # recovered only while their durable intent is still "prepared".
+                # A possibly submitted session send is deliberately never replayed.
                 db.execute(
                     """UPDATE event_deliveries
                        SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
                            last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
                            next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                       WHERE status='sending' AND lease_until<=?""",
+                       WHERE status='sending' AND lease_until<=?
+                         AND NOT EXISTS (
+                             SELECT 1 FROM session_wakeup_inflight i
+                             WHERE i.event_id=event_deliveries.event_id
+                               AND i.subscription_id=event_deliveries.subscription_id
+                               AND i.state IN ('sending','accepted','uncertain')
+                         )""",
                     (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
                 )
                 db.execute(
@@ -700,23 +709,6 @@ class _EventsDeliveryWakeupMixin:
                              AND (s.active=0 OR s.generation!=event_deliveries.generation
                                   OR (s.expires_at IS NOT NULL AND s.expires_at<=?)))""",
                     (now,),
-                )
-                # Expired webhook leases may be retried. Session deliveries are
-                # recovered only while their durable intent is still "prepared".
-                # A possibly submitted session send is deliberately never replayed.
-                db.execute(
-                    """UPDATE event_deliveries
-                       SET status=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
-                           last_status=CASE WHEN attempts>=? THEN 599 ELSE last_status END,
-                           next_attempt_at=0, lease_until=NULL, lease_token=NULL
-                       WHERE status='sending' AND lease_until<=?
-                         AND NOT EXISTS (
-                             SELECT 1 FROM session_wakeup_inflight i
-                             WHERE i.event_id=event_deliveries.event_id
-                               AND i.subscription_id=event_deliveries.subscription_id
-                               AND i.state IN ('sending','accepted','uncertain')
-                         )""",
-                    (MAX_DELIVERY_ATTEMPTS, MAX_DELIVERY_ATTEMPTS, now),
                 )
                 rows = db.execute(
                     """WITH candidates AS (
