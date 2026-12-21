@@ -2,6 +2,7 @@ import hashlib, json, os, signal, sqlite3, subprocess, sys, threading, time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -16,7 +17,9 @@ OWNER = {"tenant_id": "t1", "principal_id": "p1"}
 def bridge():
     s = {"health": {"ok": True, "extensionConnected": True, "memAvailableMB": 2048},
          "posts": [], "received": threading.Event(), "release": threading.Event(),
-         "block": False, "send_error": None}
+         "block": False, "send_error": None,
+         "submit_running": False, "probes": [], "probe_seen": threading.Event(),
+         "probe_responses": [], "probe_default": None}
 
     class Handler(BaseHTTPRequestHandler):
         def respond(self, data, status=200):
@@ -28,6 +31,21 @@ def bridge():
             self.wfile.write(raw)
 
         def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/probe":
+                qs = parse_qs(parsed.query)
+                s["probes"].append({k: v[0] if len(v) == 1 else v for k, v in qs.items()})
+                s["probe_seen"].set()
+                if s["probe_responses"]:
+                    nxt = s["probe_responses"].pop(0)
+                else:
+                    nxt = s["probe_default"]
+                if nxt == "drop":
+                    self.connection.close()
+                    return
+                status, payload = nxt if nxt is not None else (200, {"ok": True, "status": "running"})
+                self.respond(payload, status)
+                return
             self.respond(s["health"])
 
         def do_POST(self):
@@ -42,6 +60,10 @@ def bridge():
                 self.respond(payload, status)
                 return
             conv = b.get("conv", "g-conv-1")
+            if s["submit_running"]:
+                self.respond({"ok": True, "status": "running", "conv": conv,
+                              "url": f"https://gemini.google.com/app/{conv}"})
+                return
             self.respond({"ok": True, "reply": "alpha-reply" if b["newChat"] else "beta-reply",
                           "conv": conv, "url": f"https://gemini.google.com/app/{conv}"})
 
@@ -233,6 +255,104 @@ while True:
             receipts = db_rows(recovered, "SELECT state FROM channel_dispatch_receipts WHERE job_id=?", (jid,))
             assert [r["state"] for r in receipts] == ["OUTCOME_UNKNOWN"]
             assert len(s["posts"]) == 1
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if recovered is not None:
+                recovered.stop()
+
+
+def test_two_phase_submit_and_probe_recovers_across_transient_bridge_failures(tmp_path, monkeypatch):
+    with bridge() as s:
+        s["submit_running"] = True
+        s["probe_responses"] = [
+            (503, {"ok": False, "error": "bridge restarting"}),
+            (200, {"ok": False, "errorCode": "EXTENSION_DISCONNECTED", "error": "extension offline"}),
+            (200, {"ok": True, "status": "running", "conv": "g-conv-1"}),
+            (200, {"ok": True, "status": "complete", "reply": "durable-reply", "conv": "g-conv-1"}),
+        ]
+        configure(monkeypatch, s["url"])
+        monkeypatch.setenv("SO_MCP_GEMINI_PROBE_INTERVAL_SEC", "0.05")
+        c = make_client(tmp_path)
+        try:
+            jid = enqueue(c, "session.create", {"prompt": "long-task"})
+            job = wait_job(c, jid, timeout=15)
+            assert job["status"] == "succeeded", job
+            assert len(s["posts"]) == 1
+            assert s["posts"][0].get("wait") is False
+            assert len(s["probes"]) == 4
+            assert all(p.get("conv") == "g-conv-1" for p in s["probes"])
+            r = result_of(job)
+            assert r["conversation_id"] == "gemini:g-conv-1"
+            messages = c.read_session(**OWNER, conversation_id="gemini:g-conv-1")["messages"]
+            assert [(m["role"], m["content"]) for m in messages] == [
+                ("user", "long-task"),
+                ("assistant", "durable-reply"),
+            ]
+            receipts = db_rows(c, "SELECT state, bridge_chat_id FROM channel_dispatch_receipts WHERE job_id=?", (jid,))
+            assert [(row["state"], row["bridge_chat_id"]) for row in receipts] == [("FINALIZED", "g-conv-1")]
+        finally:
+            c.stop()
+
+
+def test_real_subprocess_sigterm_after_submitted_resumes_probe_zero_replay(tmp_path, monkeypatch):
+    with bridge() as s:
+        s["submit_running"] = True
+        s["probe_default"] = (200, {"ok": True, "status": "running", "conv": "g-conv-1"})
+        configure(monkeypatch, s["url"])
+        monkeypatch.setenv("SO_MCP_GEMINI_PROBE_INTERVAL_SEC", "0.05")
+        db = tmp_path / "crash_submitted.db"
+        child = """
+import os, signal, sys, time
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+p, root = Path(sys.argv[1]), Path(sys.argv[2])
+a = p.parent / "accounts"
+a.mkdir(parents=True, exist_ok=True)
+c = ChatGPTDirectClient(p, repository_root=root, accounts_dir=a,
+    runtime_dir=p.parent / "runtime", max_workers=2,
+    allow_multi_worker=True, enable_async_harvest=False)
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+j = c.enqueue(tenant_id="t1", principal_id="p1",
+    operation="session.create", arguments={"provider":"gemini","prompt":"crash-after-submit"},
+    idempotency_key="crash-submitted-test")
+print("ENQUEUED " + j["job_id"], flush=True)
+while True:
+    time.sleep(1)
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.Popen([sys.executable, "-c", child, str(db), str(ROOT)],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        recovered = None
+        try:
+            line = proc.stdout.readline().strip()
+            assert line.startswith("ENQUEUED "), proc.stderr.read()
+            jid = line.split(" ", 1)[1]
+            assert s["probe_seen"].wait(10), "GET /probe never arrived after SUBMITTED"
+            rows = sqlite3.connect(db).execute(
+                "SELECT state, bridge_chat_id FROM channel_dispatch_receipts WHERE job_id=?", (jid,)).fetchall()
+            assert rows == [("SUBMITTED", "g-conv-1")], rows
+
+            proc.terminate()
+            proc.wait(timeout=5)
+
+            s["probe_responses"] = [
+                (503, {"ok": False, "error": "bridge oom restart"}),
+                (200, {"ok": True, "status": "complete", "reply": "recovered-after-sigterm", "conv": "g-conv-1"}),
+            ]
+            recovered = make_client(tmp_path, db)
+            job = wait_job(recovered, jid, timeout=15)
+            assert job["status"] == "succeeded", job
+            assert len(s["posts"]) == 1, f"expected zero replay, got {len(s['posts'])} POSTs"
+            messages = recovered.read_session(**OWNER, conversation_id="gemini:g-conv-1")["messages"]
+            assert [(m["role"], m["content"]) for m in messages] == [
+                ("user", "crash-after-submit"),
+                ("assistant", "recovered-after-sigterm"),
+            ]
+            receipts = db_rows(recovered, "SELECT state FROM channel_dispatch_receipts WHERE job_id=?", (jid,))
+            assert [r["state"] for r in receipts] == ["FINALIZED"]
         finally:
             if proc.poll() is None:
                 proc.terminate()
