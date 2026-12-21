@@ -188,14 +188,20 @@ class GeminiChannelRouter:
             )
         except urllib.error.HTTPError as exc:
             code = exc.code
+            detail = f"HTTP {code}"
             try:
+                err_body = exc.read(4096)
+                parsed_err = json.loads(err_body)
+                if isinstance(parsed_err, dict) and isinstance(parsed_err.get("error"), str) and parsed_err["error"].strip():
+                    detail = f"HTTP {code}: {parsed_err['error'].strip()}"
+            except Exception:
                 pass
             finally:
                 exc.close()
             permanent = code in (400, 401, 403, 404, 405, 422)
             raise GeminiBridgeError(
                 f"PROBE_HTTP_{code}",
-                self._redact(f"HTTP {code}"),
+                self._redact(detail),
                 pre_submit=False,
                 http_status=code,
                 node_url=node_url,

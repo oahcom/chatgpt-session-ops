@@ -460,7 +460,11 @@ class GeminiDispatchMixin:
             parsed = json.loads(raw)
             if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str):
                 last_reply = parsed["reply"]
-        except (OSError, ValueError, TypeError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            logger.warning(
+                "gemini_prior_turn_archive_unreadable conv_id=%s err=%s",
+                conversation_id, exc,
+            )
             last_reply = ""
         return len(rows), last_reply
 

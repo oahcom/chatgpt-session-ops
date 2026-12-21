@@ -31,21 +31,6 @@ def bridge():
             self.wfile.write(raw)
 
         def do_GET(self):
-            parsed = urlparse(self.path)
-            if parsed.path == "/probe":
-                qs = parse_qs(parsed.query)
-                s["probes"].append({k: v[0] if len(v) == 1 else v for k, v in qs.items()})
-                s["probe_seen"].set()
-                if s["probe_responses"]:
-                    nxt = s["probe_responses"].pop(0)
-                else:
-                    nxt = s["probe_default"]
-                if nxt == "drop":
-                    self.connection.close()
-                    return
-                status, payload = nxt if nxt is not None else (200, {"ok": True, "status": "running"})
-                self.respond(payload, status)
-                return
             self.respond(s["health"])
 
         def do_POST(self):
@@ -344,7 +329,7 @@ while True:
             line = proc.stdout.readline().strip()
             assert line.startswith("ENQUEUED "), proc.stderr.read()
             jid = line.split(" ", 1)[1]
-            assert s["probe_seen"].wait(10), "GET /probe never arrived after SUBMITTED"
+            assert s["probe_seen"].wait(10), "POST /probe never arrived after SUBMITTED"
             rows = sqlite3.connect(db).execute(
                 "SELECT state, bridge_chat_id FROM channel_dispatch_receipts WHERE job_id=?", (jid,)).fetchall()
             assert rows == [("SUBMITTED", "g-conv-1")], rows
