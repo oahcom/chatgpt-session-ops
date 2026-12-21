@@ -165,26 +165,60 @@ class GeminiChannelRouter:
             raise ValueError("invalid bridge state response")
         return data
 
-    def probe(self, node_url: str, conv: str, *, prev_model_count: int = 0) -> dict[str, Any]:
+    def probe(
+        self,
+        node_url: str,
+        conv: str,
+        *,
+        prev_model_count: int = 0,
+        prev_model_text: str = "",
+    ) -> dict[str, Any]:
         validate_loopback_bridge_url(node_url, forbidden_port=self.config.forbidden_port)
-        query = {"conv": conv}
-        if prev_model_count > 0:
-            query["prevModelCount"] = str(prev_model_count)
-        url = node_url.rstrip("/") + "/probe?" + urllib.parse.urlencode(query)
+        payload: dict[str, Any] = {"conv": conv, "prevModelCount": max(0, int(prev_model_count))}
+        if prev_model_text:
+            payload["prevModelText"] = prev_model_text[:65536]
+        url = node_url.rstrip("/") + "/probe"
         try:
             raw, _ = self._request(
-                url, "GET",
-                timeout=min(self.config.total_timeout_sec, 60.0),
+                url,
+                "POST",
+                body=json.dumps(payload).encode("utf-8"),
+                timeout=min(self.config.total_timeout_sec, 75.0),
                 limit=self.config.max_reply_bytes,
             )
         except urllib.error.HTTPError as exc:
+            code = exc.code
             try:
-                raise
+                pass
             finally:
                 exc.close()
-        data = json.loads(raw)
+            permanent = code in (400, 401, 403, 404, 405, 422)
+            raise GeminiBridgeError(
+                f"PROBE_HTTP_{code}",
+                self._redact(f"HTTP {code}"),
+                pre_submit=False,
+                http_status=code,
+                node_url=node_url,
+                retryable=not permanent,
+            ) from None
+        try:
+            data = json.loads(raw)
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise GeminiBridgeError(
+                "PROBE_INVALID_RESPONSE",
+                self._redact(str(exc)),
+                pre_submit=False,
+                node_url=node_url,
+                retryable=True,
+            ) from None
         if not isinstance(data, dict):
-            raise ValueError("invalid bridge probe response")
+            raise GeminiBridgeError(
+                "PROBE_INVALID_RESPONSE",
+                "invalid bridge probe response",
+                pre_submit=False,
+                node_url=node_url,
+                retryable=True,
+            )
         return data
 
     def close(self) -> None:

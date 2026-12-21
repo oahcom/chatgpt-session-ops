@@ -49,7 +49,21 @@ def bridge():
             self.respond(s["health"])
 
         def do_POST(self):
+            parsed = urlparse(self.path)
             b = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if parsed.path == "/probe":
+                s["probes"].append(b)
+                s["probe_seen"].set()
+                if s["probe_responses"]:
+                    nxt = s["probe_responses"].pop(0)
+                else:
+                    nxt = s["probe_default"]
+                if nxt == "drop":
+                    self.connection.close()
+                    return
+                status, payload = nxt if nxt is not None else (200, {"ok": True, "status": "running"})
+                self.respond(payload, status)
+                return
             s["posts"].append(b)
             s["received"].set()
             if s["block"]:
@@ -359,3 +373,95 @@ while True:
                 proc.wait(timeout=5)
             if recovered is not None:
                 recovered.stop()
+
+
+def test_real_subprocess_sigterm_multiturn_send_preserves_prev_model_baseline(tmp_path, monkeypatch):
+    with bridge() as s:
+        configure(monkeypatch, s["url"])
+        monkeypatch.setenv("SO_MCP_GEMINI_PROBE_INTERVAL_SEC", "0.05")
+        db = tmp_path / "multiturn_crash.db"
+        c1 = make_client(tmp_path, db)
+        try:
+            j1 = enqueue(c1, "session.create", {"provider": "gemini", "prompt": "turn-1"})
+            assert wait_job(c1, j1, timeout=15)["status"] == "succeeded"
+        finally:
+            c1.stop()
+
+        s["submit_running"] = True
+        s["probe_default"] = (200, {"ok": True, "status": "running", "conv": "g-conv-1"})
+        child = """
+import os, signal, sys, time
+from pathlib import Path
+from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
+p, root = Path(sys.argv[1]), Path(sys.argv[2])
+a = p.parent / "accounts"
+a.mkdir(parents=True, exist_ok=True)
+c = ChatGPTDirectClient(p, repository_root=root, accounts_dir=a,
+    runtime_dir=p.parent / "runtime", max_workers=2,
+    allow_multi_worker=True, enable_async_harvest=False)
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+j = c.enqueue(tenant_id="t1", principal_id="p1",
+    operation="session.send", arguments={"conversation_id":"gemini:g-conv-1","prompt":"turn-2"},
+    idempotency_key="multiturn-crash-test")
+print("ENQUEUED " + j["job_id"], flush=True)
+while True:
+    time.sleep(1)
+"""
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(ROOT) + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.Popen([sys.executable, "-c", child, str(db), str(ROOT)],
+            cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        recovered = None
+        try:
+            line = proc.stdout.readline().strip()
+            assert line.startswith("ENQUEUED "), proc.stderr.read()
+            jid = line.split(" ", 1)[1]
+            assert s["probe_seen"].wait(10), "POST /probe never arrived after SUBMITTED"
+            proc.terminate()
+            proc.wait(timeout=5)
+
+            s["probes"].clear()
+            s["probe_responses"] = [
+                (200, {"ok": True, "status": "complete", "reply": "turn-2-reply", "conv": "g-conv-1"}),
+            ]
+            recovered = make_client(tmp_path, db)
+            job = wait_job(recovered, jid, timeout=15)
+            assert job["status"] == "succeeded", job
+            assert len(s["posts"]) == 2
+            assert len(s["probes"]) == 1
+            assert s["probes"][0]["prevModelCount"] == 1
+            assert s["probes"][0]["prevModelText"] == "alpha-reply"
+            messages = recovered.read_session(**OWNER, conversation_id="gemini:g-conv-1")["messages"]
+            assert [(m["role"], m["content"]) for m in messages] == [
+                ("user", "turn-1"), ("assistant", "alpha-reply"),
+                ("user", "turn-2"), ("assistant", "turn-2-reply"),
+            ]
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=5)
+            if recovered is not None:
+                recovered.stop()
+
+
+def test_probe_permanent_400_fails_fast_without_hanging(tmp_path, monkeypatch):
+    with bridge() as s:
+        s["submit_running"] = True
+        s["probe_responses"] = [
+            (400, {"ok": False, "error": "Missing required param: conv"}),
+        ]
+        configure(monkeypatch, s["url"])
+        monkeypatch.setenv("SO_MCP_GEMINI_PROBE_INTERVAL_SEC", "0.05")
+        c = make_client(tmp_path)
+        try:
+            jid = enqueue(c, "session.create", {"prompt": "bad-probe"})
+            job = wait_job(c, jid, timeout=10)
+            assert job["status"] == "failed"
+            assert job["outcome_unknown"] is True or (job.get("error") or {}).get("code") == "OUTCOME_UNKNOWN"
+            assert len(s["probes"]) == 1
+            receipts = db_rows(c, "SELECT state, error_code FROM channel_dispatch_receipts WHERE job_id=?", (jid,))
+            assert [(r["state"], r["error_code"]) for r in receipts] == [("OUTCOME_UNKNOWN", "PROBE_HTTP_400")]
+            owners = db_rows(c, "SELECT conversation_id FROM chatgpt_session_owners WHERE conversation_id='gemini:g-conv-1'")
+            assert owners == []
+        finally:
+            c.stop()

@@ -315,6 +315,10 @@ class GeminiDispatchMixin:
         prompt, conversation_id = self._gemini_resolve_prompt_and_conv(row, args)
         existing_sub = self._gemini_find_submitted_receipt(row["job_id"])
         if existing_sub is not None:
+            resumed_cid = existing_sub["conversation_id"] or (cid if strict else None)
+            prior_count, prior_text = self._gemini_prior_turn_baseline(
+                resumed_cid, row["tenant_id"], row["principal_id"]
+            )
             return self._gemini_poll_until_complete(
                 router,
                 node_url=existing_sub["node_url"],
@@ -322,9 +326,12 @@ class GeminiDispatchMixin:
                 bridge_chat_url=existing_sub["bridge_chat_url"],
                 row=row,
                 prompt=prompt,
-                conversation_id=existing_sub["conversation_id"] or (cid if strict else None),
+                conversation_id=resumed_cid,
                 receipt_id=existing_sub["receipt_id"],
                 http_status=int(existing_sub["http_status"] or 200),
+                prev_model_count=prior_count,
+                prev_model_text=prior_text,
+                created_at_iso=existing_sub["created_at"],
             )
         receipt, sequence = [None], [None]
 
@@ -369,7 +376,9 @@ class GeminiDispatchMixin:
             (resolved_cid, sub.bridge_chat_id, sub.bridge_chat_url,
              sub.http_status, _now(), receipt[0]),
         )
-        self._store_owner(resolved_cid, row["tenant_id"], row["principal_id"], "gemini")
+        prior_count, prior_text = self._gemini_prior_turn_baseline(
+            resolved_cid, row["tenant_id"], row["principal_id"]
+        )
         return self._gemini_poll_until_complete(
             router,
             node_url=sub.node_url,
@@ -380,7 +389,8 @@ class GeminiDispatchMixin:
             conversation_id=resolved_cid,
             receipt_id=receipt[0],
             http_status=sub.http_status,
-            prev_model_count=sub.prev_model_count,
+            prev_model_count=max(int(sub.prev_model_count or 0), prior_count),
+            prev_model_text=prior_text,
             started=started,
         )
 
@@ -421,7 +431,7 @@ class GeminiDispatchMixin:
     def _gemini_find_submitted_receipt(self, job_id: str):
         with self._connect() as c:
             return c.execute(
-                "SELECT receipt_id,conversation_id,node_url,bridge_chat_id,bridge_chat_url,http_status "
+                "SELECT receipt_id,conversation_id,node_url,bridge_chat_id,bridge_chat_url,http_status,created_at "
                 "FROM channel_dispatch_receipts "
                 "WHERE job_id=? AND resolved_provider='gemini' AND state='SUBMITTED' "
                 "AND bridge_chat_id IS NOT NULL AND node_url IS NOT NULL "
@@ -429,17 +439,53 @@ class GeminiDispatchMixin:
                 (job_id,),
             ).fetchone()
 
+    def _gemini_prior_turn_baseline(
+        self, conversation_id: str | None, tenant_id: str, principal_id: str
+    ) -> tuple[int, str]:
+        if not conversation_id:
+            return 0, ""
+        with self._connect() as c:
+            rows = c.execute(
+                "SELECT archive_path FROM channel_dispatch_receipts "
+                "WHERE conversation_id=? AND tenant_id=? AND principal_id=? "
+                "AND resolved_provider='gemini' AND state='FINALIZED' "
+                "ORDER BY created_at ASC, attempt_seq ASC",
+                (conversation_id, tenant_id, principal_id),
+            ).fetchall()
+        if not rows:
+            return 0, ""
+        last_reply = ""
+        try:
+            raw = Path(rows[-1]["archive_path"]).read_bytes()
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str):
+                last_reply = parsed["reply"]
+        except (OSError, ValueError, TypeError, KeyError):
+            last_reply = ""
+        return len(rows), last_reply
+
     def _gemini_poll_until_complete(
         self, router, *, node_url: str, bridge_chat_id: str,
         bridge_chat_url: str | None, row, prompt: str,
         conversation_id: str | None, receipt_id: str,
         http_status: int = 200, prev_model_count: int = 0,
-        started: float | None = None,
+        prev_model_text: str = "", started: float | None = None,
+        created_at_iso: str | None = None,
     ):
         cfg = getattr(self, "_gemini_config", None)
         total_timeout = float(getattr(cfg, "total_timeout_sec", 300.0) or 300.0)
         base_interval = float(getattr(cfg, "probe_interval_sec", 12.0) or 12.0)
-        started_at = started if started is not None else time.monotonic()
+        if started is not None:
+            started_at = started
+        elif created_at_iso:
+            try:
+                created_dt = datetime.fromisoformat(created_at_iso.replace("Z", "+00:00"))
+                elapsed = max(0.0, (datetime.now(timezone.utc) - created_dt).total_seconds())
+                started_at = time.monotonic() - elapsed
+            except ValueError:
+                started_at = time.monotonic()
+        else:
+            started_at = time.monotonic()
         deadline = started_at + total_timeout
         stop_event = getattr(router, "_stop_event", None)
         consecutive_errors = 0
@@ -465,8 +511,38 @@ class GeminiDispatchMixin:
                     retryable=True,
                 )
             try:
-                data = router.probe(node_url, bridge_chat_id, prev_model_count=prev_model_count)
+                data = router.probe(
+                    node_url,
+                    bridge_chat_id,
+                    prev_model_count=prev_model_count,
+                    prev_model_text=prev_model_text,
+                )
                 consecutive_errors = 0
+            except GeminiBridgeError as exc:
+                if not exc.retryable:
+                    self._gemini_receipt_write(
+                        "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN',"
+                        "http_status=?,error_code=?,updated_at=? "
+                        "WHERE receipt_id=? AND state='SUBMITTED'",
+                        (exc.http_status, exc.code, _now(), receipt_id),
+                    )
+                    raise SessionOpsError("OUTCOME_UNKNOWN", exc.message, retryable=False) from exc
+                consecutive_errors += 1
+                logger.warning(
+                    "gemini_probe_transient_error job_id=%s conv=%s attempt=%d err=%s",
+                    row["job_id"], bridge_chat_id, consecutive_errors, exc,
+                )
+                wait_s = min(remaining, max(base_interval, min(30.0, base_interval * consecutive_errors)))
+                if stop_event is not None:
+                    if stop_event.wait(wait_s):
+                        raise SessionOpsError(
+                            "SERVICE_UNAVAILABLE",
+                            "Gemini worker shutting down; submitted job preserved for recovery",
+                            retryable=True,
+                        )
+                else:
+                    time.sleep(wait_s)
+                continue
             except Exception as exc:
                 consecutive_errors += 1
                 logger.warning(
@@ -535,6 +611,11 @@ class GeminiDispatchMixin:
             "AND r.state='SUBMITTED' "
             "AND r.bridge_chat_id IS NOT NULL "
             "AND r.node_url IS NOT NULL"
+            ") "
+            "AND NOT EXISTS ("
+            "SELECT 1 FROM channel_dispatch_receipts r2 "
+            "WHERE r2.job_id=chatgpt_jobs.job_id "
+            "AND r2.state IN ('POST_STARTED','OUTCOME_UNKNOWN')"
             ")",
         )
         # Non-recoverable POST_STARTED (or SUBMITTED missing handle) must still fail closed.
