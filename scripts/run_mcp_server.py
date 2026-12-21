@@ -323,6 +323,15 @@ def run_worker(
     if role != "worker":
         raise RuntimeError("run_worker requires role='worker'")
 
+    if stop_event is None:
+        stop_event = threading.Event()
+
+        def request_stop(signum, frame):
+            stop_event.set()
+
+        signal.signal(signal.SIGTERM, request_stop)
+        signal.signal(signal.SIGINT, request_stop)
+
     database_value = str(config["database_path"])
     events_key_file = os.environ.get(EVENTS_KEY_FILE_ENV, "").strip()
     events_db_path = os.environ.get(EVENTS_DB_ENV, "").strip()
@@ -453,15 +462,6 @@ def run_worker(
         )
         tasks.append(dispatcher)
 
-    if stop_event is None:
-        stop_event = threading.Event()
-
-        def request_stop(signum, frame):
-            stop_event.set()
-
-        signal.signal(signal.SIGTERM, request_stop)
-        signal.signal(signal.SIGINT, request_stop)
-
     worker_shutdown_timeout = _load_worker_shutdown_wait_timeout()
     started_tasks: list[Any] = []
     try:
@@ -505,6 +505,19 @@ def _has_pinned_timed_out_resources() -> bool:
         return bool(_PINNED_TIMED_OUT_RESOURCES)
 
 
+def _reclaim_active_child_process_groups() -> int:
+    try:
+        from src.session_ops.memory_adapter_process import (
+            reclaim_active_child_process_groups,
+        )
+    except Exception:
+        return 0
+    try:
+        return int(reclaim_active_child_process_groups())
+    except Exception:
+        return 0
+
+
 def main() -> None:
     import argparse
 
@@ -542,6 +555,7 @@ def main() -> None:
                 logging.shutdown()
                 sys.stdout.flush()
                 sys.stderr.flush()
+                _reclaim_active_child_process_groups()
                 os._exit(0)
             return
 
@@ -556,6 +570,7 @@ def main() -> None:
             logging.shutdown()
             sys.stdout.flush()
             sys.stderr.flush()
+            _reclaim_active_child_process_groups()
             os._exit(1)
         raise
 
@@ -595,6 +610,7 @@ def main() -> None:
         logging.shutdown()
         sys.stdout.flush()
         sys.stderr.flush()
+        _reclaim_active_child_process_groups()
         os._exit(0)
 
 
