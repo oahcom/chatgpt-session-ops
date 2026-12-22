@@ -119,6 +119,7 @@ src/session_ops/direct_client_pkg/gemini_config.py
 src/session_ops/direct_client_pkg/gemini_bridge_runner.py
 src/session_ops/direct_client_pkg/gemini_dispatch.py
 src/session_ops/direct_client_pkg/harvest_memory.py
+src/session_ops/direct_client_pkg/harvest_memory_persist.py
 src/session_ops/direct_client_pkg/harvest_pacing_executor.py
 src/session_ops/direct_client_pkg/harvest_worker_recovery.py
 src/session_ops/direct_client_pkg/job_execution.py
@@ -126,6 +127,7 @@ src/session_ops/direct_client_pkg/job_queries_wait.py
 src/session_ops/direct_client_pkg/job_queue_recovery.py
 src/session_ops/direct_client_pkg/lifecycle_runtime.py
 src/session_ops/direct_client_pkg/operation_runner.py
+src/session_ops/direct_client_pkg/operation_runner_extract.py
 src/session_ops/direct_client_pkg/reconciliation_engine.py
 src/session_ops/direct_client_pkg/session_create_reconciliation.py
 src/session_ops/direct_client_pkg/snapshot_session_read.py
