@@ -6,52 +6,6 @@ from .common import *  # noqa: F401,F403
 
 
 class HarvestMemoryPersistMixin:
-    def _verified_harvest_capability_snapshot(
-        self, *, work_item_id: str, session_id: str
-    ):
-        """Build a write capability only from the current durable ownership state."""
-        from src.session_ops.capability import CapabilityAuthoritySnapshot
-
-        with self._connect() as conn:
-            links = conn.execute(
-                """
-                SELECT s.work_item_id, o.tenant_id, o.owner_principal_id
-                FROM session_links s
-                JOIN work_item_owners o ON o.work_item_id = s.work_item_id
-                WHERE s.session_id = ?
-                  AND s.unlinked_at IS NULL
-                """,
-                (session_id,),
-            ).fetchall()
-            session_owner = conn.execute(
-                """
-                SELECT tenant_id, principal_id
-                FROM chatgpt_session_owners
-                WHERE conversation_id = ?
-                """,
-                (session_id,),
-            ).fetchone()
-
-        if len(links) != 1 or not session_owner:
-            return None
-
-        owner = links[0]
-        if (
-            owner["work_item_id"] != work_item_id
-            or owner["tenant_id"] != session_owner["tenant_id"]
-            or owner["owner_principal_id"] != session_owner["principal_id"]
-        ):
-            return None
-
-        return CapabilityAuthoritySnapshot(
-            principal_id=owner["owner_principal_id"],
-            tenant_id=owner["tenant_id"],
-            work_item_id=work_item_id,
-            session_id=session_id,
-            scope="write",
-            session_link_active=True,
-        )
-
     def _persist_harvest_memory(self, row: Any, reply: str, *, captured_at: str | None = None) -> None:
         """Persist a successful harvest independently of the Job terminal state."""
         if not self.memory_adapter_command or not isinstance(reply, str) or not reply.strip():

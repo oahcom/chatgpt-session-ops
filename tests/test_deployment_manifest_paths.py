@@ -33,6 +33,11 @@ class DeploymentManifestPathsTests(unittest.TestCase):
         self.assertTrue(required <= managed, sorted(required - managed))
         for relative in required:
             self.assertTrue((root / relative).is_file(), relative)
+        src_modules = {
+            p.relative_to(root).as_posix()
+            for p in (root / "src/session_ops").rglob("*.py")
+        }
+        self.assertEqual(sorted(src_modules - managed), [], "unregistered src/session_ops modules in deploy/paths.txt")
 
 
 if __name__ == "__main__":

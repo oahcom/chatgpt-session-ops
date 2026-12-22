@@ -640,7 +640,7 @@ class WorkerHeartbeatReadonlyTests(unittest.TestCase):
         self.assertEqual(connect_calls, 2)
         self.assertEqual(len(closed_flags), 2)
         self.assertEqual(lock_acquired_counts, [1, 1])
-        self.assertEqual(observed_busy_timeouts, [10000, 10000])
+        self.assertEqual(observed_busy_timeouts, [30000, 30000])
         sleep_mock.assert_called_once_with(0.01)
 
     def test_job_payload_with_diagnostics_degrades_on_exhausted_heartbeat_open_error(
