@@ -272,9 +272,16 @@ class GeminiChannelRouter:
         return GeminiDispatchResult(node.url, data["reply"], data.get("conv"),
             data.get("url"), status, int((time.monotonic() - started) * 1000))
 
-    def _send_on_node(self, node: GeminiNodeConfig, prompt: str, new_chat: bool,
-                      conv: str | None,
-                      callback: Callable[[str], None] | None) -> GeminiDispatchResult | str:
+    def _post_send_on_node(
+        self,
+        node: GeminiNodeConfig,
+        prompt: str,
+        new_chat: bool,
+        conv: str | None,
+        callback: Callable[[str], None] | None,
+        *,
+        wait: bool,
+    ) -> GeminiDispatchResult | GeminiSubmitResult | str:
         if self._stop_event.is_set():
             raise GeminiBridgeError("ROUTER_CLOSED", "Gemini router is closed",
                                     pre_submit=True)
@@ -284,14 +291,21 @@ class GeminiChannelRouter:
             except Exception as exc:
                 raise GeminiBridgeError("PRE_SUBMIT_CALLBACK_FAILED",
                     self._redact(str(exc)), pre_submit=True, node_url=node.url) from None
-        payload = {"prompt": prompt, "newChat": bool(new_chat), "mode": "task"}
+        payload: dict[str, Any] = {"prompt": prompt, "newChat": bool(new_chat), "mode": "task"}
+        if not wait:
+            payload["wait"] = False
         if conv is not None:
             payload["conv"] = conv
+        req_timeout = (
+            self.config.total_timeout_sec
+            if wait
+            else min(self.config.total_timeout_sec, 145.0)
+        )
         started = time.monotonic()
         try:
             raw, status = self._request(node.url.rstrip("/") + "/send", "POST",
                 body=json.dumps(payload).encode("utf-8"),
-                timeout=self.config.total_timeout_sec, limit=self.config.max_reply_bytes)
+                timeout=req_timeout, limit=self.config.max_reply_bytes)
         except urllib.error.HTTPError as exc:
             return self._classify_http_error(exc, node)
         except ValueError as exc:
@@ -306,10 +320,19 @@ class GeminiChannelRouter:
             self._record_failure(node.url)
             raise GeminiBridgeError("OUTCOME_UNKNOWN", self._redact(str(exc)),
                 pre_submit=False, node_url=node.url) from None
-        return self._parse_send_response(raw, status, node, started)
+        if wait:
+            return self._parse_send_response(raw, status, node, started)
+        return self._parse_submit_response(raw, status, node, started)
 
-    def send(self, prompt: str, *, new_chat: bool = True, conv: str | None = None,
-             on_before_send: Callable[[str], None] | None = None) -> GeminiDispatchResult:
+    def _dispatch_across_nodes(
+        self,
+        prompt: str,
+        *,
+        new_chat: bool,
+        conv: str | None,
+        on_before_send: Callable[[str], None] | None,
+        wait: bool,
+    ):
         if self._stop_event.is_set():
             raise GeminiBridgeError("ROUTER_CLOSED", "Gemini router is closed",
                                     pre_submit=True)
@@ -326,7 +349,9 @@ class GeminiChannelRouter:
                 last_err_msg = "node concurrency limit reached"
                 continue
             try:
-                result = self._send_on_node(node, prompt, new_chat, conv, on_before_send)
+                result = self._post_send_on_node(
+                    node, prompt, new_chat, conv, on_before_send, wait=wait
+                )
                 if isinstance(result, str):
                     last_err_msg = result
                     continue
@@ -336,6 +361,12 @@ class GeminiChannelRouter:
         raise GeminiBridgeError("NO_HEALTHY_NODES",
             last_err_msg or "no healthy Gemini bridge nodes available",
             pre_submit=True, retryable=True)
+
+    def send(self, prompt: str, *, new_chat: bool = True, conv: str | None = None,
+             on_before_send: Callable[[str], None] | None = None) -> GeminiDispatchResult:
+        return self._dispatch_across_nodes(
+            prompt, new_chat=new_chat, conv=conv, on_before_send=on_before_send, wait=True
+        )
 
     def _parse_submit_response(self, raw: bytes, status: int,
                                node: GeminiNodeConfig, started: float) -> GeminiSubmitResult:
@@ -372,72 +403,8 @@ class GeminiChannelRouter:
         raise GeminiBridgeError("OUTCOME_UNKNOWN", "invalid bridge submit response",
             pre_submit=False, http_status=status, node_url=node.url)
 
-    def _submit_on_node(self, node: GeminiNodeConfig, prompt: str, new_chat: bool,
-                        conv: str | None,
-                        callback: Callable[[str], None] | None) -> GeminiSubmitResult | str:
-        if self._stop_event.is_set():
-            raise GeminiBridgeError("ROUTER_CLOSED", "Gemini router is closed",
-                                    pre_submit=True)
-        if callback is not None:
-            try:
-                callback(node.url)
-            except Exception as exc:
-                raise GeminiBridgeError("PRE_SUBMIT_CALLBACK_FAILED",
-                    self._redact(str(exc)), pre_submit=True, node_url=node.url) from None
-        payload: dict[str, Any] = {
-            "prompt": prompt, "newChat": bool(new_chat), "mode": "task", "wait": False,
-        }
-        if conv is not None:
-            payload["conv"] = conv
-        started = time.monotonic()
-        try:
-            raw, status = self._request(
-                node.url.rstrip("/") + "/send", "POST",
-                body=json.dumps(payload).encode("utf-8"),
-                timeout=min(self.config.total_timeout_sec, 120.0),
-                limit=self.config.max_reply_bytes,
-            )
-        except urllib.error.HTTPError as exc:
-            return self._classify_http_error(exc, node)
-        except ValueError as exc:
-            self._record_failure(node.url)
-            if str(exc) == "response exceeded configured byte limit":
-                raise GeminiBridgeError("REPLY_TOO_LARGE",
-                    "bridge reply exceeded max_reply_bytes", pre_submit=False,
-                    node_url=node.url) from None
-            raise GeminiBridgeError("OUTCOME_UNKNOWN", self._redact(str(exc)),
-                pre_submit=False, node_url=node.url) from None
-        except Exception as exc:
-            self._record_failure(node.url)
-            raise GeminiBridgeError("OUTCOME_UNKNOWN", self._redact(str(exc)),
-                pre_submit=False, node_url=node.url) from None
-        return self._parse_submit_response(raw, status, node, started)
-
     def submit(self, prompt: str, *, new_chat: bool = True, conv: str | None = None,
                on_before_send: Callable[[str], None] | None = None) -> GeminiSubmitResult:
-        if self._stop_event.is_set():
-            raise GeminiBridgeError("ROUTER_CLOSED", "Gemini router is closed",
-                                    pre_submit=True)
-        if not isinstance(prompt, str) or not prompt.strip():
-            raise GeminiBridgeError("INVALID_PROMPT", "prompt must be a non-empty string",
-                                    pre_submit=True)
-        last_err_msg = None
-        for node in self._nodes:
-            with self._lock:
-                cooling = time.monotonic() < self._cooldown_until.get(node.url, 0)
-            if cooling or not self.is_node_healthy(node):
-                continue
-            if not self._acquire_slot(node):
-                last_err_msg = "node concurrency limit reached"
-                continue
-            try:
-                result = self._submit_on_node(node, prompt, new_chat, conv, on_before_send)
-                if isinstance(result, str):
-                    last_err_msg = result
-                    continue
-                return result
-            finally:
-                self._release_slot(node)
-        raise GeminiBridgeError("NO_HEALTHY_NODES",
-            last_err_msg or "no healthy Gemini bridge nodes available",
-            pre_submit=True, retryable=True)
+        return self._dispatch_across_nodes(
+            prompt, new_chat=new_chat, conv=conv, on_before_send=on_before_send, wait=False
+        )

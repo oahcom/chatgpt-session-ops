@@ -624,27 +624,12 @@ class JobExecutionMixin:
                 ).fetchone()
                 state = receipt["state"] if receipt else None
                 if state == "PREPARED":
-                    gemini_ambiguous = conn.execute(
-                        "SELECT 1 FROM channel_dispatch_receipts WHERE job_id=? AND resolved_provider='gemini' "
-                        "AND state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN') LIMIT 1",
-                        (job_id,),
-                    ).fetchone()
-                    if gemini_ambiguous is not None:
-                        conn.execute(
-                            "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' "
-                            "WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
-                            (job_id, expected_attempt),
-                        )
-                        final_code = "OUTCOME_UNKNOWN"
-                        outcome_unknown = True
-                        final_retryable = False
-                    else:
-                        conn.execute(
-                            "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
-                            (job_id, expected_attempt),
-                        )
-                        final_code = "NOT_SUBMITTED" if final_code == "OUTCOME_UNKNOWN" else final_code
-                        outcome_unknown = False
+                    conn.execute(
+                        "UPDATE chatgpt_session_create_receipts SET state='NOT_SUBMITTED' WHERE job_id=? AND attempt_id=? AND state='PREPARED'",
+                        (job_id, expected_attempt),
+                    )
+                    final_code = "NOT_SUBMITTED" if final_code == "OUTCOME_UNKNOWN" else final_code
+                    outcome_unknown = False
                     # PREPARED proves that the durable before_post boundary was
                     # never crossed. Preserve the caller's authoritative
                     # pre-submit retry classification (e.g. requirements 5xx/429).
