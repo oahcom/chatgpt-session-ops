@@ -392,12 +392,19 @@ class GeminiChannelRouter:
                 http_status=status, latency_ms=latency_ms, reply=reply,
             )
         if data.get("status") == "running" and isinstance(chat_id, str) and chat_id.strip():
+            raw_prev = data.get("prevModelCount")
+            try:
+                prev_count = int(raw_prev or 0)
+            except (ValueError, TypeError):
+                self._record_failure(node.url)
+                raise GeminiBridgeError("OUTCOME_UNKNOWN", "invalid bridge prevModelCount",
+                    pre_submit=False, http_status=status, node_url=node.url)
             self._reset_failure(node.url)
             return GeminiSubmitResult(
                 node_url=node.url, status="running",
                 bridge_chat_id=chat_id.strip(), bridge_chat_url=chat_url,
                 http_status=status, latency_ms=latency_ms, reply=None,
-                prev_model_count=int(data.get("prevModelCount") or 0),
+                prev_model_count=prev_count,
             )
         self._record_failure(node.url)
         raise GeminiBridgeError("OUTCOME_UNKNOWN", "invalid bridge submit response",
