@@ -22,6 +22,7 @@ CHANNEL_DISPATCH_RECEIPTS_REQUIRED_COLUMNS = (
     "conversation_id",
     "bridge_chat_id",
     "bridge_chat_url",
+    "prev_model_count",
     "archive_path",
     "archive_sha256",
     "archive_size",
@@ -61,6 +62,7 @@ def ensure_channel_dispatch_schema(
             conversation_id TEXT,
             bridge_chat_id TEXT,
             bridge_chat_url TEXT,
+            prev_model_count INTEGER NOT NULL DEFAULT 0,
             archive_path TEXT,
             archive_sha256 TEXT,
             archive_size INTEGER,
@@ -134,6 +136,14 @@ def ensure_channel_dispatch_schema(
     )
     if not allow_alter:
         return
+    receipt_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(channel_dispatch_receipts)").fetchall()
+    }
+    if "prev_model_count" not in receipt_cols:
+        conn.execute(
+            "ALTER TABLE channel_dispatch_receipts "
+            "ADD COLUMN prev_model_count INTEGER NOT NULL DEFAULT 0"
+        )
     columns = {
         row[1] for row in conn.execute("PRAGMA table_info(chatgpt_jobs)").fetchall()
     }
