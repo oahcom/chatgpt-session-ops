@@ -168,117 +168,17 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
         require_complete: bool = True,
     ) -> tuple[tuple[float, str] | None, bool]:
         """Return the completed assistant reply descending directly from user_message_id."""
-        _rows, complete = self._cli._scan_mapping(raw)
-        if require_complete and not complete:
-            return None, False
-        try:
-            data = json.loads(raw) if isinstance(raw, str) else None
-        except Exception:
-            data = None
-        mapping = data.get("mapping") if isinstance(data, dict) else None
-        if not isinstance(mapping, dict) or not mapping:
-            return None, bool(complete)
-
-        user_node_key = None
-        for node_key, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            msg = node.get("message")
-            if not isinstance(msg, dict):
-                continue
-            if msg.get("id") == user_message_id or node_key == user_message_id:
-                author = msg.get("author")
-                if isinstance(author, dict) and author.get("role") == "user":
-                    user_node_key = node_key
-                    break
-        if user_node_key is None:
-            logger.warning(
+        from .operation_runner_extract import extract_completed_assistant_reply_for_user_message
+        return extract_completed_assistant_reply_for_user_message(
+            self._cli,
+            raw,
+            user_message_id,
+            require_complete=require_complete,
+            log_missing=lambda n, comp: logger.warning(
                 "chatgpt_harvest_user_node_missing user_message_id=%s mapping_nodes=%d complete=%s",
-                user_message_id,
-                len(mapping),
-                bool(complete),
-            )
-            return None, bool(complete)
-
-        active_chain: set[str] = set()
-        cur_node = data.get("current_node")
-        while isinstance(cur_node, str) and cur_node and cur_node not in active_chain:
-            node_obj = mapping.get(cur_node)
-            if not isinstance(node_obj, dict):
-                break
-            active_chain.add(cur_node)
-            cur_node = node_obj.get("parent")
-
-        def _descends_from_user_turn(start_key: str, start_node: dict[str, Any]) -> bool:
-            parent_id = start_node.get("parent")
-            visited = {start_key}
-            while isinstance(parent_id, str) and parent_id:
-                if parent_id == user_node_key or parent_id == user_message_id:
-                    return True
-                if parent_id in visited:
-                    return False
-                visited.add(parent_id)
-                parent_node = mapping.get(parent_id)
-                if not isinstance(parent_node, dict):
-                    return False
-                parent_msg = parent_node.get("message")
-                if isinstance(parent_msg, dict):
-                    if parent_msg.get("id") == user_message_id:
-                        return True
-                    parent_author = parent_msg.get("author")
-                    if isinstance(parent_author, dict) and parent_author.get("role") == "user":
-                        return False
-                parent_id = parent_node.get("parent")
-            return False
-
-        matched: list[tuple[float, str]] = []
-        active_matched: list[tuple[float, str]] = []
-        for node_key, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            msg = node.get("message")
-            if not isinstance(msg, dict):
-                continue
-            author = msg.get("author")
-            if not isinstance(author, dict) or author.get("role") != "assistant":
-                continue
-            if "status" in msg and msg.get("status") != "finished_successfully":
-                continue
-            if msg.get("end_turn") is False:
-                continue
-            recipient = msg.get("recipient")
-            if recipient is not None and recipient != "all":
-                continue
-            content = msg.get("content")
-            if not isinstance(content, dict):
-                continue
-            ctype = content.get("content_type")
-            if ctype in ("thoughts", "reasoning_recap"):
-                continue
-            parts = content.get("parts")
-            if parts is None:
-                if ctype in ("code", "text") and isinstance(content.get("text"), str):
-                    parts = [content["text"]]
-                else:
-                    parts = []
-            elif not isinstance(parts, list):
-                continue
-            texts, structured, malformed = self._cli._split_parts(parts)
-            if malformed or structured:
-                continue
-            text = self._cli._assistant_text(texts)
-            if not text or not _descends_from_user_turn(node_key, node):
-                continue
-            _ok, ctime = self._cli._as_ctime(msg.get("create_time"))
-            entry = (ctime, text)
-            matched.append(entry)
-            if active_chain and node_key in active_chain:
-                active_matched.append(entry)
-        candidates = active_matched if active_matched else matched
-        if not candidates:
-            return None, bool(complete)
-        candidates.sort(key=lambda item: item[0])
-        return candidates[-1], bool(complete)
+                user_message_id, n, comp,
+            ),
+        )
 
     def _harvest_one(self, row: Any) -> None:
         job_id = row["job_id"]
