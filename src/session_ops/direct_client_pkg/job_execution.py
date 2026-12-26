@@ -525,21 +525,22 @@ class JobExecutionMixin:
                     self._notify_events_dispatcher()
                 except Exception:
                     logger.warning("job_finally_notify_events_dispatcher_failed job_id=%s", job_id, exc_info=True)
-                row = None
+                row, gemini_probe_pending = None, False
                 try:
                     with self._connect() as conn:
-                        row = conn.execute(
+                        r_row = conn.execute(
                             "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
                             "r.submitted_at,r.http_status,r.user_message_id,"
                             "c.state AS create_receipt_state,c.submitted_at AS create_submitted_at,"
-                            "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id,"
-                            "EXISTS(SELECT 1 FROM channel_dispatch_receipts g "
-                            "WHERE g.job_id=j.job_id AND g.state='SUBMITTED') AS gemini_probe_pending "
+                            "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
                             "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
                             "ON r.job_id=j.job_id LEFT JOIN chatgpt_session_create_receipts c "
                             "ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id WHERE j.job_id=?",
                             (job_id,),
                         ).fetchone()
+                        if r_row and r_row["prompt_path"] and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_dispatch_receipts'").fetchone():
+                            gemini_probe_pending = bool(conn.execute("SELECT 1 FROM channel_dispatch_receipts WHERE job_id=? AND state='SUBMITTED' LIMIT 1", (job_id,)).fetchone())
+                        row = r_row
                 except Exception:
                     # Fail-closed: if receipt state cannot be read, never delete
                     # the private prompt file so GET-only recovery proof stays intact.
@@ -556,7 +557,7 @@ class JobExecutionMixin:
                             and row["create_receipt_state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
                             and row["create_submitted_at"] and row["create_http_status"] == 200
                             and row["create_user_message_id"]
-                        ) or row["gemini_probe_pending"]
+                        ) or gemini_probe_pending
                     )
                 )
                 # The exact prompt is part of the recovery proof. Keep its private
