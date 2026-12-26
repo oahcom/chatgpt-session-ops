@@ -56,6 +56,7 @@ class GeminiRuntimeConfig:
     forbidden_port: int = SO_MCP_DEFAULT_PORT
     bridge_token: str | None = None
     bridge_token_file: str | None = None
+    probe_interval_sec: float = 12.0
 
 
 def _parse_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
@@ -349,6 +350,9 @@ def load_gemini_config_from_env(
     queue_wait_timeout_sec = _parse_float(
         source, "SO_MCP_GEMINI_QUEUE_WAIT_TIMEOUT_SEC", 90.0, min_val=5.0, max_val=300.0
     )
+    probe_interval_sec = _parse_float(
+        source, "SO_MCP_GEMINI_PROBE_INTERVAL_SEC", 12.0, min_val=0.05, max_val=60.0
+    )
     fallback_wait_sec = _parse_float(
         source, "SO_MCP_GEMINI_FALLBACK_WAIT_SEC", 20.0, min_val=0.0, max_val=120.0
     )
@@ -410,4 +414,5 @@ def load_gemini_config_from_env(
         forbidden_port=forbidden_port,
         bridge_token=bridge_token,
         bridge_token_file=bridge_token_file,
+        probe_interval_sec=probe_interval_sec,
     )
