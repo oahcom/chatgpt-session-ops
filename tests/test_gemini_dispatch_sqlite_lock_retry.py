@@ -5,13 +5,17 @@ from __future__ import annotations
 import sqlite3, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
 
+from src.session_ops.direct_client_pkg.gemini_dispatch import GeminiDispatchMixin, SessionOpsError
+from src.session_ops.direct_client_pkg.gemini_schema import ensure_channel_dispatch_schema
 from src.session_ops.direct_client_pkg.lifecycle_runtime import _run_sqlite_cantopen_retry
 from src.session_ops.sqlite_security import with_immediate_tx
+from src.session_ops.work_items_store import WorkItemStore
 
 
 class _FakeConn:
-    def __init__(self, fail_begin: int = 0) -> None:
-        self.fail_begin, self.in_transaction, self.closed, self.sqls = fail_begin, False, False, []
+    def __init__(self, fail_begin: int = 0, fail_rollback: bool = False) -> None:
+        self.fail_begin, self.fail_rollback = fail_begin, fail_rollback
+        self.in_transaction, self.closed, self.sqls = False, False, []
 
     def __enter__(self) -> _FakeConn: return self
     def __exit__(self, *_a) -> bool: self.closed = True; return False
@@ -27,6 +31,8 @@ class _FakeConn:
         elif sql in ("COMMIT", "ROLLBACK"):
             if not self.in_transaction:
                 raise sqlite3.OperationalError("cannot rollback - no transaction is active")
+            if sql == "ROLLBACK" and self.fail_rollback:
+                raise sqlite3.OperationalError("database is locked")
             self.in_transaction = False
 
 
@@ -110,3 +116,140 @@ class SqliteLockRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
             _run_sqlite_cantopen_retry(_Owner(), lambda _c: None, begin_immediate=True, max_attempts=1)
         self.assertEqual((conn.sqls, conn.closed), (["BEGIN IMMEDIATE"], True))
+
+    def test_with_immediate_tx_preserves_original_error_when_rollback_fails(self) -> None:
+        conns: list[_FakeConn] = []
+
+        def _connect() -> _FakeConn:
+            c = _FakeConn(fail_rollback=True)
+            conns.append(c)
+            return c
+
+        with self.assertRaisesRegex(ValueError, "orig"):
+            with_immediate_tx(
+                _connect,
+                lambda _c: (_ for _ in ()).throw(ValueError("orig")),
+                max_attempts=3,
+                sleep_fn=lambda _d: None,
+            )
+        self.assertEqual((len(conns), conns[0].closed, conns[0].sqls), (1, True, ["BEGIN IMMEDIATE", "ROLLBACK"]))
+
+    def test_run_sqlite_cantopen_retry_closes_stdlib_conn_and_ignores_rollback_error(self) -> None:
+        opened: list[sqlite3.Connection] = []
+
+        class _StdlibOwner:
+            _db_lock = threading.Lock()
+
+            def _connect(self) -> sqlite3.Connection:
+                c = sqlite3.connect(":memory:", isolation_level=None)
+                opened.append(c)
+                return c
+
+        with self.assertRaisesRegex(ValueError, "orig"):
+            _run_sqlite_cantopen_retry(
+                _StdlibOwner(),
+                lambda _c: (_ for _ in ()).throw(ValueError("orig")),
+                begin_immediate=True,
+                max_attempts=1,
+            )
+        with self.assertRaises(sqlite3.ProgrammingError):
+            opened[0].execute("SELECT 1")
+
+        fake = _FakeConn(fail_rollback=True)
+
+        class _FakeOwner:
+            _db_lock = threading.Lock()
+
+            def _connect(self) -> _FakeConn:
+                return fake
+
+        with self.assertRaisesRegex(ValueError, "orig"):
+            _run_sqlite_cantopen_retry(
+                _FakeOwner(),
+                lambda _c: (_ for _ in ()).throw(ValueError("orig")),
+                begin_immediate=True,
+                max_attempts=1,
+            )
+        self.assertEqual((fake.closed, fake.sqls), (True, ["BEGIN IMMEDIATE", "ROLLBACK"]))
+
+    def test_gemini_dispatch_receipt_insert_and_write_retry_on_locked_begin(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "dispatch.db"
+            init = sqlite3.connect(str(db), isolation_level=None)
+            init.execute("PRAGMA journal_mode=WAL")
+            init.execute(
+                "CREATE TABLE chatgpt_jobs ("
+                "job_id TEXT PRIMARY KEY, status TEXT NOT NULL, "
+                "created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z')"
+            )
+            init.execute("INSERT INTO chatgpt_jobs (job_id, status) VALUES ('job-1', 'running')")
+            ensure_channel_dispatch_schema(init)
+            init.close()
+
+            fail_next_begin = [True]
+            opened: list[sqlite3.Connection] = []
+
+            class _LockFirstBeginConn(sqlite3.Connection):
+                def execute(self, sql: str, parameters=()):
+                    if sql == "BEGIN IMMEDIATE" and fail_next_begin[0]:
+                        fail_next_begin[0] = False
+                        raise sqlite3.OperationalError("database is locked")
+                    return super().execute(sql, parameters)
+
+            class _Client(GeminiDispatchMixin):
+                def __init__(self) -> None:
+                    self._db_lock = threading.Lock()
+
+                def _connect(self) -> sqlite3.Connection:
+                    c = sqlite3.connect(str(db), timeout=0.05, isolation_level=None, factory=_LockFirstBeginConn)
+                    c.row_factory = sqlite3.Row
+                    opened.append(c)
+                    return c
+
+            client = _Client()
+            job = {"job_id": "job-1", "tenant_id": "t1", "principal_id": "p1", "operation": "session.create"}
+            rid, seq = client._gemini_insert_receipt(job, "gemini", "gemini_first", "gemini", "PREPARED")
+            self.assertEqual((seq, len(opened)), (1, 2))
+
+            fail_next_begin[0] = True
+            updated = client._gemini_receipt_write(
+                "UPDATE channel_dispatch_receipts SET state=?, updated_at=? WHERE receipt_id=? AND state='PREPARED'",
+                ("POST_STARTED", "2026-01-01T00:00:01Z", rid),
+            )
+            self.assertEqual((updated, len(opened)), (1, 4))
+
+            with self.assertRaises(SessionOpsError):
+                client._gemini_receipt_write(
+                    "UPDATE channel_dispatch_receipts SET state=? WHERE receipt_id=? AND state='PREPARED'",
+                    ("OUTCOME_UNKNOWN", rid),
+                )
+            self.assertEqual(len(opened), 5)
+            for c in opened:
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    c.execute("SELECT 1")
+
+            chk = sqlite3.connect(str(db))
+            row = chk.execute(
+                "SELECT receipt_id, attempt_seq, state FROM channel_dispatch_receipts WHERE job_id='job-1'"
+            ).fetchone()
+            chk.close()
+            self.assertEqual(row, (rid, 1, "POST_STARTED"))
+
+    def test_work_items_store_guarded_rollback_when_transaction_already_aborted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "work_items.sqlite3"
+            store = WorkItemStore(db)
+            store.initialize()
+            item = store.create_work_item(title="guarded rollback")
+            conn = sqlite3.connect(str(db), isolation_level=None)
+            conn.execute(
+                "CREATE TRIGGER trg_abort_wi BEFORE UPDATE ON work_items "
+                "BEGIN SELECT RAISE(ROLLBACK, 'forced rollback'); END"
+            )
+            conn.close()
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "forced rollback"):
+                store.set_status(item.work_item_id, "completed")
+            stored = store.get_work_item(item.work_item_id)
+            self.assertIsNotNone(stored)
+            assert stored is not None
+            self.assertEqual(stored.status, "active")

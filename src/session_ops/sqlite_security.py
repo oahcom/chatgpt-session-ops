@@ -58,8 +58,11 @@ def with_immediate_tx(
                 conn.execute("COMMIT")
                 return result
             except BaseException:
-                if getattr(conn, "in_transaction", False):
-                    conn.execute("ROLLBACK")
+                try:
+                    if getattr(conn, "in_transaction", False):
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     return run_with_sqlite_lock_retry(
