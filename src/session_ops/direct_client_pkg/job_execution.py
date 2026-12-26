@@ -366,8 +366,11 @@ class JobExecutionMixin:
                 ack_user_message_id = result.get("user_message_id")
                 now_ts = _now()
                 now_epoch = time.time()
-                cooldown_until = self._get_harvest_cooldown_until(ack_account)
-                if cooldown_until > now_epoch:
+                harvest_override = result.get("_harvest_after")
+                cooldown_until = 0.0 if harvest_override else self._get_harvest_cooldown_until(ack_account)
+                if harvest_override:
+                    harvest_after = harvest_override
+                elif cooldown_until > now_epoch:
                     harvest_after = self._format_harvest_after(
                         cooldown_until + self._jitter_fn(0.5, 3.0)
                     )
@@ -529,7 +532,9 @@ class JobExecutionMixin:
                             "SELECT j.prompt_path,j.operation,r.state AS receipt_state,"
                             "r.submitted_at,r.http_status,r.user_message_id,"
                             "c.state AS create_receipt_state,c.submitted_at AS create_submitted_at,"
-                            "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id "
+                            "c.http_status AS create_http_status,c.user_message_id AS create_user_message_id,"
+                            "EXISTS(SELECT 1 FROM channel_dispatch_receipts g "
+                            "WHERE g.job_id=j.job_id AND g.state='SUBMITTED') AS gemini_probe_pending "
                             "FROM chatgpt_jobs j LEFT JOIN chatgpt_work_item_submit_receipts r "
                             "ON r.job_id=j.job_id LEFT JOIN chatgpt_session_create_receipts c "
                             "ON c.job_id=j.job_id AND c.attempt_id=j.active_attempt_id WHERE j.job_id=?",
@@ -551,7 +556,7 @@ class JobExecutionMixin:
                             and row["create_receipt_state"] in ("SUBMITTED", "OUTCOME_UNKNOWN")
                             and row["create_submitted_at"] and row["create_http_status"] == 200
                             and row["create_user_message_id"]
-                        )
+                        ) or row["gemini_probe_pending"]
                     )
                 )
                 # The exact prompt is part of the recovery proof. Keep its private

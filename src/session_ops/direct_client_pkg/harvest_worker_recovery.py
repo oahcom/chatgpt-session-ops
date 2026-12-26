@@ -410,7 +410,7 @@ class HarvestWorkerRecoveryMixin:
             seen_accounts = set(self._harvest_in_flight_accounts)
             for row in due:
                 account = row["resolved_account"]
-                account_key = str(account) if account else f"__no_account__:{row['job_id']}"
+                account_key = str(account) if account and account != "gemini" else f"__no_account__:{row['job_id']}"
                 if account_key in seen_accounts:
                     continue
                 seen_accounts.add(account_key)

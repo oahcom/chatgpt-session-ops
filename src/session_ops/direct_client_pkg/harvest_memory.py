@@ -181,6 +181,9 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
         )
 
     def _harvest_one(self, row: Any) -> None:
+        if row["resolved_account"] == "gemini":
+            self._gemini_probe_one(row)
+            return
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
         account = row["resolved_account"]
