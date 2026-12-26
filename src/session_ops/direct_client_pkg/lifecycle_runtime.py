@@ -139,7 +139,13 @@ def _run_sqlite_cantopen_retry(
         lock_cm = owner._db_lock if (with_db_lock and hasattr(owner, "_db_lock")) else nullcontext()
         with lock_cm, owner._connect() as conn:
             if begin_immediate:
-                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    return fn(conn)
+                except BaseException:
+                    if getattr(conn, "in_transaction", False):
+                        conn.execute("ROLLBACK")
+                    raise
             return fn(conn)
     return _retry_on_sqlite_cantopen(_attempt, max_attempts=max_attempts, retry_delays=retry_delays)
 

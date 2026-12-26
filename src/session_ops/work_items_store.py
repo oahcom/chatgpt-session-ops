@@ -310,7 +310,8 @@ class WorkItemStore:
                     """
                 )
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
         finally:
@@ -409,7 +410,8 @@ class WorkItemStore:
                         ) from exc
                     raise
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
         finally:
@@ -515,7 +517,8 @@ class WorkItemStore:
                     )
                 stored = self._select_work_item(conn, work_item_id)
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
         finally:
@@ -599,7 +602,8 @@ class WorkItemStore:
                     (link_id, session_id, work_item_id, now),
                 )
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
         finally:
@@ -639,7 +643,8 @@ class WorkItemStore:
                     (row["link_id"],),
                 ).fetchone()
             except BaseException:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
             conn.execute("COMMIT")
         finally:
