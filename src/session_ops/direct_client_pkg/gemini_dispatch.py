@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..sqlite_security import with_immediate_tx
 from .common import *  # noqa: F401,F403
 from .gemini_config import (
     GeminiConfigError, GeminiRuntimeConfig, load_gemini_config_from_env,
@@ -23,17 +24,13 @@ class GeminiDispatchMixin:
             router.close()
 
     def _gemini_receipt_write(self, sql, params):
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = conn.execute(sql, params)
-                if cur.rowcount != 1:
-                    raise SessionOpsError("CONFLICT", "receipt transition conflict")
-                conn.execute("COMMIT")
-                return cur.rowcount
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+        def _body(conn):
+            cur = conn.execute(sql, params)
+            if cur.rowcount != 1:
+                raise SessionOpsError("CONFLICT", "receipt transition conflict")
+            return cur.rowcount
+
+        return with_immediate_tx(self._connect, _body, db_lock=self._db_lock)
 
     def _gemini_next_attempt(self, conn, job_id):
         return conn.execute(
@@ -46,25 +43,22 @@ class GeminiDispatchMixin:
         node_url=None, pre_submit=None, fallback=None, attempt_seq=None,
     ):
         rid, now = "gdr_" + uuid.uuid4().hex, _now()
-        with self._db_lock, self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                seq = attempt_seq or self._gemini_next_attempt(conn, row["job_id"])
-                conn.execute(
-                    "INSERT INTO channel_dispatch_receipts "
-                    "(receipt_id,job_id,attempt_seq,tenant_id,principal_id,operation,"
-                    "requested_provider,routing_policy,resolved_provider,node_url,state,"
-                    "pre_submit,fallback_from_provider,created_at,updated_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (rid, row["job_id"], seq, row["tenant_id"], row["principal_id"],
-                     row["operation"], requested, policy, resolved, node_url, state,
-                     pre_submit, fallback, now, now),
-                )
-                conn.execute("COMMIT")
-                return rid, seq
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
+
+        def _body(conn):
+            seq = attempt_seq or self._gemini_next_attempt(conn, row["job_id"])
+            conn.execute(
+                "INSERT INTO channel_dispatch_receipts "
+                "(receipt_id,job_id,attempt_seq,tenant_id,principal_id,operation,"
+                "requested_provider,routing_policy,resolved_provider,node_url,state,"
+                "pre_submit,fallback_from_provider,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, row["job_id"], seq, row["tenant_id"], row["principal_id"],
+                 row["operation"], requested, policy, resolved, node_url, state,
+                 pre_submit, fallback, now, now),
+            )
+            return rid, seq
+
+        return with_immediate_tx(self._connect, _body, db_lock=self._db_lock)
 
     def _gemini_archive(self, rid, row, conversation_id, prompt, res):
         directory = Path(self.runtime_dir) / "gemini_archives"
