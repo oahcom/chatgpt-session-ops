@@ -173,6 +173,141 @@ class GeminiDispatchMixin:
             "archive_size": size, "receipt_id": receipt[0],
         }
 
+    def _gemini_iso_at(self, ep):
+        return datetime.fromtimestamp(ep, tz=timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    def _gemini_probe_tx(self, row, rec_sql, rec_params, job_set, job_params, att_state, cid=None):
+        now_ts = _now()
+        def _body(conn):
+            if rec_sql and conn.execute(rec_sql, (now_ts, *rec_params)).rowcount != 1 and att_state == "FINALIZED":
+                raise SessionOpsError("CONFLICT", "receipt transition conflict")
+            cj = conn.execute(
+                f"UPDATE chatgpt_jobs SET phase='completed',completed_at=?,prompt_path=NULL,{job_set} "
+                "WHERE job_id=? AND status='running'", (now_ts, *job_params, row["job_id"]))
+            if cj.rowcount == 1 and row["operation"] == "session.send":
+                conn.execute(
+                    "UPDATE chatgpt_session_send_attempts SET state=?,updated_at=? "
+                    "WHERE job_id=? AND state IN ('DISPATCH_ARMED','SUBMITTED')",
+                    (att_state, now_ts, row["job_id"]))
+            return cj.rowcount == 1
+        if not with_immediate_tx(self._connect, _body, db_lock=self._db_lock):
+            return
+        if att_state == "FINALIZED" and cid:
+            self._store_owner(cid, row["tenant_id"], row["principal_id"], "gemini")
+        p = row["prompt_path"]
+        if p:
+            cleaner = getattr(self, "_cleanup_prompt_file", None)
+            try:
+                cleaner(p) if callable(cleaner) else Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+        wake = cid or row["conversation_id"]
+        if row["operation"] == "session.send" and wake:
+            fn = getattr(self, "_dispatch_next_queued_session_send", None)
+            if callable(fn):
+                fn(wake)
+        for name in ("_notify_events_dispatcher", "_notify_job_waiters"):
+            fn = getattr(self, name, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    logger.exception("gemini_notify_error fn=%s", name)
+
+    def _gemini_mark_submitted(self, res, row, conversation_id, receipt):
+        if receipt[0] is None:
+            raise SessionOpsError("DEPENDENCY_UNAVAILABLE", "Gemini bridge submitted without a dispatch receipt")
+        if not res.bridge_chat_id:
+            raise SessionOpsError("OUTCOME_UNKNOWN", "Gemini bridge running response missing chat id", retryable=False)
+        cid = conversation_id or f"gemini:{res.bridge_chat_id}"
+        interval = float(getattr(getattr(self, "_gemini_config", None), "probe_interval_sec", 12.0))
+        self._gemini_receipt_write(
+            "UPDATE channel_dispatch_receipts SET state='SUBMITTED',conversation_id=?,bridge_chat_id=?,"
+            "bridge_chat_url=?,prev_model_count=?,http_status=?,latency_ms=?,updated_at=? "
+            "WHERE receipt_id=? AND state='POST_STARTED'",
+            (cid, res.bridge_chat_id, res.bridge_chat_url, max(0, int(res.prev_model_count)),
+             res.http_status, res.latency_ms, _now(), receipt[0]))
+        return {"_harvest_pending": True, "conversation_id": cid, "account": "gemini",
+                "_harvest_after": self._gemini_iso_at(time.time() + interval)}
+
+    def _gemini_probe_reschedule(self, job_id, delay, *, bump_attempts):
+        col = ",harvest_attempts=COALESCE(harvest_attempts,0)+1" if bump_attempts else ""
+        with_immediate_tx(self._connect, lambda c: c.execute(
+            f"UPDATE chatgpt_jobs SET harvest_after=?{col} WHERE job_id=? AND status='running'",
+            (self._gemini_iso_at(time.time() + delay), job_id)), db_lock=self._db_lock)
+
+    def _gemini_probe_fail_unknown(self, row, receipt_id, code, message, *, http_status=None):
+        err = json.dumps({"code": code, "message": str(message)[:240], "retryable": False})
+        self._gemini_probe_tx(
+            row,
+            "UPDATE channel_dispatch_receipts SET updated_at=?,state='OUTCOME_UNKNOWN',error_code=?,"
+            "http_status=COALESCE(?,http_status) WHERE receipt_id=? AND state='SUBMITTED'"
+            if receipt_id is not None else None,
+            (code, http_status, receipt_id),
+            "status='failed',outcome_unknown=1,error_json=?", (err,), "OUTCOME_UNKNOWN")
+
+    def _gemini_probe_finalize(self, row, rec, data):
+        from types import SimpleNamespace
+        rid = rec["receipt_id"]
+        cid = rec["conversation_id"] or row["conversation_id"] or f"gemini:{rec['bridge_chat_id']}"
+        prompt, _ = self._gemini_resolve_prompt_and_conv(row, self._gemini_parse_args(row))
+        res = SimpleNamespace(reply=data["reply"], node_url=rec["node_url"],
+            bridge_chat_id=rec["bridge_chat_id"], bridge_chat_url=data.get("url") or rec["bridge_chat_url"])
+        apath, digest, size = self._gemini_archive(rid, row, cid, prompt, res)
+        payload = json.dumps({"conversation_id": cid, "reply": res.reply, "provider": "gemini",
+            "account": "gemini", "node_url": res.node_url, "bridge_chat_id": res.bridge_chat_id,
+            "bridge_chat_url": res.bridge_chat_url, "archive_path": str(apath),
+            "archive_sha256": digest, "archive_size": size, "receipt_id": rid})
+        self._gemini_probe_tx(
+            row,
+            "UPDATE channel_dispatch_receipts SET updated_at=?,state='FINALIZED',conversation_id=?,"
+            "bridge_chat_url=COALESCE(?,bridge_chat_url),archive_path=?,archive_sha256=?,"
+            "archive_size=? WHERE receipt_id=? AND state='SUBMITTED'",
+            (cid, res.bridge_chat_url, str(apath), digest, size, rid),
+            "status='succeeded',conversation_id=?,resolved_account='gemini',result_json=?",
+            (cid, payload), "FINALIZED", cid)
+
+    def _gemini_probe_one(self, row):
+        import urllib.error
+        job_id, cfg = row["job_id"], getattr(self, "_gemini_config", None)
+        interval = float(getattr(cfg, "probe_interval_sec", 12.0))
+        timeout = float(getattr(cfg, "total_timeout_sec", 300.0))
+        with self._connect() as conn:
+            rec = conn.execute(
+                "SELECT receipt_id,node_url,bridge_chat_id,bridge_chat_url,conversation_id,prev_model_count "
+                "FROM channel_dispatch_receipts WHERE job_id=? AND resolved_provider='gemini' "
+                "AND state='SUBMITTED' ORDER BY attempt_seq DESC LIMIT 1", (job_id,)).fetchone()
+        router = getattr(self, "_gemini_router", None) or getattr(self, "_gemini_bridge_router", None)
+        if not rec or not (rec["node_url"] or "").strip() or not (rec["bridge_chat_id"] or "").strip() or not router:
+            return self._gemini_probe_fail_unknown(row, rec["receipt_id"] if rec else None, "OUTCOME_UNKNOWN", "missing gemini probe handle")
+        rid, now_ep = rec["receipt_id"], time.time()
+        try:
+            dt = datetime.fromisoformat(str(row["submitted_at"] or row["created_at"]).replace("Z", "+00:00"))
+            base_ep = (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc).timestamp()
+        except (TypeError, ValueError, OverflowError):
+            base_ep = now_ep
+        deadline = base_ep + timeout
+        if now_ep >= deadline:
+            return self._gemini_probe_fail_unknown(row, rid, "PROBE_TIMEOUT", "gemini probe deadline exceeded")
+        try:
+            data = router.probe(rec["node_url"], rec["bridge_chat_id"], prev_model_count=int(rec["prev_model_count"] or 0))
+        except (GeminiBridgeError, OSError, TimeoutError, urllib.error.URLError) as exc:
+            is_be = isinstance(exc, GeminiBridgeError)
+            msg, hstat = (exc.message, exc.http_status) if is_be else (str(exc), None)
+            if is_be and not exc.retryable:
+                return self._gemini_probe_fail_unknown(row, rid, exc.code, msg, http_status=hstat)
+            delay = min(60.0, interval * (2 ** min(int(row["harvest_attempts"] or 0), 3)))
+            if now_ep + delay >= deadline:
+                return self._gemini_probe_fail_unknown(row, rid, "PROBE_TIMEOUT", msg, http_status=hstat)
+            return self._gemini_probe_reschedule(job_id, delay, bump_attempts=True)
+        status, reply = (data.get("status"), data.get("reply")) if isinstance(data, dict) else (None, None)
+        if status == "running":
+            return self._gemini_probe_reschedule(job_id, interval, bump_attempts=False)
+        if status == "complete" and data.get("ok") is not False and isinstance(reply, str) and reply.strip():
+            return self._gemini_probe_finalize(row, rec, data)
+        err = data.get("error") if isinstance(data, dict) and isinstance(data.get("error"), str) else None
+        self._gemini_probe_fail_unknown(row, rid, "PROBE_REMOTE_ERROR", err or "invalid probe status")
+
     def _gemini_parse_args(self, row):
         if "arguments_json" not in row.keys():
             return {}
@@ -309,7 +444,7 @@ class GeminiDispatchMixin:
             self._gemini_before_send(row, requested, effective_policy, receipt, sequence, node_url)
 
         try:
-            res = router.send(
+            res = router.submit(
                 prompt, new_chat=op == "session.create",
                 conv=bridge_id, on_before_send=before_send,
             )
@@ -317,6 +452,8 @@ class GeminiDispatchMixin:
             return self._gemini_handle_bridge_error(
                 exc, row, requested, effective_policy, receipt, sequence
             )
+        if res.status == "running":
+            return self._gemini_mark_submitted(res, row, cid if strict else None, receipt)
         return self._gemini_finalize_success(res, row, prompt, cid if strict else None, receipt)
 
     def _read_gemini_session(
@@ -355,31 +492,29 @@ class GeminiDispatchMixin:
 
     @staticmethod
     def _gemini_fail_closed_running_jobs(conn) -> None:
+        now = _now()
+        ok_r = "r.state='SUBMITTED' AND r.bridge_chat_id IS NOT NULL AND length(trim(r.bridge_chat_id))>0 AND r.node_url IS NOT NULL AND length(trim(r.node_url))>0"
+        valid_sub = f"EXISTS (SELECT 1 FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND {ok_r})"
+        sub_col = lambda col: f"(SELECT r.{col} FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.state='SUBMITTED' ORDER BY r.attempt_seq DESC LIMIT 1)"
         conn.execute(
-            "UPDATE channel_dispatch_receipts "
-            "SET state='OUTCOME_UNKNOWN', updated_at=? "
-            "WHERE state IN ('POST_STARTED','SUBMITTED') "
-            "AND EXISTS ("
-            "SELECT 1 FROM chatgpt_jobs j "
-            "WHERE j.job_id=channel_dispatch_receipts.job_id "
-            "AND j.status='running'"
-            ")",
-            (datetime.now(timezone.utc).isoformat(),),
-        )
+            f"UPDATE chatgpt_jobs SET phase='harvesting',resolved_account='gemini',"
+            f"conversation_id=COALESCE(conversation_id,{sub_col('conversation_id')}),"
+            f"submitted_at=COALESCE(submitted_at,{sub_col('updated_at')}),harvest_after=? "
+            f"WHERE status='running' AND (phase IS NULL OR phase!='harvesting') AND {valid_sub}", (now,))
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_session_send_attempts'").fetchone():
+            conn.execute(
+                f"UPDATE chatgpt_session_send_attempts SET state='SUBMITTED',updated_at=? WHERE state='DISPATCH_ARMED' "
+                f"AND EXISTS (SELECT 1 FROM chatgpt_jobs j JOIN channel_dispatch_receipts r ON r.job_id=j.job_id "
+                f"WHERE j.job_id=chatgpt_session_send_attempts.job_id AND j.operation='session.send' AND j.status='running' AND {ok_r})", (now,))
         conn.execute(
-            "UPDATE chatgpt_jobs "
-            "SET status='failed', completed_at=?, outcome_unknown=1, error_json=? "
-            "WHERE status='running' "
-            "AND EXISTS ("
-            "SELECT 1 FROM channel_dispatch_receipts r "
-            "WHERE r.job_id=chatgpt_jobs.job_id "
-            "AND r.state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN')"
-            ")",
-            (
-                datetime.now(timezone.utc).isoformat(),
-                json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}),
-            ),
-        )
+            "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN',updated_at=? "
+            "WHERE (state='POST_STARTED' OR (state='SUBMITTED' AND (bridge_chat_id IS NULL OR length(trim(bridge_chat_id))=0 OR node_url IS NULL OR length(trim(node_url))=0))) "
+            "AND EXISTS (SELECT 1 FROM chatgpt_jobs j WHERE j.job_id=channel_dispatch_receipts.job_id AND j.status='running')", (now,))
+        conn.execute(
+            "UPDATE chatgpt_jobs SET status='failed',phase='completed',completed_at=?,outcome_unknown=1,error_json=? "
+            f"WHERE status='running' AND (phase IS NULL OR phase!='harvesting' OR NOT {valid_sub}) "
+            "AND EXISTS (SELECT 1 FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN'))",
+            (now, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})))
 
     @staticmethod
     def _gemini_is_recovery_blocked(conn, job_id: str) -> bool:
