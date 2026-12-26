@@ -8,6 +8,7 @@ other users. Files are additionally forced to mode 0600 as defense in depth.
 
 from __future__ import annotations
 
+from contextlib import closing, nullcontext
 import os, sqlite3, stat, time
 from pathlib import Path
 
@@ -34,6 +35,43 @@ def run_with_sqlite_lock_retry(op, *, max_attempts=6, base_delay_seconds=0.25, m
         except sqlite3.OperationalError as e:
             if not is_sqlite_lock_error(e) or i + 1 >= n: raise
             s(min(max_delay_seconds, base_delay_seconds * 2 ** i))
+
+
+def with_immediate_tx(
+    connect_fn,
+    body_fn,
+    *,
+    db_lock=None,
+    max_attempts=3,
+    base_delay_seconds=0.25,
+    max_delay_seconds=4.0,
+    sleep_fn=None,
+):
+    """Run body_fn(conn) inside BEGIN IMMEDIATE with lock retry and guarded ROLLBACK."""
+    lock_ctx = db_lock if db_lock is not None else nullcontext()
+
+    def _op():
+        with lock_ctx, closing(connect_fn()) as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                result = body_fn(conn)
+                conn.execute("COMMIT")
+                return result
+            except BaseException:
+                try:
+                    if getattr(conn, "in_transaction", False):
+                        conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    return run_with_sqlite_lock_retry(
+        _op,
+        max_attempts=max_attempts,
+        base_delay_seconds=base_delay_seconds,
+        max_delay_seconds=max_delay_seconds,
+        sleep_fn=sleep_fn,
+    )
 
 
 def _service_uid() -> int:
