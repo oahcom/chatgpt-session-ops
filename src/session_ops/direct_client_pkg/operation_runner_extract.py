@@ -38,20 +38,8 @@ def _find_target_turn_boundary(cli: Any, active_nodes: list[Any], is_chain: bool
             if latest_user_ctime is None or ct >= latest_user_ctime:
                 latest_user_ctime, last_user_idx = ct, idx
         elif raw_ct is None:
-            last_user_idx = idx
+            latest_user_ctime, last_user_idx = None, idx
     return last_user_idx, latest_user_ctime
-
-
-def _is_target_complete(
-    entries: list[tuple[float, int, str]], issues: list[tuple[float | None, int]], is_chain: bool
-) -> bool:
-    if not entries:
-        return not issues
-    lct, lidx, _ = entries[-1]
-    return not any(
-        (iidx >= lidx) if (is_chain or ict is None) else ((ict, iidx) >= (lct, lidx))
-        for ict, iidx in issues
-    )
 
 
 def _classify_assistant_node(
@@ -85,26 +73,24 @@ def _classify_assistant_node(
 
 def _eval_turn_node(
     cli: Any, idx: int, node: Any, in_target: bool,
-) -> tuple[tuple[float, int, str] | None, tuple[float | None, int] | None, bool]:
+) -> tuple[tuple[float, int, str] | None, bool]:
     if not isinstance(node, dict):
-        return None, ((None, idx) if in_target else None), False
+        return None, in_target
     msg = node.get("message")
     if msg is None:
-        return None, None, False
+        return None, False
     if not isinstance(msg, dict):
-        return None, ((None, idx) if in_target else None), False
-    raw_ct = msg.get("create_time")
-    ok_ct, ctime = cli._as_ctime(raw_ct)
-    issue_ct = ctime if (raw_ct is not None and ok_ct) else None
+        return None, in_target
+    ok_ct, ctime = cli._as_ctime(msg.get("create_time"))
     author = msg.get("author")
     if not isinstance(author, dict):
-        return None, ((issue_ct, idx) if in_target else None), False
+        return None, in_target
     if author.get("role") != "assistant":
-        return None, None, False
+        return None, False
     entry, is_issue = _classify_assistant_node(cli, msg, in_target, ok_ct, ctime)
     if is_issue:
-        return None, (issue_ct, idx), False
-    return ((entry[0], idx, entry[1]) if entry is not None else None), None, True
+        return None, True
+    return ((entry[0], idx, entry[1]) if entry is not None else None), False
 
 
 def _load_mapping(raw: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -162,19 +148,23 @@ def extract_completed_assistant_reply_for_user_message(
         return False
 
     active_chain = _walk_active_chain(data, mapping)
-    matched, active_matched, issues = [], [], []
+    matched, active_matched, issues, active_issues = [], [], [], []
     for idx, (nk, node) in enumerate(mapping.items()):
         if not isinstance(node, dict) or not _descends(nk, node):
             continue
-        entry, issue, _ = _eval_turn_node(cli, idx, node, True)
-        if issue is not None:
-            issues.append(issue)
+        entry, has_issue = _eval_turn_node(cli, idx, node, True)
+        if has_issue:
+            issues.append(nk)
+            if nk in active_chain:
+                active_issues.append(nk)
         elif entry is not None:
             matched.append(entry)
             if nk in active_chain:
                 active_matched.append(entry)
-    candidates = sorted(active_matched or matched, key=lambda item: (item[0], item[1]))
-    complete = _is_target_complete(candidates, issues, False)
+    use_active = bool(active_matched or active_issues)
+    candidates = sorted(active_matched if use_active else matched, key=lambda item: (item[0], item[1]))
+    eff_issues = active_issues if use_active else issues
+    complete = not eff_issues
     if require_complete and not complete:
         return None, False
     return ((candidates[-1][0], candidates[-1][2]), complete) if candidates else (None, complete)
@@ -209,12 +199,12 @@ class OperationRunnerExtractMixin:
                 (last_uidx is None or idx > last_uidx) if (is_chain or latest_uct is None or raw_ct is None or not ok_ct)
                 else (ct >= latest_uct)
             )
-            entry, issue, _ = _eval_turn_node(self._cli, idx, node, in_target)
-            if issue is not None:
-                issues.append(issue)
+            entry, has_issue = _eval_turn_node(self._cli, idx, node, in_target)
+            if has_issue:
+                issues.append(idx)
             elif entry is not None:
                 entries.append(entry)
         if not is_chain:
             entries.sort(key=lambda item: (item[0], item[1]))
-        complete = _is_target_complete(entries, issues, is_chain)
+        complete = not issues
         return ([], False) if (require_complete and not complete) else ([(ct, txt) for ct, _i, txt in entries], complete)

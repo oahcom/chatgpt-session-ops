@@ -11,7 +11,7 @@ from scripts.chatgpt_send_pkg import reply_parsing as cli_mod
 from src.session_ops.chatgpt_direct_client import ChatGPTDirectClient
 from src.session_ops.direct_client_pkg.operation_runner_extract import (
     OperationRunnerExtractMixin,
-    extract_completed_assistant_reply_for_user_message,
+    extract_completed_assistant_reply_for_user_message as _by_user,
 )
 
 
@@ -27,6 +27,7 @@ def _node(nid, parent, role, parts, *, status="finished_successfully", end_turn=
 
 class HarvestTurnScopedCompletenessTests(unittest.TestCase):
     h = _Harness()
+    def _ex(self, raw): return self.h._extract_completed_assistant_replies(raw)
 
     def test_turn2_harvests_with_turn1_structured_and_bad_ctime_e2e(self) -> None:
         ep = time.time()
@@ -69,11 +70,11 @@ class HarvestTurnScopedCompletenessTests(unittest.TestCase):
     def test_flat_mapping_and_undated_turn2_user(self) -> None:
         raw = json.dumps({"mapping": {
             "u1": _node("u1", None, "user", ["q1"], ctime=10.0),
-            "a1": _node("a1", "u1", "assistant", [{"content_type": "image"}], ctime=None),
+            "a1": _node("a1", "u1", "assistant", [{"content_type": "image"}], ctime=11.0),
             "u2": _node("u2", "a1", "user", ["q2"], ctime=None),
             "a2": _node("a2", "u2", "assistant", ["ok-t2"], end_turn=None, ctime=21.0),
         }})
-        self.assertEqual(self.h._extract_completed_assistant_replies(raw), (["ok-t2"], True))
+        self.assertEqual(self._ex(raw), (["ok-t2"], True))
 
     def test_target_turn_malformed_structured_or_bad_ctime_rejected(self) -> None:
         for parts, ct in [([{"content_type": "box"}], 22.0), (["ok"], "bad"), (123, 22.0)]:
@@ -81,26 +82,26 @@ class HarvestTurnScopedCompletenessTests(unittest.TestCase):
             if not isinstance(parts, list):
                 node["message"]["content"]["parts"] = parts
             raw = json.dumps({"current_node": "a2", "mapping": {"u2": _node("u2", None, "user", ["q"], ctime=20.0), "a2": node}})
-            self.assertEqual(self.h._extract_completed_assistant_replies(raw), ([], False))
+            self.assertEqual(self._ex(raw), ([], False))
 
     def test_end_turn_false_and_trailing_in_progress_blocked(self) -> None:
         raw_f = json.dumps({"current_node": "a1", "mapping": {
             "u1": _node("u1", None, "user", ["q"], ctime=1.0),
             "a1": _node("a1", "u1", "assistant", ["partial"], end_turn=False, ctime=2.0),
         }})
-        self.assertEqual(self.h._extract_completed_assistant_replies(raw_f), ([], True))
+        self.assertEqual(self._ex(raw_f), ([], True))
         raw_t = json.dumps({"current_node": "a2", "mapping": {
             "u1": _node("u1", None, "user", ["q"], ctime=1.0),
             "a1": _node("a1", "u1", "assistant", ["p1"], ctime=2.0),
             "a2": _node("a2", "a1", "assistant", ["mid"], status="in_progress", end_turn=None, ctime=3.0),
         }})
-        self.assertEqual(self.h._extract_completed_assistant_replies(raw_t), ([], False))
+        self.assertEqual(self._ex(raw_t), ([], False))
 
     def test_empty_mapping_falls_back_to_scan_mapping(self) -> None:
         with mock.patch.object(cli_mod, "_scan_mapping", return_value=([("m1", "assistant", "fb")], True)):
-            self.assertEqual(self.h._extract_completed_assistant_replies("{}"), (["fb"], True))
+            self.assertEqual(self._ex("{}"), (["fb"], True))
         with mock.patch.object(cli_mod, "_scan_mapping", return_value=([("m1", "assistant", "fb")], False)):
-            self.assertEqual(self.h._extract_completed_assistant_replies("bad"), ([], False))
+            self.assertEqual(self._ex("bad"), ([], False))
 
     def test_user_message_main_path_isolates_turn1_and_blocks_target_issues(self) -> None:
         raw = json.dumps({"current_node": "a2", "mapping": {
@@ -109,10 +110,30 @@ class HarvestTurnScopedCompletenessTests(unittest.TestCase):
             "u2": _node("u2", "a1", "user", ["q2"], ctime=20.0),
             "a2": _node("a2", "u2", "assistant", ["ok-u2"], end_turn=None, ctime=21.0),
         }})
-        self.assertEqual(extract_completed_assistant_reply_for_user_message(cli_mod, raw, "u2"), ((21.0, "ok-u2"), True))
+        self.assertEqual(_by_user(cli_mod, raw, "u2"), ((21.0, "ok-u2"), True))
         raw_bad = json.dumps({"current_node": "a3", "mapping": {
             "u2": _node("u2", None, "user", ["q2"], ctime=20.0),
             "a2": _node("a2", "u2", "assistant", ["done"], ctime=21.0),
             "a3": _node("a3", "a2", "assistant", ["mid"], status="in_progress", end_turn=None, ctime=22.0),
         }})
-        self.assertEqual(extract_completed_assistant_reply_for_user_message(cli_mod, raw_bad, "u2"), (None, False))
+        self.assertEqual(_by_user(cli_mod, raw_bad, "u2"), (None, False))
+
+    def test_forked_sibling_branch_isolation(self) -> None:
+        for bp, kw in ((["x"], {"status": "in_progress", "end_turn": None}), ([{"content_type": "box"}], {})):
+            m = {"u1": _node("u1", None, "user", ["q"], ctime=10.0),
+                 "a_bad": _node("a_bad", "u1", "assistant", bp, ctime=12.0, **kw),
+                 "a_ok": _node("a_ok", "u1", "assistant", ["ok"], ctime=11.0)}
+            self.assertEqual(_by_user(cli_mod, json.dumps({"current_node": "a_ok", "mapping": m}), "u1"), ((11.0, "ok"), True))
+            self.assertEqual(_by_user(cli_mod, json.dumps({"current_node": "a_bad", "mapping": m}), "u1"), (None, False))
+
+    def test_order_independent_and_earlier_issue_not_masked(self) -> None:
+        for bp, bc in [([{"content_type": "box"}], 21.0), ([123], 21.0), (["x"], "bad")]:
+            pair = [("u2", _node("u2", None, "user", ["q"], ctime=20.0)),
+                    ("a1", _node("a1", "u2", "assistant", bp, ctime=bc)),
+                    ("a2", _node("a2", "a1", "assistant", ["cap"], ctime=22.0))]
+            for items in (pair, pair[::-1]):
+                raw = json.dumps({"current_node": "a2", "mapping": dict(items)})
+                self.assertEqual(self._ex(raw), ([], False))
+                self.assertEqual(_by_user(cli_mod, raw, "u2"), (None, False))
+                if bc != "bad":
+                    self.assertEqual(self._ex(json.dumps({"mapping": dict(items)})), ([], False))
