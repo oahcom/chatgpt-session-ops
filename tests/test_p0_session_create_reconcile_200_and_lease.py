@@ -510,3 +510,148 @@ def test_reconcile_session_create_claim_reschedules_in_progress_200_and_fails_cl
         assert jrow2["outcome_unknown"] == 1
     finally:
         client.stop()
+
+
+def _node(nid: str, parent: str | None, role: str, ctime: float, content: dict, **extra) -> dict:
+    return {"id": nid, "parent": parent, "message": {"id": nid, "author": {"role": role}, "create_time": ctime, "content": content, **extra}}
+
+
+def _make_confirm_action_mapping(
+    conv_id: str, user_msg_id: str, prompt_text: str, *, with_partial: bool = False,
+    confirm_parent: str = "tool-call", confirm_role: str = "tool", confirm_end_turn: bool = True,
+    metadata: object = None, extra_nodes: dict | None = None,
+) -> dict:
+    confirm_meta = {"jit_plugin_data": {"from_server": {"type": "confirm_action", "is_consequential": True}}} if metadata is None else metadata
+    mapping = {
+        "root": {"id": "root", "parent": None, "message": None},
+        user_msg_id: _node(user_msg_id, "root", "user", 1700000001.0, {"content_type": "text", "parts": [prompt_text]}),
+        "tool-call": _node("tool-call", "partial" if with_partial else user_msg_id, "assistant", 1700000003.0,
+                           {"content_type": "code", "parts": None, "text": '{"tool":"write"}'},
+                           recipient="api_tool.call_tool", status="finished_successfully", end_turn=False),
+        "confirm-node": _node("confirm-node", confirm_parent, confirm_role, 1700000004.0,
+                              {"content_type": "text", "parts": [""]}, recipient="assistant",
+                              status="finished_successfully", end_turn=confirm_end_turn, metadata=confirm_meta),
+    }
+    if with_partial:
+        mapping["thoughts"] = _node("thoughts", user_msg_id, "assistant", 1700000001.5, {"content_type": "thoughts", "parts": ["thinking"]}, recipient="all")
+        mapping["partial"] = _node("partial", "thoughts", "assistant", 1700000002.0, {"content_type": "text", "parts": ["partial " * 10]},
+                                   recipient="all", status="finished_partial_completion", end_turn=True, finish_details={"type": "interrupted"})
+    if extra_nodes:
+        mapping.update(extra_nodes)
+    return {"conversation_id": conv_id, "current_node": "confirm-node", "mapping": mapping}
+
+
+def test_mapping_parsers_filter_non_user_facing_and_agree_on_gpt6_code_reply():
+    user_id = str(uuid.uuid4())
+    mapping = {
+        "u": _node(user_id, None, "user", 1.0, {"content_type": "text", "parts": ["hi"]}),
+        "tc": _node("tc", user_id, "assistant", 2.0, {"content_type": "code", "parts": None, "text": '{"k":1}'}, recipient="api_tool.call_tool"),
+        "th": _node("th", user_id, "assistant", 3.0, {"content_type": "thoughts", "parts": ["plan"]}, recipient="all"),
+        "rr": _node("rr", user_id, "assistant", 4.0, {"content_type": "reasoning_recap", "parts": ["done"]}, recipient="all"),
+    }
+    raw_only_non_user = json.dumps({"mapping": mapping})
+    rows, complete = chatgpt_send._scan_mapping(raw_only_non_user)
+    assert (rows, complete) == ([(1.0, "user", "hi")], True)
+    assert chatgpt_send.ChatGPTAPI.harvest_mapping_checked(raw_only_non_user) == ("", True)
+    assert chatgpt_send.reply_digest(raw_only_non_user) is None
+
+    raw_bad = json.dumps({"mapping": {**mapping, "tc_bad": _node("tc_bad", user_id, "assistant", 2.5, {"content_type": "code", "parts": [123]}, recipient="api_tool.call_tool")}})
+    assert chatgpt_send._scan_mapping(raw_bad)[1] is False
+    assert chatgpt_send.reply_digest(raw_bad) is None
+
+    code_node = _node("final", user_id, "assistant", 5.0, {"content_type": "code", "parts": None, "text": "  final code  "}, recipient="all")
+    raw_code = json.dumps({"mapping": {**mapping, "final": code_node}})
+    reply, code_complete = chatgpt_send.ChatGPTAPI.harvest_mapping_checked(raw_code)
+    digest = chatgpt_send.reply_digest(raw_code)
+    extracted = "".join(chatgpt_send._wir_extract_message_texts(code_node["message"])).strip()
+    assert code_complete is True and reply == extracted == "final code"
+    assert digest is not None and digest["message_id"] == "final"
+    assert digest["chars"] == len(reply) and digest["sha256"] == hashlib.sha256(reply.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.parametrize("with_partial", [False, True])
+def test_verify_candidate_short_circuits_confirm_action_acct13_and_acct14(tmp_path: Path, with_partial: bool):
+    conv_id, user_msg_id = str(uuid.uuid4()), str(uuid.uuid4())
+    body = json.dumps(_make_confirm_action_mapping(conv_id, user_msg_id, "run tool", with_partial=with_partial))
+    api = _StubAPI(tmp_path, body)
+    api.harvest_mapping_checked = chatgpt_send.ChatGPTAPI.harvest_mapping_checked
+    with pytest.raises(chatgpt_send.WorkItemSubmitEvidenceError) as exc_info:
+        chatgpt_send._WirSessionCreate(api, None, None, False)._verify_candidate(body, conv_id, "acct1", user_msg_id, "run tool")
+    assert exc_info.value.status == 200 and exc_info.value.in_progress is False and "confirm_action" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("case", ["foreign_user", "wrong_prompt", "cycle", "wrong_role", "end_turn_false", "wrong_conv_id", "bad_metadata"])
+def test_verify_candidate_confirm_action_negative_and_malformed_metadata(tmp_path: Path, case: str):
+    conv_id, user_msg_id, other_user = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+    kw: dict = {}
+    prompt_arg = "run tool"
+    if case == "foreign_user":
+        kw = {"confirm_parent": other_user, "extra_nodes": {other_user: _node(other_user, "root", "user", 1700000002.5, {"content_type": "text", "parts": ["other"]})}}
+    elif case == "wrong_prompt":
+        prompt_arg = "different prompt"
+    elif case == "cycle":
+        kw = {"confirm_parent": "confirm-node"}
+    elif case == "wrong_role":
+        kw = {"confirm_role": "assistant"}
+    elif case == "end_turn_false":
+        kw = {"confirm_end_turn": False}
+    elif case == "bad_metadata":
+        kw = {"metadata": {"jit_plugin_data": {"from_server": []}}}
+    payload = _make_confirm_action_mapping(conv_id, user_msg_id, "run tool", **kw)
+    if case == "wrong_conv_id":
+        payload["conversation_id"] = str(uuid.uuid4())
+    body = json.dumps(payload)
+    api = _StubAPI(tmp_path, body)
+    api.harvest_mapping_checked = chatgpt_send.ChatGPTAPI.harvest_mapping_checked
+    with pytest.raises(chatgpt_send.WorkItemSubmitEvidenceError) as exc_info:
+        chatgpt_send._WirSessionCreate(api, None, None, False)._verify_candidate(body, conv_id, "acct1", user_msg_id, prompt_arg)
+    assert "confirm_action" not in str(exc_info.value) and exc_info.value.status == 200
+
+
+def test_process_reconciliation_claim_finalizes_non_retryable_200_and_reschedules_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    client = _make_client(tmp_path, enable_async_harvest=True)
+    try:
+        j_perm, _, _, _ = _seed_session_create_job(client, tmp_path, with_reconciliation_row=True)
+        j_prog, _, _, _ = _seed_session_create_job(client, tmp_path, with_reconciliation_row=True)
+        future_ts = (datetime.now(timezone.utc) + timedelta(seconds=60)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        now_ts = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        lease = SimpleNamespace(account_id="acct1", holder="h1", fencing_token=1, valid=lambda: True)
+        with client._connect() as conn:
+            conn.execute("INSERT INTO chatgpt_reconcile_leases (account_id, lease_holder, fencing_token, expires_at, updated_at) VALUES ('acct1', 'h1', 1, ?, ?)", (future_ts, now_ts))
+            conn.execute("UPDATE chatgpt_job_reconciliations SET state='leased', lease_holder='h1', lease_fencing_token=1 WHERE job_id IN (?, ?)", (j_perm, j_prog))
+            conn.commit()
+            rows = {r["job_id"]: dict(r) for r in conn.execute("SELECT r.*, j.operation, j.conversation_id FROM chatgpt_job_reconciliations r JOIN chatgpt_jobs j ON j.job_id=r.job_id WHERE r.job_id IN (?, ?)", (j_perm, j_prog)).fetchall()}
+
+        def _fake(job, **_kw):
+            if job["job_id"] == j_perm:
+                raise SessionOpsError("OUTCOME_UNKNOWN", "session.create GET-only reconciliation failed", retryable=False, status=200)
+            return {"_harvest_pending": True, "_in_progress_200": True, "_reconcile_detail": "streaming"}
+
+        monkeypatch.setattr(client, "_reconcile_session_create", _fake)
+        client._process_reconciliation_claim(lease, rows[j_perm])
+        client._process_reconciliation_claim(lease, rows[j_prog])
+        with client._connect() as conn:
+            pr = conn.execute("SELECT state, probe_attempts FROM chatgpt_job_reconciliations WHERE job_id=?", (j_perm,)).fetchone()
+            pj = conn.execute("SELECT status, outcome_unknown FROM chatgpt_jobs WHERE job_id=?", (j_perm,)).fetchone()
+            gr = conn.execute("SELECT state, probe_attempts FROM chatgpt_job_reconciliations WHERE job_id=?", (j_prog,)).fetchone()
+            gj = conn.execute("SELECT status FROM chatgpt_jobs WHERE job_id=?", (j_prog,)).fetchone()
+        assert (pr["state"], pr["probe_attempts"], pj["status"], pj["outcome_unknown"]) == ("outcome_unknown", 1, "failed", 1)
+        assert (gr["state"], gr["probe_attempts"], gj["status"]) == ("pending", 1, "running")
+    finally:
+        client.stop()
+
+
+def test_reconcile_session_create_zero_matches_in_progress_only_without_conv_id(tmp_path: Path):
+    prompt_file = tmp_path / "p.txt"
+    prompt_file.write_text("hello", encoding="utf-8")
+    conv_id, user_msg_id = str(uuid.uuid4()), str(uuid.uuid4())
+    api_unlisted = _StubAPI(tmp_path, "{}")
+    api_unlisted.list_conversations = lambda **_kw: ([], 200, "")
+    with pytest.raises(chatgpt_send.WorkItemSubmitEvidenceError) as exc_none:
+        chatgpt_send.reconcile_session_create(api_unlisted, str(prompt_file), "hello", user_msg_id, "2026-12-18T10:00:00Z", conversation_id=None)
+    assert exc_none.value.status == 200 and exc_none.value.in_progress is True
+
+    api_pinned = _StubAPI(tmp_path, json.dumps({"conversation_id": conv_id, "mapping": {}}))
+    with pytest.raises(chatgpt_send.WorkItemSubmitEvidenceError) as exc_pin:
+        chatgpt_send.reconcile_session_create(api_pinned, str(prompt_file), "hello", user_msg_id, "2026-12-18T10:00:00Z", conversation_id=conv_id)
+    assert exc_pin.value.status == 200 and exc_pin.value.in_progress is False

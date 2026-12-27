@@ -746,7 +746,11 @@ class ReconciliationEngineMixin:
             if isinstance(exc, sqlite3.OperationalError):
                 logger.warning("chatgpt_reconciliation_sqlite_error sqlite_errorcode=%s sqlite_errorname=%s", getattr(exc, "sqlite_errorcode", None), getattr(exc, "sqlite_errorname", None))
             status = getattr(exc, "status", None)
-            permanent = status in (404, 401, 403)
+            permanent = status in (404, 401, 403) or (
+                row["operation"] == "session.create"
+                and status == 200
+                and getattr(exc, "retryable", None) is False
+            )
             if status in (401, 403):
                 self._mark_account_auth_unavailable(row["account_id"], "reconciliation GET rejected pinned account")
             if status == 429:
