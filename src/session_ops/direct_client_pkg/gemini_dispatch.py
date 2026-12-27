@@ -110,6 +110,13 @@ class GeminiDispatchMixin:
                     "WHERE receipt_id=? AND state='POST_STARTED'",
                     (exc.http_status, exc.code, _now(), receipt[0]),
                 )
+            with_immediate_tx(
+                self._connect,
+                lambda c: self._gemini_sync_send_attempt(
+                    c, row, "NOT_SUBMITTED", ("DISPATCH_ARMED",), _now(), rearm_prepared=(policy == "gemini_first")
+                ),
+                db_lock=self._db_lock,
+            )
             if policy == "gemini_first":
                 self._gemini_receipt_write(
                     "UPDATE channel_dispatch_receipts SET state='FALLBACK_TRIGGERED',"
@@ -137,6 +144,13 @@ class GeminiDispatchMixin:
                 "WHERE receipt_id=? AND state='POST_STARTED'",
                 (exc.http_status, exc.code, _now(), receipt[0]),
             )
+        with_immediate_tx(
+            self._connect,
+            lambda c: self._gemini_sync_send_attempt(
+                c, row, "OUTCOME_UNKNOWN", ("DISPATCH_ARMED", "SUBMITTED"), _now()
+            ),
+            db_lock=self._db_lock,
+        )
         raise SessionOpsError("OUTCOME_UNKNOWN", exc.message, retryable=False) from exc
 
     def _gemini_finalize_success(self, res, row, prompt, conversation_id, receipt):
@@ -321,17 +335,50 @@ class GeminiDispatchMixin:
             raise SessionOpsError("INVALID_ARGUMENT", "arguments_json must be a JSON object")
         return args
 
-    def _gemini_before_send(self, row, requested, policy, receipt, sequence, node_url):
-        if receipt[0] is not None:
-            self._gemini_receipt_write(
-                "UPDATE channel_dispatch_receipts SET state='NOT_SUBMITTED',"
-                "pre_submit=1,updated_at=? WHERE receipt_id=? AND state='POST_STARTED'",
-                (_now(), receipt[0]),
-            )
-        receipt[0], sequence[0] = self._gemini_insert_receipt(
-            row, requested, policy, "gemini", "POST_STARTED",
-            node_url=node_url, pre_submit=0,
+    @staticmethod
+    def _gemini_sync_send_attempt(conn, row, to_state, from_states, now, *, rearm_prepared=False):
+        if row["operation"] != "session.send":
+            return
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chatgpt_session_send_attempts'").fetchone():
+            return
+        ph = ",".join("?" for _ in from_states)
+        conn.execute(
+            f"UPDATE chatgpt_session_send_attempts SET state=?,updated_at=? WHERE job_id=? AND state IN ({ph})",
+            (to_state, now, row["job_id"], *from_states),
         )
+        if rearm_prepared:
+            conn.execute(
+                "UPDATE chatgpt_session_send_attempts SET state='PREPARED',updated_at=? WHERE job_id=? AND state='NOT_SUBMITTED'",
+                (now, row["job_id"]),
+            )
+
+    def _gemini_before_send(self, row, requested, policy, receipt, sequence, node_url):
+        rid, now = "gdr_" + uuid.uuid4().hex, _now()
+
+        def _body(conn):
+            if receipt[0] is not None:
+                cur = conn.execute(
+                    "UPDATE channel_dispatch_receipts SET state='NOT_SUBMITTED',"
+                    "pre_submit=1,updated_at=? WHERE receipt_id=? AND state='POST_STARTED'",
+                    (now, receipt[0]),
+                )
+                if cur.rowcount != 1:
+                    raise SessionOpsError("CONFLICT", "receipt transition conflict")
+            seq = self._gemini_next_attempt(conn, row["job_id"])
+            conn.execute(
+                "INSERT INTO channel_dispatch_receipts "
+                "(receipt_id,job_id,attempt_seq,tenant_id,principal_id,operation,"
+                "requested_provider,routing_policy,resolved_provider,node_url,state,"
+                "pre_submit,fallback_from_provider,created_at,updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, row["job_id"], seq, row["tenant_id"], row["principal_id"],
+                 row["operation"], requested, policy, "gemini", node_url, "POST_STARTED",
+                 0, None, now, now),
+            )
+            self._gemini_sync_send_attempt(conn, row, "DISPATCH_ARMED", ("PREPARED",), now)
+            return rid, seq
+
+        receipt[0], sequence[0] = with_immediate_tx(self._connect, _body, db_lock=self._db_lock)
 
     @property
     def supports_gemini_routing(self) -> bool:
