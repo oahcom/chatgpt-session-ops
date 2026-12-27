@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from src.session_ops.sqlite_security import safe_rollback
 from .common import *  # noqa: F401,F403
 from .cooldown_deferral import (
     get_send_cooldown_max_wait_seconds,
@@ -30,7 +31,7 @@ class OperationRunnerMixin(OperationRunnerExtractMixin):
                 if job is None:
                     # Direct adapter unit tests invoke _run_operation without
                     # an admitted durable Job; production dispatch always has one.
-                    conn.execute("ROLLBACK")
+                    safe_rollback(conn, logger=logger)
                     return
                 if job["operation"] != "session.send" or job["status"] != "running":
                     raise SessionOpsError("CONFLICT", "session.send durable attempt is missing")
@@ -640,7 +641,7 @@ class OperationRunnerMixin(OperationRunnerExtractMixin):
                         )
                         conn.execute("COMMIT")
                     except Exception:
-                        conn.rollback()
+                        safe_rollback(conn, logger=logger)
                         raise
                 sse_result["_terminalized"] = True
                 if prompt_path:

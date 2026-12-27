@@ -247,10 +247,11 @@ def _copy_optional_routing_args(args: Mapping[str, Any], target: dict[str, Any])
             target[key] = args[key]
 
 def _validate_work_item_link_db(store_db, work_item_id, principal):
-    conn = sqlite3.connect(str(store_db), timeout=10.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute('PRAGMA busy_timeout = 10000')
+    from src.session_ops import sqlite_security as s
+    conn = sqlite3.connect(str(store_db), timeout=s.sqlite_connect_timeout_seconds())
     try:
+        conn.row_factory = sqlite3.Row
+        s.apply_sqlite_connection_pragmas(conn, foreign_keys=False, read_only=True)
         cols = {row['name'] for row in conn.execute('PRAGMA table_info(work_items)')}
         has_repo_col = 'github_repository_full_name' in cols
         select_repo = ', w.github_repository_full_name' if has_repo_col else ''

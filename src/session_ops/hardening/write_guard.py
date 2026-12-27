@@ -132,18 +132,18 @@ def _dec(ok: bool, code: str | None=None, *, retr: bool=False, jid: str | None=N
 def _check_owner(conn: sqlite3.Connection, tid: str, pid: str, conv: str, prompt: str, req_acct: str | None, res_acct: str | None, args: Mapping[str, Any] | None) -> SendGuardDecision | None:
     row = conn.execute('SELECT account FROM chatgpt_session_owners WHERE conversation_id=? AND tenant_id=? AND principal_id=?', (conv, tid, pid)).fetchone()
     if row is None:
-        conn.execute('ROLLBACK')
+        _safe_rollback(conn)
         return _dec(False, 'NOT_FOUND')
     owner = row[0] if isinstance(row[0], str) else ''
     if not owner.strip() or owner == 'auto' or res_acct not in (None, owner):
-        conn.execute('ROLLBACK')
+        _safe_rollback(conn)
         return _dec(False, 'CONFLICT')
     is_m = isinstance(args, Mapping)
     arg_acct = args.get('account') if is_m else None
     bad_arg = is_m and (('prompt' in args and args['prompt'] != prompt) or ('conversation_id' in args and args['conversation_id'] != conv))
     bad_pair = req_acct not in (None, arg_acct) and arg_acct is not None
     if bad_arg or bad_pair or any(a not in (None, 'auto', owner) for a in (req_acct, arg_acct)):
-        conn.execute('ROLLBACK')
+        _safe_rollback(conn)
         return _dec(False, 'CONFLICT')
     return None
 
@@ -176,11 +176,11 @@ class SessionWriteGuard:
         if not rows:
             return None
         if len(rows) > 1:
-            conn.execute('ROLLBACK')
+            _safe_rollback(conn)
             return _dec(False, 'CONFLICT', ph=ph, unk=unk)
         row = rows[0]
         jid, eop, econv, est = str(row[0]), row[1], row[2], str(row[3])
-        conn.execute('ROLLBACK')
+        _safe_rollback(conn)
         if eop != op or econv != conv or row[6] != payh:
             return _dec(False, 'CONFLICT', jid=jid, ph=ph, unk=unk)
         if est == 'failed':
@@ -225,15 +225,15 @@ class SessionWriteGuard:
                 unk = self._fetch_unknown_ids(conn, tenant_id, conversation_id)
             act = conn.execute(f'SELECT job_id FROM {self.table_name} WHERE tenant_id=? AND conversation_id=? AND status IN ({_ACTIVE_PLACEHOLDERS}) ORDER BY created_at ASC,job_id ASC', (tenant_id, conversation_id, *ACTIVE_JOB_STATUSES)).fetchall()
             if act:
-                conn.execute('COMMIT' if rec_a else 'ROLLBACK')
+                conn.execute('COMMIT') if rec_a else _safe_rollback(conn)
                 return _dec(False, 'SESSION_BUSY', retr=True, act=tuple(str(r[0]) for r in act), unk=unk)
             if block_on_outcome_unknown and unk:
-                conn.execute('COMMIT' if rec_a else 'ROLLBACK')
+                conn.execute('COMMIT') if rec_a else _safe_rollback(conn)
                 return _dec(False, 'OUTCOME_UNKNOWN_BLOCKED', unk=unk)
             try:
                 conn.execute(f"INSERT INTO {self.table_name}(job_id,tenant_id,principal_id,operation,idempotency_key,status,conversation_id,requested_account,resolved_account,prompt_path,created_at,started_at,completed_at,result_json,error_json,outcome_unknown,terminal_version,arguments_json,payload_hash)VALUES(?,?,?,?,?,'queued',?,?,?,?,?,NULL,NULL,NULL,NULL,0,0,?,?)", (job_id, tenant_id, principal_id, operation, idempotency_key, conversation_id, requested_account, resolved_account, prompt_path, ts, ajson, payh))
             except sqlite3.IntegrityError:
-                conn.execute('COMMIT' if rec_a else 'ROLLBACK')
+                conn.execute('COMMIT') if rec_a else _safe_rollback(conn)
                 return _dec(False, 'CONFLICT', ph=ph, unk=unk)
             conn.execute('COMMIT')
             return _dec(True, jid=job_id, ph=ph, unk=unk)

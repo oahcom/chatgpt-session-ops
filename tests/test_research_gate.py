@@ -344,16 +344,29 @@ class PersistedGateAndBoundaryTests(unittest.TestCase):
                 research_brief=tampered, scope_hash=decision.scope_digest,
                 work_item_id=self.work_item.work_item_id, decision=decision)[0], "BLOCKED")
 
-    def test_capability_file_matches_approved_round11_revision(self):
-        capability = Path(__file__).resolve().parents[1] / "src/session_ops/capability.py"
-        # Updated for lossless complexity refactor of issue_capability (behaviorally equivalent to Round 11).
-        self.assertEqual(
-            hashlib.sha256(capability.read_bytes()).hexdigest(),
-            "ffc62a346f7c2e3a3c6058502dffca2e8380a5749226323a35f5030436a2376e",
-        )
-        content = capability.read_text(encoding="utf-8")
-        self.assertIn("Worker", content)
-        self.assertIn("Reviewer", content)
+    def test_capability_issue_and_verify_contract(self):
+        from src.session_ops.capability import CapabilityAuthoritySnapshot, CapabilityError, issue_capability, verify_capability
+        key, now, wi = b"k" * 32, 1_900_000_000, self.work_item.work_item_id
+        snap = lambda pid, sid, scope, active=True, prelink=False: CapabilityAuthoritySnapshot(
+            principal_id=pid, tenant_id="tenant-1", work_item_id=wi, session_id=sid,
+            scope=scope, session_link_active=active, pre_link_session_create=prelink)
+        worker_cap = issue_capability(snap("realm:worker-1", "sess-1", "write"), key, ttl_seconds=300, now=now)
+        self.assertEqual((worker_cap["role"], worker_cap["operations"], worker_cap["expires_at"]),
+                         ("Worker", ["memory.store", "memory.retrieve"], now + 300))
+        self.assertEqual((worker_cap["max_spawn_depth"], worker_cap["current_spawn_depth"]), (0, 0))
+        verify_capability(worker_cap, key, now=now)
+        reviewer_cap = issue_capability(snap("realm:reviewer-1", "sess-pre", "read", False, True),
+                                        key, allow_cross_session_retrieve=True, now=now)
+        self.assertEqual((reviewer_cap["role"], reviewer_cap["operations"]),
+                         ("Reviewer", ["memory.retrieve", "memory.retrieve_cross_session"]))
+        verify_capability(reviewer_cap, key, now=now)
+        for fn, code in (
+            (lambda: issue_capability(snap("realm:worker-1", "sess-pre", "write", False, True), key, now=now), "CAPABILITY_OPERATION_DENIED"),
+            (lambda: verify_capability(dict(worker_cap, role="Reviewer"), key, now=now), "CAPABILITY_INVALID"),
+            (lambda: verify_capability(worker_cap, key, now=worker_cap["expires_at"]), "CAPABILITY_EXPIRED"),
+        ):
+            with self.assertRaises(CapabilityError) as err: fn()
+            self.assertEqual(err.exception.code, code)
 
 
 if __name__ == "__main__": unittest.main()

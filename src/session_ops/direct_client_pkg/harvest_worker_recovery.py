@@ -425,22 +425,19 @@ class HarvestWorkerRecoveryMixin:
         self._submit_harvest_batch(executor, dispatch_batch)
 
     def _query_next_harvest_due(self) -> Any:
+        prefix = "__no_account__:"
         with self._harvest_in_flight_lock:
-            in_flight_real = sorted(a for a in self._harvest_in_flight_accounts if not a.startswith("__no_account__:"))
+            in_flight_real = sorted(a for a in self._harvest_in_flight_accounts if not a.startswith(prefix))
+            in_flight_jobs = sorted(a[len(prefix):] for a in self._harvest_in_flight_accounts if a.startswith(prefix) and len(a) > len(prefix))
+        clauses, params = ["status='running'", "phase='harvesting'"], []
+        if in_flight_real:
+            clauses.append(f"(resolved_account IS NULL OR resolved_account NOT IN ({','.join('?' for _ in in_flight_real)}))")
+            params.extend(in_flight_real)
+        if in_flight_jobs:
+            clauses.append(f"job_id NOT IN ({','.join('?' for _ in in_flight_jobs)})")
+            params.extend(in_flight_jobs)
         with self._db_lock, self._connect() as conn:
-            if in_flight_real:
-                ph = ",".join("?" for _ in in_flight_real)
-                next_row = conn.execute(
-                    "SELECT MIN(harvest_after) AS next_due FROM chatgpt_jobs "
-                    "WHERE status='running' AND phase='harvesting' "
-                    f"AND (resolved_account IS NULL OR resolved_account NOT IN ({ph}))",
-                    tuple(in_flight_real),
-                ).fetchone()
-            else:
-                next_row = conn.execute(
-                    "SELECT MIN(harvest_after) AS next_due FROM chatgpt_jobs "
-                    "WHERE status='running' AND phase='harvesting'"
-                ).fetchone()
+            next_row = conn.execute(f"SELECT MIN(harvest_after) AS next_due FROM chatgpt_jobs WHERE {' AND '.join(clauses)}", tuple(params)).fetchone()
         return next_row["next_due"] if next_row else None
 
     def _compute_harvest_wait_seconds(self) -> float | None:

@@ -9,8 +9,10 @@ other users. Files are additionally forced to mode 0600 as defense in depth.
 from __future__ import annotations
 
 from contextlib import closing, nullcontext
-import os, sqlite3, stat, time
+import logging, os, sqlite3, stat, time
 from pathlib import Path
+
+_LOGGER = logging.getLogger(__name__)
 
 
 _PRIVATE_DIRECTORY_MODE = 0o700
@@ -37,6 +39,16 @@ def run_with_sqlite_lock_retry(op, *, max_attempts=6, base_delay_seconds=0.25, m
             s(min(max_delay_seconds, base_delay_seconds * 2 ** i))
 
 
+def safe_rollback(conn, *, logger=None) -> None:
+    """Roll back an active SQLite transaction without masking a primary error."""
+    if not getattr(conn, "in_transaction", False):
+        return
+    try:
+        conn.execute("ROLLBACK")
+    except sqlite3.Error as exc:
+        (logger or _LOGGER).warning("SQLite rollback failed: %s", exc)
+
+
 def with_immediate_tx(
     connect_fn,
     body_fn,
@@ -58,11 +70,7 @@ def with_immediate_tx(
                 conn.execute("COMMIT")
                 return result
             except BaseException:
-                try:
-                    if getattr(conn, "in_transaction", False):
-                        conn.execute("ROLLBACK")
-                except sqlite3.Error:
-                    pass
+                safe_rollback(conn)
                 raise
 
     return run_with_sqlite_lock_retry(

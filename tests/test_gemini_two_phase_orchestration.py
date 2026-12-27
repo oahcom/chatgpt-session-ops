@@ -97,6 +97,20 @@ class TwoPhaseGeminiPart2Tests(unittest.TestCase):
             out = []; h._exec = type("_E", (), {"submit": lambda _s, fn, k, r: out.append((k, r["job_id"]))})()
             h._dispatch_due_harvests([{"job_id": "g1", "resolved_account": "gemini"}, {"job_id": "g1", "resolved_account": "gemini"}, {"job_id": "g2", "resolved_account": "gemini"}])
             self.assertEqual(out, [("__no_account__:g1", "g1"), ("__no_account__:g2", "g2")])
+    def test_11_in_flight_gemini_job_avoids_busy_poll(self):
+        with _env(lambda p, b, n: (200, {"ok": True})) as (h, _, _):
+            h._harvest_wakeup, h.execution_mode = threading.Event(), "gateway"
+            h.job("g1", phase="harvesting"); h.sub("g1", "gemini:g1", _iso(-10))
+            h._harvest_in_flight_accounts.add("__no_account__:g1")
+            self.assertIsNone(h._query_next_harvest_due())
+            self.assertEqual(h._compute_harvest_wait_seconds(), 1.0)
+            due_g2, due_a1 = _iso(-5), _iso(-20)
+            h.job("g2", phase="harvesting"); h.sub("g2", "gemini:g2", due_g2)
+            h.job("a1", phase="harvesting")
+            h.exec("UPDATE chatgpt_jobs SET phase='harvesting',resolved_account='acct1',harvest_after=? WHERE job_id='a1'", (due_a1,))
+            h._harvest_in_flight_accounts.add("acct1")
+            self.assertEqual(h._query_next_harvest_due(), due_g2)
+            self.assertEqual(h._compute_harvest_wait_seconds(), 0.05)
     def test_10_send_attempt_arms_before_send_and_transitions_on_error(self):
         eq = self.assertEqual
         st = lambda h, j: h.q1("SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (j,))["state"]

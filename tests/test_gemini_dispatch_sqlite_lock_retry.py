@@ -253,3 +253,19 @@ class SqliteLockRetryTests(unittest.TestCase):
             self.assertIsNotNone(stored)
             assert stored is not None
             self.assertEqual(stored.status, "active")
+
+    def test_safe_rollback_guards_inactive_and_logs_error(self) -> None:
+        from src.session_ops.sqlite_security import safe_rollback
+
+        idle = _FakeConn()
+        safe_rollback(idle)
+        self.assertEqual(idle.sqls, [])
+
+        safe_rollback(object())
+
+        broken = _FakeConn(fail_rollback=True)
+        broken.in_transaction = True
+        with self.assertLogs("src.session_ops.sqlite_security", level="WARNING") as logs:
+            safe_rollback(broken)
+        self.assertEqual(broken.sqls, ["ROLLBACK"])
+        self.assertTrue(any("database is locked" in line for line in logs.output))

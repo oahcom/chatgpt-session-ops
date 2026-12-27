@@ -279,13 +279,13 @@ class TurnReceiptVerifier:
                 (job_id,),
             ).fetchone()
             if row is None or row[0] != tenant_id or row[1] != conversation_id:
-                conn.execute("ROLLBACK")
+                _safe_rollback(conn)
                 return self._fail("JOB_NOT_FOUND", None, obs)
 
             status, tv = str(row[2]), int(row[3])
             exp = _extract_prompt_sha256(row[4])
             if status in TERMINAL_JOB_STATUSES or status not in ACTIVE_JOB_STATUSES:
-                conn.execute("ROLLBACK")
+                _safe_rollback(conn)
                 return self._fail("JOB_ALREADY_TERMINAL", exp, obs, status=status, tv=tv)
 
             fail_code, res_json = self._validate_and_build(
@@ -301,7 +301,7 @@ class TurnReceiptVerifier:
                 (ts, res_json, job_id, tenant_id, conversation_id, *ACTIVE_JOB_STATUSES, tv),
             )
             if cur.rowcount != 1:
-                conn.execute("ROLLBACK")
+                _safe_rollback(conn)
                 return self._fail("TERMINAL_VERSION_CONFLICT", exp, obs, status=status, tv=tv)
             conn.execute("COMMIT")
             return ReceiptVerificationResult(True, "succeeded", True, None, exp, obs, asst_txt, tv + 1)
