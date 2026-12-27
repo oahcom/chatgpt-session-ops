@@ -289,20 +289,35 @@ def _wir_verify_mapping_lineage(
             "OUTCOME_UNKNOWN", "assistant reply lineage does not reach the exact submitted user message", True
         )
 def _wir_is_confirm_action_pause(
-    mapping_data, mapping, candidate_id, user_nodes, user_message_id, prompt_text
+    mapping_data, mapping, candidate_id, user_nodes, user_message_id, prompt_text,
+    *, require_prompt_match=True,
 ):
-    if mapping_data.get("conversation_id") != candidate_id or len(user_nodes) != 1:
+    if (
+        not isinstance(mapping_data, dict)
+        or not isinstance(mapping, dict)
+        or mapping_data.get("conversation_id") != candidate_id
+        or len(user_nodes) != 1
+        or not isinstance(user_message_id, str)
+        or not user_message_id
+    ):
         return False
     user_node_key, user_node = user_nodes[0]
-    user_msg = user_node.get("message")
+    user_msg = user_node.get("message") if isinstance(user_node, dict) else None
     user_author = user_msg.get("author") if isinstance(user_msg, dict) else None
-    if not isinstance(user_author, dict) or user_author.get("role") != "user":
+    if (
+        not isinstance(user_author, dict)
+        or user_author.get("role") != "user"
+        or user_msg.get("id") != user_message_id
+    ):
         return False
-    try:
-        if "".join(_wir_extract_message_texts(user_msg)) != prompt_text:
+    if require_prompt_match or prompt_text is not None:
+        if not isinstance(prompt_text, str):
             return False
-    except WorkItemSubmitEvidenceError:
-        return False
+        try:
+            if "".join(_wir_extract_message_texts(user_msg)) != prompt_text:
+                return False
+        except WorkItemSubmitEvidenceError:
+            return False
     current_key = mapping_data.get("current_node")
     if not isinstance(current_key, str) or not current_key:
         return False
