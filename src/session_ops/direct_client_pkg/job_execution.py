@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *  # noqa: F401,F403
+from .gemini_dispatch import sync_chatgpt_fallback_receipt
 
 
 class JobExecutionMixin:
@@ -452,6 +453,7 @@ class JobExecutionMixin:
                 )
             else:
                 harvest_reply = result.pop("_harvest_reply", None) if isinstance(result, dict) else None
+                fallback_archive_size = result.get("archive_size") if isinstance(result, dict) else None
                 if isinstance(result, dict) and isinstance(harvest_reply, str) and harvest_reply:
                     archive_path, reply_sha = self._write_reply_archive(job_id, harvest_reply)
                     result.setdefault("response_chars", len(harvest_reply))
@@ -466,9 +468,13 @@ class JobExecutionMixin:
                     if archive_path and not result.get("archive_path"):
                         result["archive_path"] = archive_path
                         result["archive_sha256"] = reply_sha
+                        if fallback_archive_size is None:
+                            fallback_archive_size = len(harvest_reply.encode("utf-8"))
                 with self._db_lock, self._connect() as conn:
                     term_at = _now()
                     cur = conn.execute("UPDATE chatgpt_jobs SET status='succeeded',phase='completed',conversation_id=COALESCE(?,conversation_id),resolved_account=?,result_json=?,completed_at=? WHERE job_id=? AND status='running' AND (operation!='session.create' OR active_attempt_id=?)", (result.get("conversation_id"), result.get("account"), json.dumps(result), term_at, job_id, row["active_attempt_id"]))
+                    if cur.rowcount == 1:
+                        sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=result.get("conversation_id") or row["conversation_id"], result=result, archive_size=fallback_archive_size, updated_at=term_at)
                 if cur.rowcount == 1 and isinstance(harvest_reply, str):
                     try:
                         self._persist_harvest_memory(row, harvest_reply, captured_at=term_at)
@@ -539,7 +545,7 @@ class JobExecutionMixin:
                             (job_id,),
                         ).fetchone()
                         if r_row and r_row["prompt_path"] and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_dispatch_receipts'").fetchone():
-                            gemini_probe_pending = bool(conn.execute("SELECT 1 FROM channel_dispatch_receipts WHERE job_id=? AND state='SUBMITTED' LIMIT 1", (job_id,)).fetchone())
+                            gemini_probe_pending = bool(conn.execute("SELECT 1 FROM channel_dispatch_receipts WHERE job_id=? AND resolved_provider='gemini' AND state='SUBMITTED' LIMIT 1", (job_id,)).fetchone())
                         row = r_row
                 except Exception:
                     # Fail-closed: if receipt state cannot be read, never delete
@@ -703,6 +709,8 @@ class JobExecutionMixin:
                 "WHERE job_id=? AND status='running'",
                 (json.dumps({"code": final_code, "retryable": final_retryable}), int(outcome_unknown), fail_at, job_id),
             )
+            if cur.rowcount == 1:
+                sync_chatgpt_fallback_receipt(conn, job_id, status="failed", outcome_unknown=bool(outcome_unknown), updated_at=fail_at)
             if reconciliation_lease is not None and outcome_unknown:
                 lease = reconciliation_lease
                 changed_reconcile = conn.execute(

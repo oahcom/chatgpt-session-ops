@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *  # noqa: F401,F403
+from .gemini_dispatch import sync_chatgpt_fallback_receipt
 from .harvest_memory_persist import HarvestMemoryPersistMixin
 
 
@@ -209,6 +210,8 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                         "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
                         (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                     )
+                    if cur.rowcount == 1:
+                        sync_chatgpt_fallback_receipt(conn, job_id, status="failed", outcome_unknown=True, updated_at=term_at)
                 if cur.rowcount == 1:
                     if not is_session_create:
                         with self._connect() as attempt_conn:
@@ -526,6 +529,8 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                             "UPDATE chatgpt_jobs SET status='succeeded',phase='completed',result_json=?,completed_at=?,harvest_attempts=? WHERE job_id=? AND status='running'",
                             (json.dumps(result), term_at, attempts, job_id),
                         )
+                        if cur.rowcount == 1:
+                            sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=conversation_id, result=result, archive_size=len(reply.encode("utf-8")) if archive_path else None, updated_at=term_at)
                         if cur.rowcount == 1 and not is_session_create:
                             conn.execute(
                                 "UPDATE chatgpt_session_send_attempts SET state='FINALIZED',updated_at=? WHERE job_id=? AND state='SUBMITTED'",
@@ -691,6 +696,8 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                         "UPDATE chatgpt_jobs SET status='failed',phase='completed',error_json=?,outcome_unknown=1,completed_at=? WHERE job_id=? AND status='running'",
                         (json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False}), term_at, job_id),
                     )
+                if cur.rowcount == 1:
+                    sync_chatgpt_fallback_receipt(conn, job_id, status="failed", outcome_unknown=True, updated_at=term_at)
             if cur.rowcount == 1:
                 with self._connect() as attempt_conn:
                     attempt = attempt_conn.execute(
@@ -815,6 +822,8 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                         attempt_id,
                     ),
                 )
+                if cur.rowcount == 1:
+                    sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=final_conv_id, result=result, updated_at=term_at)
             prompt_path = row["prompt_path"]
             if cur.rowcount == 1:
                 if prompt_path and self._cleanup_prompt_file(prompt_path):

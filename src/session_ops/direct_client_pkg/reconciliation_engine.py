@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .common import *  # noqa: F401,F403
+from .gemini_dispatch import sync_chatgpt_fallback_receipt
 from .lifecycle_runtime import _run_sqlite_cantopen_retry
 
 
@@ -822,6 +823,7 @@ class ReconciliationEngineMixin:
                 conn.rollback()
                 return
             if changed.rowcount == 1:
+                sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=result["conversation_id"], result=result, updated_at=term_at)
                 conn.execute(
                     "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,"
                     "lease_fencing_token=NULL,updated_at=? WHERE job_id=? AND state='leased' "

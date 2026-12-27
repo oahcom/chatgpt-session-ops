@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.session_ops.sqlite_security import safe_rollback
 from .common import *  # noqa: F401,F403
+from .gemini_dispatch import sync_chatgpt_fallback_receipt
 
 
 class SessionCreateReconciliationMixin:
@@ -153,12 +154,14 @@ class SessionCreateReconciliationMixin:
                             "WHERE job_id=? AND attempt_id=? AND state IN ('POST_STARTED','SUBMITTED')",
                             (sib_job_id, sib_attempt_id),
                         )
-                    conn.execute(
+                    sib_upd = conn.execute(
                         "UPDATE chatgpt_jobs SET status='failed',phase='completed',"
                         "error_json=?,outcome_unknown=1,completed_at=? "
                         "WHERE job_id=? AND status='running' AND operation='session.create'",
                         (error_payload, now_ts, sib_job_id),
                     )
+                    if sib_upd.rowcount == 1:
+                        sync_chatgpt_fallback_receipt(conn, sib_job_id, status="failed", outcome_unknown=True, updated_at=now_ts)
                     changed = conn.execute(
                         "UPDATE chatgpt_job_reconciliations SET state='outcome_unknown',"
                         "last_error=?,lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
@@ -621,6 +624,8 @@ class SessionCreateReconciliationMixin:
             "WHERE job_id=? AND status='running' AND active_attempt_id=?",
             (result["conversation_id"], account, json.dumps(result), term_at, job_id, attempt_id),
         )
+        if job_update.rowcount == 1:
+            sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=result["conversation_id"], result=result, updated_at=term_at)
         reply_text = result.get("reply")
         if job_update.rowcount == 1 and isinstance(reply_text, str) and reply_text:
             self._upsert_conversation_snapshot_in_conn(
