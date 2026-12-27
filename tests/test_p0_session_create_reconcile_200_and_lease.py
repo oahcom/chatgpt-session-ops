@@ -580,15 +580,17 @@ def test_verify_candidate_short_circuits_confirm_action_acct13_and_acct14(tmp_pa
     assert exc_info.value.status == 200 and exc_info.value.in_progress is False and "confirm_action" in str(exc_info.value)
 
 
-@pytest.mark.parametrize("case", ["foreign_user", "wrong_prompt", "cycle", "wrong_role", "end_turn_false", "wrong_conv_id", "bad_metadata"])
+@pytest.mark.parametrize("case", ["foreign_user", "wrong_prompt", "none_prompt", "cycle", "wrong_role", "end_turn_false", "wrong_conv_id", "bad_metadata"])
 def test_verify_candidate_confirm_action_negative_and_malformed_metadata(tmp_path: Path, case: str):
     conv_id, user_msg_id, other_user = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
     kw: dict = {}
-    prompt_arg = "run tool"
+    prompt_arg: str | None = "run tool"
     if case == "foreign_user":
         kw = {"confirm_parent": other_user, "extra_nodes": {other_user: _node(other_user, "root", "user", 1700000002.5, {"content_type": "text", "parts": ["other"]})}}
     elif case == "wrong_prompt":
         prompt_arg = "different prompt"
+    elif case == "none_prompt":
+        prompt_arg = None
     elif case == "cycle":
         kw = {"confirm_parent": "confirm-node"}
     elif case == "wrong_role":

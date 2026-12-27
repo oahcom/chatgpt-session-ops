@@ -455,11 +455,16 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                     if "user_message_id" in row.keys()
                     else None
                 )
+                clean_user_message_id = (
+                    user_message_id.strip()
+                    if isinstance(user_message_id, str) and user_message_id.strip()
+                    else None
+                )
                 reply = None
-                if isinstance(user_message_id, str) and user_message_id.strip():
+                if clean_user_message_id is not None:
                     bound_match, complete = self._extract_completed_assistant_reply_for_user_message(
                         raw,
-                        user_message_id.strip(),
+                        clean_user_message_id,
                         require_complete=True,
                     )
                     if complete and bound_match is not None:
@@ -554,6 +559,22 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                         self._dispatch_next_queued_session_send(conversation_id)
                     logger.info("chatgpt_harvest_succeeded job_id=%s account=%s conv_id=%s attempts=%d chars=%d", job_id, account, conversation_id, attempts, len(reply))
                     return
+                if (
+                    not is_session_create
+                    and row["operation"] == "session.send"
+                    and clean_user_message_id is not None
+                    and self._is_send_confirm_action_pause(
+                        row, raw, conversation_id, clean_user_message_id
+                    )
+                ):
+                    self._terminate_harvest_outcome_unknown(
+                        row, attempts=attempts, record_attempt=True
+                    )
+                    logger.warning(
+                        "chatgpt_harvest_confirm_action_pause job_id=%s account=%s conv_id=%s attempts=%d",
+                        job_id, account, conversation_id, attempts,
+                    )
+                    return
             if status == 200:
                 self._record_harvest_incomplete_200(
                     account, rate_limit_gen
@@ -600,20 +621,54 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                 )
             logger.warning("chatgpt_harvest_retry job_id=%s account=%s conv_id=%s attempts=%d exc=%s", job_id, account, conversation_id, attempts, type(exc).__name__)
 
-    def _terminate_harvest_timeout(
+    def _is_send_confirm_action_pause(
+        self, row: Any, raw: str, conversation_id: str, user_message_id: str
+    ) -> bool:
+        try:
+            mapping_data = json.loads(raw)
+        except Exception:
+            return False
+        mapping = mapping_data.get("mapping") if isinstance(mapping_data, dict) else None
+        if not isinstance(mapping, dict):
+            return False
+        user_nodes = [
+            (node_key, node) for node_key, node in mapping.items()
+            if isinstance(node, dict)
+            and isinstance(node.get("message"), dict)
+            and node["message"].get("id") == user_message_id
+        ]
+        if len(user_nodes) != 1:
+            return False
+        prompt_path = row["prompt_path"] if "prompt_path" in row.keys() else None
+        prompt_text = None
+        if isinstance(prompt_path, str) and prompt_path and os.path.isfile(prompt_path):
+            try:
+                prompt_text = self._cli.load_prompt_text(prompt_path)
+            except Exception:
+                return False
+        return bool(
+            self._cli._wir_is_confirm_action_pause(
+                mapping_data,
+                mapping,
+                conversation_id,
+                user_nodes,
+                user_message_id,
+                prompt_text,
+                require_prompt_match=(prompt_text is not None),
+            )
+        )
+
+    def _terminate_harvest_outcome_unknown(
         self,
         row: Any,
         *,
         attempts: int,
-        elapsed_seconds: float,
         record_attempt: bool = False,
     ) -> None:
         job_id = row["job_id"]
         conversation_id = row["conversation_id"]
-        account = row["resolved_account"]
         self._clear_harvest_job_cooldown_wait(job_id)
-        is_session_create = row["operation"] == "session.create"
-        if is_session_create:
+        if row["operation"] == "session.create":
             self._record_job_failure_with_busy_retry(
                 job_id,
                 "OUTCOME_UNKNOWN",
@@ -647,10 +702,22 @@ class HarvestMemoryMixin(HarvestMemoryPersistMixin):
                 if conversation_id:
                     self._dispatch_next_queued_session_send(conversation_id)
         self._notify_job_waiters()
+
+    def _terminate_harvest_timeout(
+        self,
+        row: Any,
+        *,
+        attempts: int,
+        elapsed_seconds: float,
+        record_attempt: bool = False,
+    ) -> None:
+        self._terminate_harvest_outcome_unknown(
+            row, attempts=attempts, record_attempt=record_attempt
+        )
         logger.warning(
             "chatgpt_harvest_timeout job_id=%s account=%s "
             "conv_id=%s attempts=%d elapsed_seconds=%.1f",
-            job_id, account, conversation_id, attempts, elapsed_seconds,
+            row["job_id"], row["resolved_account"], row["conversation_id"], attempts, elapsed_seconds,
         )
 
     def _harvest_session_create_one(
