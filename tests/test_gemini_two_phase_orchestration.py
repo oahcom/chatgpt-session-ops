@@ -97,4 +97,25 @@ class TwoPhaseGeminiPart2Tests(unittest.TestCase):
             out = []; h._exec = type("_E", (), {"submit": lambda _s, fn, k, r: out.append((k, r["job_id"]))})()
             h._dispatch_due_harvests([{"job_id": "g1", "resolved_account": "gemini"}, {"job_id": "g1", "resolved_account": "gemini"}, {"job_id": "g2", "resolved_account": "gemini"}])
             self.assertEqual(out, [("__no_account__:g1", "g1"), ("__no_account__:g2", "g2")])
+    def test_10_send_attempt_arms_before_send_and_transitions_on_error(self):
+        eq = self.assertEqual
+        st = lambda h, j: h.q1("SELECT state FROM chatgpt_session_send_attempts WHERE job_id=?", (j,))["state"]
+        seed = lambda h, u: (h.job("seed_"+u[-4:], "session.create"), h.rec("rs_"+u[-4:], "seed_"+u[-4:], u, "SUBMITTED", "session.create", "g1"))
+        with _env(lambda p, b, n: (200, {"ok": True, "status": "running", "conv": "g1", "prevModelCount": 0})) as (h, u, _):
+            seed(h, u); h.att("js1", "PREPARED")
+            res = h._maybe_dispatch_gemini(h.job("js1", "session.send", conv="gemini:g1", prompt="p1"))
+            eq((res["_harvest_pending"], st(h, "js1")), (True, "DISPATCH_ARMED"))
+        with _env(lambda p, b, n: (503, {"ok": False, "errorCode": "GEMINI_EDITOR_BLOCKED", "pre_submit": True, "retryable": True})) as (h, u, _):
+            seed(h, u); h.att("js2", "PREPARED")
+            with self.assertRaises(gd.SessionOpsError):
+                h._maybe_dispatch_gemini(h.job("js2", "session.send", conv="gemini:g1", prompt="p2"))
+            eq(st(h, "js2"), "NOT_SUBMITTED")
+            j3 = h.job("js3", "session.send", conv="gemini:g1", prompt="p3"); h.att("js3", "DISPATCH_ARMED")
+            self.assertIsNone(h._gemini_handle_bridge_error(gd.GeminiBridgeError("X", "m", pre_submit=True, retryable=True), j3, "gemini", "gemini_first", [None], [None]))
+            eq(st(h, "js3"), "PREPARED")
+        with _env(lambda p, b, n: (502, {"ok": False, "errorCode": "BRIDGE_ACTION_TIMEOUT"})) as (h, u, _):
+            seed(h, u); h.att("js4", "PREPARED")
+            with self.assertRaises(gd.SessionOpsError):
+                h._maybe_dispatch_gemini(h.job("js4", "session.send", conv="gemini:g1", prompt="p4"))
+            eq(st(h, "js4"), "OUTCOME_UNKNOWN")
 if __name__ == "__main__": unittest.main()
