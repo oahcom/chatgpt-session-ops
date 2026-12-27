@@ -11,7 +11,44 @@ from .gemini_config import (
 from .gemini_bridge_runner import GeminiBridgeError, GeminiChannelRouter
 
 
+def sync_chatgpt_fallback_receipt(
+    conn, job_id: str, *, status: str, outcome_unknown: bool = False,
+    conversation_id: str | None = None, result: dict | None = None,
+    archive_path: str | None = None, archive_sha256: str | None = None,
+    archive_size: int | None = None, updated_at: str | None = None,
+) -> int:
+    """Close gemini_first -> chatgpt fallback receipts in the job terminal tx."""
+    t = "channel_dispatch_receipts"
+    if not conn.execute(f"SELECT 1 FROM sqlite_master WHERE type='table' AND name='{t}'").fetchone():
+        return 0
+    scope = "job_id=? AND resolved_provider='chatgpt' AND fallback_from_provider='gemini'"
+    if not conn.execute(f"SELECT 1 FROM {t} WHERE {scope} AND state IN ('PREPARED','POST_STARTED','SUBMITTED') LIMIT 1", (job_id,)).fetchone():
+        return 0
+    ts = updated_at or _now()
+    if status == "succeeded":
+        r = result if isinstance(result, dict) else {}
+        archive_path = archive_path if archive_path is not None else r.get("archive_path")
+        archive_sha256 = archive_sha256 if archive_sha256 is not None else r.get("archive_sha256")
+        archive_size = archive_size if archive_size is not None else r.get("archive_size")
+        cid = conversation_id.strip() if isinstance(conversation_id, str) and conversation_id.strip() else None
+        apath = archive_path.strip() if isinstance(archive_path, str) and archive_path.strip() else None
+        asha = archive_sha256.strip() if isinstance(archive_sha256, str) and archive_sha256.strip() else None
+        asize = archive_size if type(archive_size) is int and archive_size > 0 else None
+        conn.execute(f"UPDATE {t} SET state='POST_STARTED',updated_at=? WHERE {scope} AND state='PREPARED'", (ts, job_id))
+        if cid and apath and asha and asize is not None:
+            return conn.execute(f"UPDATE {t} SET state='FINALIZED',conversation_id=?,archive_path=?,archive_sha256=?,archive_size=?,updated_at=? WHERE {scope} AND state IN ('POST_STARTED','SUBMITTED')", (cid, apath, asha, asize, ts, job_id)).rowcount
+        logger.warning("chatgpt_fallback_receipt_missing_finalized_evidence job_id=%s has_conv=%s has_archive=%s", job_id, bool(cid), bool(apath and asha and asize is not None))
+        return conn.execute(f"UPDATE {t} SET state='SUBMITTED',conversation_id=COALESCE(?,conversation_id),updated_at=? WHERE {scope} AND state='POST_STARTED'", (cid, ts, job_id)).rowcount if cid else 0
+    if status == "failed":
+        if outcome_unknown:
+            return conn.execute(f"UPDATE {t} SET state='OUTCOME_UNKNOWN',updated_at=? WHERE {scope} AND state IN ('PREPARED','POST_STARTED','SUBMITTED')", (ts, job_id)).rowcount
+        n = conn.execute(f"UPDATE {t} SET state='NOT_SUBMITTED',pre_submit=1,updated_at=? WHERE {scope} AND state='PREPARED'", (ts, job_id)).rowcount
+        return n + conn.execute(f"UPDATE {t} SET state='OUTCOME_UNKNOWN',updated_at=? WHERE {scope} AND state IN ('POST_STARTED','SUBMITTED')", (ts, job_id)).rowcount
+    return 0
+
+
 class GeminiDispatchMixin:
+    _sync_chatgpt_fallback_receipt = staticmethod(sync_chatgpt_fallback_receipt)
     def _init_gemini_routing(self):
         cfg = load_gemini_config_from_env(chatgpt_workers=getattr(self, "max_workers", 1))
         self._gemini_config = cfg
@@ -540,9 +577,9 @@ class GeminiDispatchMixin:
     @staticmethod
     def _gemini_fail_closed_running_jobs(conn) -> None:
         now = _now()
-        ok_r = "r.state='SUBMITTED' AND r.bridge_chat_id IS NOT NULL AND length(trim(r.bridge_chat_id))>0 AND r.node_url IS NOT NULL AND length(trim(r.node_url))>0"
+        ok_r = "r.resolved_provider='gemini' AND r.state='SUBMITTED' AND r.bridge_chat_id IS NOT NULL AND length(trim(r.bridge_chat_id))>0 AND r.node_url IS NOT NULL AND length(trim(r.node_url))>0"
         valid_sub = f"EXISTS (SELECT 1 FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND {ok_r})"
-        sub_col = lambda col: f"(SELECT r.{col} FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.state='SUBMITTED' ORDER BY r.attempt_seq DESC LIMIT 1)"
+        sub_col = lambda col: f"(SELECT r.{col} FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.resolved_provider='gemini' AND r.state='SUBMITTED' ORDER BY r.attempt_seq DESC LIMIT 1)"
         conn.execute(
             f"UPDATE chatgpt_jobs SET phase='harvesting',resolved_account='gemini',"
             f"conversation_id=COALESCE(conversation_id,{sub_col('conversation_id')}),"
@@ -555,19 +592,20 @@ class GeminiDispatchMixin:
                 f"WHERE j.job_id=chatgpt_session_send_attempts.job_id AND j.operation='session.send' AND j.status='running' AND {ok_r})", (now,))
         conn.execute(
             "UPDATE channel_dispatch_receipts SET state='OUTCOME_UNKNOWN',updated_at=? "
-            "WHERE (state='POST_STARTED' OR (state='SUBMITTED' AND (bridge_chat_id IS NULL OR length(trim(bridge_chat_id))=0 OR node_url IS NULL OR length(trim(node_url))=0))) "
+            "WHERE resolved_provider='gemini' "
+            "AND (state='POST_STARTED' OR (state='SUBMITTED' AND (bridge_chat_id IS NULL OR length(trim(bridge_chat_id))=0 OR node_url IS NULL OR length(trim(node_url))=0))) "
             "AND EXISTS (SELECT 1 FROM chatgpt_jobs j WHERE j.job_id=channel_dispatch_receipts.job_id AND j.status='running')", (now,))
         conn.execute(
             "UPDATE chatgpt_jobs SET status='failed',phase='completed',completed_at=?,outcome_unknown=1,error_json=? "
             f"WHERE status='running' AND (phase IS NULL OR phase!='harvesting' OR NOT {valid_sub}) "
-            "AND EXISTS (SELECT 1 FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN'))",
+            "AND EXISTS (SELECT 1 FROM channel_dispatch_receipts r WHERE r.job_id=chatgpt_jobs.job_id AND r.resolved_provider='gemini' AND r.state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN'))",
             (now, json.dumps({"code": "OUTCOME_UNKNOWN", "retryable": False})))
 
     @staticmethod
     def _gemini_is_recovery_blocked(conn, job_id: str) -> bool:
         return conn.execute(
             "SELECT 1 FROM channel_dispatch_receipts "
-            "WHERE job_id=? "
+            "WHERE job_id=? AND resolved_provider='gemini' "
             "AND state IN ('POST_STARTED','SUBMITTED','OUTCOME_UNKNOWN') "
             "LIMIT 1",
             (job_id,),

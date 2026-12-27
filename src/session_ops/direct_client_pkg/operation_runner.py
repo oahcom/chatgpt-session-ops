@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from src.session_ops.sqlite_security import safe_rollback
 from .common import *  # noqa: F401,F403
+from .gemini_dispatch import sync_chatgpt_fallback_receipt
 from .cooldown_deferral import (
     get_send_cooldown_max_wait_seconds,
     resolve_deferrable_account_cooldown_until,
@@ -634,6 +635,7 @@ class OperationRunnerMixin(OperationRunnerExtractMixin):
                         )
                         if job_upd.rowcount != 1:
                             raise ValueError("job update raced")
+                        sync_chatgpt_fallback_receipt(conn, job_id, status="succeeded", conversation_id=sse_conv, result=sse_result, updated_at=term_at)
                         conn.execute(
                             "UPDATE chatgpt_job_reconciliations SET state='completed',lease_holder=NULL,lease_fencing_token=NULL,updated_at=? "
                             "WHERE job_id=? AND state IN ('pending','leased')",
