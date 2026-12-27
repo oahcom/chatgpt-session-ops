@@ -292,6 +292,47 @@ def _sse_conv_ids(raw_text):
         if cid not in uniq:
             uniq.append(cid)
     return first, uniq
+def _parse_mapping_node(node):
+    """Parse one mapping node -> (ok, role, ctime, texts, user_facing)."""
+    if not isinstance(node, dict):
+        return False, None, 0.0, [], False
+    msg = node.get("message")
+    if msg is None:
+        return True, None, 0.0, [], False
+    if not isinstance(msg, dict):
+        return False, None, 0.0, [], False
+    author = msg.get("author")
+    if not isinstance(author, dict):
+        return False, None, 0.0, [], False
+    content = msg.get("content")
+    ctype = None
+    if content is None:
+        parts = []
+    elif isinstance(content, dict):
+        ctype = content.get("content_type")
+        parts = content.get("parts")
+        if parts is None:
+            # 新会话（gpt-6）消息用 content_type=code/text，正文在 text 字段，
+            # 没有 parts 列表 → 旧逻辑恒采到空正文（误判为「内容未生成」）。
+            if ctype in ("code", "text") and isinstance(content.get("text"), str):
+                parts = [content["text"]]
+            else:
+                parts = []
+        elif not isinstance(parts, list):
+            return False, None, 0.0, [], False
+    else:
+        return False, None, 0.0, [], False
+    texts, structured, malformed = _split_parts(parts)
+    role = author.get("role")
+    if malformed or (structured and role == "assistant"):
+        return False, role, 0.0, [], False
+    ct_ok, ctime = _as_ctime(msg.get("create_time"))
+    user_facing = (
+        role == "assistant"
+        and msg.get("recipient") in (None, "all")
+        and ctype not in ("thoughts", "reasoning_recap")
+    )
+    return ct_ok, role, ctime, texts, user_facing
 def _scan_mapping(raw_body):
     """扫描会话 mapping，返回 (rows, complete)。
 
@@ -311,51 +352,11 @@ def _scan_mapping(raw_body):
     complete = True
     rows = []
     for node in mapping.values():
-        if not isinstance(node, dict):
-            complete = False
-            continue
-        m = node.get("message")
-        if m is None:
-            continue                     # 非消息节点（根节点等）——正常
-        if not isinstance(m, dict):
-            complete = False
-            continue
-        author = m.get("author")
-        if not isinstance(author, dict):
-            complete = False
-            continue
-        content = m.get("content")
-        if content is None:
-            parts = []
-        elif isinstance(content, dict):
-            parts = content.get("parts")
-            if parts is None:
-                # 新会话（gpt-6）assistant 消息用 content_type=code，正文在 text 字段，
-                # 没有 parts 列表 → 旧逻辑恒采到空正文（误判为「内容未生成」）。
-                ct = content.get("content_type")
-                if ct in ("code", "text") and isinstance(content.get("text"), str):
-                    parts = [content["text"]]
-                else:
-                    parts = []
-            elif not isinstance(parts, list):
-                complete = False
-                continue
-        else:
-            complete = False
-            continue
-        texts, structured, malformed = _split_parts(parts)
-        if malformed:
-            complete = False       # F-12a：非法 part → 内容会凭空消失，跳过该节点
-            continue
-        role = author.get("role")
-        if structured and role == "assistant":
-            complete = False       # F-19：assistant 回复含非文本内容 → 文本是投影，不是全文
-            continue
-        ok, ct = _as_ctime(m.get("create_time"))
+        ok, role, ct, texts, user_facing = _parse_mapping_node(node)
         if not ok:
-            complete = False             # 时间戳不可用 → 顺序不可信
+            complete = False
         text = _assistant_text(texts)
-        if role in ("user", "assistant") and text:
+        if text and (role == "user" or user_facing):
             rows.append((ct, role, text))
     rows.sort(key=lambda x: x[0])
     return rows, complete
@@ -382,58 +383,17 @@ def reply_digest(raw_body):
         return None
     best = None
     # order = mapping 插入序号，作为 ct 相同时的 tiebreaker。
-    for order, (node_id, node) in enumerate(mapping.items()):
-        if not isinstance(node, dict):
-            return None        # 有一个坏 node → 整体不可用（不得跳过）
-        msg = node.get("message")
-        if msg is None:
-            continue            # 非消息节点（根节点等）——正常，不影响完整性
-        if not isinstance(msg, dict):
-            return None
-        author = msg.get("author")
-        if not isinstance(author, dict):
-            return None
-        content = msg.get("content")
-        if content is None:
-            parts = []
-        elif isinstance(content, dict):
-            parts = content.get("parts")
-            if parts is None:
-                parts = []
-            elif not isinstance(parts, list):
-                return None
-        else:
-            return None
-        ok, ct = _as_ctime(msg.get("create_time"))
+    for order, (_node_id, node) in enumerate(mapping.items()):
+        ok, _role, ct, texts, user_facing = _parse_mapping_node(node)
         if not ok:
-            return None        # 时间戳不可用 → 顺序不可信，核不了
-        # D-01（第31轮审查）：**所有角色**先做 part 合法性检查——文档承诺
-        # 「body 里有一处畸形就整体 None」，user 节点也不能例外。旧版把
-        # `_split_parts` 放在 assistant 判断之后，user 的非法 part 被 continue
-        # 跳过，摘要仍对一份含畸形节点的 mapping 出具可信外观。
-        # 注意：用户**合法结构化 part**（多模态）不算畸形，照常放行（F-19）。
-        texts, structured, malformed = _split_parts(parts)
-        if malformed:
-            return None    # 任何节点的非法 part → 摘要不再对应真实内容
-        if author.get("role") != "assistant":
-            continue        # 非 assistant 节点不参与对账（含用户多模态消息，F-19）
-        if structured:
-            return None    # F-19：assistant 消息含非文本内容 → 核不了全文
-        if not texts or not _assistant_text(texts):
+            return None        # 有一个坏节点或不可用时间戳 → 整体不可用（不得跳过）
+        if not user_facing or not texts or not _assistant_text(texts):
             continue
         # F-27（第34轮终检自检）：选「最新 assistant」的口径必须与
-        # harvest_mapping_checked 完全一致。后者经 _scan_mapping 做
-        # `rows.sort(key=ct)`（**稳定排序**）再 reversed 取第一个 assistant，
-        # 即：ct 最大者；**ct 相同则取 mapping 插入序最后的那个**。
-        # 旧版这里用 (ct, str(id)) 当 key，ct 相同时按 id 字典序选——与
-        # 插入序无关。多条 assistant 共用 ct（如都缺 create_time→归 0）时，
-        # digest 选中 id 字典序最大者、harvest 选中插入序最后者，算出两个
-        # 不同 sha → 「digest.sha == sha256(full)」永不成立 → 合法完整回复
-        # 被误标「完整性未证明」（与 F-26 同为 F-24 门禁的口径分裂）。
-        # 改用 (ct, order)：ct 最大、ct 同取插入序最后，与稳定排序对齐。
+        # harvest_mapping_checked 完全一致：ct 最大、ct 同取插入序最后。
         key = (ct, order)
         if best is None or key > best[0]:
-            best = (key, msg, texts)
+            best = (key, node["message"], texts)
     if best is None:
         return None
     _key, msg, texts = best

@@ -288,6 +288,46 @@ def _wir_verify_mapping_lineage(
         raise WorkItemSubmitEvidenceError(
             "OUTCOME_UNKNOWN", "assistant reply lineage does not reach the exact submitted user message", True
         )
+def _wir_is_confirm_action_pause(
+    mapping_data, mapping, candidate_id, user_nodes, user_message_id, prompt_text
+):
+    if mapping_data.get("conversation_id") != candidate_id or len(user_nodes) != 1:
+        return False
+    user_node_key, user_node = user_nodes[0]
+    user_msg = user_node.get("message")
+    user_author = user_msg.get("author") if isinstance(user_msg, dict) else None
+    if not isinstance(user_author, dict) or user_author.get("role") != "user":
+        return False
+    try:
+        if "".join(_wir_extract_message_texts(user_msg)) != prompt_text:
+            return False
+    except WorkItemSubmitEvidenceError:
+        return False
+    current_key = mapping_data.get("current_node")
+    if not isinstance(current_key, str) or not current_key:
+        return False
+    current_node = mapping.get(current_key)
+    msg = current_node.get("message") if isinstance(current_node, dict) else None
+    author = msg.get("author") if isinstance(msg, dict) else None
+    if (
+        not isinstance(author, dict)
+        or author.get("role") != "tool"
+        or msg.get("status") != "finished_successfully"
+        or msg.get("end_turn") is not True
+    ):
+        return False
+    metadata = msg.get("metadata")
+    jit = metadata.get("jit_plugin_data") if isinstance(metadata, dict) else None
+    from_server = jit.get("from_server") if isinstance(jit, dict) else None
+    if not isinstance(from_server, dict) or from_server.get("type") != "confirm_action":
+        return False
+    try:
+        _wir_verify_mapping_lineage(
+            mapping, user_message_id, user_node_key, current_key, current_node.get("parent")
+        )
+    except WorkItemSubmitEvidenceError:
+        return False
+    return True
 def _wir_check_terminal_assistant(mapping, assistant_message_id, detail, *, status=None, detect_in_progress=False):
     terminal = [
         node.get("message") for node in mapping.values()
@@ -566,7 +606,7 @@ class _WirSessionCreate:
             if not isinstance(mapping, dict):
                 raise ValueError("mapping missing")
             user_nodes = [
-                node for node in mapping.values()
+                (node_key, node) for node_key, node in mapping.items()
                 if isinstance(node, dict)
                 and isinstance(node.get("message"), dict)
                 and node["message"].get("id") == user_message_id
@@ -577,6 +617,16 @@ class _WirSessionCreate:
             ) from exc
         if not user_nodes:
             return None
+        if _wir_is_confirm_action_pause(
+            mapping_data, mapping, candidate_id, user_nodes, user_message_id, prompt_text
+        ):
+            raise WorkItemSubmitEvidenceError(
+                "OUTCOME_UNKNOWN",
+                "session.create paused awaiting tool confirmation (confirm_action)",
+                True,
+                status=200,
+                in_progress=False,
+            )
         reply, complete = api.harvest_mapping_checked(raw_body)
         digest = reply_digest(raw_body)
         if (
@@ -663,7 +713,11 @@ def reconcile_session_create(
             )
     if len(matches) != 1:
         raise WorkItemSubmitEvidenceError(
-            "OUTCOME_UNKNOWN", "session.create exact message identity has not been uniquely reconciled", True, status=200
+            "OUTCOME_UNKNOWN",
+            "session.create exact message identity has not been uniquely reconciled",
+            True,
+            status=200,
+            in_progress=not conversation_id,
         )
     matched_conversation_id, matched_reply = matches[0]
     api._last_reply_text = matched_reply
