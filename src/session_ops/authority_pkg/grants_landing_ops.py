@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from .models_authz import *
+from src.session_ops.sqlite_security import safe_rollback
 
 
 class GrantsLandingOpsMixin:
@@ -39,10 +40,9 @@ class GrantsLandingOpsMixin:
                     if replay is not _NO_OPERATION_RECEIPT:
                         replay_conn.execute("COMMIT")
                         return replay
-                    replay_conn.execute("ROLLBACK")
+                    safe_rollback(replay_conn, logger=_LOGGER)
                 except BaseException:
-                    if replay_conn.in_transaction:
-                        replay_conn.execute("ROLLBACK")
+                    safe_rollback(replay_conn, logger=_LOGGER)
                     raise
                 finally:
                     replay_conn.close()
@@ -81,8 +81,7 @@ class GrantsLandingOpsMixin:
             conn.execute("COMMIT")
             return result
         except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            safe_rollback(conn, logger=_LOGGER)
             raise
         finally:
             conn.close()
@@ -138,8 +137,7 @@ class GrantsLandingOpsMixin:
             conn.execute("COMMIT")
             return result
         except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            safe_rollback(conn, logger=_LOGGER)
             raise
         finally:
             conn.close()
@@ -239,8 +237,7 @@ class GrantsLandingOpsMixin:
             conn.execute("COMMIT")
             return result
         except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            safe_rollback(conn, logger=_LOGGER)
             raise
         finally:
             conn.close()
@@ -379,8 +376,7 @@ class GrantsLandingOpsMixin:
             event_id = receipt["event_id"]
             conn.execute("COMMIT")
         except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
+            safe_rollback(conn, logger=_LOGGER)
             raise
         finally:
             conn.close()

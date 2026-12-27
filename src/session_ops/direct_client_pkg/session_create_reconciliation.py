@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.session_ops.sqlite_security import safe_rollback
 from .common import *  # noqa: F401,F403
 
 
@@ -61,7 +62,7 @@ class SessionCreateReconciliationMixin:
                 )
             )
             if invalid_state:
-                conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=logger)
             else:
                 conn.execute(
                     "UPDATE chatgpt_jobs SET phase='RECONCILE_PENDING',"

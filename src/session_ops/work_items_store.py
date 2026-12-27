@@ -1,6 +1,7 @@
 """Work item persistence and WorkItemStore implementation."""
 
 from __future__ import annotations
+import logging
 import re
 import os
 import sqlite3
@@ -13,7 +14,9 @@ from src.session_ops.github_issue_ref import (
     GitHubIssueRef,
     validate_github_issue_ref,
 )
-from src.session_ops.sqlite_security import prepare_private_sqlite_path, secure_sqlite_artifacts
+from src.session_ops.sqlite_security import prepare_private_sqlite_path, safe_rollback, secure_sqlite_artifacts
+
+_LOGGER = logging.getLogger(__name__)
 
 from src.session_ops.work_items_schema import (
     ALLOWED_TRANSITIONS,
@@ -310,8 +313,7 @@ class WorkItemStore:
                     """
                 )
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=_LOGGER)
                 raise
             conn.execute("COMMIT")
         finally:
@@ -410,8 +412,7 @@ class WorkItemStore:
                         ) from exc
                     raise
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=_LOGGER)
                 raise
             conn.execute("COMMIT")
         finally:
@@ -517,8 +518,7 @@ class WorkItemStore:
                     )
                 stored = self._select_work_item(conn, work_item_id)
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=_LOGGER)
                 raise
             conn.execute("COMMIT")
         finally:
@@ -602,8 +602,7 @@ class WorkItemStore:
                     (link_id, session_id, work_item_id, now),
                 )
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=_LOGGER)
                 raise
             conn.execute("COMMIT")
         finally:
@@ -643,8 +642,7 @@ class WorkItemStore:
                     (row["link_id"],),
                 ).fetchone()
             except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
+                safe_rollback(conn, logger=_LOGGER)
                 raise
             conn.execute("COMMIT")
         finally:
