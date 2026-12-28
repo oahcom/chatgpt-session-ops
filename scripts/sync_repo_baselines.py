@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
+import hmac
 import http.client
 import json
 import os
+import re
 import sys
 import secrets
 import stat
@@ -49,6 +52,14 @@ SYNC_STATUS_FILENAME = ".sync-status.json"
 MAX_SYNC_STATUS_BYTES = 65536
 RAW_GITHUB_HOST = "raw.githubusercontent.com"
 RAW_GITHUB_BASE = f"https://{RAW_GITHUB_HOST}"
+API_GITHUB_HOST = "api.github.com"
+API_GITHUB_BASE = f"https://{API_GITHUB_HOST}"
+BASELINE_DIGEST_JSON_FILENAME = "baseline_digest.json"
+DEFAULT_DIGEST_BRANCH = "baseline-digest"
+DEFAULT_DIGEST_PATH = "baseline-digest.json"
+MAX_GITHUB_API_BYTES = 65536
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_API_BRANCH_PATH_RE = re.compile(r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[^\s\x00-\x1f?#]+$")
 
 
 def _redact_token(msg: str, token: Optional[str]) -> str:
@@ -147,6 +158,217 @@ def _is_retryable_fetch_error(exc: BaseException) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         return exc.code in RETRYABLE_HTTP_STATUSES
     return isinstance(exc, (urllib.error.URLError, TimeoutError, http.client.IncompleteRead, ConnectionResetError))
+
+
+def _build_api_branch_url(owner: str, repo: str, branch: str) -> str:
+    quoted_branch = "/".join(urllib.parse.quote(seg, safe="") for seg in branch.split("/"))
+    return f"{API_GITHUB_BASE}/repos/{owner}/{repo}/branches/{quoted_branch}"
+
+
+def _validate_github_api_branch_url(url: str) -> str:
+    """Enforce strictly https://api.github.com/repos/<owner>/<repo>/branches/<branch> with no redirects."""
+    if not isinstance(url, str):
+        raise ValueError("API URL must be a string")
+    cleaned = url.strip()
+    if not cleaned or cleaned != url or any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise ValueError("API URL contains invalid whitespace or control characters")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme != "https":
+        raise ValueError(f"API URL scheme must be https (got {parsed.scheme!r})")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("API URL must not contain userinfo credentials")
+    if (parsed.hostname or "").lower() != API_GITHUB_HOST:
+        raise ValueError(f"API URL host not allowed (got {parsed.hostname!r})")
+    if parsed.port is not None:
+        raise ValueError(f"API URL custom port not allowed (got {parsed.port!r})")
+    if (
+        parsed.query
+        or parsed.fragment
+        or ".." in parsed.path
+        or ".." in urllib.parse.unquote(parsed.path)
+        or not _API_BRANCH_PATH_RE.fullmatch(parsed.path)
+    ):
+        raise ValueError(f"API URL path not allowed (got {parsed.path!r})")
+    return cleaned
+
+
+def _fetch_bytes_with_validator(
+    url: str,
+    *,
+    validator: Callable[[str], str],
+    extra_headers: Optional[Dict[str, str]] = None,
+    token: Optional[str] = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    retry_backoff_seconds: float = DEFAULT_RETRY_BACKOFF_SECONDS,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    validator(url)
+    headers = {"User-Agent": "so-mcp-repo-baselines-sync/1.0"}
+    if extra_headers:
+        headers.update(extra_headers)
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    active_opener = opener if opener is not None else _build_opener()
+    attempts = max(0, int(max_retries)) + 1
+    raw = b""
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with active_opener.open(req, timeout=timeout) as resp:
+                geturl = getattr(resp, "geturl", None)
+                final_url = geturl() if callable(geturl) else None
+                if not isinstance(final_url, str):
+                    raise ValueError("response missing final URL")
+                validator(final_url)
+                raw = resp.read(max_bytes + 1)
+            break
+        except Exception as exc:
+            if attempt + 1 >= attempts or not _is_retryable_fetch_error(exc):
+                raise
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            delay = max(0.0, float(retry_backoff_seconds)) * (attempt + 1)
+            if delay > 0:
+                sleep_fn(delay)
+    if not raw or len(raw) > max_bytes:
+        raise ValueError(f"payload size invalid ({len(raw)} bytes, max {max_bytes})")
+    return raw
+
+
+def _fetch_github_branch_head_sha(
+    owner: str,
+    repo: str,
+    branch: str,
+    *,
+    token: Optional[str] = None,
+    timeout: int = DEFAULT_TIMEOUT_SECONDS,
+    opener: Optional[urllib.request.OpenerDirector] = None,
+) -> str:
+    url = _build_api_branch_url(owner, repo, branch)
+    raw = _fetch_bytes_with_validator(
+        url,
+        validator=_validate_github_api_branch_url,
+        extra_headers={
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        token=token,
+        timeout=timeout,
+        max_bytes=MAX_GITHUB_API_BYTES,
+        opener=opener,
+    )
+    data = json.loads(raw.decode("utf-8"))
+    commit = data.get("commit") if isinstance(data, dict) else None
+    sha = commit.get("sha") if isinstance(commit, dict) else None
+    norm_sha = str(sha or "").strip().lower()
+    if not _HEX40_RE.fullmatch(norm_sha):
+        raise ValueError(f"invalid branch head_sha from api.github.com: {sha!r}")
+    return norm_sha
+
+
+def _validate_nonempty_str_list(raw: Any, field: str) -> None:
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"baseline_digest.json {field} must be a non-empty list of strings")
+    if any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise ValueError(f"baseline_digest.json {field} entries must be non-empty strings")
+
+
+def _validate_baseline_digest_json(
+    raw_bytes: bytes,
+    *,
+    expected_repo: str,
+    expected_head_sha: Optional[str] = None,
+    max_bytes: int = DEFAULT_MAX_DIGEST_BYTES,
+) -> bytes:
+    if not raw_bytes or len(raw_bytes) > max_bytes:
+        raise ValueError(f"baseline_digest.json size invalid ({len(raw_bytes)} bytes, max {max_bytes})")
+    if b"\x00" in raw_bytes or b"\r" in raw_bytes:
+        raise ValueError("baseline_digest.json must be LF-only UTF-8 without NUL")
+    doc = json.loads(raw_bytes.decode("utf-8", errors="strict"))
+    if not isinstance(doc, dict):
+        raise ValueError("baseline_digest.json must be a JSON object")
+    digest_repo = str(doc.get("repo") or "").strip().lower()
+    if digest_repo != expected_repo.strip().lower():
+        raise ValueError(f"baseline_digest.json repo mismatch ({digest_repo!r} != {expected_repo!r})")
+    digest_sha = str(doc.get("head_sha") or "").strip().lower()
+    if not _HEX40_RE.fullmatch(digest_sha):
+        raise ValueError(f"baseline_digest.json invalid head_sha: {doc.get('head_sha')!r}")
+    if expected_head_sha is not None and not hmac.compare_digest(digest_sha, expected_head_sha.strip().lower()):
+        raise ValueError(f"baseline_digest.json head_sha mismatch ({digest_sha} != {expected_head_sha})")
+    _validate_nonempty_str_list(doc.get("required_contexts"), "required_contexts")
+    _validate_nonempty_str_list(doc.get("architecture_red_lines"), "architecture_red_lines")
+    return raw_bytes
+
+
+def _sync_repo_baseline_digest(
+    entry: Dict[str, Any],
+    *,
+    owner: str,
+    repo: str,
+    branch: str,
+    eff_output_dir: str,
+    eff_token: Optional[str],
+    timeout: int,
+    succeeded: List[str],
+    failed: List[str],
+    repo_statuses: Dict[str, Dict[str, Any]],
+) -> None:
+    repo_full = f"{owner}/{repo}"
+    flag = entry.get("sync_baseline_digest", False)
+    if flag is False:
+        return
+    status_key = f"{repo_full}:{BASELINE_DIGEST_JSON_FILENAME}"
+    if not isinstance(flag, bool):
+        _warn(f"invalid sync_baseline_digest flag for {repo_full}: expected boolean", token=eff_token)
+        failed.append(status_key)
+        repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
+        return
+    verify_sha = entry.get("verify_head_sha", True)
+    digest_branch = _validate_ref_or_path(entry.get("digest_branch", DEFAULT_DIGEST_BRANCH))
+    digest_path = _validate_ref_or_path(entry.get("digest_path", DEFAULT_DIGEST_PATH))
+    if not isinstance(verify_sha, bool) or digest_branch is None or digest_path is None:
+        _warn(f"invalid baseline_digest config for {repo_full}", token=eff_token)
+        failed.append(status_key)
+        repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
+        return
+    try:
+        expected_sha = (
+            _fetch_github_branch_head_sha(owner, repo, branch, token=eff_token, timeout=timeout)
+            if verify_sha else None
+        )
+        raw_digest = _fetch_bytes_with_validator(
+            _build_raw_url(owner, repo, digest_branch, digest_path),
+            validator=_validate_raw_url,
+            token=eff_token,
+            timeout=timeout,
+            max_bytes=DEFAULT_MAX_DIGEST_BYTES,
+        )
+        validated = _validate_baseline_digest_json(
+            raw_digest, expected_repo=repo_full, expected_head_sha=expected_sha,
+        )
+        dest = _safe_repo_dest(eff_output_dir, owner, repo, BASELINE_DIGEST_JSON_FILENAME)
+        dest_abs = os.path.abspath(dest)
+        _atomic_write_bytes_in_dir(
+            os.path.dirname(dest_abs), os.path.basename(dest_abs), validated, prefix=".baseline-digest.",
+        )
+        succeeded.append(status_key)
+        repo_statuses[status_key] = {
+            "status": "synced",
+            "http_status": 200,
+            "bytes": len(validated),
+            "sha256": hashlib.sha256(validated).hexdigest(),
+        }
+    except Exception as exc:
+        http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
+        _warn(f"failed to sync baseline_digest.json for {repo_full}: {exc}", token=eff_token)
+        failed.append(status_key)
+        repo_statuses[status_key] = {"status": "failed", "http_status": http_status, "bytes": 0}
 
 
 def _fetch_validated_text(
@@ -511,6 +733,19 @@ def sync_all(
                 _warn(f"failed to sync {repo_full} ({branch}:{repo_path}): {exc}", token=eff_token)
                 failed.append(repo_full)
                 repo_statuses[repo_full] = {"status": "failed", "http_status": http_status, "bytes": 0}
+
+        _sync_repo_baseline_digest(
+            entry,
+            owner=owner,
+            repo=repo,
+            branch=branch,
+            eff_output_dir=eff_output_dir,
+            eff_token=eff_token,
+            timeout=timeout,
+            succeeded=succeeded,
+            failed=failed,
+            repo_statuses=repo_statuses,
+        )
 
         extra_files = entry.get("extra_files")
         if extra_files is None:
