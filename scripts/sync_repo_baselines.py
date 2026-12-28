@@ -295,6 +295,9 @@ def _validate_baseline_digest_json(
     doc = json.loads(raw_bytes.decode("utf-8", errors="strict"))
     if not isinstance(doc, dict):
         raise ValueError("baseline_digest.json must be a JSON object")
+    fmt_ver = doc.get("format_version")
+    if isinstance(fmt_ver, bool) or fmt_ver != 2:
+        raise ValueError(f"baseline_digest.json unsupported format_version: {fmt_ver!r} (expected 2)")
     digest_repo = str(doc.get("repo") or "").strip().lower()
     if digest_repo != expected_repo.strip().lower():
         raise ValueError(f"baseline_digest.json repo mismatch ({digest_repo!r} != {expected_repo!r})")
@@ -321,6 +324,12 @@ def _sync_repo_baseline_digest(
     failed: List[str],
     repo_statuses: Dict[str, Dict[str, Any]],
 ) -> None:
+    """Sync multi-repo format_version=2 baseline_digest.json with optional SHA-256 sidecar.
+
+    Trust boundary: verifying baseline-digest.sha256 prevents CDN skew and JSON/sidecar
+    mismatch only; it does NOT protect against tampering by a principal with push access
+    to the baseline-digest branch (that requires consumer-side attestation verification).
+    """
     repo_full = f"{owner}/{repo}"
     flag = entry.get("sync_baseline_digest", False)
     if flag is False:
@@ -372,8 +381,11 @@ def _sync_repo_baseline_digest(
                 timeout=timeout,
                 max_bytes=128,
             )
-            recorded_sha256 = raw_sidecar.decode("ascii").strip()
-            if not _HEX64_RE.fullmatch(recorded_sha256) or not hmac.compare_digest(recorded_sha256, actual_sha256):
+            sidecar_text = raw_sidecar.decode("ascii")
+            if "\r" in sidecar_text or not re.fullmatch(r"[0-9a-f]{64}\n?", sidecar_text):
+                raise ValueError("baseline_digest.sha256 sidecar format invalid")
+            recorded_sha256 = sidecar_text.rstrip("\n")
+            if not hmac.compare_digest(recorded_sha256, actual_sha256):
                 raise ValueError("baseline_digest.sha256 sidecar mismatch")
         dest = _safe_repo_dest(eff_output_dir, owner, repo, BASELINE_DIGEST_JSON_FILENAME)
         dest_abs = os.path.abspath(dest)

@@ -83,6 +83,18 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
             sync_repo_baselines._validate_baseline_digest_json(
                 good.replace(b"\n", b"\r\n"), expected_repo="oahcom/demo-repo",
             )
+        for bad_fv in (1, 3, True, None):
+            bad_fv_bytes = (json.dumps({
+                "format_version": bad_fv,
+                "repo": "oahcom/demo-repo",
+                "head_sha": head_sha,
+                "required_contexts": ["ci / test"],
+                "architecture_red_lines": ["No bypass"],
+            }, separators=(",", ":")) + "\n").encode("utf-8")
+            with self.assertRaisesRegex(ValueError, "format_version"):
+                sync_repo_baselines._validate_baseline_digest_json(
+                    bad_fv_bytes, expected_repo="oahcom/demo-repo", expected_head_sha=head_sha,
+                )
         oversized = (json.dumps({
             "repo": "oahcom/demo",
             "head_sha": head_sha,
@@ -108,6 +120,7 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                     {"repository": "oahcom/bad-sha", "sync_baseline_digest": True},
                     {"repository": "oahcom/bad-repo", "sync_baseline_digest": True},
                     {"repository": "oahcom/bad-sidecar", "sync_baseline_digest": True},
+                    {"repository": "oahcom/crlf-sidecar", "sync_baseline_digest": True},
                     {"repository": "oahcom/redir-repo", "sync_baseline_digest": True},
                 ],
             }), encoding="utf-8")
@@ -143,10 +156,21 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                     if url.endswith("/baseline-digest.sha256"):
                         return _FakeResp(("0" * 64 + "\n").encode("ascii"), url=url)
                     return _FakeResp(bad_sidecar_bytes, url=url)
-                if "/bad-sha/" in url:
-                    body = json.dumps({"repo": "oahcom/bad-sha", "head_sha": other_sha, "required_contexts": ["ci"], "architecture_red_lines": ["r"]}).encode() + b"\n"
+                if "/crlf-sidecar/" in url:
+                    body = (json.dumps({
+                        "format_version": 2,
+                        "repo": "oahcom/crlf-sidecar",
+                        "head_sha": head_sha,
+                        "required_contexts": ["ci / test"],
+                        "architecture_red_lines": ["No bypass"],
+                    }, separators=(",", ":")) + "\n").encode("utf-8")
+                    if url.endswith("/baseline-digest.sha256"):
+                        return _FakeResp((hashlib.sha256(body).hexdigest() + "\r\n").encode("ascii"), url=url)
                     return _FakeResp(body, url=url)
-                body = json.dumps({"repo": "oahcom/other-repo", "head_sha": head_sha, "required_contexts": ["ci"], "architecture_red_lines": ["r"]}).encode() + b"\n"
+                if "/bad-sha/" in url:
+                    body = json.dumps({"format_version": 2, "repo": "oahcom/bad-sha", "head_sha": other_sha, "required_contexts": ["ci"], "architecture_red_lines": ["r"]}).encode() + b"\n"
+                    return _FakeResp(body, url=url)
+                body = json.dumps({"format_version": 2, "repo": "oahcom/other-repo", "head_sha": head_sha, "required_contexts": ["ci"], "architecture_red_lines": ["r"]}).encode() + b"\n"
                 return _FakeResp(body, url=url)
 
             with mock.patch.object(sync_repo_baselines, "_build_opener", return_value=_FakeOpener(fake_open)):
@@ -163,6 +187,7 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                     "oahcom/bad-sha:baseline_digest.json",
                     "oahcom/bad-repo:baseline_digest.json",
                     "oahcom/bad-sidecar:baseline_digest.json",
+                    "oahcom/crlf-sidecar:baseline_digest.json",
                     "oahcom/redir-repo:baseline_digest.json",
                 },
             )
