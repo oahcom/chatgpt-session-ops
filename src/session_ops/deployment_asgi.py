@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import inspect
 import json
+import math
+import os
 import re
+import sqlite3
 import time
-
+from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from src.session_ops.authority import (
     SecureWorkItemStore,
@@ -15,6 +19,140 @@ from src.session_ops.authority import (
 )
 from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.server_config import DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC
+
+_PROVENANCE_PATH = "/internal/provenance/worker-exists"
+_PROVENANCE_DB_TIMEOUT_ENV = "SO_MCP_PROVENANCE_DB_TIMEOUT_S"
+_DEFAULT_PROVENANCE_DB_TIMEOUT_S = 2.0
+_MIN_PROVENANCE_DB_TIMEOUT_S = 0.1
+_MAX_PROVENANCE_DB_TIMEOUT_S = 10.0
+_LOOPBACK_CLIENT_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PROXY_FORWARDING_HEADERS = frozenset({
+    b"x-forwarded-for",
+    b"x-real-ip",
+    b"forwarded",
+    b"cf-connecting-ip",
+    b"x-forwarded-host",
+    b"x-forwarded-proto",
+})
+_CONVERSATION_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_BRACKETED_HOST_RE = re.compile(r"^\[([^\]]+)\](?::([0-9]{1,5}))?$")
+_PROVENANCE_WORKER_EXISTS_SQL = (
+    "SELECT 1 FROM chatgpt_jobs "
+    "WHERE conversation_id = ? "
+    "AND operation = 'session.send' "
+    "AND status = 'succeeded' "
+    "LIMIT 1"
+)
+
+
+def _load_provenance_db_timeout_seconds() -> float:
+    raw = os.environ.get(_PROVENANCE_DB_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_PROVENANCE_DB_TIMEOUT_S
+    value = float(raw)
+    if (
+        not math.isfinite(value)
+        or value < _MIN_PROVENANCE_DB_TIMEOUT_S
+        or value > _MAX_PROVENANCE_DB_TIMEOUT_S
+    ):
+        raise ValueError("provenance timeout out of bounds")
+    return value
+
+
+def _extract_host_without_port(raw_host: str) -> str | None:
+    host_header = raw_host.strip().lower()
+    if not host_header or any(ch.isspace() or ch in "@/\\" for ch in host_header):
+        return None
+    if host_header.startswith("["):
+        match = _BRACKETED_HOST_RE.fullmatch(host_header)
+        if match is None:
+            return None
+        port_text = match.group(2)
+        if port_text is not None and not (1 <= int(port_text) <= 65535):
+            return None
+        return match.group(1)
+    if ":" in host_header:
+        parts = host_header.split(":")
+        if len(parts) != 2 or not parts[1].isdigit():
+            return None
+        if not (1 <= int(parts[1]) <= 65535):
+            return None
+        return parts[0]
+    return host_header
+
+
+def _is_loopback_provenance_request(scope: dict[str, Any]) -> bool:
+    client = scope.get("client")
+    if (
+        not isinstance(client, (tuple, list))
+        or len(client) < 1
+        or not isinstance(client[0], str)
+        or client[0] not in _LOOPBACK_CLIENT_IPS
+    ):
+        return False
+
+    headers = list(scope.get("headers", ()))
+    host_values: list[bytes] = []
+    for key, value in headers:
+        lower_key = key.lower()
+        if lower_key in _PROXY_FORWARDING_HEADERS:
+            return False
+        if lower_key == b"host":
+            host_values.append(value)
+
+    if len(host_values) != 1:
+        return False
+    try:
+        host_text = host_values[0].decode("latin-1")
+    except UnicodeError:
+        return False
+    host = _extract_host_without_port(host_text)
+    return host in _LOOPBACK_HOSTS
+
+
+def _parse_provenance_conversation_id(scope: dict[str, Any]) -> str | None:
+    raw_query = scope.get("query_string", b"")
+    if isinstance(raw_query, (bytes, bytearray)):
+        try:
+            query_text = bytes(raw_query).decode("ascii")
+        except UnicodeDecodeError:
+            return None
+    elif isinstance(raw_query, str):
+        query_text = raw_query
+    else:
+        return None
+    if not query_text:
+        return None
+    pairs = parse_qsl(query_text, keep_blank_values=True)
+    if len(pairs) != 1:
+        return None
+    key, value = pairs[0]
+    if key != "conversation_id" or len(value) != 36:
+        return None
+    if _CONVERSATION_UUID_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _query_provenance_worker_exists(
+    db_path: Path,
+    conversation_id: str,
+    timeout_s: float,
+) -> bool:
+    absolute_path = os.path.abspath(os.fspath(db_path))
+    uri = Path(absolute_path).as_uri() + "?mode=ro"
+    busy_timeout_ms = max(1, int(round(timeout_s * 1000)))
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout_s)) as conn:
+        conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        conn.execute("PRAGMA query_only = ON")
+        row = conn.execute(
+            _PROVENANCE_WORKER_EXISTS_SQL,
+            (conversation_id,),
+        ).fetchone()
+    return row is not None
 
 def _authorize_event_resource(
     store: SecureWorkItemStore, *, tenant_id: str, principal_id: str,
@@ -159,6 +297,7 @@ class DeploymentASGI:
         readiness_snapshot: Optional[Any] = None,
         shutdown_wait_timeout: Optional[float] = DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
         github_webhook_ingress: Optional[Any] = None,
+        provenance_db_path: Path | str | None = None,
     ) -> None:
         self.inner = inner
         self.issuer = issuer
@@ -167,6 +306,11 @@ class DeploymentASGI:
         self.background_tasks = list(background_tasks or [])
         self.readiness_snapshot = readiness_snapshot
         self.shutdown_wait_timeout = shutdown_wait_timeout
+        self.provenance_db_path = (
+            Path(provenance_db_path)
+            if provenance_db_path is not None and str(provenance_db_path) not in ("", ":memory:")
+            else None
+        )
 
         resource = urlsplit(audience)
         self.endpoint_path = resource.path
@@ -200,12 +344,15 @@ class DeploymentASGI:
         send: Any,
         status: int,
         body: bytes,
+        extra_headers: Optional[list[tuple[bytes, bytes]]] = None,
     ) -> None:
         headers = [
             (b"content-type", b"application/json"),
             (b"content-length", str(len(body)).encode("ascii")),
             (b"cache-control", b"no-store"),
         ]
+        if extra_headers:
+            headers.extend(extra_headers)
 
         await send(
             {
@@ -318,6 +465,91 @@ class DeploymentASGI:
 
         await self.inner(inner_scope, receive, send_with_contract_scopes)
 
+    async def _handle_provenance_worker_exists(
+        self,
+        scope: dict[str, Any],
+        send: Any,
+        method: str,
+    ) -> None:
+        if not _is_loopback_provenance_request(scope):
+            body = json.dumps(
+                {"ok": False, "error": "forbidden"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 403, body)
+            return
+
+        if method != "GET":
+            body = json.dumps(
+                {"ok": False, "error": "method_not_allowed"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(
+                scope,
+                send,
+                405,
+                body,
+                extra_headers=[(b"allow", b"GET")],
+            )
+            return
+
+        if self._draining:
+            body = json.dumps(
+                {"ok": False, "error": "draining"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 503, body)
+            return
+
+        conversation_id = _parse_provenance_conversation_id(scope)
+        if conversation_id is None:
+            body = json.dumps(
+                {"ok": False, "error": "invalid_conversation_id"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 400, body)
+            return
+
+        if self.provenance_db_path is None:
+            body = json.dumps(
+                {"ok": False, "error": "provenance_unavailable"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 503, body)
+            return
+
+        try:
+            timeout_s = _load_provenance_db_timeout_seconds()
+        except ValueError:
+            body = json.dumps(
+                {"ok": False, "error": "provenance_unavailable"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 503, body)
+            return
+
+        try:
+            exists = await asyncio.to_thread(
+                _query_provenance_worker_exists,
+                self.provenance_db_path,
+                conversation_id,
+                timeout_s,
+            )
+        except Exception:
+            # Never leak DB paths, SQL statements, tracebacks, or payload data.
+            body = json.dumps(
+                {"ok": False, "error": "provenance_db_error"},
+                separators=(",", ":"),
+            ).encode("utf-8")
+            await self._respond(scope, send, 503, body)
+            return
+
+        body = json.dumps(
+            {"ok": True, "exists": exists, "conversation_id": conversation_id},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        await self._respond(scope, send, 200, body)
+
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         scope_type = scope.get("type")
         if scope_type == "lifespan":
@@ -329,6 +561,9 @@ class DeploymentASGI:
 
         method = scope.get("method", "").upper()
         path = scope.get("path", "")
+        if path == _PROVENANCE_PATH:
+            await self._handle_provenance_worker_exists(scope, send, method)
+            return
         if path == "/healthz" and method in ("GET", "HEAD"):
             await self._respond(
                 scope,

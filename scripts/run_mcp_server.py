@@ -307,6 +307,7 @@ def create_application(
         readiness_snapshot=readiness_snapshot,
         shutdown_wait_timeout=DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC,
         github_webhook_ingress=github_webhook_ingress,
+        provenance_db_path=store.database_path,
     )
 
 
