@@ -202,6 +202,9 @@ class DatabaseSchemaMixin:
                     ON chatgpt_jobs(
                         tenant_id, principal_id, created_at DESC, job_id DESC
                     );
+                CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_provenance_send
+                    ON chatgpt_jobs(conversation_id)
+                    WHERE operation = 'session.send' AND status = 'succeeded';
                 CREATE TABLE IF NOT EXISTS chatgpt_work_item_attempts (
                     attempt_id TEXT PRIMARY KEY NOT NULL
                         CHECK(length(attempt_id)=40 AND substr(attempt_id,1,4)='att_'),

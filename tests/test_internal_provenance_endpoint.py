@@ -37,7 +37,10 @@ def _install_missing_sibling_stubs_if_needed() -> None:
 
 _install_missing_sibling_stubs_if_needed()
 
-from src.session_ops.deployment_asgi import DeploymentASGI
+from src.session_ops.deployment_asgi import (
+    DeploymentASGI,
+    _PROVENANCE_WORKER_EXISTS_SQL,
+)
 
 CHATGPT_JOBS_DDL = """
 CREATE TABLE IF NOT EXISTS chatgpt_jobs (
@@ -61,6 +64,9 @@ CREATE TABLE IF NOT EXISTS chatgpt_jobs (
     arguments_json TEXT NOT NULL DEFAULT '{}',
     UNIQUE(tenant_id, principal_id, operation, idempotency_key)
 );
+CREATE INDEX IF NOT EXISTS idx_chatgpt_jobs_provenance_send
+    ON chatgpt_jobs(conversation_id)
+    WHERE operation = 'session.send' AND status = 'succeeded';
 """
 
 CONV_SUCCEEDED_SEND = "11111111-1111-4111-8111-111111111111"
@@ -127,7 +133,7 @@ def _seed_wal_db(db_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     try:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(CHATGPT_JOBS_DDL)
+        conn.executescript(CHATGPT_JOBS_DDL)
         rows = [
             ("job-1", "t1", "p1", "session.send", "k1", "succeeded", CONV_SUCCEEDED_SEND, "2026-12-28T00:00:00Z"),
             ("job-2", "t1", "p1", "session.send", "k2", "failed", CONV_FAILED_SEND, "2026-12-28T00:01:00Z"),
@@ -266,6 +272,13 @@ class TestInternalProvenanceEndpoint(unittest.TestCase):
             (b"CF-Connecting-IP", b"203.0.113.10"),
             (b"X-Forwarded-Host", b"so-mcp.example.com"),
             (b"X-Forwarded-Proto", b"https"),
+            (b"X-Forwarded-Port", b"443"),
+            (b"X-Forwarded-Prefix", b"/api"),
+            (b"X-Original-Forwarded-For", b"203.0.113.10"),
+            (b"True-Client-IP", b"203.0.113.10"),
+            (b"Via", b"1.1 proxy.example.com"),
+            (b"X-Envoy-External-Address", b"203.0.113.10"),
+            (b"X-Client-IP", b"203.0.113.10"),
         ]
         for header in proxy_headers:
             with self.subTest(header=header[0]):
@@ -284,6 +297,12 @@ class TestInternalProvenanceEndpoint(unittest.TestCase):
             [],
             [(b"host", b"127.0.0.1:8791"), (b"host", b"localhost:8791")],
             [(b"host", b"127.0.0.1.evil.com:8791")],
+            [(b"host", b"127.0.0.1:\xb2")],
+            [(b"host", b"127.0.0.1:\xb3")],
+            [(b"host", b"localhost:\xb9")],
+            [(b"host", b"127.0.0.1:0")],
+            [(b"host", b"127.0.0.1:65536")],
+            [(b"host", b"127.0.0.1:123456")],
         ):
             with self.subTest(headers=bad_headers):
                 status, _, body = _call_asgi(
@@ -343,10 +362,11 @@ class TestInternalProvenanceEndpoint(unittest.TestCase):
             audience="https://mcp.example.com/mcp",
             provenance_db_path=missing_path,
         )
-        status, _, body = _call_asgi(
-            missing_app,
-            query_string=f"conversation_id={CONV_SUCCEEDED_SEND}".encode("ascii"),
-        )
+        with self.assertLogs("so-mcp", level="WARNING") as cm:
+            status, _, body = _call_asgi(
+                missing_app,
+                query_string=f"conversation_id={CONV_SUCCEEDED_SEND}".encode("ascii"),
+            )
         self.assertEqual(status, 503)
         self.assertEqual(
             json.loads(body),
@@ -354,20 +374,66 @@ class TestInternalProvenanceEndpoint(unittest.TestCase):
         )
         self.assertNotIn(str(missing_path).encode("utf-8"), body)
         self.assertFalse(missing_path.exists())
+        log_output = "\n".join(cm.output)
+        self.assertIn("error_type=", log_output)
+        self.assertNotIn(str(missing_path), log_output)
+
+    def test_symlink_db_path_returns_503_without_leaking_path(self) -> None:
+        symlink_path = Path(self._tmpdir.name) / "so_mcp_link.db"
+        symlink_path.symlink_to(self.db_path)
+        symlink_app = DeploymentASGI(
+            _dummy_inner,
+            issuer="https://issuer.example.com",
+            audience="https://mcp.example.com/mcp",
+            provenance_db_path=symlink_path,
+        )
+        with self.assertLogs("so-mcp", level="WARNING") as cm:
+            status, _, body = _call_asgi(
+                symlink_app,
+                query_string=f"conversation_id={CONV_SUCCEEDED_SEND}".encode("ascii"),
+            )
+        self.assertEqual(status, 503)
+        self.assertEqual(
+            json.loads(body),
+            {"ok": False, "error": "provenance_db_error"},
+        )
+        self.assertNotIn(str(symlink_path).encode("utf-8"), body)
+        self.assertNotIn(str(self.db_path).encode("utf-8"), body)
+        log_output = "\n".join(cm.output)
+        self.assertIn("error_type=PermissionError", log_output)
+        self.assertNotIn(str(symlink_path), log_output)
+        self.assertNotIn(str(self.db_path), log_output)
+
+    def test_provenance_query_uses_partial_index(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        try:
+            plan_rows = conn.execute(
+                f"EXPLAIN QUERY PLAN {_PROVENANCE_WORKER_EXISTS_SQL}",
+                (CONV_SUCCEEDED_SEND,),
+            ).fetchall()
+        finally:
+            conn.close()
+        plan_text = "\n".join(str(row[3]) for row in plan_rows)
+        self.assertIn("idx_chatgpt_jobs_provenance_send", plan_text)
+        self.assertNotIn("SCAN chatgpt_jobs", plan_text)
 
     def test_invalid_timeout_env_fails_closed_with_503(self) -> None:
         for bad_val in ("0.01", "999", "nan", "abc"):
             with self.subTest(timeout_env=bad_val):
                 os.environ["SO_MCP_PROVENANCE_DB_TIMEOUT_S"] = bad_val
-                status, _, body = _call_asgi(
-                    self.app,
-                    query_string=f"conversation_id={CONV_SUCCEEDED_SEND}".encode("ascii"),
-                )
+                with self.assertLogs("so-mcp", level="WARNING") as cm:
+                    status, _, body = _call_asgi(
+                        self.app,
+                        query_string=f"conversation_id={CONV_SUCCEEDED_SEND}".encode("ascii"),
+                    )
                 self.assertEqual(status, 503)
                 self.assertEqual(
                     json.loads(body),
                     {"ok": False, "error": "provenance_unavailable"},
                 )
+                log_output = "\n".join(cm.output)
+                self.assertIn("error_type=ValueError", log_output)
+                self.assertNotIn(str(self.db_path), log_output)
 
     def test_wal_concurrent_writer_read_only_sees_committed_row(self) -> None:
         new_conv = "66666666-6666-4666-8666-666666666666"

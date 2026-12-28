@@ -4,6 +4,7 @@ import asyncio
 from contextlib import closing
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,9 @@ from src.session_ops.authority import (
 )
 from src.session_ops.scopes import SUPPORTED_SCOPES
 from src.session_ops.server_config import DEFAULT_SHUTDOWN_WAIT_TIMEOUT_SEC
+from src.session_ops.sqlite_security import _reject_symlink_components
+
+_LOGGER = logging.getLogger("so-mcp")
 
 _PROVENANCE_PATH = "/internal/provenance/worker-exists"
 _PROVENANCE_DB_TIMEOUT_ENV = "SO_MCP_PROVENANCE_DB_TIMEOUT_S"
@@ -34,6 +38,13 @@ _PROXY_FORWARDING_HEADERS = frozenset({
     b"cf-connecting-ip",
     b"x-forwarded-host",
     b"x-forwarded-proto",
+    b"x-forwarded-port",
+    b"x-forwarded-prefix",
+    b"x-original-forwarded-for",
+    b"true-client-ip",
+    b"via",
+    b"x-envoy-external-address",
+    b"x-client-ip",
 })
 _CONVERSATION_UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -76,7 +87,7 @@ def _extract_host_without_port(raw_host: str) -> str | None:
         return match.group(1)
     if ":" in host_header:
         parts = host_header.split(":")
-        if len(parts) != 2 or not parts[1].isdigit():
+        if len(parts) != 2 or re.fullmatch(r"[0-9]{1,5}", parts[1]) is None:
             return None
         if not (1 <= int(parts[1]) <= 65535):
             return None
@@ -143,10 +154,12 @@ def _query_provenance_worker_exists(
     timeout_s: float,
 ) -> bool:
     absolute_path = os.path.abspath(os.fspath(db_path))
+    _reject_symlink_components(Path(absolute_path))
     uri = Path(absolute_path).as_uri() + "?mode=ro"
     busy_timeout_ms = max(1, int(round(timeout_s * 1000)))
     with closing(sqlite3.connect(uri, uri=True, timeout=timeout_s)) as conn:
         conn.execute(f"PRAGMA busy_timeout = {busy_timeout_ms}")
+        conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("PRAGMA query_only = ON")
         row = conn.execute(
             _PROVENANCE_WORKER_EXISTS_SQL,
@@ -520,7 +533,12 @@ class DeploymentASGI:
 
         try:
             timeout_s = _load_provenance_db_timeout_seconds()
-        except ValueError:
+        except ValueError as exc:
+            _LOGGER.warning(
+                "internal provenance endpoint failed stage=%s error_type=%s",
+                "timeout_config",
+                type(exc).__name__,
+            )
             body = json.dumps(
                 {"ok": False, "error": "provenance_unavailable"},
                 separators=(",", ":"),
@@ -535,8 +553,13 @@ class DeploymentASGI:
                 conversation_id,
                 timeout_s,
             )
-        except Exception:
+        except Exception as exc:
             # Never leak DB paths, SQL statements, tracebacks, or payload data.
+            _LOGGER.warning(
+                "internal provenance endpoint failed stage=%s error_type=%s",
+                "db_query",
+                type(exc).__name__,
+            )
             body = json.dumps(
                 {"ok": False, "error": "provenance_db_error"},
                 separators=(",", ":"),
