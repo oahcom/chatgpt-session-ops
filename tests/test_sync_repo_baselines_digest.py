@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -106,12 +107,21 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                     {"repository": "oahcom/demo-repo", "branch": "trunk", "sync_baseline_digest": True},
                     {"repository": "oahcom/bad-sha", "sync_baseline_digest": True},
                     {"repository": "oahcom/bad-repo", "sync_baseline_digest": True},
+                    {"repository": "oahcom/bad-sidecar", "sync_baseline_digest": True},
                     {"repository": "oahcom/redir-repo", "sync_baseline_digest": True},
                 ],
             }), encoding="utf-8")
             good_bytes = (json.dumps({
                 "format_version": 2,
                 "repo": "oahcom/demo-repo",
+                "head_sha": head_sha,
+                "required_contexts": ["ci / test"],
+                "architecture_red_lines": ["No bypass"],
+            }, separators=(",", ":")) + "\n").encode("utf-8")
+            good_sha256 = hashlib.sha256(good_bytes).hexdigest()
+            bad_sidecar_bytes = (json.dumps({
+                "format_version": 2,
+                "repo": "oahcom/bad-sidecar",
                 "head_sha": head_sha,
                 "required_contexts": ["ci / test"],
                 "architecture_red_lines": ["No bypass"],
@@ -126,7 +136,13 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                 if url.startswith("https://api.github.com/"):
                     return _FakeResp(json.dumps({"commit": {"sha": head_sha}}).encode(), url=url)
                 if "/demo-repo/" in url:
+                    if url.endswith("/baseline-digest.sha256"):
+                        return _FakeResp((good_sha256 + "\n").encode("ascii"), url=url)
                     return _FakeResp(good_bytes, url=url)
+                if "/bad-sidecar/" in url:
+                    if url.endswith("/baseline-digest.sha256"):
+                        return _FakeResp(("0" * 64 + "\n").encode("ascii"), url=url)
+                    return _FakeResp(bad_sidecar_bytes, url=url)
                 if "/bad-sha/" in url:
                     body = json.dumps({"repo": "oahcom/bad-sha", "head_sha": other_sha, "required_contexts": ["ci"], "architecture_red_lines": ["r"]}).encode() + b"\n"
                     return _FakeResp(body, url=url)
@@ -146,8 +162,10 @@ class SyncRepoBaselineDigestTests(unittest.TestCase):
                 {
                     "oahcom/bad-sha:baseline_digest.json",
                     "oahcom/bad-repo:baseline_digest.json",
+                    "oahcom/bad-sidecar:baseline_digest.json",
                     "oahcom/redir-repo:baseline_digest.json",
                 },
             )
             self.assertFalse((out_dir / "oahcom" / "bad-sha" / "baseline_digest.json").exists())
             self.assertFalse((out_dir / "oahcom" / "bad-repo" / "baseline_digest.json").exists())
+            self.assertFalse((out_dir / "oahcom" / "bad-sidecar" / "baseline_digest.json").exists())

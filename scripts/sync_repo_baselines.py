@@ -57,8 +57,10 @@ API_GITHUB_BASE = f"https://{API_GITHUB_HOST}"
 BASELINE_DIGEST_JSON_FILENAME = "baseline_digest.json"
 DEFAULT_DIGEST_BRANCH = "baseline-digest"
 DEFAULT_DIGEST_PATH = "baseline-digest.json"
+DEFAULT_DIGEST_SHA256_PATH = "baseline-digest.sha256"
 MAX_GITHUB_API_BYTES = 65536
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _API_BRANCH_PATH_RE = re.compile(r"^/repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/branches/[^\s\x00-\x1f?#]+$")
 
 
@@ -330,9 +332,17 @@ def _sync_repo_baseline_digest(
         repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
         return
     verify_sha = entry.get("verify_head_sha", True)
+    verify_sidecar = entry.get("verify_sha256_sidecar", True)
     digest_branch = _validate_ref_or_path(entry.get("digest_branch", DEFAULT_DIGEST_BRANCH))
     digest_path = _validate_ref_or_path(entry.get("digest_path", DEFAULT_DIGEST_PATH))
-    if not isinstance(verify_sha, bool) or digest_branch is None or digest_path is None:
+    sidecar_path = _validate_ref_or_path(entry.get("digest_sha256_path", DEFAULT_DIGEST_SHA256_PATH))
+    if (
+        not isinstance(verify_sha, bool)
+        or not isinstance(verify_sidecar, bool)
+        or digest_branch is None
+        or digest_path is None
+        or (verify_sidecar and sidecar_path is None)
+    ):
         _warn(f"invalid baseline_digest config for {repo_full}", token=eff_token)
         failed.append(status_key)
         repo_statuses[status_key] = {"status": "failed", "http_status": None, "bytes": 0}
@@ -352,6 +362,19 @@ def _sync_repo_baseline_digest(
         validated = _validate_baseline_digest_json(
             raw_digest, expected_repo=repo_full, expected_head_sha=expected_sha,
         )
+        actual_sha256 = hashlib.sha256(validated).hexdigest()
+        if verify_sidecar:
+            assert sidecar_path is not None
+            raw_sidecar = _fetch_bytes_with_validator(
+                _build_raw_url(owner, repo, digest_branch, sidecar_path),
+                validator=_validate_raw_url,
+                token=eff_token,
+                timeout=timeout,
+                max_bytes=128,
+            )
+            recorded_sha256 = raw_sidecar.decode("ascii").strip()
+            if not _HEX64_RE.fullmatch(recorded_sha256) or not hmac.compare_digest(recorded_sha256, actual_sha256):
+                raise ValueError("baseline_digest.sha256 sidecar mismatch")
         dest = _safe_repo_dest(eff_output_dir, owner, repo, BASELINE_DIGEST_JSON_FILENAME)
         dest_abs = os.path.abspath(dest)
         _atomic_write_bytes_in_dir(
@@ -362,7 +385,7 @@ def _sync_repo_baseline_digest(
             "status": "synced",
             "http_status": 200,
             "bytes": len(validated),
-            "sha256": hashlib.sha256(validated).hexdigest(),
+            "sha256": actual_sha256,
         }
     except Exception as exc:
         http_status = exc.code if isinstance(exc, urllib.error.HTTPError) else None
